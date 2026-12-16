@@ -1,0 +1,26 @@
+#%PAM-1.0
+# Instant user switching (system/userswitch): the password check and the
+# seatless logind session myshell-userswitchd opens for a switched-to user.
+# Written to /etc/pam.d/myshell-switch by stillwater-system-setup, which fills in
+# the distribution's stacks: password-auth (+ postlogin) on Fedora and RHEL,
+# common-auth/-account/-session on Debian, Ubuntu and openSUSE, system-login on Arch.
+auth        substack      @AUTH@
+# Hands the password to the user's keyring, unlocked when the session opens:
+# oo7 (Fedora 45+), else gnome-keyring. A missing module is skipped ("-");
+# only one of the two is expected to be installed.
+-auth       optional      pam_oo7.so
+-auth       optional      pam_gnome_keyring.so
+@POST@auth        include       postlogin
+
+account     required      pam_nologin.so
+account     include       @ACCOUNT@
+
+session     required      pam_loginuid.so
+session     optional      pam_keyinit.so force revoke
+# Includes pam_systemd: registers the session with logind, which starts the
+# user's systemd user manager, D-Bus and /run/user/UID.
+session     include       @SESSION@
+# Starts the keyring daemon (as the user) and unlocks it with that password.
+-session    optional      pam_oo7.so auto_start
+-session    optional      pam_gnome_keyring.so auto_start
+@POST@session     include       postlogin

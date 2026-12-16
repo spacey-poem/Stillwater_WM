@@ -1,0 +1,25 @@
+#!/bin/bash
+# Builds the probe clients into build/probe (wayland-scanner over the XMLs).
+set -euo pipefail
+here="$(cd "$(dirname "$0")" && pwd)"
+root="$here/../.."
+out="$here/../../build/probe"
+mkdir -p "$out"
+for x in /usr/share/wayland-protocols/stable/xdg-shell/xdg-shell.xml "$root/protocols/kde-appmenu.xml" "$root/protocols/myshell-autocorrect-v1.xml" "$root/protocols/myshell-capture-monitor-v1.xml" "$root/protocols/ext-background-effect-v1.xml" "$root/protocols/myshell-apps-v1.xml" /usr/share/wayland-protocols/unstable/xdg-foreign/xdg-foreign-unstable-v2.xml /usr/share/wayland-protocols/staging/xdg-activation/xdg-activation-v1.xml /usr/share/wayland-protocols/staging/security-context/security-context-v1.xml /usr/share/wayland-protocols/unstable/keyboard-shortcuts-inhibit/keyboard-shortcuts-inhibit-unstable-v1.xml /usr/share/wayland-protocols/unstable/pointer-constraints/pointer-constraints-unstable-v1.xml /usr/share/wayland-protocols/staging/ext-foreign-toplevel-list/ext-foreign-toplevel-list-v1.xml /usr/share/wayland-protocols/staging/ext-image-capture-source/ext-image-capture-source-v1.xml /usr/share/wayland-protocols/staging/ext-image-copy-capture/ext-image-copy-capture-v1.xml; do
+    n="$(basename "$x" .xml)"
+    wayland-scanner client-header "$x" "$out/$n.h"
+    wayland-scanner private-code "$x" "$out/$n.c"
+done
+cc -O1 -I"$out" -o "$out/window_probe" "$here/window_probe.c" "$out/xdg-shell.c" "$out/kde-appmenu.c" "$out/myshell-autocorrect-v1.c" -lwayland-client
+cc -O1 -I"$out" -o "$out/capture_probe" "$here/capture_probe.c" "$out/myshell-capture-monitor-v1.c" -lwayland-client
+cc -O1 -I"$out" -o "$out/dnd_probe" "$here/dnd_probe.c" "$out/xdg-shell.c" -lwayland-client
+cc -O1 -I"$out" -o "$out/frame_probe" "$here/frame_probe.c" "$out/xdg-shell.c" -lwayland-client
+cc -O1 -I"$out" -o "$out/bg_probe" "$here/bg_probe.c" "$out/xdg-shell.c" "$out/ext-background-effect-v1.c" -lwayland-client
+cc -O1 -I"$out" -o "$out/dialog_probe" "$here/dialog_probe.c" "$out/xdg-shell.c" "$out/xdg-foreign-unstable-v2.c" -lwayland-client
+cc -O1 -I"$out" -o "$out/apps_probe" "$here/apps_probe.c" "$out/myshell-apps-v1.c" -lwayland-client
+cc -O1 -I"$out" -o "$out/activation_probe" "$here/activation_probe.c" "$out/xdg-shell.c" "$out/xdg-activation-v1.c" -lwayland-client
+cc -O1 -I"$out" -o "$out/hosted_probe" "$here/hosted_probe.c" "$out/xdg-shell.c" -lwayland-client
+cc -O1 -I"$out" -o "$out/key_probe" "$here/key_probe.c" "$out/xdg-shell.c" "$out/keyboard-shortcuts-inhibit-unstable-v1.c" "$out/pointer-constraints-unstable-v1.c" -lwayland-client
+cc -O1 -I"$out" -o "$out/sandbox_probe" "$here/sandbox_probe.c" "$out/xdg-shell.c" "$out/security-context-v1.c" -lwayland-client
+cc -O1 -I"$out" -o "$out/image_capture_probe" "$here/image_capture_probe.c" "$out/ext-foreign-toplevel-list-v1.c" "$out/ext-image-capture-source-v1.c" "$out/ext-image-copy-capture-v1.c" -lwayland-client
+echo "built $out/image_capture_probe $out/key_probe $out/hosted_probe $out/sandbox_probe $out/activation_probe $out/dialog_probe $out/apps_probe $out/bg_probe $out/window_probe $out/capture_probe $out/dnd_probe $out/frame_probe"

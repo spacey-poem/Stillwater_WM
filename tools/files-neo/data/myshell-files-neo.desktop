@@ -1,0 +1,22 @@
+[Desktop Entry]
+Type=Application
+Name=Files
+GenericName=File Manager
+Comment=Browse and organise files and folders
+Exec=myshell-files-neo %U
+Icon=myshell-files-neo
+Terminal=false
+Categories=System;FileTools;FileManager;Utility;Core;
+Keywords=folder;files;explorer;browser;manager;
+MimeType=inode/directory;
+StartupWMClass=myshell-files-neo
+StartupNotify=true
+X-MyShell-App=true
+# The smithay session only (XDG_CURRENT_DESKTOP=MyShellCore:MyShell): the wlroots session and
+# other desktops keep their own file manager, and never list this one.
+OnlyShowIn=MyShellCore;
+Actions=new-window;
+
+[Desktop Action new-window]
+Name=New window
+Exec=myshell-files-neo

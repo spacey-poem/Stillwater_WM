@@ -1,0 +1,103 @@
+package stillwater:plugin@1.0.0;
+
+/// Windows, workspaces and outputs. Reads need `wm.read`, actions `wm.manage`, rules `wm.rules`.
+interface wm {
+    use types.{rect, extent};
+
+    type window-id = u64;
+    type workspace-id = u64;
+    type output-id = u32;
+
+    flags window-state {
+        focused,
+        minimized,
+        maximized,
+        fullscreen,
+        floating,
+        urgent,
+    }
+
+    record window {
+        id: window-id,
+        app-id: string,
+        title: string,
+        workspace: workspace-id,
+        output: output-id,
+        state: window-state,
+        geometry: rect,
+    }
+
+    record workspace {
+        id: workspace-id,
+        /// Position in the strip (0 is the desktop).
+        index: u32,
+        output: output-id,
+        active: bool,
+        windows: list<window-id>,
+    }
+
+    record output {
+        id: output-id,
+        name: string,
+        primary: bool,
+        geometry: rect,
+        scale: f32,
+    }
+
+    windows: func() -> list<window>;
+    get-window: func(id: window-id) -> option<window>;
+    focused: func() -> option<window-id>;
+    workspaces: func() -> list<workspace>;
+    outputs: func() -> list<output>;
+
+    enum action-error {
+        no-such-window,
+        no-such-workspace,
+        not-allowed,
+        /// e.g. set-geometry on a tiled window.
+        unsupported,
+    }
+
+    activate: func(id: window-id) -> result<_, action-error>;
+    close: func(id: window-id) -> result<_, action-error>;
+    set-minimized: func(id: window-id, on: bool) -> result<_, action-error>;
+    set-maximized: func(id: window-id, on: bool) -> result<_, action-error>;
+    set-fullscreen: func(id: window-id, on: bool) -> result<_, action-error>;
+    set-floating: func(id: window-id, on: bool) -> result<_, action-error>;
+    move-to-workspace: func(id: window-id, ws: workspace-id) -> result<_, action-error>;
+    /// Floating windows only.
+    set-geometry: func(id: window-id, r: rect) -> result<_, action-error>;
+    activate-workspace: func(ws: workspace-id) -> result<_, action-error>;
+    set-overview: func(on: bool) -> result<_, action-error>;
+
+    /// Globs (`*`, `?`); an absent field matches anything.
+    record rule-match {
+        app-id: option<string>,
+        title: option<string>,
+    }
+
+    /// Applied when a matching window first maps. Absent fields are left to the host.
+    record rule-effect {
+        workspace-index: option<u32>,
+        output-name: option<string>,
+        floating: option<bool>,
+        size: option<extent>,
+        maximized: option<bool>,
+    }
+
+    /// Rules from code live as long as the instance; the manifest's live as long as the plugin is enabled.
+    add-rule: func(m: rule-match, e: rule-effect) -> result<u32, action-error>;
+    remove-rule: func(id: u32);
+}
+
+/// Exported by the plugin; called only for the kinds listed in the manifest's `events`.
+interface wm-events {
+    use wm.{window, window-id, workspace-id};
+
+    window-opened: func(w: window);
+    window-closed: func(id: window-id);
+    /// Title, state, workspace or geometry changed (geometry: once it settles, not every frame).
+    window-changed: func(w: window);
+    focus-changed: func(id: option<window-id>);
+    workspace-changed: func(active: workspace-id);
+}

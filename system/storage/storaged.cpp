@@ -1,0 +1,660 @@
+// stillwater-storaged: the apps' encrypted storage (docs/storage.md). Root, socket-activated
+// (stillwater-storaged.socket: /run/stillwater-storaged.sock, any local user may connect; who asks
+// is SO_PEERCRED's uid).
+//
+// Each app of each person has one image: <state>/<uid>/<app id>.img, a sparse file (8 GiB at most,
+// only what is written takes disk; ext4 trims what is freed) holding LUKS2 (aes-xts-plain64, a
+// 512-bit key derived from the person's storage key: keystore.hpp). It opens on a direct-I/O loop
+// device with dm-crypt's work queues bypassed (the cheapest dm-crypt there is: the kernel's AES-NI,
+// one copy of each page) and mounts at <run>/<uid>/<app id>, inside a root-only folder: no path
+// reaches it. The app's process gets the mounted folder as an open descriptor (SCM_RIGHTS) and
+// works beneath it; the files inside belong to the person.
+//
+// The storage key is unwrapped by the person's password: at sign-in (the PAM module,
+// pam_stillwater_storage.so, sends it when the session opens), or later with UNLOCK. It stays in
+// this process's locked memory until the person's last session closes (or LOCK): then every image
+// is trimmed, unmounted and closed, and the key wiped. The first sign-in with a password makes it.
+//
+// Requests: one per connection; the text up to the client's shutdown(SHUT_WR); the first line is
+// the verb, secrets on the lines after. One reply line, "OK ..." or "ERR why".
+//   SESSION-OPEN <uid>\n<password>   root (the PAM module): a session opens; unlock (make the key on
+//                                    the first one). No password (autologin, a fingerprint): counted only.
+//   SESSION-CLOSE <uid>              root: one closes; the last one locks
+//   UNLOCK\n<password>               the asker's storage (root: UNLOCK <uid>)
+//   REKEY\n<old>\n<new>              the password changed (root: REKEY <uid>; the PAM module's chauthtok)
+//   LOCK                             closes every image of the asker's, forgets the key
+//   STATUS                           OK unset|locked|unlocked <images open>
+//   OPEN <app id>                    the app's folder (made the first time), as a descriptor with "OK"
+//   CLOSE <app id>                   unmounts it
+//   LIST                             OK <app id> ... (every image the asker has)
+// OPEN and LIST are for the system's own programs (stillwater-app, files): the asker's executable
+// must be one of them and run without LD_PRELOAD (docs/storage.md: what that does and doesn't stop).
+#include "keystore.hpp"
+
+#include <algorithm>
+#include <cerrno>
+#include <csignal>
+#include <cstdarg>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <dirent.h>
+#include <fcntl.h>
+#include <fstream>
+#include <map>
+#include <poll.h>
+#include <pwd.h>
+#include <set>
+#include <sstream>
+#include <string>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <sys/mount.h>
+#include <linux/fs.h>  // after sys/mount.h: glibc before 2.36 clashes with it the other way round
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/statvfs.h>
+#include <sys/un.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#include <vector>
+
+namespace st = stillwater::storage;
+
+namespace {
+
+struct Config {
+    std::string state = "/var/lib/stillwater-storage";
+    std::string run = "/run/stillwater-storage";
+    std::string socket = "/run/stillwater-storaged.sock";
+    uint64_t imageBytes = 8ull << 30;
+    uint64_t keepFree = 2ull << 30;  // an image isn't made when the disk has less than this free
+    bool anyClient = false;          // tests: OPEN and LIST from any program
+    std::vector<std::string> clients;
+} cfg;
+
+void logf(const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    std::fputs("stillwater-storaged: ", stderr);
+    std::vfprintf(stderr, fmt, ap);
+    std::fputc('\n', stderr);
+    va_end(ap);
+}
+
+// ---- running the tools (cryptsetup, losetup, mkfs.ext4) ----
+
+struct Ran {
+    int status = -1;
+    std::string out;
+};
+
+// argv[0] from /usr/sbin or /usr/bin; `input` on its stdin (the key: never on the command line).
+Ran run(const std::vector<std::string> &argv, const std::string &input = {}) {
+    Ran r;
+    int in[2], out[2];
+    if (::pipe2(in, O_CLOEXEC) != 0) return r;
+    if (::pipe2(out, O_CLOEXEC) != 0) {
+        ::close(in[0]), ::close(in[1]);
+        return r;
+    }
+    const pid_t pid = ::fork();
+    if (pid == 0) {
+        ::dup2(in[0], 0);
+        ::dup2(out[1], 1);
+        ::dup2(out[1], 2);
+        std::vector<char *> args;
+        for (const auto &a : argv) args.push_back(const_cast<char *>(a.c_str()));
+        args.push_back(nullptr);
+        ::setenv("PATH", "/usr/sbin:/usr/bin:/sbin:/bin", 1);
+        ::setenv("LC_ALL", "C", 1);
+        ::execvp(args[0], args.data());
+        ::_exit(127);
+    }
+    ::close(in[0]);
+    ::close(out[1]);
+    if (pid < 0) {
+        ::close(in[1]), ::close(out[0]);
+        return r;
+    }
+    size_t off = 0;
+    while (off < input.size()) {
+        const ssize_t n = ::write(in[1], input.data() + off, input.size() - off);
+        if (n <= 0) break;
+        off += size_t(n);
+    }
+    ::close(in[1]);
+    char buf[1024];
+    for (ssize_t n; (n = ::read(out[0], buf, sizeof buf)) > 0;)
+        if (r.out.size() < 16384) r.out.append(buf, size_t(n));
+    ::close(out[0]);
+    int status = 0;
+    while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+    r.status = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+    return r;
+}
+
+std::string firstLine(const std::string &s) {
+    const size_t e = s.find('\n');
+    return e == std::string::npos ? s : s.substr(0, e);
+}
+
+// ---- files ----
+
+bool readAll(const std::string &path, std::string &out, size_t max = 4096) {
+    std::ifstream f(path, std::ios::binary);
+    if (!f) return false;
+    out.assign(std::istreambuf_iterator<char>(f), {});
+    return out.size() <= max;
+}
+
+// Written whole or not at all (a temporary beside it, fsynced, renamed).
+bool writeAtomic(const std::string &path, const std::string &data) {
+    const std::string tmp = path + ".new";
+    const int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    if (fd < 0) return false;
+    bool ok = ::write(fd, data.data(), data.size()) == ssize_t(data.size()) && ::fsync(fd) == 0;
+    ok = ::close(fd) == 0 && ok;
+    if (ok) ok = ::rename(tmp.c_str(), path.c_str()) == 0;
+    if (!ok) ::unlink(tmp.c_str());
+    return ok;
+}
+
+// A root-only folder; on btrfs, files made in it later skip copy-on-write (the images rewrite
+// their blocks in place: no fragmentation, and direct I/O stays direct).
+bool rootDir(const std::string &path, bool nocow) {
+    if (::mkdir(path.c_str(), 0700) != 0 && errno != EEXIST) return false;
+    struct stat st;
+    if (::lstat(path.c_str(), &st) != 0 || !S_ISDIR(st.st_mode) || st.st_uid != 0) return false;
+    ::chmod(path.c_str(), 0700);
+    if (nocow) {
+        const int fd = ::open(path.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        if (fd >= 0) {
+            int flags = 0;
+            if (::ioctl(fd, FS_IOC_GETFLAGS, &flags) == 0 && !(flags & FS_NOCOW_FL)) {
+                flags |= FS_NOCOW_FL;
+                ::ioctl(fd, FS_IOC_SETFLAGS, &flags);  // not btrfs: nothing to do
+            }
+            ::close(fd);
+        }
+    }
+    return true;
+}
+
+bool validAppId(const std::string &id) {
+    if (id.empty() || id.size() > 100 || id[0] == '.' || id[0] == '-' || id.find("..") != std::string::npos) return false;
+    return std::all_of(id.begin(), id.end(), [](char c) {
+        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '-' || c == '_';
+    });
+}
+
+// ---- the people ----
+
+struct Image {
+    std::string dm, mount;
+};
+
+struct Person {
+    uint32_t uid = 0;
+    int sessions = 0;
+    bool unlocked = false;
+    st::Master *key = nullptr;  // in locked memory while unlocked
+    std::map<std::string, Image> open;
+};
+
+std::map<uint32_t, Person> people;
+
+std::string userDir(uint32_t uid) { return cfg.state + "/" + std::to_string(uid); }
+std::string keyPath(uint32_t uid) { return userDir(uid) + "/key"; }
+std::string imagePath(uint32_t uid, const std::string &id) { return userDir(uid) + "/" + id + ".img"; }
+std::string runDir(uint32_t uid) { return cfg.run + "/" + std::to_string(uid); }
+std::string dmName(uint32_t uid, const std::string &id) { return "swstore-" + std::to_string(uid) + "-" + id; }
+
+st::Master *lockedKey() {
+    void *p = ::mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (p == MAP_FAILED) return nullptr;
+    ::mlock(p, 4096);
+    ::madvise(p, 4096, MADV_DONTDUMP);
+    return new (p) st::Master{};
+}
+void dropKey(st::Master *&k) {
+    if (!k) return;
+    st::wipe(k->data(), k->size());
+    ::munlock(k, 4096);
+    ::munmap(k, 4096);
+    k = nullptr;
+}
+
+void closeImage(Person &p, const std::string &id) {
+    auto it = p.open.find(id);
+    if (it == p.open.end()) return;
+    const Image img = it->second;
+    p.open.erase(it);
+    const int fd = ::open(img.mount.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (fd >= 0) {  // what was freed goes back to the disk (punched out of the sparse file)
+        fstrim_range r{0, UINT64_MAX, 0};
+        ::ioctl(fd, FITRIM, &r);
+        ::close(fd);
+    }
+    if (::umount2(img.mount.c_str(), 0) != 0) ::umount2(img.mount.c_str(), MNT_DETACH);  // busy: as soon as it isn't
+    const Ran r = run({"cryptsetup", "close", "--deferred", img.dm});
+    if (r.status != 0) logf("close %s: %s", img.dm.c_str(), firstLine(r.out).c_str());
+    ::rmdir(img.mount.c_str());
+    logf("uid %u: %s closed", p.uid, id.c_str());
+}
+
+void lock(Person &p) {
+    std::vector<std::string> ids;
+    for (const auto &[id, img] : p.open) ids.push_back(id);
+    for (const auto &id : ids) closeImage(p, id);
+    dropKey(p.key);
+    if (p.unlocked) logf("uid %u: locked", p.uid);
+    p.unlocked = false;
+}
+
+std::string unlock(Person &p, const std::string &password, bool mayCreate) {
+    if (p.unlocked) return {};
+    if (password.empty()) return "no password";
+    if (!rootDir(cfg.state, false) || !rootDir(userDir(p.uid), true)) return "can't make " + userDir(p.uid);
+    std::string file, why;
+    st::Master *k = lockedKey();
+    if (!k) return "out of memory";
+    if (readAll(keyPath(p.uid), file, 4096)) {
+        if (!st::unwrap(file, p.uid, password, *k, why)) {
+            dropKey(k);
+            return why;
+        }
+    } else {
+        if (!mayCreate) {
+            dropKey(k);
+            return "not set up yet: sign in with your password once";
+        }
+        if (!st::randomMaster(*k)) {
+            dropKey(k);
+            return "no random bytes";
+        }
+        const std::string wrapped = st::wrap(*k, p.uid, password, why);
+        if (wrapped.empty() || !writeAtomic(keyPath(p.uid), wrapped)) {
+            dropKey(k);
+            return wrapped.empty() ? why : "can't write " + keyPath(p.uid);
+        }
+        logf("uid %u: storage key made", p.uid);
+    }
+    p.key = k;
+    p.unlocked = true;
+    logf("uid %u: unlocked", p.uid);
+    return {};
+}
+
+std::string rekey(Person &p, const std::string &oldPw, const std::string &newPw) {
+    std::string file, why;
+    if (!readAll(keyPath(p.uid), file, 4096)) return "not set up yet";
+    if (newPw.empty()) return "no new password";
+    st::Master k{};
+    if (!st::unwrap(file, p.uid, oldPw, k, why)) return why;
+    const std::string wrapped = st::wrap(k, p.uid, newPw, why);
+    st::wipe(k.data(), k.size());
+    if (wrapped.empty()) return why;
+    if (!writeAtomic(keyPath(p.uid), wrapped)) return "can't write the key";
+    logf("uid %u: storage key re-wrapped for a new password", p.uid);
+    return {};
+}
+
+// The app's mounted folder (opened, made the first time); -1 and why.
+int openImage(Person &p, const std::string &id, std::string &why) {
+    if (!p.unlocked || !p.key) {
+        why = "locked: sign in with your password, or unlock";
+        return -1;
+    }
+    auto have = p.open.find(id);
+    if (have != p.open.end()) {
+        const int fd = ::open(have->second.mount.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        if (fd >= 0) return fd;
+        closeImage(p, id);  // gone underneath: open it again
+    }
+    const struct passwd *pw = ::getpwuid(p.uid);
+    if (!pw) {
+        why = "no such user";
+        return -1;
+    }
+    if (!rootDir(cfg.run, false) || !rootDir(runDir(p.uid), false)) {
+        why = "can't make " + runDir(p.uid);
+        return -1;
+    }
+    const std::string img = imagePath(p.uid, id), dm = dmName(p.uid, id), mnt = runDir(p.uid) + "/" + id;
+    std::string key = st::imageKeyHex(*p.key, id);
+    struct Wiped { std::string &s; ~Wiped() { st::wipe(s); } } wiped{key};
+    bool made = false;
+    struct stat sb;
+    if (::stat(img.c_str(), &sb) != 0) {
+        struct statvfs vfs;
+        if (::statvfs(userDir(p.uid).c_str(), &vfs) == 0 && uint64_t(vfs.f_bavail) * vfs.f_frsize < cfg.keepFree) {
+            why = "not enough free disk space";
+            return -1;
+        }
+        const int fd = ::open(img.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+        if (fd < 0 || ::ftruncate(fd, off_t(cfg.imageBytes)) != 0) {
+            why = std::string("can't make the image: ") + std::strerror(errno);
+            if (fd >= 0) ::close(fd), ::unlink(img.c_str());
+            return -1;
+        }
+        ::close(fd);
+        const Ran f = run({"cryptsetup", "luksFormat", "--batch-mode", "--type", "luks2", "--cipher", "aes-xts-plain64",
+                           "--key-size", "512", "--pbkdf", "pbkdf2", "--pbkdf-force-iterations", "1000",
+                           "--luks2-metadata-size", "16k", "--luks2-keyslots-size", "1m", "--label", "stillwater:" + id,
+                           "--key-file", "-", img},
+                          key);
+        if (f.status != 0) {
+            why = "luksFormat: " + firstLine(f.out);
+            ::unlink(img.c_str());
+            return -1;
+        }
+        made = true;
+    }
+    // A direct-I/O loop device (no second copy of each page in the cache); losetup -d once
+    // dm-crypt holds it makes it go away with the mapping.
+    Ran l = run({"losetup", "--direct-io=on", "--show", "-f", img});
+    if (l.status != 0) l = run({"losetup", "--show", "-f", img});
+    const std::string loop = firstLine(l.out);
+    if (l.status != 0 || loop.rfind("/dev/loop", 0) != 0) {
+        why = "losetup: " + firstLine(l.out);
+        return -1;
+    }
+    const Ran o = run({"cryptsetup", "open", "--type", "luks2", "--key-file", "-", "--allow-discards",
+                       "--perf-no_read_workqueue", "--perf-no_write_workqueue", loop, dm},
+                      key);
+    run({"losetup", "-d", loop});
+    if (o.status != 0) {
+        why = "cryptsetup open: " + firstLine(o.out);
+        return -1;
+    }
+    const std::string dev = "/dev/mapper/" + dm;
+    auto undo = [&] { run({"cryptsetup", "close", dm}); };
+    if (made) {
+        const std::string owner = "root_owner=" + std::to_string(p.uid) + ":" + std::to_string(pw->pw_gid);
+        const Ran m = run({"mkfs.ext4", "-q", "-F", "-m", "0", "-L", "swstore",
+                           "-E", owner + ",lazy_itable_init=1,lazy_journal_init=1,nodiscard", dev});
+        if (m.status != 0) {
+            why = "mkfs.ext4: " + firstLine(m.out);
+            undo();
+            ::unlink(img.c_str());
+            return -1;
+        }
+    }
+    ::mkdir(mnt.c_str(), 0700);
+    if (::mount(dev.c_str(), mnt.c_str(), "ext4", MS_NOSUID | MS_NODEV | MS_NOEXEC | MS_NOATIME, "") != 0) {
+        why = std::string("mount: ") + std::strerror(errno);
+        undo();
+        ::rmdir(mnt.c_str());
+        return -1;
+    }
+    p.open[id] = {dm, mnt};
+    logf("uid %u: %s %s", p.uid, id.c_str(), made ? "made and opened" : "opened");
+    const int fd = ::open(mnt.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (fd < 0) why = std::strerror(errno);
+    return fd;
+}
+
+std::vector<std::string> imagesOf(uint32_t uid) {
+    std::vector<std::string> out;
+    const std::string dir = userDir(uid);
+    if (DIR *d = ::opendir(dir.c_str())) {
+        while (dirent *e = ::readdir(d)) {
+            const std::string n = e->d_name;
+            if (n.size() > 4 && n.compare(n.size() - 4, 4, ".img") == 0 && validAppId(n.substr(0, n.size() - 4)))
+                out.push_back(n.substr(0, n.size() - 4));
+        }
+        ::closedir(d);
+    }
+    std::sort(out.begin(), out.end());
+    return out;
+}
+
+// ---- who asks ----
+
+struct Peer {
+    uint32_t uid = UINT32_MAX;
+    pid_t pid = 0;
+};
+
+// The system's own programs may have the folders: by executable, run without LD_PRELOAD.
+bool trustedClient(const Peer &peer, std::string &why) {
+    if (cfg.anyClient) return true;
+    char exe[4096];
+    const std::string link = "/proc/" + std::to_string(peer.pid) + "/exe";
+    const ssize_t n = ::readlink(link.c_str(), exe, sizeof exe - 1);
+    if (n <= 0) {
+        why = "can't tell which program asks";
+        return false;
+    }
+    exe[n] = 0;
+    const std::string path = exe;
+    std::vector<std::string> allowed = cfg.clients;
+    for (const char *prefix : {STILLWATER_BINDIR "/", "/usr/local/bin/", "/usr/bin/"})
+        for (const char *name : {"stillwater-app", "stillwater-files-neo"}) allowed.push_back(std::string(prefix) + name);
+    if (std::find(allowed.begin(), allowed.end(), path) == allowed.end()) {
+        why = "only the system's apps may open app storage (not " + path + ")";
+        return false;
+    }
+    std::string env;
+    if (readAll("/proc/" + std::to_string(peer.pid) + "/environ", env, 1 << 20)) {
+        for (size_t at = 0; at < env.size();) {
+            const size_t e = env.find('\0', at);
+            const std::string kv = env.substr(at, e == std::string::npos ? std::string::npos : e - at);
+            if (kv.rfind("LD_PRELOAD=", 0) == 0 && kv.size() > 11) {
+                why = "a program run with LD_PRELOAD may not open app storage";
+                return false;
+            }
+            if (e == std::string::npos) break;
+            at = e + 1;
+        }
+    }
+    return true;
+}
+
+bool sendReply(int fd, const std::string &line, int passFd = -1) {
+    const std::string msg = line + "\n";
+    iovec iov{const_cast<char *>(msg.data()), msg.size()};
+    msghdr mh{};
+    mh.msg_iov = &iov;
+    mh.msg_iovlen = 1;
+    alignas(cmsghdr) char ctrl[CMSG_SPACE(sizeof(int))];
+    if (passFd >= 0) {
+        mh.msg_control = ctrl;
+        mh.msg_controllen = sizeof ctrl;
+        cmsghdr *c = CMSG_FIRSTHDR(&mh);
+        c->cmsg_level = SOL_SOCKET;
+        c->cmsg_type = SCM_RIGHTS;
+        c->cmsg_len = CMSG_LEN(sizeof(int));
+        std::memcpy(CMSG_DATA(c), &passFd, sizeof(int));
+    }
+    return ::sendmsg(fd, &mh, MSG_NOSIGNAL) == ssize_t(msg.size());
+}
+
+void serve(int fd) {
+    Peer peer;
+    ucred cred{};
+    socklen_t len = sizeof cred;
+    if (::getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &cred, &len) != 0) return;
+    peer.uid = cred.uid, peer.pid = cred.pid;
+    timeval tv{5, 0};
+    ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+    std::string req;
+    char buf[1024];
+    for (ssize_t n; (n = ::read(fd, buf, sizeof buf)) > 0;) {
+        req.append(buf, size_t(n));
+        if (req.size() > 8192) return sendReply(fd, "ERR too long"), void();
+    }
+    st::wipe(buf, sizeof buf);
+    std::vector<std::string> lines;
+    for (size_t at = 0;;) {
+        const size_t e = req.find('\n', at);
+        lines.push_back(req.substr(at, e == std::string::npos ? std::string::npos : e - at));
+        if (e == std::string::npos) break;
+        at = e + 1;
+    }
+    st::wipe(req);
+    struct WipeLines { std::vector<std::string> &l; ~WipeLines() { for (auto &s : l) st::wipe(s); } } wipeLines{lines};
+    std::string verb = lines[0], arg;
+    if (const size_t sp = verb.find(' '); sp != std::string::npos) arg = verb.substr(sp + 1), verb.resize(sp);
+    const bool root = peer.uid == 0;
+    auto line = [&](size_t i) -> const std::string & {
+        static const std::string none;
+        return i < lines.size() ? lines[i] : none;
+    };
+    // Root names the person; anyone else is the person.
+    uint32_t uid = peer.uid;
+    if (root && !arg.empty() && (verb == "SESSION-OPEN" || verb == "SESSION-CLOSE" || verb == "UNLOCK" || verb == "REKEY" || verb == "LOCK")) {
+        char *end = nullptr;
+        const unsigned long v = std::strtoul(arg.c_str(), &end, 10);
+        if (!end || *end || v >= UINT32_MAX) return sendReply(fd, "ERR bad uid"), void();
+        uid = uint32_t(v);
+    }
+    Person &p = people[uid];
+    p.uid = uid;
+
+    if (verb == "SESSION-OPEN" || verb == "SESSION-CLOSE") {
+        if (!root) return sendReply(fd, "ERR not allowed"), void();
+        if (verb == "SESSION-CLOSE") {
+            p.sessions = std::max(0, p.sessions - 1);
+            if (p.sessions == 0) lock(p);
+            return sendReply(fd, "OK"), void();
+        }
+        ++p.sessions;
+        if (line(1).empty()) return sendReply(fd, "OK counted"), void();
+        // Reached only after the person authenticated (PAM opens a session after auth): a first
+        // one makes the key.
+        const std::string why = unlock(p, line(1), true);
+        return sendReply(fd, why.empty() ? "OK" : "ERR " + why), void();
+    }
+    if (verb == "UNLOCK") {
+        const std::string why = unlock(p, line(1), false);
+        return sendReply(fd, why.empty() ? "OK" : "ERR " + why), void();
+    }
+    if (verb == "REKEY") {
+        const std::string why = rekey(p, line(1), line(2));
+        return sendReply(fd, why.empty() ? "OK" : "ERR " + why), void();
+    }
+    if (verb == "LOCK") {
+        lock(p);
+        return sendReply(fd, "OK"), void();
+    }
+    if (verb == "STATUS") {
+        std::string file;
+        const char *s = p.unlocked ? "unlocked" : readAll(keyPath(uid), file, 4096) ? "locked" : "unset";
+        return sendReply(fd, std::string("OK ") + s + " " + std::to_string(p.open.size())), void();
+    }
+    if (verb == "OPEN" || verb == "LIST" || verb == "CLOSE") {
+        std::string why;
+        if (!trustedClient(peer, why)) return sendReply(fd, "ERR " + why), void();
+        if (verb == "LIST") {
+            std::string out = "OK";
+            for (const auto &id : imagesOf(uid)) out += " " + id;
+            return sendReply(fd, out), void();
+        }
+        if (!validAppId(arg)) return sendReply(fd, "ERR bad app id"), void();
+        if (verb == "CLOSE") {
+            closeImage(p, arg);
+            return sendReply(fd, "OK"), void();
+        }
+        const int dir = openImage(p, arg, why);
+        if (dir < 0) return sendReply(fd, "ERR " + why), void();
+        sendReply(fd, "OK", dir);
+        ::close(dir);
+        return;
+    }
+    sendReply(fd, "ERR unknown request");
+}
+
+// Left from a crash or a restart (the keys are gone with the old process): unmount and close.
+void cleanLeftovers() {
+    std::ifstream mi("/proc/self/mountinfo");
+    std::vector<std::string> mounts;
+    for (std::string l; std::getline(mi, l);) {
+        std::istringstream ss(l);
+        std::string a, b, c, d, mp;
+        ss >> a >> b >> c >> d >> mp;
+        if (mp.rfind(cfg.run + "/", 0) == 0) mounts.push_back(mp);
+    }
+    for (auto it = mounts.rbegin(); it != mounts.rend(); ++it) ::umount2(it->c_str(), MNT_DETACH);
+    if (DIR *d = ::opendir("/dev/mapper")) {
+        while (dirent *e = ::readdir(d))
+            if (std::strncmp(e->d_name, "swstore-", 8) == 0) run({"cryptsetup", "close", "--deferred", e->d_name});
+        ::closedir(d);
+    }
+}
+
+volatile sig_atomic_t stopping = 0;
+void onSignal(int) { stopping = 1; }
+
+int listenSocket() {
+    const char *pidStr = std::getenv("LISTEN_PID"), *fdsStr = std::getenv("LISTEN_FDS");
+    if (pidStr && fdsStr && std::atoi(pidStr) == ::getpid() && std::atoi(fdsStr) >= 1) return 3;  // systemd's
+    const int fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    sockaddr_un a{};
+    a.sun_family = AF_UNIX;
+    if (fd < 0 || cfg.socket.size() >= sizeof a.sun_path) return -1;
+    std::memcpy(a.sun_path, cfg.socket.c_str(), cfg.socket.size() + 1);
+    ::unlink(cfg.socket.c_str());
+    if (::bind(fd, reinterpret_cast<sockaddr *>(&a), sizeof a) != 0 || ::listen(fd, 16) != 0) return -1;
+    ::chmod(cfg.socket.c_str(), 0666);
+    return fd;
+}
+
+void readConfig(const std::string &path) {
+    std::ifstream f(path);
+    for (std::string l; std::getline(f, l);) {
+        std::istringstream ss(l);
+        std::string k, v;
+        ss >> k >> v;
+        if (k == "client" && !v.empty() && v[0] == '/') cfg.clients.push_back(v);
+        else if (k == "image-gib" && !v.empty()) cfg.imageBytes = std::max(1ul, std::strtoul(v.c_str(), nullptr, 10)) << 30;
+    }
+}
+
+}  // namespace
+
+int main(int argc, char **argv) {
+    readConfig("/etc/stillwater/storage.conf");
+    for (int i = 1; i < argc; ++i) {
+        const std::string a = argv[i];
+        auto next = [&]() -> std::string { return i + 1 < argc ? argv[++i] : ""; };
+        if (a == "--state") cfg.state = next();
+        else if (a == "--run") cfg.run = next();
+        else if (a == "--socket") cfg.socket = next();
+        else if (a == "--image-mib") cfg.imageBytes = std::strtoull(next().c_str(), nullptr, 10) << 20;
+        else if (a == "--any-client") cfg.anyClient = true;
+        else {
+            std::fprintf(stderr, "usage: stillwater-storaged [--state DIR] [--run DIR] [--socket PATH] [--image-mib N] [--any-client]\n");
+            return 2;
+        }
+    }
+    if (::geteuid() != 0) {
+        logf("must run as root");
+        return 1;
+    }
+    ::umask(077);
+    struct sigaction sa{};
+    sa.sa_handler = onSignal;
+    ::sigaction(SIGTERM, &sa, nullptr);
+    ::sigaction(SIGINT, &sa, nullptr);
+    std::signal(SIGPIPE, SIG_IGN);
+    cleanLeftovers();
+    const int lfd = listenSocket();
+    if (lfd < 0) {
+        logf("can't listen on %s", cfg.socket.c_str());
+        return 1;
+    }
+    logf("ready");
+    while (!stopping) {
+        pollfd pf{lfd, POLLIN, 0};
+        if (::poll(&pf, 1, -1) <= 0) continue;
+        const int c = ::accept4(lfd, nullptr, nullptr, SOCK_CLOEXEC);
+        if (c < 0) continue;
+        serve(c);
+        ::close(c);
+    }
+    for (auto &[uid, p] : people) lock(p);  // shutdown: everything trimmed, unmounted, closed
+    logf("stopped");
+    return 0;
+}

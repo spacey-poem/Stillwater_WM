@@ -1,0 +1,7 @@
+# Re-check the charge limit on every power_supply change: the battery's
+# capacity steps and the USB-PD chargers coming and going (the ACPI AC
+# device itself sends nothing; 99-myshell-ac-refresh.rules re-announces it).
+# The work runs in a oneshot service, not here: udev's RUN must be quick
+# and runs sandboxed.
+ACTION=="add|change", SUBSYSTEM=="power_supply", \
+    RUN+="/usr/bin/systemctl --no-block start myshell-charge-limit.service"

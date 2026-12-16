@@ -1,0 +1,20 @@
+# A sample third-party plugin (docs/plugins.md), in Rust: a window rule, a desktop widget, a bar
+# widget, commands, wm-events, a setting. Also the interface layer's headless test target
+# (scripts/probe/plugin_pkg.sh builds it into a package).
+[package]
+name = "hello-plugin"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+wit-bindgen = "0.64"
+
+[profile.release]
+opt-level = "s"
+panic = "abort"
+
+[workspace]

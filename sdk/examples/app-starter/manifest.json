@@ -1,0 +1,22 @@
+{
+  "id": "dev.example.starter",
+  "name": "Starter",
+  "version": "1.1.0",
+  "sdk": "1",
+  "author": "Example Dev",
+  "description": "A small app to start from: a counter, a sketch pad, a note and an inbox Files can add to, in a framed window.",
+  "parts": { "app": "app.wasm" },
+  "permissions": ["notify"],
+  "contributes": {
+    "apps": [
+      { "id": "starter", "title": "Starter", "icon": "rocket_launch",
+        "windows": [ { "id": "main", "title": "Starter", "kind": "window", "size": [760, 520], "minSize": [420, 320],
+                       "frame": { "top": true,
+                                  "left": { "width": 52, "fold": false, "opaque": true,
+                                            "pages": [ { "id": "counter", "title": "Counter", "icon": "exposure_plus_1" },
+                                                       { "id": "sketch", "title": "Sketch", "icon": "draw" },
+                                                       { "id": "note", "title": "Note", "icon": "sticky_note_2" },
+                                                       { "id": "inbox", "title": "Inbox", "icon": "inbox" } ] } } } ] }
+    ]
+  }
+}

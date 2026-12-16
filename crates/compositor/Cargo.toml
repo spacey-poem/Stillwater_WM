@@ -1,0 +1,28 @@
+[package]
+name = "stillwater-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+stillwater-common = { path = "../common" }
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+anyhow.workspace = true
+smithay = { version = "0.7", default-features = false, features = [
+    "backend_winit", "backend_drm", "backend_gbm", "backend_egl", "backend_libinput",
+    "backend_udev", "backend_session_libseat", "renderer_gl", "renderer_multi",
+    "desktop", "wayland_frontend", "use_system_lib",
+] }
+toml = "0.8"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+xcursor = "0.3"
+libc = "0.2"
+smithay-drm-extras = { version = "0.1", default-features = false }
+resvg = { version = "0.45", default-features = false, features = ["text", "system-fonts", "raster-images"] }
+# The interface layer (plugin/): loading it, and the protocols it brings.
+libloading = "0.8"
+roxmltree = "0.20"
+wayland-sys = "0.31"

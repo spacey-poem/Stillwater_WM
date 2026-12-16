@@ -1,0 +1,130 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<protocol name="myshell_layer_shadow">
+
+  <copyright>
+    Copyright © 2026 MyShell
+    Permission is hereby granted, free of charge, to any person obtaining a
+    copy of this software and associated documentation files (the "Software"),
+    to deal in the Software without restriction, including without limitation
+    the rights to use, copy, modify, merge, publish, distribute, sublicense,
+    and/or sell copies of the Software, and to permit persons to whom the
+    Software is furnished to do so, subject to the following conditions:
+    The above copyright notice and this permission notice (including the next
+    paragraph) shall be included in all copies or substantial portions of the
+    Software.
+    THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+    IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+    FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.  IN NO EVENT SHALL
+    THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+    LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+    FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+    DEALINGS IN THE SOFTWARE.
+  </copyright>
+
+  <interface name="zmyshell_layer_shadow_manager_v1" version="4">
+    <description summary="tell the compositor which part of a popout casts a shadow">
+      By default the compositor's LayerOverlay drop shadow (see
+      shadow_rig.hpp) wraps a layer surface's whole buffer. Shell popouts
+      that run a hero animation keep that buffer at its fully-expanded size
+      and animate a smaller rounded rect inside it, so the shadow has to
+      follow that rect instead. This interface lets the client describe it
+      as a plain rounded rect, so no pixel data ever crosses the socket.
+
+      The same rect bounds the popout's background blur (myshell-settings-v1
+      set_blur), with alpha as its strength: a surface without a declared
+      shape gets a shadow but no blur.
+
+      Surfaces are addressed by their layer-shell namespace rather than by
+      wl_surface: Qt recreates a window's wl_surface every time it is hidden,
+      and the namespace (LayerShellQt.Window.scope) is stable across that.
+      The shape applies to every layer surface of the sending client with a
+      matching namespace.
+
+      Shape state is double-buffered: set_shape/unset_shape only take effect
+      on the next wl_surface.commit of a matching layer surface, so a shape
+      sent right before a frame's commit lands on exactly that frame. The
+      applied shape persists across the surface being unmapped and
+      recreated, until changed or unset.
+    </description>
+
+    <request name="destroy" type="destructor">
+      <description summary="destroy the manager">
+        Destroys the manager and forgets every shape this client set; the
+        affected surfaces revert to whole-surface shadows on their next
+        commit.
+      </description>
+    </request>
+
+    <request name="set_shape">
+      <description summary="set the shadow-casting rounded rect">
+        Rect in surface-local logical coordinates. width or height &lt;= 0
+        means no shadow at all for this surface. radius is clamped to half
+        the shorter side. alpha (0-255) multiplies the shadow's own
+        opacity, so a hero animation can fade the shadow in as the element
+        "rises" instead of it popping in at full strength; the compositor
+        applies it as a per-node opacity, never regenerating the shadow.
+      </description>
+      <arg name="scope" type="string" summary="layer-shell namespace of the target surface(s)"/>
+      <arg name="x" type="int"/>
+      <arg name="y" type="int"/>
+      <arg name="width" type="int"/>
+      <arg name="height" type="int"/>
+      <arg name="radius" type="uint" summary="corner radius in pixels"/>
+      <arg name="alpha" type="uint" summary="shadow opacity, 0 (none) to 255 (full)"/>
+    </request>
+
+    <request name="unset_shape">
+      <description summary="revert to a whole-surface shadow">
+        Reverts the matching surfaces to the default whole-surface shadow,
+        on their next commit.
+      </description>
+      <arg name="scope" type="string" summary="layer-shell namespace of the target surface(s)"/>
+    </request>
+
+    <request name="set_blur" since="2">
+      <description summary="turn the background blur behind the shape on or off">
+        Whether the shape also gets the background blur (on by default).
+        Off keeps the shadow but blurs nothing: for glass drawn over
+        something that's already blurred (the floating dock over the side
+        dock), where a plain translucent fill reads the same for no cost.
+        Double-buffered with set_shape: takes effect on the next commit of
+        a matching surface, so it can switch on the same frame as the fill.
+      </description>
+      <arg name="scope" type="string" summary="layer-shell namespace of the target surface(s)"/>
+      <arg name="enabled" type="uint" summary="nonzero blurs behind the shape"/>
+    </request>
+
+    <request name="set_raise_progress" since="3">
+      <description summary="obsolete: use set_elevation">
+        Same as set_elevation with level 1000 + progress_permille: a rise
+        from window height (0) to popout height (1000).
+      </description>
+      <arg name="scope" type="string" summary="layer-shell namespace of the target surface(s)"/>
+      <arg name="progress_permille" type="uint" summary="raise progress 0 to 1000"/>
+    </request>
+
+    <request name="set_elevation" since="4">
+      <description summary="set the height the surface floats at">
+        The height the surface sits at above the desktop, which sets how
+        its drop shadows look: in level units times 1000, where 0 is the
+        desktop, 1000 a window and 2000 a popout. Anything in between is
+        a height in between (the floating dock runs from 1000 resting to
+        2000 as the launcher), so animating it raises or lowers the
+        surface smoothly. The compositor maps levels to physical heights
+        itself (a user setting says how high popouts float), and stacks
+        top and overlay surfaces by it, lower under higher, in bands that
+        interleave with its own: below 1500 the shell's chrome (over the
+        windows, under a window being carried to the dock and under a
+        picture-in-picture window, which floats at 1500), below 3000
+        popouts, and from 3000 notices (notifications, OSD, dialogs).
+
+        Without it, an overlay surface floats at popout height (2000) and a
+        top surface at window height (1000).
+        Double-buffered with set_shape: takes effect on the next commit.
+      </description>
+      <arg name="scope" type="string" summary="layer-shell namespace of the target surface(s)"/>
+      <arg name="level_milli" type="uint" summary="height level x1000: 1000 window, 2000 popout"/>
+    </request>
+  </interface>
+
+</protocol>

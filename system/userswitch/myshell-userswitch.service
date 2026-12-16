@@ -1,0 +1,12 @@
+[Unit]
+Description=MyShell instant user switching (PAM, sessions, Wayland socket hand-off)
+Requires=myshell-userswitch.socket
+After=systemd-logind.service
+
+[Service]
+ExecStart=@LIBEXECDIR@/myshell/myshell-userswitchd
+# The sessions it opens move into their own logind scopes; stopping the
+# daemon closes them (logs those users out) before it exits.
+KillMode=mixed
+TimeoutStopSec=15
+Restart=on-failure

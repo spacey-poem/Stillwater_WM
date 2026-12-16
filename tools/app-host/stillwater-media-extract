@@ -1,0 +1,218 @@
+#!/usr/bin/env python3
+"""Generic media stream extractor for Stillwater standalone apps (web-resolver.extract-media).
+Usage:
+  stillwater-media-extract <https-url> <timeout-ms> <want-video:0|1> <max-height> <cookie-file-or-empty>
+Prints a single JSON object to stdout.
+"""
+import http.cookiejar
+import json
+import os
+import shutil
+import sys
+import time
+from urllib.parse import parse_qs, urlparse
+
+
+def viewer_languages():
+    out = []
+    for part in (os.environ.get("LANGUAGE") or "").split(":") + [os.environ.get("LANG") or ""]:
+        code = part.split(".")[0].split("_")[0].split("-")[0].lower()
+        if len(code) == 2 and code not in out:
+            out.append(code)
+    if "en" not in out:
+        out.append("en")
+    return out
+
+
+def extract_subtitles(info):
+    languages = viewer_languages()
+
+    def vtt(formats):
+        for f in formats or []:
+            if f.get("ext") == "vtt" and f.get("url"):
+                return f["url"]
+        return None
+
+    out, have = [], set()
+    for lang, formats in (info.get("subtitles") or {}).items():
+        u = vtt(formats)
+        if lang == "live_chat" or not u:
+            continue
+        out.append({"lang": lang, "name": formats[0].get("name") or lang, "url": u, "auto": False})
+        have.add(lang.split("-")[0])
+    auto = info.get("automatic_captions") or {}
+    spoken = set()
+    for lang, formats in auto.items():
+        u = vtt(formats)
+        if not lang.endswith("-orig") or not u:
+            continue
+        base = lang[: -len("-orig")]
+        spoken.add(base.split("-")[0])
+        name = (formats[0].get("name") or base).replace(" (Original)", "")
+        out.append({"lang": base, "name": f"{name} (auto-generated)", "url": u, "auto": True})
+    for want in languages:
+        u = vtt(auto.get(want))
+        if want in have or want in spoken or not u:
+            continue
+        name = auto[want][0].get("name") or want
+        out.append({"lang": want, "name": f"{name} (auto-translated)", "url": u, "auto": True})
+    return out
+
+
+def extract_storyboards(info):
+    duration = info.get("duration") or 0
+    out = []
+    for f in info.get("formats") or []:
+        if f.get("format_note") != "storyboard" or not f.get("fps") or duration <= 0:
+            continue
+        w, h, cols, rows = (int(f.get(k) or 0) for k in ("width", "height", "columns", "rows"))
+        if w < 120 or not (h and cols and rows) or "$M" not in (f.get("url") or ""):
+            continue
+        out.append(
+            {
+                "url": f["url"],
+                "width": w,
+                "height": h,
+                "cols": cols,
+                "rows": rows,
+                "frames": max(1, round(duration * f["fps"])),
+                "interval_seconds": float(1.0 / f["fps"]),
+            }
+        )
+    return sorted(out, key=lambda s: s["width"])
+
+
+def load_cookies_into_jar(jar, cookie_path: str, target_host: str, is_https: bool) -> None:
+    if not cookie_path or not os.path.exists(cookie_path):
+        return
+    with open(cookie_path, "r", encoding="utf-8", errors="replace") as f:
+        text = f.read().strip()
+    if not text:
+        return
+    if "# Netscape" in text or "\t" in text:
+        mjar = http.cookiejar.MozillaCookieJar()
+        try:
+            mjar._really_load(open(cookie_path, "r", encoding="utf-8", errors="replace"), cookie_path, False, False)
+            for c in mjar:
+                jar.set_cookie(c)
+            return
+        except Exception:
+            pass
+    # Fallback: raw "Cookie" header string ("k=v; k2=v2").
+    import ipaddress
+    is_ip = False
+    try:
+        ipaddress.ip_address(target_host)
+        is_ip = True
+    except ValueError:
+        pass
+    parts = target_host.split(".")
+    if not is_ip and len(parts) >= 2:
+        domain = "." + ".".join(parts[-2:])
+        initial_dot = True
+    else:
+        domain = target_host
+        initial_dot = False
+    for item in text.split(";"):
+        name, sep, value = item.strip().partition("=")
+        if sep and name.strip():
+            jar.set_cookie(
+                http.cookiejar.Cookie(
+                    0, name.strip(), value.strip(), None, False, domain, initial_dot, initial_dot, "/", is_https, is_https, None, False, None, None, {}
+                )
+            )
+
+
+def main() -> None:
+    if len(sys.argv) < 6:
+        print(json.dumps({"error": "Missing arguments"}))
+        sys.exit(1)
+
+    url = sys.argv[1]
+    timeout_s = max(5, min(int(sys.argv[2]) // 1000, 180)) if sys.argv[2].isdigit() else 45
+    want_video = sys.argv[3] == "1"
+    max_height = int(sys.argv[4]) if sys.argv[4].isdigit() and int(sys.argv[4]) > 0 else 1080
+    cookie_file = sys.argv[5]
+
+    try:
+        import yt_dlp
+    except ImportError:
+        print(json.dumps({"error": "media extraction requires yt-dlp"}))
+        return
+
+    if want_video:
+        fmt = (
+            f"bestvideo[protocol^=http][height<={max_height}][vcodec!^=av01]+bestaudio[protocol^=http]/"
+            f"bestvideo[protocol^=http][height<={max_height}]+bestaudio[protocol^=http]/"
+            f"best[protocol^=http][height<={max_height}]/best"
+        )
+    else:
+        fmt = "bestaudio[protocol^=http][acodec=opus]/bestaudio[protocol^=http]/bestaudio/best"
+
+    opts = {
+        "format": fmt,
+        "quiet": True,
+        "no_warnings": True,
+        "noplaylist": True,
+        "skip_download": True,
+        "socket_timeout": timeout_s,
+    }
+    runtimes = {}
+    for key, bins in (("deno", ("deno",)), ("node", ("node", "nodejs")), ("bun", ("bun",)), ("quickjs", ("qjs", "quickjs"))):
+        for b in bins:
+            p = shutil.which(b)
+            if p:
+                runtimes[key] = {"path": p}
+                break
+    if runtimes:
+        opts["js_runtimes"] = runtimes
+
+    try:
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            parsed = urlparse(url)
+            host = (parsed.hostname or "").lower()
+            load_cookies_into_jar(ydl.cookiejar, cookie_file, host, parsed.scheme == "https")
+            info = ydl.extract_info(url, download=False)
+    except Exception as exc:
+        print(json.dumps({"error": str(exc)}))
+        return
+
+    if not isinstance(info, dict):
+        print(json.dumps({"error": "extractor returned no media info"}))
+        return
+
+    direct = info.get("url") or ""
+    audio_url = ""
+    if not direct and info.get("requested_formats"):
+        rf = info["requested_formats"]
+        if len(rf) > 0:
+            direct = rf[0].get("url") or ""
+        if len(rf) > 1:
+            audio_url = rf[1].get("url") or ""
+
+    if not direct:
+        print(json.dumps({"error": "no playable stream url found"}))
+        return
+
+    exp_q = parse_qs(urlparse(direct).query).get("expire", ["0"])[0]
+    try:
+        expires_at = int(exp_q) if exp_q and int(exp_q) > 0 else int(time.time()) + 3 * 3600
+    except ValueError:
+        expires_at = int(time.time()) + 3 * 3600
+
+    out = {
+        "url": direct,
+        "audio_url": audio_url,
+        "headers": info.get("http_headers") or {},
+        "expires_at": expires_at,
+        "duration_seconds": int(info.get("duration") or 0),
+        "codec": info.get("acodec") or info.get("vcodec") or "",
+        "bitrate_kbps": int(round(info.get("abr") or info.get("tbr") or 0)),
+        "subtitles": extract_subtitles(info),
+        "storyboards": extract_storyboards(info),
+    }
+    print(json.dumps(out), flush=True)
+
+
+if __name__ == "__main__":
+    main()

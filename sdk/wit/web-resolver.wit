@@ -1,0 +1,85 @@
+package stillwater:plugin@1.0.0;
+
+/// Host-brokered web embed resolver (permission `net`). Opens a sandboxed, popup-blocked
+/// browser dialog for an approved `net` URL so the user can start playback or pass checks,
+/// sniffs the first HLS/DASH manifest and optional WebVTT storyboard track, and returns them.
+///
+/// Never blocking: `resolve` / `sign-in` / `extract-media` return an id at once; when done,
+/// the host calls `plugin.setting-changed("resolve:<id>" | "auth:<id>" | "extract:<id>", boolean(ok))`.
+/// Then `take` / `take-auth` / `take-media` returns the result once.
+interface web-resolver {
+    record resolved-stream {
+        url: string,
+        headers: list<tuple<string, string>>,
+        cookies: option<string>,
+        thumbnails: option<string>,
+    }
+
+    /// Captured browser sign-in result (`sign-in` / `take-auth`).
+    record auth-result {
+        /// Netscape/HTTP cookie jar text.
+        cookies: string,
+        /// Single `Cookie` header value (`name=value; ...`) for HTTP requests.
+        cookie-header: string,
+        /// Captured request headers from the target origin (e.g. User-Agent, Authorization).
+        headers: list<tuple<string, string>>,
+        /// Final URL reached when sign-in finished.
+        url: string,
+    }
+
+    record media-extract-options {
+        /// Optional Netscape cookie text or `Cookie` header string for authenticated streams.
+        cookies: option<string>,
+        /// Whether a video stream is wanted (false = prefer best audio-only stream).
+        want-video: bool,
+        /// Maximum video height when `want-video` is true (0 = best available).
+        max-height: u32,
+    }
+
+    record subtitle-track {
+        lang: string,
+        name: string,
+        url: string,
+        auto: bool,
+    }
+
+    record storyboard-spec {
+        url: string,
+        width: u32,
+        height: u32,
+        cols: u32,
+        rows: u32,
+        frames: u32,
+        interval-seconds: f32,
+    }
+
+    record extracted-media {
+        url: string,
+        audio-url: option<string>,
+        headers: list<tuple<string, string>>,
+        expires-at: s64,
+        duration-seconds: u32,
+        codec: string,
+        bitrate-kbps: u32,
+        subtitles: list<subtitle-track>,
+        storyboards: list<storyboard-spec>,
+    }
+
+    /// Starts resolving `url` (must be https:// and allowed by manifest `net`). `timeout-ms`: 0 = 90 s.
+    resolve: func(url: string, timeout-ms: u32) -> result<u32, string>;
+    /// The result once `setting-changed("resolve:<id>")` has arrived; none before or after taken.
+    take: func(id: u32) -> option<result<resolved-stream, string>>;
+    /// Opens a sandboxed browser sign-in window at `url` (must be https:// and in manifest `net`).
+    /// Finishes automatically if navigation reaches `done-url-prefix` (when non-empty) or when the
+    /// user confirms completion; emits `setting-changed("auth:<id>", boolean(ok))`.
+    sign-in: func(url: string, done-url-prefix: string, timeout-ms: u32) -> result<u32, string>;
+    /// The sign-in result once `setting-changed("auth:<id>")` has arrived; none before or after taken.
+    take-auth: func(id: u32) -> option<result<auth-result, string>>;
+    /// Extracts direct stream URLs, headers, subtitles, and storyboards for `url` on a worker
+    /// process (no window); emits `setting-changed("extract:<id>", boolean(ok))`.
+    extract-media: func(url: string, opts: media-extract-options, timeout-ms: u32) -> result<u32, string>;
+    /// The extracted media once `setting-changed("extract:<id>")` has arrived; none before or after taken.
+    take-media: func(id: u32) -> option<result<extracted-media, string>>;
+    /// Cancels an active resolution, sign-in, or media extraction; no `setting-changed` follows.
+    cancel: func(id: u32);
+}

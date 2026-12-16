@@ -1,0 +1,9 @@
+#!/usr/bin/bash
+# systemd-sleep hook (installed as /usr/lib/systemd/system-sleep/myshell-charge-limit):
+# set the charge mode right before sleep and again on wake, so the battery
+# doesn't charge past the limit while suspended and the EC's mode is
+# re-asserted after resume.
+case $1 in
+    pre|post) @LIBEXECDIR@/myshell/myshell-charge-limit apply "sleep-$1${2:+ $2}" ;;
+esac
+exit 0

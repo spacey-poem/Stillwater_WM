@@ -1,0 +1,114 @@
+#!/bin/bash
+# screen-backlight: the screen's brightness for the session (the brightness
+# keys, the top bar's scroll, the idle dim, login).
+#
+#   screen-backlight init            at login: back to the level last set
+#   screen-backlight set 40%         set (and remember) a level: N%, N%+, N%-, or raw
+#   screen-backlight dim 20%         roll down to N% unless already dimmer (not remembered)
+#   screen-backlight roll-up         roll back to the remembered level
+#   screen-backlight roll-to 40%     roll to N% (not remembered)
+#   screen-backlight get             the level now, in percent
+#
+# The remembered level is raw, in ~/.config/myshell/screen_brightness_last
+# (adaptive brightness, libs/display, reads and writes the same file).
+#
+# How it writes: straight to /sys/class/backlight/<dev>/brightness when the
+# file is writable (a udev rule, as on the Chromebook); otherwise through
+# logind's Session.SetBrightness, which lets the active session's own user
+# set it without root (what GNOME does). MYSHELL_BACKLIGHT_DIR picks the device.
+
+set -u
+
+STATE_FILE="$HOME/.config/myshell/screen_brightness_last"
+ROLL_MS=250   # a full-range roll; shorter ones take their share of it
+ROLL_STEPS=12
+
+if [ -n "${MYSHELL_BACKLIGHT_DIR:-}" ]; then
+    DEV="$MYSHELL_BACKLIGHT_DIR"
+else
+    DEV=$(ls -d /sys/class/backlight/* 2>/dev/null | sort | head -n1)
+fi
+[ -n "$DEV" ] && [ -r "$DEV/max_brightness" ] || { echo "screen-backlight: no backlight device" >&2; exit 1; }
+NAME=$(basename "$DEV")
+MAX=$(cat "$DEV/max_brightness")
+[ "$MAX" -gt 0 ] 2>/dev/null || exit 1
+
+current() { cat "$DEV/brightness"; }
+
+write_raw() {
+    local v=$1
+    [ "$v" -lt 1 ] && v=1          # never black: 0 turns some panels off
+    [ "$v" -gt "$MAX" ] && v=$MAX
+    if [ -w "$DEV/brightness" ]; then
+        echo "$v" > "$DEV/brightness"
+    else
+        busctl call --quiet org.freedesktop.login1 /org/freedesktop/login1/session/auto \
+            org.freedesktop.login1.Session SetBrightness ssu backlight "$NAME" "$v"
+    fi
+}
+
+remember() {
+    mkdir -p "$(dirname "$STATE_FILE")"
+    echo "$1" > "$STATE_FILE.tmp" && mv -f "$STATE_FILE.tmp" "$STATE_FILE"
+}
+
+remembered() {
+    local v
+    v=$(cat "$STATE_FILE" 2>/dev/null)
+    [ "$v" -gt 0 ] 2>/dev/null && echo "$v" || current
+}
+
+# A level argument against the level now: "40%", "5%+", "5%-", or a raw number.
+target_of() {
+    local arg=$1 now=$2 n
+    case "$arg" in
+        *%+) n=${arg%\%+}; echo $(( now + MAX * n / 100 )) ;;
+        *%-) n=${arg%\%-}; echo $(( now - MAX * n / 100 )) ;;
+        *%)  n=${arg%\%};  echo $(( MAX * n / 100 )) ;;
+        *)   echo "$arg" ;;
+    esac
+}
+
+clamp() {
+    local v=$1
+    [ "$v" -lt 1 ] && v=1
+    [ "$v" -gt "$MAX" ] && v=$MAX
+    echo "$v"
+}
+
+roll() {
+    local to from steps i delay
+    to=$(clamp "$1"); from=$(current)
+    [ "$to" -eq "$from" ] && return
+    local dist=$(( to > from ? to - from : from - to ))
+    steps=$(( ROLL_STEPS * dist / MAX )); [ "$steps" -lt 2 ] && steps=2
+    delay=$(awk -v ms="$ROLL_MS" -v n="$ROLL_STEPS" 'BEGIN { printf "%.3f", ms / n / 1000 }')
+    for (( i = 1; i < steps; i++ )); do
+        write_raw $(( from + (to - from) * i / steps ))
+        sleep "$delay"
+    done
+    write_raw "$to"
+}
+
+cmd=${1:-}
+case "$cmd" in
+    init)
+        if [ -s "$STATE_FILE" ]; then write_raw "$(remembered)"; else remember "$(current)"; fi ;;
+    set)
+        [ -n "${2:-}" ] || { echo "usage: screen-backlight set N%|N%+|N%-|RAW" >&2; exit 2; }
+        # Relative steps go from what the screen shows now.
+        v=$(clamp "$(target_of "$2" "$(current)")")
+        remember "$v"
+        write_raw "$v" ;;
+    dim)
+        v=$(clamp "$(target_of "${2:-30%}" "$(current)")")
+        [ "$(current)" -gt "$v" ] && roll "$v" ;;
+    roll-up)
+        roll "$(remembered)" ;;
+    roll-to)
+        roll "$(target_of "${2:?usage: screen-backlight roll-to N%}" "$(current)")" ;;
+    get)
+        echo $(( $(current) * 100 / MAX )) ;;
+    *)
+        sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2 ;;
+esac

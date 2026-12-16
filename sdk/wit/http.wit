@@ -1,0 +1,51 @@
+package stillwater:plugin@1.0.0;
+
+/// HTTP to the hosts the manifest lists (docs/plugins.md, "Access"). Permission `net`; the
+/// manifest's `net` names each host ("api.example.com", "*.cdn.example.com", "http://nas.local:8080":
+/// plain HTTP for local hosts only), and the person approves them on the consent card. Nothing else
+/// is reachable: every URL and every redirect is checked against the list, a listed internet host
+/// that resolves to a local address is refused (and a local one that resolves to the internet).
+///
+/// Never blocking: `send` returns an id at once; the host runs the request on a worker thread and,
+/// when it is done, calls the exported `plugin.setting-changed("http:<id>", boolean(ok))` (ok: an
+/// answer came, whatever its status; false: it failed). Then `take(id)` hands over the result, once.
+///
+/// Limits: 8 requests at a time; a request body of 4 MiB, an answer of 16 MiB; 30 s unless
+/// `timeout-ms` says otherwise (at most 120 s); 5 redirects. No cookies are kept between requests,
+/// no proxy is used.
+interface http {
+    record http-request {
+        /// GET, HEAD, POST, PUT, PATCH, DELETE or OPTIONS.
+        method: string,
+        url: string,
+        /// Not Host, Content-Length, Transfer-Encoding, Connection, Upgrade or Proxy-*.
+        headers: list<tuple<string, string>>,
+        body: list<u8>,
+        /// 0: 30 s.
+        timeout-ms: u32,
+    }
+    record http-response {
+        status: u16,
+        /// The URL that answered (after redirects).
+        url: string,
+        /// Names in lower case, in the order they came.
+        headers: list<tuple<string, string>>,
+        body: list<u8>,
+    }
+
+    /// Whether `url` is on the approved list (a quick check before offering something).
+    allowed: func(url: string) -> bool;
+    /// Starts a request; its id, or why not (not on the list, a bad URL, too many at once).
+    send: func(req: http-request) -> result<u32, string>;
+    /// Like `send`, but caches 200 OK unauthenticated GET responses on disk for `ttl-seconds`.
+    send-cached: func(req: http-request, ttl-seconds: u32) -> result<u32, string>;
+    /// Bytes currently used by this app's disk HTTP cache.
+    cache-bytes: func() -> u64;
+    /// Removes all entries from this app's disk HTTP cache.
+    clear-cache: func();
+    /// The result of request `id` once `setting-changed("http:<id>")` has come; none before (or
+    /// for an id already taken or cancelled).
+    take: func(id: u32) -> option<result<http-response, string>>;
+    /// Stops it; no `setting-changed` follows.
+    cancel: func(id: u32);
+}

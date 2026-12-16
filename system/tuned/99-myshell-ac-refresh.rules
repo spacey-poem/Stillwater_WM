@@ -1,0 +1,7 @@
+# The Chromebook's ACPI AC device (ACPI0003) never sends a uevent when the
+# charger comes or goes; the EC reports it through the USB-PD chargers and
+# the battery instead. Without an AC event UPower keeps the old OnBattery,
+# and tuned-ppd (which asks UPower) never switches to the battery profiles.
+# Re-announce AC whenever one of those changes so UPower re-reads it.
+ACTION=="change", SUBSYSTEM=="power_supply", KERNEL=="CROS_USBPD_CHARGER*|BAT*", \
+    RUN+="/usr/bin/udevadm trigger --action=change --subsystem-match=power_supply --sysname-match=AC"

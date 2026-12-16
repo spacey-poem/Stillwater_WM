@@ -1,0 +1,20 @@
+[Unit]
+Description=Stillwater eBPF Network Monitor
+After=network.target
+
+[Service]
+Type=simple
+ExecStart=@LIBEXECDIR@/stillwater/stillwater-netmon
+Restart=always
+RestartSec=3
+
+# Security constraints (we need BPF and Perfmon for eBPF, but can restrict everything else)
+# The fanotify socket (fswatch.h) also needs SYS_ADMIN for writer pids,
+# DAC_READ_SEARCH to open folders inside a 0700 home, and SYS_PTRACE to read
+# a writer's /proc/<pid>/exe and flatpak info.
+CapabilityBoundingSet=CAP_SYS_ADMIN CAP_BPF CAP_PERFMON CAP_DAC_READ_SEARCH CAP_SYS_PTRACE
+LimitMEMLOCK=infinity
+
+[Install]
+WantedBy=multi-user.target
+

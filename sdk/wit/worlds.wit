@@ -1,0 +1,74 @@
+package stillwater:plugin@1.0.0;
+
+/// shell.wasm: loaded by the interface layer.
+world shell {
+    import host;
+    import storage;
+    import settings;
+    import wm;
+    import notify;
+    import launch;
+    import theme;
+    import surface;
+    import draw;
+    import controls;
+    import bar-widget-host;
+
+    export plugin;
+    export wm-events;
+    export bar-widget;
+    export desktop-widget;
+    export bar-style;
+    export palette;
+}
+
+/// settings.wasm: loaded by Settings for drawn pages.
+world settings-ui {
+    import host;
+    import storage;
+    import settings;
+    import notify;
+    import theme;
+    import surface;
+    import draw;
+    import controls;
+
+    export plugin;
+    export settings-page;
+}
+
+/// app.wasm: run by stillwater-app, a process of its own (see app.wit).
+world standalone {
+    import host;
+    import storage;
+    import settings;
+    import notify;
+    import launch;
+    import theme;
+    import surface;
+    import draw;
+    import controls;
+    import app-host;
+    import files;
+    import http;
+    import frame;
+    import media;
+    import video;
+    import web-resolver;
+    import clipboard;
+    import stacks;
+
+    export plugin;
+    export app;
+}
+
+/// ime.wasm: run by the IM host when a programmable IME input source is active.
+world ime {
+    import host;
+    import storage;
+    import settings;
+    import ime-assets;
+
+    export plugin;
+    export ime-engine;
+}

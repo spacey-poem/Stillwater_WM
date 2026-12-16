@@ -1,0 +1,30 @@
+{
+  "id": "dev.stillwater.frames",
+  "name": "Frames",
+  "version": "0.1.0",
+  "sdk": "1",
+  "description": "The four app window frames (sdk/wit/frame.wit), each window showing the areas it is given.",
+  "parts": { "app": "app.wasm" },
+  "contributes": {
+    "apps": [
+      { "id": "sheet", "title": "Sheet", "icon": "layers",
+        "windows": [ { "id": "sheet", "title": "Sheet", "kind": "window", "size": [520, 380], "minSize": [320, 240],
+                       "frame": "sheet" } ] },
+      { "id": "titlebar", "title": "Title bar", "icon": "web_asset",
+        "windows": [ { "id": "titlebar", "title": "Title bar", "kind": "window", "size": [520, 380], "minSize": [320, 240],
+                       "frame": "titlebar" } ] },
+      { "id": "sidebar", "title": "Sidebar", "icon": "side_navigation",
+        "windows": [ { "id": "sidebar", "title": "Sidebar", "kind": "window", "size": [640, 420], "minSize": [360, 260],
+                       "frame": { "style": "sidebar", "left": { "width": 200 } } } ] },
+      { "id": "player", "title": "Player", "icon": "music_note",
+        "windows": [ { "id": "player", "title": "Player", "kind": "window", "size": [960, 600], "minSize": [420, 320],
+                       "frame": { "top": true,
+                                  "left": { "width": 220,
+                                            "pages": [ { "id": "library", "title": "Library", "icon": "library_music" },
+                                                       { "id": "history", "title": "History", "icon": "history" },
+                                                       { "id": "playing", "title": "Now playing", "icon": "music_note" } ] },
+                                  "right": { "width": 240 },
+                                  "bottom": { "height": 88 }} } ] }
+    ]
+  }
+}

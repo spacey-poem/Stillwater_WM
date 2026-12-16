@@ -1,0 +1,33 @@
+cmake_minimum_required(VERSION 3.20)
+project(stillwater-wallpaper-viewer LANGUAGES C CXX)
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+if(NOT CMAKE_BUILD_TYPE)
+    set(CMAKE_BUILD_TYPE RelWithDebInfo)
+endif()
+find_package(PkgConfig REQUIRED)
+pkg_check_modules(WV REQUIRED IMPORTED_TARGET wayland-client xkbcommon)
+set(MYSHELL_SKIA_DIR "$ENV{HOME}/.local/opt/skia-m157" CACHE PATH "Shared Skia install")
+find_package(Skia REQUIRED CONFIG PATHS ${MYSHELL_SKIA_DIR} NO_DEFAULT_PATH)
+if(NOT TARGET sw_wallpaper)
+    add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/../../libs ${CMAKE_CURRENT_BINARY_DIR}/libs)
+endif()
+pkg_get_variable(WL_PROTOCOLS wayland-protocols pkgdatadir)
+find_program(WAYLAND_SCANNER wayland-scanner REQUIRED)
+set(GEN ${CMAKE_CURRENT_BINARY_DIR}/protocols)
+file(MAKE_DIRECTORY ${GEN})
+set(XDG ${WL_PROTOCOLS}/stable/xdg-shell/xdg-shell.xml)
+add_custom_command(OUTPUT ${GEN}/xdg-shell-client-protocol.h ${GEN}/xdg-shell-protocol.c
+    COMMAND ${WAYLAND_SCANNER} client-header ${XDG} ${GEN}/xdg-shell-client-protocol.h
+    COMMAND ${WAYLAND_SCANNER} private-code ${XDG} ${GEN}/xdg-shell-protocol.c
+    DEPENDS ${XDG})
+add_executable(stillwater-wallpaper-viewer main.cpp ${GEN}/xdg-shell-client-protocol.h ${GEN}/xdg-shell-protocol.c)
+target_include_directories(stillwater-wallpaper-viewer PRIVATE ${GEN})
+target_compile_options(stillwater-wallpaper-viewer PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-Wall;-Wextra;-Wno-unused-parameter;-Wno-missing-field-initializers>)
+target_link_libraries(stillwater-wallpaper-viewer PRIVATE sw::wallpaper sw::util Skia::svg PkgConfig::WV)
+# Skia's libraries where install.sh puts them (MYSHELL_SKIA_RPATH, set by the tree's other
+# Skia users), else where the build found them.
+if(NOT MYSHELL_SKIA_RPATH)
+    set(MYSHELL_SKIA_RPATH "${Skia_LIBRARY_DIR}" CACHE PATH "Skia runtime library directory")
+endif()
+set_target_properties(stillwater-wallpaper-viewer PROPERTIES BUILD_WITH_INSTALL_RPATH ON INSTALL_RPATH "${MYSHELL_SKIA_RPATH}")

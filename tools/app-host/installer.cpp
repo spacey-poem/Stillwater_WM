@@ -1,0 +1,425 @@
+#include "installer.hpp"
+
+#include "wl.hpp"
+
+#include "plugins/image.hpp"
+#include "plugins/lang_config.hpp"
+#include "plugins/package.hpp"
+#include "plugins/storage_client.hpp"
+#include "util/i18n.hpp"
+#include "ui/bar_theme.hpp"
+#include "ui/kit/controls.hpp"
+#include "ui/kit/paint.hpp"
+#include "ui/kit/palette.hpp"
+#include "ui/kit/ui.hpp"
+#include "util/appimage.hpp"
+
+#include "include/core/SkCanvas.h"
+
+#include <xkbcommon/xkbcommon-keysyms.h>
+
+#include <algorithm>
+#include <cctype>
+#include <cerrno>
+#include <cstring>
+#include <filesystem>
+#include <poll.h>
+#include <spawn.h>
+#include <time.h>
+
+extern char **environ;
+
+namespace swapp {
+
+namespace plugins = stillwater::plugins;
+namespace img = stillwater::plugins::image;
+namespace kit = stillwater::ui::kit;
+namespace sto = stillwater::storage;
+
+namespace {
+
+constexpr float kW = 520, kH = 620, kPad = 24, kFooterH = 76, kRow = 52;
+
+uint64_t monoMs() {
+    timespec t{};
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return uint64_t(t.tv_sec) * 1000 + uint64_t(t.tv_nsec) / 1000000;
+}
+
+bool spawn(const std::vector<std::string> &argv) {
+    std::vector<char *> a;
+    for (const auto &s : argv) a.push_back(const_cast<char *>(s.c_str()));
+    a.push_back(nullptr);
+    pid_t pid = 0;
+    return posix_spawnp(&pid, a[0], nullptr, nullptr, a.data(), environ) == 0;
+}
+
+// One line of what it asks for: a glyph, a title, what it means.
+struct Ask {
+    std::string icon, title, detail;
+};
+
+// "image/*" -> "images"; ".qoi" -> ".qoi files"; "image/png" -> "PNG images".
+std::string typesInWords(const std::vector<std::string> &types) {
+    std::string out;
+    for (const auto &t : types) {
+        std::string w;
+        if (t[0] == '.') w = t + " files";
+        else if (t.size() > 2 && t.compare(t.size() - 2, 2, "/*") == 0) w = t.substr(0, t.size() - 2) + (t.rfind("image", 0) == 0 ? "s" : " files");
+        else {
+            std::string sub = t.substr(t.find('/') + 1);
+            for (char &ch : sub) ch = char(std::toupper((unsigned char)ch));
+            w = sub + " " + t.substr(0, t.find('/')) + "s";
+        }
+        out += (out.empty() ? "" : ", ") + w;
+    }
+    return out;
+}
+
+class Installer {
+public:
+    Installer(Display &d, std::string image, bool move) : d_(d), image_(std::move(image)), move_(move) {
+        stillwater::plugins::syncGlobalUiLanguage();
+        stillwater::ui::loadTheme(theme_);
+        d_.gpu().setUiFamily(theme_.font);
+        read();
+        WindowSpec ws;
+        ws.appId = "myshell-dialog:stillwater-installer";  // a dialog: it floats
+        ws.title = "Install " + (m_.name.empty() ? std::filesystem::path(image_).filename().string() : m_.name);
+        ws.width = int(kW), ws.height = int(kH), ws.minWidth = 400, ws.minHeight = 420;
+        wl_ = std::make_unique<Window>(d_, ws);
+        wl_->changed = [this] { dirty_ = true; };
+        wl_->closeRequested = [this] { done_ = true; };
+        d_.motion = [this](Window *, double x, double y) {
+            ui_.pointerMove(float(x), float(y));
+            if (ui_.takeDirty()) dirty_ = true;
+            d_.cursor(ui_.under(kit::kClick).empty() ? WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_DEFAULT : WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_POINTER);
+        };
+        d_.leave = [this](Window *) {
+            ui_.pointerLeave();
+            pressed_ = false;
+            dirty_ = true;
+        };
+        d_.button = [this](Window *, uint32_t b, bool down, uint32_t) {
+            dirty_ = true;
+            if (down) {
+                pressed_ = true;
+                ui_.press(b);
+                return;
+            }
+            if (!pressed_) return;
+            pressed_ = false;
+            act(ui_.release(b));
+        };
+        d_.scroll = [this](Window *, double, double dy, int, uint32_t) {
+            scroll_ = std::clamp(scroll_ + float(dy), 0.f, maxScroll_);
+            dirty_ = true;
+        };
+        d_.key = [this](Window *, uint32_t sym, uint32_t, const std::string &) {
+            if (sym == XKB_KEY_Escape) done_ = true;
+            else if ((sym == XKB_KEY_Return || sym == XKB_KEY_KP_Enter) && state_ == State::Review && error_.empty()) install();
+            else if ((sym == XKB_KEY_Return || sym == XKB_KEY_KP_Enter) && state_ != State::Review) done_ = true;
+            dirty_ = true;
+        };
+    }
+
+    int run() {
+        while (!done_) {
+            if (dirty_ && wl_->ready(monoMs())) paint();
+            if (pendingInstall_) {  // after the "Installing…" frame went out
+                pendingInstall_ = false;
+                finishInstall();
+                dirty_ = true;
+                continue;
+            }
+            const uint64_t now = monoMs();
+            int timeout = -1;
+            if (dirty_ && !wl_->framePending) timeout = wl_->restUntil > now ? int(wl_->restUntil - now) : 0;
+            while (wl_display_prepare_read(d_.display) != 0) wl_display_dispatch_pending(d_.display);
+            wl_display_flush(d_.display);
+            pollfd fds[2] = {{wl_display_get_fd(d_.display), POLLIN, 0}, {d_.repeatFd(), POLLIN, 0}};
+            const int r = poll(fds, 2, timeout);
+            if (r > 0 && (fds[0].revents & POLLIN)) {
+                if (wl_display_read_events(d_.display) < 0) return 1;
+            } else {
+                wl_display_cancel_read(d_.display);
+            }
+            if (r > 0 && (fds[0].revents & (POLLERR | POLLHUP))) return 1;
+            if (wl_display_dispatch_pending(d_.display) < 0) return 1;
+            if (r > 0 && (fds[1].revents & POLLIN)) d_.repeat();
+        }
+        return state_ == State::Done ? 0 : 1;
+    }
+
+private:
+    enum class State { Review, Installing, Done, Failed };
+
+    void read() {
+        img::Index idx;
+        std::string text;
+        if (img::kindOf(image_) == img::Kind::None) error_ = "not a package image (.swapp, .swplugin, .swlang)";
+        else if (!img::readIndex(image_, idx, error_) || !img::readMember(image_, idx, "manifest.json", text, 256 * 1024, error_) ||
+                 !plugins::parseManifest(text, m_, error_))
+            if (error_.empty()) error_ = "its manifest can't be read";
+        if (!error_.empty()) return;
+        for (const auto &p : plugins::discover())
+            if (p.manifest.id == m_.id) installedVersion_ = p.manifest.version.empty() ? "?" : p.manifest.version;
+        // Everything it asks for, in words.
+        for (uint32_t bit = 1; bit && bit <= plugins::PermMedia; bit <<= 1) {
+            if (!(m_.permissions & bit)) continue;
+            Ask a{plugins::permIcon(bit), plugins::permTitle(bit), plugins::permDetail(bit)};
+            if (bit == plugins::PermFiles && !m_.folders.empty()) {
+                std::string list;
+                for (const auto &f : m_.folders) list += (list.empty() ? "" : ", ") + f.title + (f.write ? " (read and change)" : " (read)");
+                a.detail = "It asks you to pick: " + list;
+            }
+            if (bit == plugins::PermNet) {
+                std::string list;
+                for (const auto &r : m_.net) list += (list.empty() ? "" : ", ") + r.text;
+                a.detail = list.empty() ? "No hosts listed: none" : list;
+            }
+            asks_.push_back(std::move(a));
+        }
+        if (!m_.appPart.empty()) {
+            const sto::State s = sto::state();
+            asks_.push_back({"lock", "Its own encrypted storage",
+                             s == sto::State::Missing ? "Encryption isn't set up on this computer yet: its storage waits for it"
+                                                      : "Opens when you sign in; no other app can read it"});
+        }
+        // Its helpers: on unless the person turns one off here. Kept on in a reinstall or update if they were.
+        plugins::EnabledList list;
+        list.load();
+        for (const auto &a : m_.fileActions)
+            actionOn_.push_back(!list.enabled(m_.id) || list.fileActionOn(m_.id, a.id) || installedVersion_.empty());
+    }
+
+    void install() {
+        state_ = State::Installing;
+        pendingInstall_ = true;  // the next loop turn, once "Installing…" is on screen
+    }
+
+    void finishInstall() {
+        std::string err, replaced;
+        const std::string at = img::install(image_, move_, err, &replaced);
+        if (at.empty()) {
+            state_ = State::Failed;
+            error_ = err;
+            return;
+        }
+        // On, with what the review showed: the consent Settings would ask for, given here.
+        plugins::EnabledList on;
+        on.load();
+        on.enable(m_.id, m_.permissions, m_.net);
+        std::vector<std::string> acts;  // its Files menu entries the person left on
+        for (size_t i = 0; i < m_.fileActions.size(); ++i)
+            if (actionOn_[i]) acts.push_back(m_.fileActions[i].id);
+        on.setFileActions(m_.id, std::move(acts));
+        if (!on.save()) {
+            state_ = State::Failed;
+            error_ = "installed, but couldn't turn it on (" + plugins::enabledPath() + ")";
+            return;
+        }
+        // Its storage now, while the person watches (the first image takes a moment to make).
+        if (!m_.appPart.empty() && sto::state() == sto::State::Unlocked) {
+            std::string why;
+            if (const int fd = sto::openApp(m_.id, why); fd >= 0) ::close(fd);
+            else storageNote_ = "Its storage isn't ready: " + why;
+        }
+        state_ = State::Done;
+    }
+
+    void act(const kit::Event &e) {
+        if (e.kind != kit::Event::Click) return;
+        if (e.is("inst/cancel") || e.is("inst/close")) done_ = true;
+        else if (e.is("inst/ok") && state_ == State::Review && error_.empty()) install();
+        else if (std::string rest; e.under("inst/action/", &rest) && state_ == State::Review) {
+            const size_t i = size_t(std::atoi(rest.c_str()));
+            if (i < actionOn_.size()) actionOn_[i] = !actionOn_[i];
+        }
+        else if (e.is("inst/open")) {
+            if (!m_.apps.empty()) spawn({"stillwater-app", m_.id, m_.apps.front().id});
+            else spawn({"stillwater-settings", "--page", "plugins/" + m_.id});
+            done_ = true;
+        }
+    }
+
+    void paint() {
+        dirty_ = false;
+        SkCanvas *c = wl_->record();
+        const float W = float(wl_->width), H = float(wl_->height);
+        ui_.begin(c, d_.gpu(), theme_, monoMs(), 12, W, H);
+        const kit::Palette &P = ui_.pal();
+        kit::fill(ui_, {0, 0, W, H}, 0, P.windowBody);
+        const std::string name = m_.name.empty() ? m_.id : m_.name;
+        const float tw = W - 2 * kPad;
+
+        // Who it is.
+        const std::string icon = !m_.apps.empty() && !m_.apps.front().icon.empty() ? m_.apps.front().icon
+                                 : !m_.languages.empty() ? "translate"
+                                 : "deployed_code";
+        kit::fill(ui_, {kPad, 24, 56, 56}, ui_.shapeRadius(56), P.primaryContainer);
+        kit::glyph(ui_, error_.empty() ? icon : "error", kPad + 28, 52, 30, P.colorOnPrimaryContainer);
+        std::string heading;
+        switch (state_) {
+        case State::Review:
+            heading = !error_.empty()                                 ? stillwater::i18n::tr("installer.cantInstall", "Can't install this")
+                      : installedVersion_.empty()                     ? stillwater::i18n::tr("installer.installTitle", "Install") + " " + name + "?"
+                      : installedVersion_ == m_.version               ? stillwater::i18n::tr("installer.reinstallTitle", "Reinstall") + " " + name + "?"
+                      : stillwater::appimage::compareVersions(m_.version, installedVersion_) > 0 ? "Update " + name + "?"
+                                                                                                  : "Replace " + name + "?";
+            break;
+        case State::Installing: heading = stillwater::i18n::tr("installer.installing", "Installing") + " " + name + "…"; break;
+        case State::Done: heading = name + " " + stillwater::i18n::tr("installer.installed", "is installed"); break;
+        case State::Failed: heading = stillwater::i18n::tr("installer.failed", "Couldn't install") + " " + name; break;
+        }
+        kit::label(ui_, heading, {kPad + 72, 26, tw - 72, 30}, kit::type::titleLarge, P.colorOnSurface);
+        std::string sub = m_.version.empty() ? "" : "Version " + m_.version;
+        if (!installedVersion_.empty() && installedVersion_ != m_.version && state_ == State::Review) sub += " (you have " + installedVersion_ + ")";
+        if (!m_.author.empty()) sub += (sub.empty() ? "" : " · ") + m_.author;
+        if (sub.empty()) sub = std::filesystem::path(image_).filename().string();
+        kit::label(ui_, sub, {kPad + 72, 56, tw - 72, 20}, kit::type::bodyMedium, P.colorOnSurfaceVariant);
+
+        float y = 100;
+        const float listTop = y, listH = std::max(60.f, H - kFooterH - listTop);
+        ui_.hit("inst/list", {0, listTop, W, listH}, 0, kit::kWheel);
+        {
+            kit::Ui::Scope scope(ui_, {0, listTop, W, listH}, 0, -kit::pixelOffset(ui_, scroll_));
+            float cy = listTop;
+            auto para = [&](const std::string &s, kit::Font f, stillwater::ui::Rgba col, int maxLines) {
+                const auto ls = kit::wrap(ui_, s, f, tw, maxLines);
+                cy = kit::lines(ui_, ls, kPad, cy + f.size, f.size * 1.4f, f, col) + 6;
+            };
+            if (!error_.empty()) {
+                para(error_, kit::type::bodyMedium, P.errorColor, 6);
+            } else if (state_ == State::Done) {
+                para(m_.apps.empty() ? "It is on: Settings > Plugins shows it and what it may do."
+                                     : "It is on, with what it asked for. Open it now, or later from your apps.",
+                     kit::type::bodyMedium, P.colorOnSurface, 3);
+                if (!storageNote_.empty()) para(storageNote_, kit::type::bodySmall, P.colorOnSurfaceVariant, 3);
+                para("Settings > Plugins changes what it may do, or turns it off.", kit::type::bodySmall, P.colorOnSurfaceVariant, 2);
+            } else {
+                if (!m_.description.empty()) para(m_.description, kit::type::bodyMedium, P.colorOnSurface, 4);
+                cy += 6;
+                kit::label(ui_, asks_.empty() ? stillwater::i18n::tr("installer.asksNothing", "It asks for nothing")
+                                              : stillwater::i18n::tr("installer.asksHeading", "It will be able to"),
+                           {kPad, cy, tw, 22}, kit::type::titleSmall, P.colorOnSurface);
+                cy += 30;
+                const float cardTop = cy;
+                const float cardH = float(asks_.size()) * kRow + 8;
+                if (!asks_.empty()) kit::fill(ui_, {kPad - 8, cardTop, tw + 16, cardH}, ui_.shapeRadius(cardH), P.surfaceContainer);
+                cy += 4;
+                for (const auto &a : asks_) {
+                    kit::glyph(ui_, a.icon, kPad + 16, cy + kRow / 2, 22, P.primary);
+                    kit::label(ui_, a.title, {kPad + 44, cy + 6, tw - 52, 20}, kit::type::bodyLarge, P.colorOnSurface);
+                    kit::label(ui_, a.detail, {kPad + 44, cy + 26, tw - 52, 18}, kit::type::bodySmall, P.colorOnSurfaceVariant);
+                    cy += kRow;
+                }
+                // Its helpers, each with its switch: an entry in Files' menu that opens the app with the files.
+                if (!m_.fileActions.empty()) {
+                    cy += 16;
+                    kit::label(ui_, "It adds", {kPad, cy, tw, 22}, kit::type::titleSmall, P.colorOnSurface);
+                    cy += 30;
+                    const float hH = float(m_.fileActions.size()) * kRow + 8;
+                    kit::fill(ui_, {kPad - 8, cy, tw + 16, hH}, ui_.shapeRadius(hH), P.surfaceContainer);
+                    cy += 4;
+                    for (size_t i = 0; i < m_.fileActions.size(); ++i) {
+                        const auto &a = m_.fileActions[i];
+                        const std::string id = "inst/action/" + std::to_string(i);
+                        ui_.hit(id, {kPad - 8, cy, tw + 16, kRow}, 0, kit::kClick);
+                        kit::glyph(ui_, a.icon, kPad + 16, cy + kRow / 2, 22, P.primary);
+                        kit::label(ui_, "“" + a.title + "” in Files' menu", {kPad + 44, cy + 6, tw - 52 - kit::kSwitchW - 8, 20},
+                                   kit::type::bodyLarge, P.colorOnSurface);
+                        kit::label(ui_, "For " + typesInWords(a.types) + (a.multiple ? ", one or several at once" : ", one at a time"),
+                                   {kPad + 44, cy + 26, tw - 52 - kit::kSwitchW - 8, 18}, kit::type::bodySmall, P.colorOnSurfaceVariant);
+                        kit::toggleSwitch(ui_, id, kPad + tw - kit::kSwitchW - 4, cy + (kRow - kit::kSwitchH) / 2, actionOn_[i], true, false);
+                        cy += kRow;
+                    }
+                    cy += 4;
+                    para("Files it opens this way it can read, and save new files beside them; it can't change them or see the rest of the folder.",
+                         kit::type::bodySmall, P.colorOnSurfaceVariant, 3);
+                }
+                // Language contributions (UI packs, keyboard layouts, IME, autocorrect).
+                if (!m_.languages.empty()) {
+                    cy += 16;
+                    kit::label(ui_, stillwater::i18n::tr("installer.languagesSection", "Languages it adds"), {kPad, cy, tw, 22}, kit::type::titleSmall, P.colorOnSurface);
+                    cy += 30;
+                    const float lH = float(m_.languages.size()) * kRow + 8;
+                    kit::fill(ui_, {kPad - 8, cy, tw + 16, lH}, ui_.shapeRadius(lH), P.surfaceContainer);
+                    cy += 4;
+                    for (const auto &ld : m_.languages) {
+                        std::string caps;
+                        if (ld.ui && ld.ui->any()) caps += stillwater::i18n::tr("installer.uiTranslations", "UI translations");
+                        if (!ld.inputs.empty()) {
+                            caps += (caps.empty() ? "" : " · ") +
+                                    stillwater::i18n::trn("installer.inputCount", "{n} input source", "{n} input sources", int64_t(ld.inputs.size()));
+                        }
+                        if (caps.empty()) caps = ld.locale;
+                        kit::glyph(ui_, "translate", kPad + 16, cy + kRow / 2, 22, P.primary);
+                        kit::label(ui_, ld.nativeName + " (" + ld.locale + ")", {kPad + 44, cy + 6, tw - 52, 20},
+                                   kit::type::bodyLarge, P.colorOnSurface);
+                        kit::label(ui_, caps, {kPad + 44, cy + 26, tw - 52, 18}, kit::type::bodySmall, P.colorOnSurfaceVariant);
+                        cy += kRow;
+                    }
+                }
+                cy += 16;
+                const auto kind = img::kindOf(image_);
+                const std::string where = kind == img::Kind::App ? "Applications" : kind == img::Kind::Lang ? "Languages" : "Plugins";
+                para("It is kept in your " + where + " folder, for you only. You can change what it may do in Settings > Plugins.",
+                     kit::type::bodySmall, P.colorOnSurfaceVariant, 3);
+            }
+            maxScroll_ = std::max(0.f, cy + scroll_ - listTop - listH + 8);
+        }
+        scroll_ = std::clamp(scroll_, 0.f, maxScroll_);
+
+        // The buttons.
+        kit::fill(ui_, {0, H - kFooterH, W, 1}, 0, kit::fade(P.outlineVariant, 0.5f));
+        const float by = H - kFooterH + (kFooterH - 40) / 2;
+        auto pills = [&](const kit::PillSpec &main, const std::string &mainId, const kit::PillSpec *second, const std::string &secondId) {
+            const float mw = kit::pillWidth(ui_, main);
+            kit::pillButton(ui_, mainId, W - kPad - mw, by, main);
+            if (second) kit::pillButton(ui_, secondId, W - kPad - mw - 8 - kit::pillWidth(ui_, *second), by, *second);
+        };
+        if (state_ == State::Review && error_.empty()) {
+            const std::string verb = heading.substr(0, heading.find(' '));
+            const kit::PillSpec ok{.text = verb, .variant = kit::PillVariant::Filled, .compact = false};
+            const kit::PillSpec cancel{.text = stillwater::i18n::tr("common.cancel", "Cancel"), .variant = kit::PillVariant::Text, .compact = false};
+            pills(ok, "inst/ok", &cancel, "inst/cancel");
+        } else if (state_ == State::Installing) {
+            const kit::PillSpec wait{.text = stillwater::i18n::tr("installer.installing", "Installing") + "…", .variant = kit::PillVariant::Tonal, .compact = false, .enabled = false};
+            pills(wait, "inst/wait", nullptr, {});
+        } else if (state_ == State::Done) {
+            const kit::PillSpec open{.text = stillwater::i18n::tr("common.open", "Open"), .variant = kit::PillVariant::Filled, .compact = false};
+            const kit::PillSpec close{.text = stillwater::i18n::tr("common.close", "Close"), .variant = kit::PillVariant::Text, .compact = false};
+            pills(open, "inst/open", &close, "inst/close");
+        } else {
+            const kit::PillSpec close{.text = stillwater::i18n::tr("common.close", "Close"), .variant = kit::PillVariant::Filled, .compact = false};
+            pills(close, "inst/close", nullptr, {});
+        }
+        ui_.end();
+        wl_->present();
+        if (ui_.moving()) dirty_ = true;
+    }
+
+    Display &d_;
+    std::string image_;
+    bool move_ = false;
+    stillwater::ui::Theme theme_;
+    kit::Ui ui_;
+    std::unique_ptr<Window> wl_;
+    plugins::Manifest m_;
+    std::string error_, installedVersion_, storageNote_;
+    std::vector<Ask> asks_;
+    std::vector<bool> actionOn_;  // each of m_.fileActions: the switch
+    State state_ = State::Review;
+    bool dirty_ = true, done_ = false, pressed_ = false, pendingInstall_ = false;
+    float scroll_ = 0, maxScroll_ = 0;
+};
+
+}  // namespace
+
+int runInstaller(Display &d, const std::string &image, bool move) {
+    Installer inst(d, image, move);
+    return inst.run();
+}
+
+}  // namespace swapp

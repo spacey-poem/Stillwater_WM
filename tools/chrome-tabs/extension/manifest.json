@@ -1,0 +1,15 @@
+{
+  "manifest_version": 3,
+  "name": "Stillwater Browser Tab Sync",
+  "version": "1.0.2",
+  "description": "Lists the browser's open tabs in the Stillwater dock menu and command palette, and switches to them",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAxlDrReZSrF30PUQn0S+Lyog8Tej3fMnEg4V4xeVA79zmVJPCkDtnVfV/vjIHh+yqw05cJn2qK+5UMmSpj5JA5NfppQS1775nOX7vmyeGS6CtsI7upuIxHWbS4J91SYsP/fmmCPJFPVjM0gHKez4KswjXfhHnclnsz+i5oiuRKhA7/G4r94Q1GxFjqXNrek23KsCd24bGT8f87jER6KMqVo07IQdWmEgV6L2m3IkklMeSrN4X+29QkxnQIN0Zv2y0TyJW2KJ8w2OlFXZA6WKHiOZC5jA7JLc+vZZeYXS/qF6uUX/4ws67TI3t2ZP995jIxSyGR3rQpT4yYZn0d3HslQIDAQAB",
+  "permissions": [
+    "tabs",
+    "nativeMessaging",
+    "favicon"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  }
+}

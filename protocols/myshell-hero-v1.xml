@@ -1,0 +1,273 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<protocol name="myshell_hero">
+  <copyright>
+    Copyright © 2026 MyShell
+
+    Permission is hereby granted, free of charge, to any person obtaining a
+    copy of this software and associated documentation files (the "Software"),
+    to deal in the Software without restriction, including without limitation
+    the rights to use, copy, modify, merge, publish, distribute, sublicense,
+    and/or sell copies of the Software, and to permit persons to whom the
+    Software is furnished to do so, subject to the following conditions:
+
+    The above copyright notice and this permission notice (including the next
+    paragraph) shall be included in all copies or substantial portions of the
+    Software.
+
+    THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+    IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+    FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.  IN NO EVENT SHALL
+    THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+    LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+    FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+    DEALINGS IN THE SOFTWARE.
+  </copyright>
+
+  <interface name="zmyshell_hero_manager_v1" version="5">
+    <description summary="compositor-drawn hero transitions for shell popouts">
+      A popout that opens out of a button (the shell's dock) asks the
+      compositor to draw the transition between its two ends: the origin
+      (the button) and the panel (the popout itself). An opaque rounded box,
+      in the popout's own fill and border, travels between the two rects.
+      On it, the two ends' own pictures cross-fade — the button's as it was
+      on screen, the panel's as the popout last rendered it — both stretched
+      to the box, and the drop shadow's strength moves between the two
+      ends' values. While the box runs the popout surface is hidden; when
+      it lands on the panel the surface replaces it in a single frame.
+
+      The compositor takes both pictures itself, from buffers it already
+      holds: no pixels cross the socket. The panel's comes from the popout
+      surface; the origin's from whichever of this client's layer surfaces
+      the button is drawn on (set_origin's image_scope).
+
+      Surfaces are addressed by their layer-shell namespace, as in
+      myshell-layer-shadow-v1: Qt recreates a window's wl_surface on every
+      hide/show, and the namespace is stable across that. Style, origin and
+      panel persist per (client, namespace) until replaced or the manager is
+      destroyed.
+
+      The motion is the compositor's own (the same one windows use to
+      minimize into the dock), so every hero reads alike.
+
+      Version 2 adds droplets (set_droplet): for things that just appear,
+      with no button to grow out of — a context menu, say. The origin is
+      then a drop of the box's own fill: it pops in at a point, then flows
+      out into the panel (expand); closing absorbs the panel back into a
+      plain round drop that fades away (collapse). The drop has its own,
+      quicker timeline instead of the hero's motion.
+
+      Version 3 adds reveals (set_reveal): for a panel that grows out of
+      its button rather than being a picture of it — the dock's status
+      block unfolding into the status strip.
+
+      Version 5 adds gestures (hold, set_progress, release): the box held
+      by the client's own progress — a three-finger swipe drawing a popout
+      out of its button — and let go on to one end.
+    </description>
+
+    <request name="destroy" type="destructor">
+      <description summary="destroy the manager">
+        Forgets everything this client set, removes its running boxes and
+        shows any surface they stood in for.
+      </description>
+    </request>
+
+    <request name="set_style">
+      <description summary="the box's look">
+        fill and border are ARGB8888 (straight alpha; the shell sends opaque
+        colours). border_width in logical pixels, 0 for none.
+        duration_scale, in thousandths, is how long the motion takes
+        relative to the compositor's natural pace — the one windows
+        minimize and restore at (1000). Lighter UI asks for less: the shell's
+        popouts use 600.
+      </description>
+      <arg name="scope" type="string" summary="layer-shell namespace"/>
+      <arg name="fill" type="uint" summary="ARGB8888"/>
+      <arg name="border" type="uint" summary="ARGB8888"/>
+      <arg name="border_width" type="uint"/>
+      <arg name="duration_scale" type="uint" summary="thousandths; 1000 = natural pace"/>
+    </request>
+
+    <request name="set_origin">
+      <description summary="where the popout opens from">
+        The button's rect in output-local logical pixels, its corner radius,
+        and the drop shadow's strength there (0-255: 0 for a button on the
+        desktop, which casts none; 255 for one that is itself always
+        raised). image_scope names the layer surface of this client the
+        button is drawn on; its picture is cut from there. Empty for no
+        picture (the box shows its plain fill at that end).
+
+        The picture is taken when expand is requested — before the button
+        can change to its "open" look — and the collapse that follows lands
+        on that same picture, the look the button returns to.
+      </description>
+      <arg name="scope" type="string" summary="layer-shell namespace of the popout"/>
+      <arg name="x" type="int"/>
+      <arg name="y" type="int"/>
+      <arg name="width" type="int"/>
+      <arg name="height" type="int"/>
+      <arg name="radius" type="uint"/>
+      <arg name="shadow" type="uint" summary="shadow strength, 0-255"/>
+      <arg name="image_scope" type="string" summary="namespace the button is drawn on, or empty"/>
+    </request>
+
+    <request name="set_panel">
+      <description summary="the popout's own rect">
+        The panel's rect within the popout surface (surface-local logical
+        pixels), as it is now — send again if the popout resizes. Its
+        corner radius and the shadow's strength at this end (0-255).
+      </description>
+      <arg name="scope" type="string" summary="layer-shell namespace of the popout"/>
+      <arg name="x" type="int"/>
+      <arg name="y" type="int"/>
+      <arg name="width" type="int"/>
+      <arg name="height" type="int"/>
+      <arg name="radius" type="uint"/>
+      <arg name="shadow" type="uint" summary="shadow strength, 0-255"/>
+    </request>
+
+    <request name="expand">
+      <description summary="grow from the origin into the panel">
+        If no matching layer surface is mapped yet, takes effect on the
+        wl_surface.commit that maps it — the commit carrying the fully
+        rendered popout, whose picture the box lands as. If one is already
+        mapped (reopened while its collapse is still running, say), takes
+        effect at once. From then the surface is hidden and the box runs to
+        the panel; when it lands the surface is shown and done is sent with
+        expanded = 1. A box already running for this namespace turns around
+        from where it is.
+      </description>
+      <arg name="scope" type="string" summary="layer-shell namespace"/>
+      <arg name="serial" type="uint" summary="echoed in done"/>
+    </request>
+
+    <request name="collapse">
+      <description summary="shrink the panel back into the origin">
+        Immediate: the matching surface is hidden at once and the box runs
+        from the panel back to the origin, then done is sent with
+        expanded = 0 — the client's cue to unmap the surface. With no
+        matching mapped surface, or no origin and panel set, done is sent
+        straight away.
+
+        The box stays on the button after done, until the surface the button
+        is drawn on has repainted with the popout gone (half a second at
+        most), so the button's open look never shows through in between.
+      </description>
+      <arg name="scope" type="string" summary="layer-shell namespace"/>
+      <arg name="serial" type="uint" summary="echoed in done"/>
+    </request>
+
+    <request name="set_droplet" since="2">
+      <description summary="open as a droplet, from a point">
+        Makes the origin a drop instead of a button: a circle of the given
+        diameter (logical pixels) centred on x, y — surface-local, like
+        set_panel, so it may lie outside the surface (a menu's corner at
+        the pointer, say) — with the drop shadow's strength there (0-255).
+        The drop has no picture; it's the box's plain fill.
+
+        panel_image 1: the panel's picture fades in over the fill as the
+        drop flows out (and out again as it's absorbed). 0: the box stays
+        plain fill until the surface replaces it.
+
+        duration_scale (set_style) scales the droplet's own pace, which is
+        quicker than the hero's: 1000 is its natural pace.
+
+        Stays in effect until the next set_droplet or set_origin, which
+        turns the namespace back into a hero.
+      </description>
+      <arg name="scope" type="string" summary="layer-shell namespace of the popout"/>
+      <arg name="x" type="int" summary="drop centre, surface-local"/>
+      <arg name="y" type="int" summary="drop centre, surface-local"/>
+      <arg name="diameter" type="uint"/>
+      <arg name="shadow" type="uint" summary="shadow strength, 0-255"/>
+      <arg name="panel_image" type="uint" summary="1: fade the panel's picture in"/>
+    </request>
+
+    <request name="set_reveal" since="3">
+      <description summary="reveal the panel instead of stretching it">
+        reveal 1: the box is a window onto the two ends' pictures rather
+        than stretching them over itself. Each picture stays exactly at its
+        own end's place, cut by the box as it grows or shrinks. There is no
+        cross-fade: the panel's picture is shown alone throughout (the
+        origin's only until the panel has rendered one), so the popout's
+        folded look should match its button's. As before, the panel's
+        picture follows the popout surface's commits while the box runs, so
+        the popout animates its own content inside the reveal. reveal 0: the hero's cross-fade
+        (the default).
+
+        Stays in effect until the next set_reveal or set_droplet.
+      </description>
+      <arg name="scope" type="string" summary="layer-shell namespace of the popout"/>
+      <arg name="reveal" type="uint" summary="1: reveal; 0: cross-fade"/>
+    </request>
+
+    <request name="set_reveal_area" since="4">
+      <description summary="the part of the surface a reveal shows">
+        For a reveal (set_reveal 1): the surface-local rect of the popout
+        surface whose picture the box is a window onto, when it is larger
+        than the panel rect. The box still lands on the panel rect. Content
+        the popout draws outside the panel, such as its button's face at the
+        button's own place, then shows inside the box while the box is
+        there. The area should contain both the panel and the origin.
+        width or height 0: the panel rect (the default).
+
+        Stays in effect until the next set_reveal_area.
+      </description>
+      <arg name="scope" type="string" summary="layer-shell namespace of the popout"/>
+      <arg name="x" type="int"/>
+      <arg name="y" type="int"/>
+      <arg name="width" type="int"/>
+      <arg name="height" type="int"/>
+    </request>
+
+    <request name="hold" since="5">
+      <description summary="start a transition the client drives">
+        Like expand (opening 1) or collapse (opening 0) — the same setup,
+        the same pictures, the surface hidden while the box shows — except
+        that the box does not run: it is held where it starts (on the
+        origin when opening, on the panel when closing) and moves only as
+        set_progress says, until release. As with expand, an opening hold on
+        a surface that is not mapped yet starts on the commit that maps it;
+        set_progress and release sent before then are applied to it then.
+        done is sent when the release has landed.
+      </description>
+      <arg name="scope" type="string" summary="layer-shell namespace"/>
+      <arg name="serial" type="uint" summary="echoed in done"/>
+      <arg name="opening" type="uint" summary="1: from the button; 0: from the panel"/>
+    </request>
+
+    <request name="set_progress" since="5">
+      <description summary="where the held box is">
+        progress, in thousandths: 0 the box on the origin, 1000 on the
+        panel, the rect, radius, shadow and picture mix in between. Ignored
+        when no hold is running.
+      </description>
+      <arg name="scope" type="string" summary="layer-shell namespace"/>
+      <arg name="progress" type="uint" summary="0-1000"/>
+    </request>
+
+    <request name="release" since="5">
+      <description summary="let the held box go">
+        The box runs on from where it is to the panel (open 1, as expand)
+        or the origin (open 0, as collapse), at the given speed to begin
+        with: velocity is in thousandths of the whole way per second, toward
+        the panel when positive. Then done, as for expand or collapse.
+      </description>
+      <arg name="scope" type="string" summary="layer-shell namespace"/>
+      <arg name="open" type="uint" summary="1: to the panel; 0: to the origin"/>
+      <arg name="velocity" type="int" summary="thousandths of the way per second, toward the panel"/>
+    </request>
+
+    <event name="done">
+      <description summary="a transition finished">
+        The box for this namespace landed. expanded = 1: the surface is
+        showing. expanded = 0: it's collapsed into its origin and hidden.
+        Not sent for a transition that was turned around by a later
+        expand/collapse — only the last one gets a done.
+      </description>
+      <arg name="scope" type="string"/>
+      <arg name="serial" type="uint"/>
+      <arg name="expanded" type="uint"/>
+    </event>
+  </interface>
+</protocol>

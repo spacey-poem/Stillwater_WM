@@ -1,0 +1,38 @@
+package stillwater:plugin@1.0.0;
+
+/// Standalone apps (manifest `"parts": { "app": "app.wasm" }`, `"apps": [...]`): an app runs in a
+/// process of its own (stillwater-app), never in the compositor. Each window is a Wayland window
+/// the interface layer places: a "popout" window next to the bar button that opened it, or an
+/// ordinary window. The app draws it with the same `draw` and `controls` as every other surface.
+interface app {
+    use surface.{surface};
+    use draw.{canvas};
+    use input-types.{pointer-event, key-event, control-value};
+
+    /// The app was started, or started again while it runs (the same process gets the call).
+    /// `app-id` is the manifest's apps[].id; `args` what the starter passed (none from a bar
+    /// button). Open windows here with `app-host.open-window`; an app with no window open after
+    /// `activate` returns is ended.
+    activate: func(app-id: string, args: list<string>);
+
+    /// One per open window (`app-host.open-window`); dropped when it closes.
+    resource window {
+        constructor(window-id: string, host: surface);
+        frame: func(now-ms: u64);
+        paint: func(c: borrow<canvas>);
+        pointer: func(e: pointer-event) -> bool;
+        key: func(e: key-event) -> bool;
+        control: func(id: string, v: control-value);
+        /// Asked to close (its bar button again, Escape unhandled, the compositor's close): true
+        /// closes it (save first), false keeps it open.
+        close-requested: func() -> bool;
+    }
+}
+
+/// Imported by apps.
+interface app-host {
+    /// Opens one of the manifest's windows (apps[].windows[].id), or raises it if it is open.
+    open-window: func(window-id: string) -> result<_, string>;
+    /// Ends the app once this call returns: its windows close without `close-requested`.
+    quit: func();
+}

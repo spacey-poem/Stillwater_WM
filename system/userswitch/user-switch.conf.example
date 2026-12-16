@@ -1,0 +1,12 @@
+# /etc/myshell/user-switch.conf — instant user switching (system/userswitch).
+#
+# The account whose graphical session runs the compositor. Only its
+# processes may talk to myshell-userswitchd.
+primary = akhil
+# Accounts the power menu can switch to (space or comma separated).
+users = user
+# After a user's first unlock this boot, later switches to them (and back to
+# the primary) skip the password. false: every switch asks.
+remember = true
+# Sound of the accounts that aren't on screen: mute (default) or play.
+background_audio = mute

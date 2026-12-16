@@ -1,0 +1,10 @@
+{
+  "name": "org.myshell.chrometabs",
+  "description": "Stillwater browser tab bridge",
+  "path": "@BRIDGE@",
+  "type": "stdio",
+  "allowed_origins": [
+    "chrome-extension://mopkicecdigdpahpobobbleknhflbfdl/",
+    "chrome-extension://mefpfajncfeljecooaimgkampcmkglhf/"
+  ]
+}

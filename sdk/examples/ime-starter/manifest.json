@@ -1,0 +1,27 @@
+{
+  "id": "org.example.lang.ime-starter",
+  "name": "Starter Phonetic IME",
+  "version": "1.0.0",
+  "sdk": "1",
+  "author": "Stillwater",
+  "description": "Sample WASM input method (.swlang) translating romaji syllables from assets/syllables.tsv.",
+  "parts": { "ime": "ime.wasm" },
+  "contributes": {
+    "languages": [
+      {
+        "locale": "ja_JP",
+        "nativeName": "日本語 (Starter)",
+        "direction": "ltr",
+        "inputs": [
+          {
+            "id": "starter-romaji",
+            "title": "Starter Romaji IME",
+            "badge": "あ",
+            "xkb": { "layout": "us", "variant": "" },
+            "ime": { "kind": "wasm", "part": "ime.wasm" }
+          }
+        ]
+      }
+    ]
+  }
+}

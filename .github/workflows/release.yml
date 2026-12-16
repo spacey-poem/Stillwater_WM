@@ -1,0 +1,118 @@
+# The prebuilt release (docs/distribution.md): built in the AlmaLinux 9 container
+# (scripts/dist/container.sh), checked (check-libs.sh), then installed and started on each
+# target distribution (scripts/dist/smoke-test.sh). A tag v* publishes it as a GitHub release.
+#
+# Hosted runners have no GPU, so the smoke test there installs the tarball, checks every
+# library resolves and runs stillwater-core --help; the headless session runs only where a
+# render node exists (scripts/dist/smoke-test.sh on a machine with a GPU).
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      profile:
+        description: "Rust profile: dist (fat LTO, slow) or release (quicker)"
+        default: dist
+        type: choice
+        options: [dist, release]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    outputs:
+      tarball: ${{ steps.out.outputs.tarball }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0          # git describe: the version in the tarball's name
+
+      # Skia's checkout and build trees need ~15 GB; the runner image ships ~25 GB of SDKs we don't use.
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
+
+      - name: Build image
+        run: scripts/dist/container.sh image
+
+      # Skia (about an hour on 4 cores) and FFmpeg, built once per change to how they're built.
+      - name: Cache Skia and FFmpeg
+        uses: actions/cache@v4
+        with:
+          path: |
+            ${{ runner.temp }}/deps/skia
+            ${{ runner.temp }}/deps/ffmpeg
+          key: deps-el9-${{ hashFiles('scripts/skia-build.sh', 'scripts/dist/ffmpeg-build.sh', 'scripts/dist/Containerfile') }}
+
+      - name: Build the release
+        env:
+          PROFILE: ${{ inputs.profile || 'dist' }}
+          JOBS: "4"
+          DEPS_DIR: ${{ runner.temp }}/deps
+          WORK_DIR: ${{ runner.temp }}/work
+        run: |
+          scripts/dist/container.sh build
+          rm -rf "$DEPS_DIR/skia-src"   # not cached: only the installed Skia is
+
+      - id: out
+        run: echo "tarball=$(cd build/dist && ls stillwater-*-x86_64.tar.xz | grep -v -- -debug)" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-x86_64
+          path: |
+            build/dist/stillwater-*.tar.xz
+            build/dist/check-libs.txt
+          if-no-files-found: error
+
+  smoke:
+    needs: build
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        image:
+          - docker.io/library/debian:12
+          - docker.io/library/debian:13
+          - docker.io/library/ubuntu:24.04
+          - registry.fedoraproject.org/fedora:43
+          - registry.fedoraproject.org/fedora:45
+          - docker.io/library/archlinux:latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-x86_64
+          path: build/dist
+      - name: Install and check on ${{ matrix.image }}
+        run: scripts/dist/smoke-test.sh "build/dist/${{ needs.build.outputs.tarball }}" "${{ matrix.image }}"
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: smoke-${{ strategy.job-index }}
+          path: build/dist/smoke
+
+  publish:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build, smoke]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-x86_64
+          path: dist
+      - name: GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --draft \
+            --title "Stillwater $GITHUB_REF_NAME" --notes "Unpack, then ./install.sh (add --system for the root services)." \
+            dist/stillwater-*.tar.xz dist/check-libs.txt

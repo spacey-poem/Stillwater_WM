@@ -1,0 +1,6 @@
+/target
+/build
+/graphify-out
+/sdk/examples/*/wit
+/sdk/examples/*/out
+.secrets/

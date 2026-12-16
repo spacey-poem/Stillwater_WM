@@ -1,0 +1,76 @@
+package stillwater:plugin@1.0.0;
+
+/// System video player (org.myshell.Player): plays a stream or file in Stillwater's PiP /
+/// fullscreen player with native controls, storyboards, subtitles, and custom actions.
+/// Permission `media`; standalone apps only.
+///
+/// Events, through the exported `plugin.setting-changed`:
+///   "video:status"  integer(serial)  loaded, paused, duration, or fullscreen changed
+///   "video:ended"   boolean(true)    playback reached the end
+///   "video:failed"  boolean(true)    stream failed to open or play
+///   "video:closed"  text(reason)     closed ("user", "taken", "crashed")
+///   "video:action"  text(json)       custom button clicked ({"name": "...", "argument": "..."})
+///   "video:next"    boolean(true)    next requested from player UI
+///   "video:prev"    boolean(true)    previous requested from player UI
+interface video {
+    record subtitle {
+        /// URL, or inline SRT/VTT text when `data` is non-empty.
+        url: string,
+        name: string,
+        lang: string,
+        data: list<u8>,
+    }
+
+    record stream-spec {
+        url: string,
+        audio-url: option<string>,
+        title: string,
+        subtitle: string,
+        art-url: option<string>,
+        user-agent: option<string>,
+        headers: list<tuple<string, string>>,
+        /// Netscape/HTTP cookie lines if the stream CDN requires cookies.
+        cookies: option<string>,
+        start-seconds: f64,
+        volume: f32,
+        paused: bool,
+        fullscreen: bool,
+        /// Maximum HLS bitrate in bps (0 = best/unlimited).
+        max-bitrate: u32,
+    }
+
+    record action-item {
+        id: string,
+        icon: string,
+        label: string,
+        checked: bool,
+    }
+
+    record player-info {
+        heading: string,
+        subtitle: string,
+        art-url: option<string>,
+        storyboard-url: option<string>,
+        storyboard-headers: list<tuple<string, string>>,
+        actions: list<action-item>,
+        subtitles: list<subtitle>,
+    }
+
+    record video-status {
+        open: bool,
+        paused: bool,
+        fullscreen: bool,
+        position-seconds: f64,
+        duration-seconds: f64,
+        volume: f32,
+    }
+
+    play: func(spec: stream-spec) -> result<_, string>;
+    set-info: func(info: player-info) -> result<_, string>;
+    set-paused: func(paused: bool);
+    seek: func(seconds: f64);
+    set-volume: func(volume: f32);
+    set-fullscreen: func(fullscreen: bool);
+    close: func();
+    status: func() -> video-status;
+}

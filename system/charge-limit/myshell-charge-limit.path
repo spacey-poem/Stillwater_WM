@@ -1,0 +1,10 @@
+[Unit]
+Description=MyShell battery charge limit: the shell's "charge to 100% once" request
+
+[Path]
+# The shell creates or removes this file (Battery card's toggle).
+PathChanged=/run/myshell-charge-limit/request/full-once
+Unit=myshell-charge-limit.service
+
+[Install]
+WantedBy=paths.target

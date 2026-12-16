@@ -1,0 +1,23 @@
+[package]
+name = "stillwater-wasm"
+description = "The third-party plugin runtime (wasmtime) behind a C API: libstillwater_wasm.so"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lib]
+name = "stillwater_wasm"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+anyhow.workspace = true
+libc = "0.2"
+wasmtime = { version = "51", default-features = false, features = [
+    "std",
+    "runtime",
+    "cranelift",
+    "component-model",
+    "parallel-compilation",
+    "anyhow",
+] }

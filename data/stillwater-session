@@ -1,0 +1,331 @@
+#!/bin/bash
+# The MyShell session on the smithay core, started by the display manager
+# (data/myshell-core.desktop): the same session as start-myshell-wm, with
+# myshell-core and its interface layer (the plugin) in place of the wlroots
+# compositor.
+#   - myshell-autostart.sh does the session setup once (the environment
+#     pushed to D-Bus/systemd, graphical-session.target, keyring, swayidle
+#     with the lock/dim/screen-off/suspend ladder);
+#   - the plugin's supervisor runs the shell (telemetry-service) and the
+#     media popout from the components file written below, through the
+#     autostart's --run-shell (so they start after its setup), restarting
+#     them if they crash or stop answering the heartbeat.
+# Logs: $XDG_STATE_HOME/myshell-core/session.log (the previous one: .old).
+#
+# The plugin: only the installed one, $prefix/lib/myshell/libmyshell-interface.so
+# (/usr/local/lib/myshell for the default prefix). Nothing is loaded from
+# ~/.local/lib/myshell.
+set -u
+
+here="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
+prefix="$(dirname "$here")"
+
+# The core's lock screen (tools/lock: PIN entry, ext-session-lock), kept apart
+# from the wlroots compositor's myshell-lock that the MyShell repo installs as
+# $prefix/bin/myshell-lock (install.sh). First on PATH, so autostart's swayidle
+# (command -v myshell-lock) gets it, and named for the plugin's lock and user
+# switch (MYSHELL_LOCK_BIN).
+# One-time copy of legacy myshell user config/state directories into stillwater.
+_cfg_base="${XDG_CONFIG_HOME:-$HOME/.config}"
+_state_base="${XDG_STATE_HOME:-$HOME/.local/state}"
+if [ ! -e "$_cfg_base/stillwater" ] && [ -d "$_cfg_base/myshell" ]; then
+    cp -a "$_cfg_base/myshell" "$_cfg_base/stillwater" 2>/dev/null || true
+fi
+if [ ! -e "$_cfg_base/stillwater-core" ] && [ -d "$_cfg_base/myshell-core" ]; then
+    cp -a "$_cfg_base/myshell-core" "$_cfg_base/stillwater-core" 2>/dev/null || true
+fi
+if [ ! -e "$_state_base/stillwater" ] && [ -d "$_state_base/myshell" ]; then
+    mkdir -p "$_state_base"
+    cp -a "$_state_base/myshell" "$_state_base/stillwater" 2>/dev/null || true
+fi
+
+# An account's first session: the look and the bar layout this project ships, and the system's own
+# 12/24 hour clock (data/stillwater-first-run). Nothing for an account that has settings.
+first_run_note=""
+[ -x "$here/stillwater-first-run" ] && first_run_note="$("$here/stillwater-first-run" 2>&1)"
+
+lockdir="$prefix/lib/stillwater-core/bin"
+if [ -x "$lockdir/stillwater-lock" ]; then
+    export PATH="$lockdir:$PATH"
+    export MYSHELL_LOCK_BIN="$lockdir/stillwater-lock"
+fi
+
+# Ephemeral session icon theme root (populated by settingsd's icon_theme service).
+if [ -n "${XDG_RUNTIME_DIR:-}" ]; then
+    _sw_xdg="$XDG_RUNTIME_DIR/stillwater-xdg"
+    mkdir -p "$_sw_xdg/icons"
+    export XDG_DATA_DIRS="$_sw_xdg:${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
+fi
+
+core="$here/stillwater-core"
+[ -x "$core" ] || core="$(command -v stillwater-core)"
+# The installed plugin, by its own path: ./install.sh replaces it in place and the running
+# core reloads it (hot reload).
+plugin="$prefix/lib/stillwater/libstillwater-interface.so"
+plugin_note=""
+autostart="$here/stillwater-autostart"
+[ -x "$autostart" ] || autostart="$(command -v stillwater-autostart || true)"
+shell_bin="$(command -v telemetry-service || true)"
+# The old (Qt) shell can be left out: MYSHELL_CORE_SHELL=off, else a line `shell=off` in
+# $XDG_CONFIG_HOME/myshell/core-session.conf. Then neither telemetry-service nor the media
+# popout (its QML too) is started, and MYSHELL_NO_SHELL=1 tells the plugin it is the whole UI
+# (its Skia bar starts whatever skia_bar.conf says). docs/session.md lists what is lost.
+shell_mode="${MYSHELL_CORE_SHELL:-}"
+if [ -z "$shell_mode" ]; then
+    shell_mode="$(sed -n 's/^[[:space:]]*shell[[:space:]]*=[[:space:]]*\([a-z]*\).*/\1/p' \
+        "${XDG_CONFIG_HOME:-$HOME/.config}/myshell/core-session.conf" 2>/dev/null | tail -n1)"
+fi
+# Off unless asked for (`shell=on`): the plugin is the whole UI, and the old shell's binaries
+# belong to the MyShell repository this session no longer needs.
+case "$shell_mode" in
+    on|yes|1|true)
+        if [ -n "$shell_bin" ]; then unset MYSHELL_NO_SHELL; else export MYSHELL_NO_SHELL=1; fi ;;
+    *) shell_bin=""; export MYSHELL_NO_SHELL=1 ;;
+esac
+# The core's own copy of the shell's QML (preview-rs/shell): MYSHELL_CORE_QML,
+# else the checkout install.sh came from (when this account can read it:
+# edits show at once, the plugin restarts the shell on a save), else the
+# installed copy. telemetry-service loads it through MYSHELL_QML; the plugin
+# watches its folder.
+qml="${MYSHELL_CORE_QML:-}"
+if [ -z "$qml" ] && [ -r "$prefix/share/myshell-core/shell-source" ]; then
+    src="$(head -n1 "$prefix/share/myshell-core/shell-source")"
+    [ -r "$src/main.qml" ] && qml="$src/main.qml"
+fi
+[ -n "$qml" ] || qml="$prefix/share/myshell-core/shell/main.qml"
+[ -r "$qml" ] && export MYSHELL_QML="$qml"
+# Phase 3 (docs/updates.md): this account through an agent and a mirror too, as every account
+# will be once the compositor is the display manager. MYSHELL_OWNER_AGENT=1, else a line
+# `owner_agent=on` in core-session.conf. Off by default.
+owner_agent="${MYSHELL_OWNER_AGENT:-}"
+if [ -z "$owner_agent" ]; then
+    owner_agent="$(sed -n 's/^[[:space:]]*owner_agent[[:space:]]*=[[:space:]]*\([a-z01]*\).*/\1/p' \
+        "${XDG_CONFIG_HOME:-$HOME/.config}/stillwater/core-session.conf" 2>/dev/null | tail -n1)"
+fi
+agent_bin=""
+case "$owner_agent" in
+    on|yes|1|true) agent_bin="$(command -v stillwater-account-agent || true)" ;;
+esac
+if [ -n "$agent_bin" ]; then export MYSHELL_OWNER_AGENT=1; else unset MYSHELL_OWNER_AGENT; fi
+popout="$(command -v myshell-popout || true)"
+[ -n "$shell_bin" ] || popout=""
+# The settings daemon (tools/settingsd): the store over the settings files,
+# the screensaver inhibitor, the low-battery guard, the transfer hold, the
+# energy and data logs, event sounds. With it installed, MYSHELL_SETTINGSD
+# tells telemetry-service to leave those parts to it.
+settingsd="$here/stillwater-settingsd"
+[ -x "$settingsd" ] || settingsd="$(command -v stillwater-settingsd || true)"
+
+# files-neo (tools/files-neo) is this session's file manager and file picker:
+#   - `myshell-files-neo --service` is a supervised component (below), started directly, not
+#     through the MyShell repo's autostart: FileManager1 ("Show in folder") and the portal's
+#     open/save dialogs. It takes FileManager1 from the original Files' service if that
+#     started first (the autostart still starts it where installed);
+#   - folders open in it: inode/directory in $XDG_CONFIG_HOME/myshellcore-mimeapps.list, which
+#     only this session reads and which comes before the user's mimeapps.list (the system-wide
+#     default stays what it was), written once: a later choice there is kept;
+#   - a user copy of myshell-portals.conf in ~/.config/xdg-desktop-portal would be found before
+#     the installed myshellcore-portals.conf, so ours goes beside it.
+files_neo="$here/stillwater-files-neo"
+[ -x "$files_neo" ] || files_neo="$(command -v stillwater-files-neo || true)"
+if [ -n "$files_neo" ]; then
+    cfg="${XDG_CONFIG_HOME:-$HOME/.config}"
+    mkdir -p "$cfg"
+    mimes="$cfg/myshellcore-mimeapps.list"
+    if grep -qs '^inode/directory=myshell-files-neo\.desktop$' "$mimes"; then
+        sed -i 's|^inode/directory=myshell-files-neo\.desktop$|inode/directory=stillwater-files-neo.desktop|' "$mimes"
+    elif ! grep -qs '^inode/directory=' "$mimes"; then
+        if grep -qs '^\[Default Applications\]' "$mimes"; then
+            sed -i '/^\[Default Applications\]/a inode/directory=stillwater-files-neo.desktop' "$mimes"
+        else
+            [ -s "$mimes" ] && echo >>"$mimes"
+            printf '[Default Applications]\ninode/directory=stillwater-files-neo.desktop\n' >>"$mimes"
+        fi
+    fi
+    portals="$prefix/share/xdg-desktop-portal/myshellcore-portals.conf"
+    user_portals="$cfg/xdg-desktop-portal/myshellcore-portals.conf"
+    if [ -f "$cfg/xdg-desktop-portal/myshell-portals.conf" ] && [ -r "$portals" ]; then
+        # Ours (its first line unchanged) is kept in step; one the user wrote is left alone
+        if [ ! -e "$user_portals" ] || { [ "$(head -n1 "$user_portals")" = "$(head -n1 "$portals")" ] && ! cmp -s "$portals" "$user_portals"; }; then
+            install -Dm644 "$portals" "$user_portals"
+        fi
+    fi
+fi
+
+# Screen sharing (xdg-desktop-portal-wlr): its config for this desktop name, in the person's own
+# config folder, which comes before /etc/xdg (and before a config of theirs from another
+# session). Ours (its first line unchanged) is kept in step; one the person wrote is left alone.
+xdpw_conf="$prefix/share/stillwater-core/xdpw.conf"
+if [ -r "$xdpw_conf" ]; then
+    user_xdpw="${XDG_CONFIG_HOME:-$HOME/.config}/xdg-desktop-portal-wlr/MyShellCore"
+    if [ ! -e "$user_xdpw" ] || { [ "$(head -n1 "$user_xdpw")" = "$(head -n1 "$xdpw_conf")" ] && ! cmp -s "$xdpw_conf" "$user_xdpw"; }; then
+        install -Dm644 "$xdpw_conf" "$user_xdpw"
+    fi
+fi
+
+# Phase 7 (docs/updates.md): the compositor's own account. Its session is the display: its only
+# UI is the lock as the greeter (MYSHELL_GREETER), every person signs in on it and runs as a
+# second account (their agent, settingsd and files-neo come from their own session,
+# myshell-user-session.sh). So none of a person's parts start here. The account is
+# MYSHELL_DISPLAY_ACCOUNT, else "myshell" (data/myshell-display-account makes it).
+greeter=""
+if [ "$(id -un)" = "${MYSHELL_DISPLAY_ACCOUNT:-myshell}" ]; then
+    greeter=1
+    export MYSHELL_GREETER=1 MYSHELL_NO_SHELL=1
+    unset MYSHELL_OWNER_AGENT MYSHELL_QML
+    shell_bin="" popout="" settingsd="" files_neo="" agent_bin=""
+else
+    unset MYSHELL_GREETER
+fi
+
+# Machine settings (docs/updates.md, phase 6): with $STATE/machine there (install.sh makes it),
+# the dock width, workspace limits, input.conf and adaptive brightness live in it, and the old
+# paths in ~/.config/myshell become links to them (the wlroots session and telemetry-service
+# still read those). A real file found at an old path (the first time, or something wrote over
+# the link) is copied in when it is newer, and kept beside as .pre-machine.
+mdir="${STILLWATER_STATE_DIR:-${MYSHELL_STATE_DIR:-/var/lib/stillwater}}/machine"
+if [ -z "$greeter" ] && [ -d "$mdir" ] && [ -w "$mdir" ]; then
+    udir="${XDG_CONFIG_HOME:-$HOME/.config}/stillwater"
+    mkdir -p "$udir"
+    for f in dock_width.conf workspace_limits.conf input.conf adaptive_brightness.conf; do
+        u="$udir/$f"
+        m="$mdir/$f"
+        if [ -L "$u" ] && [ "$(readlink "$u")" = "$m" ]; then continue; fi
+        if [ -f "$u" ] && ! [ -L "$u" ]; then
+            if ! [ -e "$m" ] || [ "$u" -nt "$m" ]; then cp -p "$u" "$m"; fi
+            mv -f "$u" "$u.pre-machine"
+        fi
+        rm -f "$u"
+        ln -s "$m" "$u"
+    done
+fi
+
+state="${XDG_STATE_HOME:-$HOME/.local/state}/stillwater-core"
+mkdir -p "$state"
+log="$state/session.log"
+[ -s "$log" ] && mv -f "$log" "$log.old"
+
+export XDG_SESSION_TYPE=wayland
+# MyShellCore first: what only this session has (files-neo's desktop entry, OnlyShowIn=
+# MyShellCore; its portal routing, myshellcore-portals.conf; its folder default,
+# myshellcore-mimeapps.list), then MyShell for everything both sessions share. The core sets
+# the same for its children (crates/compositor/src/main.rs).
+export XDG_CURRENT_DESKTOP=MyShellCore:MyShell
+export XDG_SESSION_DESKTOP=MyShell
+# X11 second: apps that bundle their own Qt or GTK without Wayland (many AppImages) fall
+# back to xwayland-satellite instead of failing
+export QT_QPA_PLATFORM="wayland;xcb"
+export GDK_BACKEND="wayland,x11"
+export MOZ_ENABLE_WAYLAND=1
+export ELECTRON_OZONE_PLATFORM_HINT=auto
+export SDL_VIDEODRIVER="wayland,x11"
+export _JAVA_AWT_WM_NONREPARENTING=1
+# Qt apps follow the portal's colour scheme (see start-myshell-wm).
+export QT_QPA_PLATFORMTHEME=xdgdesktopportal
+unset GTK_THEME
+# GTK apps' open/save dialogs through the portal too (files-neo's picker, above), as Qt apps
+# (QT_QPA_PLATFORMTHEME) and Flatpaks already do: GTK 3 reads GTK_USE_PORTAL, GTK 4 the
+# "portals" flag of GDK_DEBUG. Only for what this session starts: the user's systemd manager
+# environment, which outlives the session, is left alone.
+if [ -n "$files_neo" ]; then
+    export GTK_USE_PORTAL=1
+    case ",${GDK_DEBUG:-}," in *,portals,*) ;; *) export GDK_DEBUG="${GDK_DEBUG:+$GDK_DEBUG,}portals" ;; esac
+fi
+unset WAYLAND_DISPLAY DISPLAY
+
+# The supervised components (name[:hang-seconds]=command), one file per
+# session. The media popout is a process of its own with a short leash;
+# the shell leaves it out (MYSHELL_SPLIT_COMPONENTS).
+components="${XDG_RUNTIME_DIR:-/tmp}/myshell-core-components-$$.conf"
+{
+    echo "# written by myshell-core-session"
+    [ -n "$shell_bin" ] && echo "shell=$autostart --run-shell $shell_bin"
+    [ -n "$popout" ] && echo "media:6=$autostart --run-shell $popout media"
+    [ -n "$settingsd" ] && echo "settingsd=$autostart --run-shell $settingsd"
+    [ -n "$files_neo" ] && echo "files=$files_neo --service"
+    [ -n "$agent_bin" ] && echo "agent=$agent_bin"
+} >"$components"
+[ -n "$settingsd" ] && export MYSHELL_SETTINGSD=1
+export MYSHELL_COMPONENTS_FILE="$components"
+export MYSHELL_SPLIT_COMPONENTS="$([ -n "$popout" ] && echo media)"
+
+{
+    echo "myshell-core session $(date -Is)"
+    echo "core:      $core"
+    echo "plugin:    $plugin${plugin_note:+ ($plugin_note)}"
+    echo "autostart: $autostart"
+    echo "shell:     ${shell_bin:-off (MYSHELL_CORE_SHELL / core-session.conf): the plugin is the whole UI}"
+    echo "shell QML: ${MYSHELL_QML:-the binary default}"
+    echo "popout:    ${popout:-none}"
+    echo "settingsd: ${settingsd:-none}"
+    echo "files:     ${files_neo:-none (the original Files, if installed)}"
+    echo "agent:     ${agent_bin:-off (owner_agent: this account reads its files directly)}"
+    echo "lock:      ${MYSHELL_LOCK_BIN:-$(command -v myshell-lock || echo none)}"
+    [ -n "$first_run_note" ] && echo "$first_run_note"
+    [ -n "$greeter" ] && echo "greeter:   this is the compositor's account ($(id -un)): the lock is its UI"
+    # What leaves the screen empty: the plugin missing, a library it can't load (the core then
+    # runs without it), or a plugin built without Skia (no UI in it).
+    if [ ! -r "$plugin" ]; then
+        echo "PROBLEM:   no plugin at $plugin: the session has no UI (./install.sh)"
+    elif command -v ldd >/dev/null 2>&1; then
+        _nf="$(ldd "$plugin" 2>/dev/null | sed -n 's/^[[:space:]]*\([^ ]*\) => not found.*/\1/p' | tr '\n' ' ')"
+        [ -n "$_nf" ] && echo "PROBLEM:   the plugin can't load: missing $_nf: the session has no UI"
+        ldd "$plugin" 2>/dev/null | grep -q 'libskia\.so' ||
+            echo "PROBLEM:   the plugin was built without Skia: the session has no UI (./install.sh --skia)"
+    fi
+} >"$log"
+
+# GDM (50) waits for a session to say it has started, as gnome-session does: unregistered, it
+# brings up its own login screen over this one about 10 s later (seen with autologin). Said
+# here, from inside the GDM session (before the core leaves it for a scope of its own).
+if command -v busctl >/dev/null 2>&1 && busctl --system --timeout=2 call org.gnome.DisplayManager /org/gnome/DisplayManager/Manager \
+        org.gnome.DisplayManager.Manager RegisterSession >/dev/null 2>&1; then
+    echo "gdm:       session registered" >>"$log"
+fi
+# The boot splash quits ~10 s after an autologin; when it does, the kernel console can take
+# tty1 (GDM's login VT) back ("fbcon: Taking over console"), which switches the screen away
+# from this session, and GDM then starts its own greeter there. For the first 40 s, the screen
+# is switched straight back (logind lets a session's owner activate it). The compositor's own
+# account only: a person's GDM login has no autologin race.
+if [ -n "${MYSHELL_GREETER:-}" ] && [ -n "${XDG_SESSION_ID:-}" ] && command -v loginctl >/dev/null 2>&1; then
+    (
+        sid="$XDG_SESSION_ID"
+        for _ in $(seq 80); do
+            sleep 0.5
+            if [ "$(loginctl show-session "$sid" -p Active --value 2>/dev/null)" = no ]; then
+                loginctl activate "$sid" 2>/dev/null && echo "vt:        the screen was taken from this session at start (boot splash); switched back" >>"$log"
+            fi
+        done
+    ) </dev/null >/dev/null 2>&1 &
+fi
+
+# STILLWATER_CORE_BACKEND=headless|winit: the same session without a screen (scripts/dist/smoke-test.sh).
+run=("$core" "--${STILLWATER_CORE_BACKEND:-tty}" --plugin "$plugin" -c "$autostart")
+
+# Frames before builds: nice -15 from rtkit (no privileges needed) on this
+# pid, which the core keeps (systemd-run --scope and setpriv exec in
+# place). Reset-on-fork first, so the shell and every app it starts are
+# born at nice 0 again. Under an 8-core CPU burn this took the frame p99
+# from 6-18 ms to 2 ms headless.
+if command -v chrt >/dev/null 2>&1 && command -v busctl >/dev/null 2>&1 \
+        && chrt --other --reset-on-fork -p 0 $$ 2>/dev/null; then
+    busctl --system call org.freedesktop.RealtimeKit1 /org/freedesktop/RealtimeKit1 \
+        org.freedesktop.RealtimeKit1 MakeThreadHighPriorityWithPID tti -- $$ $$ -15 >/dev/null 2>&1 \
+        && echo "priority:  nice -15 (rtkit), reset on fork" >>"$log"
+fi
+
+# As start-myshell-wm: out of the display manager's scope into one under
+# the user manager's session.slice (protected memory on 8 GB machines), the
+# core asking for SIGTERM when its parent (the display manager's session
+# process) dies, and the autostart stopping the scope once it's gone.
+if [ -n "${XDG_SESSION_ID:-}" ] && command -v systemd-run >/dev/null 2>&1 && command -v setpriv >/dev/null 2>&1 \
+        && [ -S "${XDG_RUNTIME_DIR:-/nonexistent}/systemd/private" ] \
+        && systemd-run --user --scope --quiet --collect --slice=session.slice --unit="myshell-core-probe-$$" true >/dev/null 2>&1; then
+    export MYSHELL_SCOPE_UNIT="myshell-core-session-$XDG_SESSION_ID.scope"
+    exec systemd-run --user --scope --quiet --collect --slice=session.slice --unit="$MYSHELL_SCOPE_UNIT" \
+        -p MemoryMin=768M setpriv --pdeathsig TERM -- "${run[@]}" >>"$log" 2>&1
+fi
+if [ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ] && command -v dbus-run-session >/dev/null 2>&1; then
+    exec dbus-run-session -- "${run[@]}" >>"$log" 2>&1
+fi
+exec "${run[@]}" >>"$log" 2>&1

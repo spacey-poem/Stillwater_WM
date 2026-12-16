@@ -1,0 +1,52 @@
+package stillwater:plugin@1.0.0;
+
+/// Always linked, whatever the manifest's permissions.
+interface host {
+    use types.{severity};
+
+    /// To the host's log, prefixed with the plugin id (`myshell-core msg plugin pkg log <id>`).
+    log: func(level: severity, message: string);
+
+    /// Milliseconds since the host started (monotonic).
+    now-ms: func() -> u64;
+    /// Wall-clock time: seconds since the epoch and the local zone's offset from UTC in seconds.
+    wall-clock: func() -> tuple<s64, s32>;
+
+    /// One-shot or repeating; the exported `plugin.timer` is called with the id. Timers die with
+    /// the instance (a reload starts none: re-arm them in `plugin.init`).
+    timer-start: func(ms: u32, repeat: bool) -> u32;
+    timer-cancel: func(id: u32);
+
+    /// Opens an http(s) URL in the user's browser. Other schemes are refused.
+    open-url: func(url: string) -> result<_, string>;
+
+    /// Active UI locale tag ("default", "en_US", "fr_FR", ...).
+    locale: func() -> string;
+    /// True when the active UI language uses right-to-left layout.
+    is-rtl: func() -> bool;
+}
+
+/// The plugin's private key-value store (plugin-data/<id>/). Quota: 16 MiB per plugin.
+interface storage {
+    get: func(key: string) -> option<list<u8>>;
+    set: func(key: string, data: list<u8>) -> result<_, string>;
+    remove: func(key: string);
+    keys: func() -> list<string>;
+}
+
+/// The clipboard (standalone apps). Reading is allowed only while handling the person's own paste:
+/// within a second of a key press or click in one of the app's windows.
+interface clipboard {
+    variant content {
+        none,
+        text(string),
+        /// PNG bytes (the clipboard's image/png, or another image type made PNG).
+        image(list<u8>),
+        /// Files copied in a file manager, as opened files ("opened:<n>"; see files).
+        files(list<string>),
+    }
+    read: func() -> content;
+    write-text: func(s: string);
+    /// PNG bytes; served as image/png until something else is copied.
+    write-image: func(png: list<u8>) -> result<_, string>;
+}

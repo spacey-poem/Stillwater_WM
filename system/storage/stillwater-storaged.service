@@ -1,0 +1,25 @@
+[Unit]
+Description=Stillwater app storage (encrypted images, unlocked at sign-in)
+Documentation=file://@DATADIR@/doc/stillwater-core/storage.md
+Requires=stillwater-storaged.socket
+After=stillwater-storaged.socket local-fs.target
+# Stopped last at shutdown: every image is trimmed, unmounted and closed first.
+DefaultDependencies=no
+Conflicts=shutdown.target
+Before=shutdown.target
+
+[Service]
+Type=simple
+ExecStart=@LIBEXECDIR@/stillwater/stillwater-storaged
+# It holds the unwrapped keys: never swapped out, never dumped.
+LimitMEMLOCK=infinity
+LimitCORE=0
+ProtectHome=yes
+PrivateTmp=yes
+# Its mounts live in its own namespace: no path anywhere reaches an image; programs get the
+# folder as a descriptor (SCM_RIGHTS).
+PrivateMounts=yes
+Restart=on-failure
+
+[Install]
+Also=stillwater-storaged.socket

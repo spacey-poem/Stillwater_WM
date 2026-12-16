@@ -1,0 +1,5 @@
+# The remote desktop portal backend, started by D-Bus when xdg-desktop-portal asks for it.
+# Exec is the install prefix's (install.sh).
+[D-BUS Service]
+Name=org.freedesktop.impl.portal.desktop.stillwater
+Exec=@BINDIR@/stillwater-remote-desktop

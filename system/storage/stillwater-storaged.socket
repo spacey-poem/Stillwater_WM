@@ -1,0 +1,10 @@
+[Unit]
+Description=Stillwater app storage (encrypted images) socket
+
+[Socket]
+ListenStream=/run/stillwater-storaged.sock
+SocketMode=0666
+Accept=no
+
+[Install]
+WantedBy=sockets.target

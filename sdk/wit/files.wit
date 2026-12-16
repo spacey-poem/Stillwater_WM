@@ -1,0 +1,57 @@
+package stillwater:plugin@1.0.0;
+
+/// Folders the person granted (docs/plugins.md, "Access"). Permission `files`; the manifest names
+/// each folder it may ask for, with its purpose (`folders`: id, title, access "read" or
+/// "read-write", suggest). The person picks the actual folder in the host's own picker: the plugin
+/// never names a path outside it and never learns the folder's full path.
+///
+/// Paths are relative to the folder: "" is its top, "a/b.txt" a file below it. `..`, absolute paths
+/// and symlinks that lead out of it are refused by the host. Every call checks the grant afresh: a
+/// folder taken back in Settings fails at once ("not granted").
+///
+/// Asking: `request(id)` opens the picker once the call has returned; when the person chooses or
+/// cancels, the host calls the exported `plugin.setting-changed("folder:<id>", boolean(granted))`.
+///
+/// Opened files: files the person chose to open with the app (Files' "open with" menu, the host's
+/// file picker, a paste) come as ids "opened:<n>", each a grant of its own, without the files
+/// permission. Path "" is the file itself (stat, read; `name` is its name). Beside it the app may
+/// create new files: `write` with path = a new name (no "/") that is not taken; only files it
+/// created there can be written again, renamed or removed, and `list("")` shows the file and those.
+/// The file itself, and anything else in its folder, can't be written or read. An app started
+/// with files gets `--files <id>...` in `activate`'s args.
+interface files {
+    record entry {
+        name: string,
+        is-dir: bool,
+        size: u64,
+        /// Seconds since the epoch.
+        modified: s64,
+    }
+
+    /// Folder `id` granted: some(true) with write access, some(false) read-only; none not granted.
+    granted: func(id: string) -> option<bool>;
+    /// The granted folder's own name (its last path component, "Music"), for showing.
+    name: func(id: string) -> option<string>;
+    /// Opens the host's folder picker for `id` (a folder the manifest declares). Its answer comes to
+    /// `plugin.setting-changed("folder:<id>", boolean(granted))`. Choosing again replaces the grant.
+    request: func(id: string) -> result<_, string>;
+
+    /// What a directory holds (not its "." and ".."), unsorted. At most 10000 entries.
+    %list: func(id: string, path: string) -> result<list<entry>, string>;
+    stat: func(id: string, path: string) -> result<entry, string>;
+    /// Up to `len` bytes from `offset` (at most 4 MiB a call; fewer at the end of the file).
+    read: func(id: string, path: string, offset: u64, len: u32) -> result<list<u8>, string>;
+
+    /// Read-write folders only. `write` creates the file if it is missing; `truncate` cuts it to
+    /// `offset` first (a whole new content: offset 0, truncate true). At most 4 MiB a call.
+    write: func(id: string, path: string, offset: u64, data: list<u8>, truncate: bool) -> result<_, string>;
+    /// A file, or an empty directory.
+    remove: func(id: string, path: string) -> result<_, string>;
+    make-dir: func(id: string, path: string) -> result<_, string>;
+    /// Within the folder only.
+    rename: func(id: string, %from: string, to: string) -> result<_, string>;
+    /// Opens the host's file picker once the call has returned. `types`: MIME types or patterns
+    /// ("image/*"); empty for any file. The answer goes to the app's first open window
+    /// as `control("files.picked", edited("<id>\n<id>..."))`, the opened files' ids ("" cancelled).
+    pick: func(title: string, types: list<string>, multiple: bool) -> result<_, string>;
+}

@@ -1,0 +1,5 @@
+# The file picker backend (service.cpp), started by D-Bus when the portal asks before the
+# session started it. Exec is the install prefix's (install.sh).
+[D-BUS Service]
+Name=org.freedesktop.impl.portal.desktop.filesneo
+Exec=@BINDIR@/myshell-files-neo --service

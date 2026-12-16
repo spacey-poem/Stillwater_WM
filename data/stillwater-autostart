@@ -1,0 +1,496 @@
+#!/bin/bash
+# myshell-core-autostart: the session setup the core runs once at start (-c), from
+# data/myshell-core-session. It began as the MyShell repository's myshell-autostart.sh (its
+# comments still name that compositor's pieces: start-myshell-wm, telemetry-service) and now
+# lives here; the session no longer uses that repository's copy.
+
+# Two modes, both started by the compositor (see start-myshell-wm):
+#   myshell-autostart.sh               session setup, once (-s): everything
+#                                      below, then waits for the compositor
+#                                      to exit and tears the session down.
+#   myshell-autostart.sh --run-shell CMD...
+#                                      the shell, under the compositor's
+#                                      Supervisor (--shell), which restarts it
+#                                      if it crashes or hangs. Waits for the
+#                                      part of setup the shell depends on
+#                                      (the environment push and session
+#                                      target, the backlight levels — up to
+#                                      READY_MARKER below; the rest runs
+#                                      alongside the shell), then execs
+#                                      CMD — exec, so the pid Supervisor
+#                                      tracks is the shell's own.
+# A session-scoped marker, not a fixed path: a leftover from a previous
+# session must never let the shell skip the wait.
+READY_MARKER="${XDG_RUNTIME_DIR:-/tmp}/myshell-session-ready-${MYSHELL_COMPOSITOR_PID:-0}"
+if [ "$1" = "--run-shell" ]; then
+    shift
+    # Bounded: a setup step that hangs (say, a D-Bus call) delays the shell,
+    # it doesn't keep it from ever appearing.
+    for _ in $(seq 1 150); do
+        [ -e "$READY_MARKER" ] && break
+        sleep 0.1
+    done
+    exec "$@"
+fi
+
+# Push this session's environment (WAYLAND_DISPLAY, XDG_CURRENT_DESKTOP, ...
+# — set by start-myshell-wm and Server::init() before this script's fork, see
+# compositor/src/main.cpp/server.cpp) into the D-Bus activation environment
+# and the systemd --user manager, then bring up graphical-session.target.
+# Without this, D-Bus/systemd-activated services — most importantly
+# xdg-desktop-portal.service and its backends, which is how GTK4/libadwaita
+# apps and Chrome learn the dark-mode color-scheme outside a full GNOME/KDE
+# session — either never start (their units are gated on
+# graphical-session.target) or start with a stale/empty XDG_CURRENT_DESKTOP
+# and so never match myshell-portals.conf.
+if command -v dbus-update-activation-environment >/dev/null 2>&1; then
+    dbus-update-activation-environment --systemd \
+        WAYLAND_DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE DISPLAY \
+        XDG_DATA_DIRS QT_QPA_PLATFORM QT_QPA_PLATFORMTHEME GDK_BACKEND \
+        MOZ_ENABLE_WAYLAND 2>/dev/null
+fi
+# Earlier sessions pushed a login-time GTK_THEME into the manager's
+# environment (see start-myshell-wm for why that's gone); clear it so
+# systemd-activated apps don't keep inheriting it.
+if command -v systemctl >/dev/null 2>&1; then
+    systemctl --user unset-environment GTK_THEME 2>/dev/null
+fi
+#
+# graphical-session.target itself can't be started directly — it's
+# RefuseManualStart=yes, so a plain `systemctl --user start` on it is refused
+# (and that refusal, silenced, is exactly why the portal never came up and
+# GTK4/Qt apps ignored dark mode). The supported route, same as sway/Hyprland
+# session targets, is a session-specific target that BindsTo= it. Written to
+# the runtime unit dir ($XDG_RUNTIME_DIR/systemd/user, on systemd's user
+# search path) so nothing needs installing, and stopped again once the shell
+# exits, below.
+MYSHELL_SESSION_TARGET=""
+if command -v systemctl >/dev/null 2>&1 && [ -n "${XDG_RUNTIME_DIR:-}" ]; then
+    SESSION_UNIT_DIR="$XDG_RUNTIME_DIR/systemd/user"
+    SESSION_UNIT="$SESSION_UNIT_DIR/myshell-session.target"
+    SESSION_UNIT_TEXT='[Unit]
+Description=MyShell graphical session
+BindsTo=graphical-session.target
+Wants=graphical-session-pre.target
+After=graphical-session-pre.target'
+    # daemon-reload costs ~350 ms on the login path, and systemd reads a
+    # unit file it has never loaded straight from disk — so reload only
+    # when replacing a different copy it may have loaded, or when the
+    # start fails anyway.
+    if [ "$(cat "$SESSION_UNIT" 2>/dev/null)" != "$SESSION_UNIT_TEXT" ]; then
+        UNIT_EXISTED=0
+        [ -e "$SESSION_UNIT" ] && UNIT_EXISTED=1
+        mkdir -p "$SESSION_UNIT_DIR"
+        printf '%s\n' "$SESSION_UNIT_TEXT" > "$SESSION_UNIT"
+        [ "$UNIT_EXISTED" = 1 ] && systemctl --user daemon-reload 2>/dev/null
+    fi
+    if systemctl --user start myshell-session.target 2>/dev/null \
+            || { systemctl --user daemon-reload 2>/dev/null \
+                 && systemctl --user start myshell-session.target; }; then
+        MYSHELL_SESSION_TARGET=myshell-session.target
+    fi
+fi
+
+# Keyboard and screen backlight start each session at whatever level they were
+# last explicitly set to (Fn-key or the Settings slider), not the
+# EC/kernel's own boot default. Before the shell, so its brightness slider
+# doesn't open on the boot default.
+if command -v kbd-backlight >/dev/null 2>&1 \
+        && kbd-backlight get >/dev/null 2>&1; then
+    kbd-backlight init
+fi
+if command -v screen-backlight >/dev/null 2>&1; then
+    screen-backlight init
+fi
+
+# Setup the shell depends on is done: let the supervised shell start (see
+# --run-shell above). Everything below runs alongside it.
+touch "$READY_MARKER"
+
+# Helpers that aren't the shell leave its protected memory (start-myshell-wm
+# runs the session in session.slice): each in a scope of its own under
+# app.slice or background.slice, oom_score_adj 200 like the shell's apps.
+# Outside a scoped session, as before.
+run_scoped() {
+    local slice="$1" name="$2"
+    shift 2
+    if [ -n "${MYSHELL_SCOPE_UNIT:-}" ]; then
+        systemd-run --user --scope --quiet --collect --slice="$slice" --unit="$name-$$" -- \
+            /bin/sh -c 'echo 200 > /proc/self/oom_score_adj 2>/dev/null; exec "$0" "$@"' "$@"
+    else
+        "$@"
+    fi
+}
+
+# The compositor's own account (preview-rs phase 7, MYSHELL_GREETER): its session is the display
+# and the greeter. What belongs to a person (keyring, Files, Wi-Fi secrets, startup apps, the
+# update check) starts in each person's session instead (myshell-user-session.sh); what belongs to
+# the machine (autocorrect's input-method slot, idle and lock, backlight) stays here.
+person() { [ -z "${MYSHELL_GREETER:-}" ]; }
+
+# The person's keyring (org.freedesktop.secrets). oo7 where it's packaged (Fedora 45+): a
+# sign-in through myshell-userswitchd has started it already, unlocked with the password
+# (pam_oo7 auto_start in myshell-switch.pam); otherwise it starts here locked and asks for the
+# password on first use. SSH keys from gcr's agent ($XDG_RUNTIME_DIR/gcr/ssh): oo7 has none.
+# gnome-keyring (secrets + ssh) where oo7 isn't packaged. myshell-user-session.sh does the same.
+if person; then
+    if systemctl --user cat oo7-daemon.service >/dev/null 2>&1; then
+        pgrep -u "$(id -u)" '^oo7-daemon' >/dev/null || systemctl --user start oo7-daemon.service 2>/dev/null
+        if systemctl --user start gcr-ssh-agent.socket 2>/dev/null && [ -z "${SSH_AUTH_SOCK:-}" ]; then
+            export SSH_AUTH_SOCK="$XDG_RUNTIME_DIR/gcr/ssh"
+        fi
+    elif command -v gnome-keyring-daemon >/dev/null 2>&1; then
+        eval $(gnome-keyring-daemon --start --components=secrets,ssh)
+        export SSH_AUTH_SOCK
+    fi
+fi
+
+# No separate polkit authentication agent: the shell registers itself as
+# the session's agent (see polkitagent.h), and polkit allows only one.
+
+# Start NetworkManager secret and polkit agent headless
+if person && command -v nmcli >/dev/null 2>&1; then
+    nmcli agent secret &
+fi
+
+# zwp_input_method_v2 typing-time spelling corrector — see autocorrect/main.c.
+# Works identically nested or not (unlike swayidle below, it isn't tied to
+# logind session signals), so no MYSHELL_NESTED gating needed. Harmless to
+# start even if another input-method client (e.g. ibus) already holds the
+# compositor's single input-method slot: the relay only supports one at a
+# time, and myshell-autocorrect detects that itself (an "unavailable" event)
+# and exits quietly rather than fighting for it.
+#
+# Respects the same on/off toggle as Settings > Input > Autocorrect —
+# InputManager (inputmanager.cpp) writes this file on every change and
+# toggles the running process directly for an on-the-fly effect; this is
+# just what makes an "off" also stick across the next login. Default is
+# enabled, so a config that hasn't been written yet still starts it.
+INPUT_CONF="${MYSHELL_INPUT_CONF:-$HOME/.config/myshell/input.conf}"
+MYSHELL_AUTOCORRECT_ENABLED=1
+if [ -f "$INPUT_CONF" ]; then
+    # shellcheck disable=SC1090
+    . "$INPUT_CONF"
+fi
+LANG_JSON="${XDG_CONFIG_HOME:-$HOME/.config}/stillwater/languages.json"
+IME_EXTERNAL=0
+if [ -f "$LANG_JSON" ] && grep -q '"imeMode"[[:space:]]*:[[:space:]]*"external"' "$LANG_JSON" 2>/dev/null; then
+    IME_EXTERNAL=1
+fi
+if [ "$MYSHELL_AUTOCORRECT_ENABLED" = 1 ] && [ "$IME_EXTERNAL" = 0 ] && command -v myshell-autocorrect >/dev/null 2>&1; then
+    myshell-autocorrect &
+fi
+
+# The file manager and picker is files-neo, a supervised component of the session
+# (data/myshell-core-session), not started here.
+
+# Intelligence's jobs service (intel/service.h), only when a job waits to
+# run (one scheduled for tonight); otherwise D-Bus starts it when needed.
+if person && command -v myshell-intel >/dev/null 2>&1; then
+    (sleep 60; run_scoped background.slice myshell-intel myshell-intel service --if-queued) >/dev/null 2>&1 &
+fi
+
+# Settings > Startup apps (core/startupapps.h): the few apps that may start at
+# login, each only if its switch there is on (startup.conf; off when absent).
+# Delayed, so they stay off the login's busiest seconds, and scoped like the
+# other helpers. Takes effect at the next login.
+STARTUP_CONF="${MYSHELL_STARTUP_CONF:-$HOME/.config/myshell/startup.conf}"
+if [ -f "$STARTUP_CONF" ]; then
+    # shellcheck disable=SC1090
+    . "$STARTUP_CONF"
+fi
+# start_login_app SWITCH DELAY UNIT-NAME COMMAND...
+start_login_app() {
+    local enabled="$1" delay="$2"
+    shift 2
+    person && [ "$enabled" = 1 ] && command -v "$2" >/dev/null 2>&1 || return 0
+    (sleep "$delay"; run_scoped app.slice "$@") >/dev/null 2>&1 &
+}
+start_login_app "${MYSHELL_STARTUP_CHROME:-0}" 30 myshell-chrome-prelaunch \
+    google-chrome-stable --no-startup-window --profile-directory=Default
+
+# Keeps GTK apps' spell checking (Enchant) in step with autocorrect's extra
+# word lists, e.g. medical terms: rebuilds the merged dictionary only when
+# the system en_US dictionary or those lists changed since last time —
+# see that script. Independent of the autocorrect toggle above.
+SYNC_ENCHANT="$(dirname "$(dirname "$(readlink -f "$0")")")/share/myshell-autocorrect/sync-enchant-dict.sh"
+# A background chore: kept off the login's busiest seconds, at low priority.
+if person && [ -x "$SYNC_ENCHANT" ]; then
+    (sleep 20; run_scoped background.slice myshell-enchant-sync nice -n 10 "$SYNC_ENCHANT") >/dev/null 2>&1 &
+fi
+
+# The update check (see applications/software.h): a windowless
+# myshell-applications --check-updates, a few minutes after login and every
+# six hours after that. It notifies when there are updates it hasn't told
+# about yet (or after three days), and "View updates" opens the
+# Applications app on them. dnf's own makecache timer keeps the metadata
+# fresh; this only reads it.
+if person && command -v myshell-applications >/dev/null 2>&1; then
+    (sleep 300; while true; do run_scoped background.slice myshell-update-check nice -n 10 myshell-applications --check-updates; sleep 21600; done) >/dev/null 2>&1 &
+fi
+
+# Idle / dim / lock / sleep policy. The compositor only provides the
+# protocols (ext-session-lock-v1, ext-idle-notify-v1, idle-inhibit-v1,
+# wlr-output-power-management-v1); swayidle decides when to use them, on an
+# ascending ladder of idle timeouts (kbd backlight off, screen dim, lock,
+# DPMS off, suspend — see start_idle_daemon() below for what each does).
+#
+# swayidle has no way to reload its own config — its timeouts are fixed
+# command-line arguments read once at process launch, so there is no
+# env-var or config-file scheme that becomes "live" by itself; the process
+# has to be relaunched for a changed value to take effect. That relaunch is
+# what this does, automatically: timeouts live in $POWER_CONF, and a
+# background watcher restarts just the swayidle process (not the session)
+# whenever that file changes, so an edit — by hand or from Settings — takes
+# effect within about a second. $POWER_CONF is created with defaults on
+# first run if missing, never overwritten after that.
+#
+# Skipped when nested (WLR_BACKENDS=wayland/x11 from start-myshell-wm):
+# logind would hand swayidle the *host* session's lock/sleep signals.
+# Set MYSHELL_NO_IDLE=1 to turn it off entirely.
+case "${WLR_BACKENDS:-}" in
+    wayland|x11) MYSHELL_NESTED=1 ;;
+    *) MYSHELL_NESTED=0 ;;
+esac
+if [ "$MYSHELL_NESTED" = 0 ] && [ -z "${MYSHELL_NO_IDLE:-}" ] \
+        && command -v swayidle >/dev/null 2>&1 && command -v swaylock >/dev/null 2>&1; then
+
+    POWER_CONF="${MYSHELL_POWER_CONF:-$HOME/.config/myshell/power.conf}"
+    if [ ! -f "$POWER_CONF" ]; then
+        mkdir -p "$(dirname "$POWER_CONF")"
+        cat > "$POWER_CONF" <<'EOF'
+# MyShell power management timeouts, in seconds.
+# Edit and save — the running session picks this up within ~1s (a watcher
+# restarts the idle daemon), no logout required.
+MYSHELL_KBD_DIM_TIMEOUT=20
+MYSHELL_DIM_TIMEOUT=120
+MYSHELL_DIM_BRIGHTNESS=10
+MYSHELL_LOCK_TIMEOUT=300
+MYSHELL_DPMS_TIMEOUT=330
+MYSHELL_SUSPEND_TIMEOUT=900
+EOF
+    fi
+
+    # The compositor's built-in lock screen (compositor/src/lock_screen.cpp).
+    # myshell-lock returns only once the lock is on screen, which is what
+    # before-sleep needs. Falls back to swaylock (Catppuccin Mocha crust —
+    # the compositor's own lock blanking colour) if it isn't installed or the
+    # compositor can't be reached; the compositor rejects a second locker, so
+    # the fallback can't stack on top of a lock that's already up.
+    # --daemonize matters on the smithay core, whose myshell-lock
+    # (preview-rs/tools/lock) is the lock screen itself and otherwise stays
+    # in the foreground until unlocked: under swayidle -w that would block
+    # every later tier (screens off, suspend) and after-resume while locked.
+    # The wlroots tool ignores its arguments.
+    # The same binary the plugin's LOCK uses (stillwater-session exports
+    # MYSHELL_LOCK_BIN), then stillwater-lock on PATH, then the old name.
+    MYSHELL_LOCK="${MYSHELL_LOCK_BIN:-}"
+    [ -x "$MYSHELL_LOCK" ] || MYSHELL_LOCK="$(command -v stillwater-lock || command -v myshell-lock || echo "$(dirname "$(dirname "$(readlink -f "$0")")")/lib/stillwater-core/bin/stillwater-lock")"
+    LOCK_CMD="'$MYSHELL_LOCK' --daemonize || { pgrep -xu $(id -u) swaylock >/dev/null || swaylock -f -c 11111b; }"
+
+    HAS_SCREEN_BACKLIGHT_ROLL=0
+    command -v screen-backlight >/dev/null 2>&1 && HAS_SCREEN_BACKLIGHT_ROLL=1
+    HAS_KBD_BACKLIGHT_ROLL=0
+    command -v kbd-backlight >/dev/null 2>&1 && HAS_KBD_BACKLIGHT_ROLL=1
+    HAS_WLOPM=0
+    command -v wlopm >/dev/null 2>&1 && HAS_WLOPM=1
+
+    # kbd-backlight/screen-backlight (not brightnessctl -s/-r directly) so
+    # dim/restore here shares the same remembered "last" level as the
+    # Fn-keys and Settings sliders (see kbd-backlight) — a single source of
+    # truth instead of two separate save files that can drift apart — and
+    # so the transition is a roll (see FULL_RANGE_US in that script) rather
+    # than an instant jump.
+    RESTORE_CMD="true"
+    [ "$HAS_SCREEN_BACKLIGHT_ROLL" = 1 ] && RESTORE_CMD="screen-backlight roll-up >/dev/null 2>&1"
+    if [ "$HAS_KBD_BACKLIGHT_ROLL" = 1 ]; then
+        RESTORE_CMD="$RESTORE_CMD; kbd-backlight roll-up >/dev/null 2>&1"
+    fi
+
+    # Used only after a real display power-cycle (DPMS off->on, or an actual
+    # suspend/resume) — not after an ordinary idle-dim resume (a keypress
+    # ending the screen-dim timeout above), which has no such race and
+    # should restore instantly. On this hardware the panel resets brightness
+    # to a firmware default (100%) as part of re-enabling itself, and that
+    # reset happens asynchronously — it can land AFTER wlopm's commit
+    # returns and after a single immediate restore, silently overwriting it
+    # back to 100%. Settling briefly, then restoring twice with a gap, means
+    # a reset landing in between still gets corrected by the second write
+    # instead of winning outright.
+    RESTORE_CMD_AFTER_POWER_CYCLE="sleep 0.4; $RESTORE_CMD; sleep 1; $RESTORE_CMD"
+
+    SWAYIDLE_PID=""
+
+    # What the tiers have done that only their resume hook undoes: the dim
+    # tier leaves $IDLE_STATE/dimmed, screens-off $IDLE_STATE/off; each
+    # resume removes its file. A restart (power.conf changed — Settings, or a
+    # settings timer or schedule firing while nobody is there) must not wake
+    # the screen: swayidle (1.9) runs every pending resume hook when it gets
+    # SIGTERM, which lit an empty room until the ladder ran again, so the old
+    # one is SIGKILLed (stop_idle_daemon) and knows nothing more. The new one
+    # finds the files and gets a 1 s tier whose resume — the next input —
+    # undoes what's left. A fresh session starts with neither.
+    IDLE_STATE="${XDG_RUNTIME_DIR:-/tmp}/myshell/idle"
+    mkdir -p "$IDLE_STATE"
+    rm -f "$IDLE_STATE/dimmed" "$IDLE_STATE/off"
+
+    # (Re)reads $POWER_CONF and (re)launches swayidle with the current
+    # values. Env vars set before this script runs still override the file
+    # (e.g. a one-off MYSHELL_SUSPEND_TIMEOUT=0 for a specific launch).
+    stop_idle_daemon() {
+        [ -n "$SWAYIDLE_PID" ] && kill -KILL "$SWAYIDLE_PID" 2>/dev/null
+    }
+
+    start_idle_daemon() {
+        # shellcheck disable=SC1090
+        [ -f "$POWER_CONF" ] && . "$POWER_CONF"
+        DIM_TIMEOUT="${MYSHELL_DIM_TIMEOUT:-120}"
+        DIM_BRIGHTNESS="${MYSHELL_DIM_BRIGHTNESS:-10}"
+        LOCK_TIMEOUT="${MYSHELL_LOCK_TIMEOUT:-300}"
+        DPMS_TIMEOUT="${MYSHELL_DPMS_TIMEOUT:-330}"
+        SUSPEND_TIMEOUT="${MYSHELL_SUSPEND_TIMEOUT:-900}"
+
+        IDLE_ARGS=(-w)
+        # NOTE: no keyboard backlight tier here any more — the compositor owns
+        # it (IdleManager, driven over IPC by SET_KBD_IDLE/SET_MEDIA_FOCUS).
+        #
+        # It had to move because swayidle cannot see the case it matters most
+        # in. Browsers hold an idle inhibitor for the whole of a fullscreen
+        # video, which suppresses ext-idle-notify entirely, so this tier never
+        # fired during a film — exactly when a lit keyboard is most annoying.
+        # An inhibitor means "do not blank my screen, do not suspend"; it does
+        # not mean "keep the keyboard lit", and only the compositor is in a
+        # position to draw that distinction. MYSHELL_KBD_DIM_TIMEOUT stays in
+        # $POWER_CONF and keeps its meaning — it is just read by
+        # PowerConfigManager in the shell now, and pushed to the compositor,
+        # rather than being read here.
+        #
+        # The kbd-backlight roll-up in $RESTORE_CMD below is deliberately
+        # kept: the compositor has no logind notification of its own, so the
+        # after-resume hook is still what restores the LED after a real
+        # suspend has reset it.
+        #
+        # A timeout of 0 means "never" (Settings shows it as Off/Never, and
+        # the Stay awake settings timer writes it): that tier is left out.
+        # swayidle rejects a 0 timeout and exits, which would take every
+        # other tier down with it.
+        if [ "$HAS_SCREEN_BACKLIGHT_ROLL" = 1 ] && [ "$DIM_TIMEOUT" -gt 0 ]; then
+            # Screen rolls down to the dim level (partial rather than full-off);
+            # `dim`, unlike roll-to, leaves a screen that is already dimmer alone.
+            IDLE_ARGS+=(timeout "$DIM_TIMEOUT" "touch '$IDLE_STATE/dimmed'; screen-backlight dim ${DIM_BRIGHTNESS}% >/dev/null 2>&1" \
+                resume "rm -f '$IDLE_STATE/dimmed'; $RESTORE_CMD")
+        fi
+        # Screens off before the lock would leave the session unlocked
+        # behind a dark screen: it locks when they turn off instead (lock
+        # Never stays never; Settings > Power says so under "Lock after").
+        if [ "$HAS_WLOPM" = 1 ] && [ "$LOCK_TIMEOUT" -gt 0 ] && [ "$DPMS_TIMEOUT" -gt 0 ] \
+                && [ "$DPMS_TIMEOUT" -lt "$LOCK_TIMEOUT" ]; then
+            LOCK_TIMEOUT="$DPMS_TIMEOUT"
+        fi
+        [ "$LOCK_TIMEOUT" -gt 0 ] && IDLE_ARGS+=(timeout "$LOCK_TIMEOUT" "$LOCK_CMD")
+        if [ "$HAS_WLOPM" = 1 ]; then
+            DPMS_OFF_CMD="touch '$IDLE_STATE/off'; wlopm --off '*'"
+            [ "$HAS_KBD_BACKLIGHT_ROLL" = 1 ] && DPMS_OFF_CMD="$DPMS_OFF_CMD; kbd-backlight --screen-off roll-down >/dev/null 2>&1"
+            [ "$DPMS_TIMEOUT" -gt 0 ] && \
+                IDLE_ARGS+=(timeout "$DPMS_TIMEOUT" "$DPMS_OFF_CMD" \
+                    resume "rm -f '$IDLE_STATE/off'; wlopm --on '*'; $RESTORE_CMD_AFTER_POWER_CYCLE")
+            # after-resume fires on wake from a real suspend, unlike the
+            # per-timeout resume hooks above which only fire on user input —
+            # a suspend/resume cycle can leave the kernel's own backlight
+            # state different from the remembered level, so this
+            # re-asserts screens-on and restores both brightness levels
+            # regardless of whether anything has been typed/clicked yet.
+            IDLE_ARGS+=(after-resume "rm -f '$IDLE_STATE/dimmed' '$IDLE_STATE/off'; wlopm --on '*'; $RESTORE_CMD_AFTER_POWER_CYCLE")
+        else
+            IDLE_ARGS+=(after-resume "rm -f '$IDLE_STATE/dimmed'; $RESTORE_CMD_AFTER_POWER_CYCLE")
+        fi
+        # Left over from the swayidle this one replaced (see $IDLE_STATE):
+        # undone on the next input. Checked again then, so a tier of this
+        # swayidle's that undid it first leaves nothing to do.
+        if [ -e "$IDLE_STATE/off" ] || [ -e "$IDLE_STATE/dimmed" ]; then
+            PENDING_RESTORE="if [ -e '$IDLE_STATE/off' ]; then rm -f '$IDLE_STATE/off' '$IDLE_STATE/dimmed'; wlopm --on '*'; $RESTORE_CMD_AFTER_POWER_CYCLE; elif [ -e '$IDLE_STATE/dimmed' ]; then rm -f '$IDLE_STATE/dimmed'; $RESTORE_CMD; fi"
+            IDLE_ARGS+=(timeout 1 "true" resume "$PENDING_RESTORE")
+        fi
+        # While a download/upload is running, telemetry-service's
+        # TransferHold (power/transferhold.h) keeps $SUSPEND_HOLD (its pid,
+        # then the apps). Held, this tier only leaves $SUSPEND_DEFERRED, which
+        # input clears (resume); if it's still there when the transfers end,
+        # TransferHold suspends then. A hold whose owner has died is ignored.
+        SUSPEND_HOLD="${XDG_RUNTIME_DIR:-/tmp}/myshell/suspend-hold"
+        SUSPEND_DEFERRED="${XDG_RUNTIME_DIR:-/tmp}/myshell/suspend-deferred"
+        # Others hold it the same way, each in a file of its own ($SUSPEND_HOLD-*):
+        # Intelligence's running job (-intel), Files while its viewer plays
+        # audio (-files), a vault still uploading (-vault-*, myshell-vault).
+        SUSPEND_CMD="held=; for h in '$SUSPEND_HOLD' '$SUSPEND_HOLD'-*; do [ -e \"\$h\" ] && kill -0 \"\$(head -n1 \"\$h\")\" 2>/dev/null && held=1; done; if [ -n \"\$held\" ]; then touch '$SUSPEND_DEFERRED'; else systemctl suspend; fi"
+        [ "$SUSPEND_TIMEOUT" -gt 0 ] && IDLE_ARGS+=(timeout "$SUSPEND_TIMEOUT" "$SUSPEND_CMD" resume "rm -f '$SUSPEND_DEFERRED'")
+        # before-sleep takes a logind delay inhibitor and holds suspend
+        # until swaylock reports the screen is locked (swaylock -f forks
+        # only once the compositor has sent `locked`), so resume never
+        # shows the desktop — covers both the idle-driven suspend above and
+        # a lid-close/power-menu suspend swayidle didn't itself trigger.
+        # lock: `loginctl lock-session` (the power menu's Lock entry) locks.
+        IDLE_ARGS+=(before-sleep "$LOCK_CMD" lock "$LOCK_CMD")
+
+        swayidle "${IDLE_ARGS[@]}" >/dev/null 2>&1 &
+        SWAYIDLE_PID=$!
+    }
+
+    start_idle_daemon
+
+    # Restart the idle daemon whenever power.conf changes. Watches the
+    # directory rather than the file itself so an atomic write (temp file +
+    # rename, e.g. from a future Settings UI) is caught the same as an
+    # in-place edit. Events are filtered to $POWER_CONF's own name: other
+    # files share that directory (energy.json is rewritten every minute by
+    # the energy model), and restarting swayidle resets its idle clock, so
+    # reacting to them kept every timeout from ever firing. Writes that come
+    # in a burst (Stay awake sets four timeouts) restart it once: events
+    # within 0.3 s of the first are swallowed. Falls back to a 2s poll loop
+    # if inotify-tools isn't installed.
+    (
+        if command -v inotifywait >/dev/null 2>&1; then
+            POWER_CONF_NAME="$(basename "$POWER_CONF")"
+            inotifywait -m -q -e close_write,moved_to,create --format '%f' \
+                    "$(dirname "$POWER_CONF")" 2>/dev/null \
+                | while read -r changed; do
+                    [ "$changed" = "$POWER_CONF_NAME" ] || continue
+                    while read -r -t 0.3 _; do :; done
+                    stop_idle_daemon
+                    start_idle_daemon
+                done
+        else
+            LAST_MTIME=$(stat -c %Y "$POWER_CONF" 2>/dev/null)
+            while sleep 2; do
+                NEW_MTIME=$(stat -c %Y "$POWER_CONF" 2>/dev/null)
+                if [ "$NEW_MTIME" != "$LAST_MTIME" ]; then
+                    LAST_MTIME="$NEW_MTIME"
+                    stop_idle_daemon
+                    start_idle_daemon
+                fi
+            done
+        fi
+    ) &
+fi
+
+if [ -n "$1" ]; then
+    # Legacy: run the shell directly, unsupervised (a compositor started
+    # without --shell).
+    "$1"
+elif [ -n "$MYSHELL_COMPOSITOR_PID" ]; then
+    # The shell now comes and goes on its own (the compositor restarts it),
+    # so the session lasts as long as the compositor does. Not exec'd: once
+    # it exits the session target has to be stopped, or
+    # graphical-session.target — and the portal, still pointing at a dead
+    # WAYLAND_DISPLAY — outlives the session.
+    tail --pid="$MYSHELL_COMPOSITOR_PID" -f /dev/null
+fi
+rm -f "$READY_MARKER"
+if [ -n "$MYSHELL_SESSION_TARGET" ]; then
+    systemctl --user stop "$MYSHELL_SESSION_TARGET"
+fi
+# The session's own scope (start-myshell-wm): what's still running in it
+# (swayidle, the agents) goes with the session, as logind took everything in
+# its session scope before. This script goes last, with it.
+if [ -n "${MYSHELL_SCOPE_UNIT:-}" ]; then
+    systemctl --user stop "$MYSHELL_SCOPE_UNIT"
+fi

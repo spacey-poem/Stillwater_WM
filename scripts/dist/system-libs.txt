@@ -1,0 +1,75 @@
+# Libraries a portable Stillwater build may take from the user's distribution, by soname.
+# scripts/dist/check-libs.sh fails on any other library that the tree doesn't carry itself.
+#
+# A soname belongs here only when every distribution we target ships that exact soname
+# (Debian 12+, Ubuntu 24.04+, Fedora 40+, Arch, openSUSE Tumbleweed) and has kept it for years.
+# Anything else is bundled (lib/stillwater/...) or opened with dlopen as an optional feature.
+#
+# Deliberately NOT here (each differs between distributions or changes soname often):
+#   libssl.so.3/.4, libcrypto.so.*   OpenSSL 3 vs 4 (Fedora 45: .so.4): app storage dlopens libcrypto
+#   libicu*.so.NN                    ICU changes soname every release: Skia's own ICU
+#   libavformat/avcodec/avutil.so.N  FFmpeg majors differ per release
+#   libtesseract.so.5.N, libleptonica.so.N   the minor version is in the soname
+#   libcrypt.so.2                    Debian/Ubuntu ship libcrypt.so.1
+#   libjpeg.so.62                    Arch ships libjpeg.so.8: Skia's own libjpeg-turbo
+
+# C and C++ runtimes (versions checked separately: --glibc / --glibcxx)
+libc.so.6
+libm.so.6
+libdl.so.2
+libpthread.so.0
+librt.so.1
+libresolv.so.2
+libutil.so.1
+libgcc_s.so.1
+libstdc++.so.6
+ld-linux-x86-64.so.2
+ld-linux-aarch64.so.1
+
+# Graphics: these must come from the machine (they follow its GPU driver)
+libEGL.so.1
+libGLESv2.so.2
+libgbm.so.1
+libdrm.so.2
+
+# Wayland, input, seat, session
+libwayland-client.so.0
+libwayland-server.so.0
+libwayland-egl.so.1
+libwayland-cursor.so.0
+libxkbcommon.so.0
+libinput.so.10
+libudev.so.1
+libseat.so.1
+libsystemd.so.0
+libpam.so.0
+
+# Desktop libraries with long-stable sonames
+libz.so.1
+libpulse.so.0
+libcurl.so.4
+libglib-2.0.so.0
+libgobject-2.0.so.0
+libgio-2.0.so.0
+libcairo.so.2
+libpango-1.0.so.0
+libpangocairo-1.0.so.0
+libfreetype.so.6
+libfontconfig.so.1
+libharfbuzz.so.0
+libharfbuzz-subset.so.0
+libpixman-1.so.0
+libxcb.so.1              # the interface layer: which process an X11 window belongs to
+libexpat.so.1
+libsqlite3.so.0
+libsecret-1.so.0
+libpng16.so.16
+libwebp.so.7
+libwebpdemux.so.2
+libwebpmux.so.3
+
+# libmpv 0.35+ (2022): not on Ubuntu 22.04 (libmpv.so.1), which is outside the targets above
+libmpv.so.2
+
+# The root services (system/): netmon's eBPF loader
+libbpf.so.1

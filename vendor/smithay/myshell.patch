@@ -1,0 +1,853 @@
+diff -ru -x Cargo.toml -x myshell.patch -x MYSHELL-PATCHES.md -x Cargo.toml.orig -x .cargo_vcs_info.json -x .cargo-ok /home/akhil/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/smithay-0.7.0/src/backend/renderer/gles/mod.rs vendor/smithay/src/backend/renderer/gles/mod.rs
+--- /home/akhil/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/smithay-0.7.0/src/backend/renderer/gles/mod.rs	2006-07-24 06:51:28.000000000 +0530
++++ vendor/smithay/src/backend/renderer/gles/mod.rs	2026-11-07 21:54:36.743637086 +0530
+@@ -150,6 +150,8 @@
+         texture: GlesTexture,
+         sync_lock: RwLockWriteGuard<'a, TextureSync>,
+         fbo: ffi::types::GLuint,
++        /// MYSHELL: false when `fbo` is the texture's own (kept with it).
++        owned_fbo: bool,
+         destruction_callback_sender: Sender<CleanupResource>,
+     },
+     Renderbuffer {
+@@ -241,10 +243,13 @@
+         match self {
+             GlesTargetInternal::Texture {
+                 fbo,
++                owned_fbo,
+                 destruction_callback_sender,
+                 ..
+             } => {
+-                let _ = destruction_callback_sender.send(CleanupResource::FramebufferObject(*fbo));
++                if *owned_fbo {
++                    let _ = destruction_callback_sender.send(CleanupResource::FramebufferObject(*fbo));
++                }
+             }
+             GlesTargetInternal::Renderbuffer { buf, fbo, .. } => {
+                 let _ = buf
+@@ -332,6 +337,9 @@
+     transform: Transform,
+     size: Size<i32, Physical>,
+     tex_program_override: Option<(GlesTexProgram, Vec<Uniform<'static>>)>,
++    /// MyShell: every colour drawn multiplied by this (blend constant), see
++    /// [`GlesFrame::set_gain`].
++    gain: Option<f32>,
+     finished: AtomicBool,
+ 
+     span: EnteredSpan,
+@@ -655,6 +663,20 @@
+ 
+         let bind = || {
+             let mut sync_lock = texture.0.sync.write().unwrap();
++            // MYSHELL: the texture's own FBO when this renderer made it
++            // (see GlesTextureInternal::fbo).
++            let ours = texture.0.fbo_ctx == self.egl.get_context_handle() as usize;
++            let cached = texture.0.fbo.load(std::sync::atomic::Ordering::Relaxed);
++            if ours && cached != 0 {
++                unsafe { sync_lock.wait_for_all(&self.gl) };
++                return Ok(GlesTarget(GlesTargetInternal::Texture {
++                    texture: texture.clone(),
++                    sync_lock,
++                    destruction_callback_sender: self.destruction_callback_sender.clone(),
++                    fbo: cached,
++                    owned_fbo: false,
++                }));
++            }
+             let mut fbo = 0;
+             unsafe {
+                 sync_lock.wait_for_all(&self.gl);
+@@ -676,11 +698,15 @@
+                 }
+             }
+ 
++            if ours {
++                texture.0.fbo.store(fbo, std::sync::atomic::Ordering::Relaxed);
++            }
+             Ok(GlesTarget(GlesTargetInternal::Texture {
+                 texture: texture.clone(),
+                 sync_lock,
+                 destruction_callback_sender: self.destruction_callback_sender.clone(),
+                 fbo,
++                owned_fbo: !ours,
+             }))
+         };
+ 
+@@ -843,6 +869,8 @@
+                             size: (width, height).into(),
+                             egl_images: None,
+                             destruction_callback_sender: self.destruction_callback_sender.clone(),
++                            fbo_ctx: self.egl.get_context_handle() as usize,
++                            fbo: Default::default(),
+                         });
+                         if let Some(cache) = surface_lock.as_mut() {
+                             cache.insert(id, new.clone());
+@@ -1012,6 +1040,8 @@
+                 size,
+                 egl_images: None,
+                 destruction_callback_sender: self.destruction_callback_sender.clone(),
++                fbo_ctx: self.egl.get_context_handle() as usize,
++                fbo: Default::default(),
+             }
+         }));
+ 
+@@ -1157,6 +1187,8 @@
+             size: egl.size,
+             egl_images: Some(egl.into_images()),
+             destruction_callback_sender: self.destruction_callback_sender.clone(),
++            fbo_ctx: self.egl.get_context_handle() as usize,
++            fbo: Default::default(),
+         }));
+ 
+         Ok(texture)
+@@ -1199,6 +1231,8 @@
+                 size: buffer.size(),
+                 egl_images: Some(vec![image]),
+                 destruction_callback_sender: self.destruction_callback_sender.clone(),
++                fbo_ctx: self.egl.get_context_handle() as usize,
++                fbo: Default::default(),
+             }));
+             self.dmabuf_cache.insert(buffer.weak(), texture.clone());
+             Ok(texture)
+@@ -2098,6 +2132,7 @@
+             transform,
+             size: output_size,
+             tex_program_override: None,
++            gain: None,
+             finished: AtomicBool::new(false),
+ 
+             span,
+@@ -2227,8 +2262,8 @@
+ 
+         unsafe {
+             self.renderer.gl.Enable(ffi::BLEND);
+-            self.renderer.gl.BlendFunc(ffi::ONE, ffi::ONE_MINUS_SRC_ALPHA);
+         }
++        self.apply_blend();
+         res
+     }
+ 
+@@ -2244,7 +2279,8 @@
+             return Ok(());
+         }
+ 
+-        let is_opaque = color.is_opaque();
++        // A gain needs blending (the blend constant carries it).
++        let is_opaque = color.is_opaque() && self.gain.is_none();
+ 
+         if is_opaque {
+             unsafe {
+@@ -2305,6 +2341,27 @@
+ }
+ 
+ impl GlesFrame<'_, '_> {
++    /// MyShell: multiplies every colour drawn from now on by `gain`
++    /// (premultiplied, so like black over it at alpha 1 - gain), through the
++    /// blend constant; opaque regions are blended too while it's set. None:
++    /// back to plain drawing.
++    pub fn set_gain(&mut self, gain: Option<f32>) {
++        self.gain = gain.map(|g| g.clamp(0.0, 1.0));
++        self.apply_blend();
++    }
++
++    fn apply_blend(&mut self) {
++        unsafe {
++            match self.gain {
++                Some(g) => {
++                    self.renderer.gl.BlendColor(g, g, g, 1.0);
++                    self.renderer.gl.BlendFunc(ffi::CONSTANT_COLOR, ffi::ONE_MINUS_SRC_ALPHA);
++                }
++                None => self.renderer.gl.BlendFunc(ffi::ONE, ffi::ONE_MINUS_SRC_ALPHA),
++            }
++        }
++    }
++
+     #[profiling::function]
+     fn finish_internal(&mut self) -> Result<SyncPoint, GlesError> {
+         let _guard = self.span.enter();
+@@ -2559,7 +2616,10 @@
+         // also have cleared the region previously anyway. In case we have
+         // no opaque regions we can also short cut the logic a bit.
+         let is_implicit_opaque = !texture.0.has_alpha && alpha == 1f32;
+-        if is_implicit_opaque && program.is_none() && self.tex_program_override.is_none() {
++        if self.gain.is_some() {
++            // Blended everywhere: the blend constant carries the gain.
++            non_opaque_damage.extend_from_slice(damage);
++        } else if is_implicit_opaque && program.is_none() && self.tex_program_override.is_none() {
+             opaque_damage.extend_from_slice(damage);
+         } else if alpha != 1f32 || opaque_regions.is_empty() {
+             non_opaque_damage.extend_from_slice(damage);
+diff -ru -x Cargo.toml -x myshell.patch -x MYSHELL-PATCHES.md -x Cargo.toml.orig -x .cargo_vcs_info.json -x .cargo-ok /home/akhil/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/smithay-0.7.0/src/backend/renderer/gles/texture.rs vendor/smithay/src/backend/renderer/gles/texture.rs
+--- /home/akhil/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/smithay-0.7.0/src/backend/renderer/gles/texture.rs	2006-07-24 06:51:28.000000000 +0530
++++ vendor/smithay/src/backend/renderer/gles/texture.rs	2026-11-07 21:54:18.511513233 +0530
+@@ -37,6 +37,8 @@
+             size,
+             egl_images: None,
+             destruction_callback_sender: renderer.destruction_callback_sender.clone(),
++            fbo_ctx: renderer.egl.get_context_handle() as usize,
++            fbo: Default::default(),
+         }))
+     }
+ 
+@@ -131,12 +133,26 @@
+     pub(super) size: Size<i32, BufferCoord>,
+     pub(super) egl_images: Option<Vec<EGLImage>>,
+     pub(super) destruction_callback_sender: Sender<CleanupResource>,
++    /// MYSHELL: the EGL context of the renderer that made this texture
++    /// (the one its `destruction_callback_sender` reaches).
++    pub(super) fbo_ctx: usize,
++    /// MYSHELL: a framebuffer object with this texture attached, made the
++    /// first time it's bound as a target by the renderer that made it
++    /// (FBOs aren't shared between contexts) and kept until it's dropped:
++    /// upstream made and deleted one on every bind.
++    pub(super) fbo: std::sync::atomic::AtomicU32,
+ }
+ unsafe impl Send for GlesTextureInternal {}
+ unsafe impl Sync for GlesTextureInternal {}
+ 
+ impl Drop for GlesTextureInternal {
+     fn drop(&mut self) {
++        let fbo = *self.fbo.get_mut();
++        if fbo != 0 {
++            let _ = self
++                .destruction_callback_sender
++                .send(CleanupResource::FramebufferObject(fbo));
++        }
+         let _ = self
+             .destruction_callback_sender
+             .send(CleanupResource::Texture(self.texture));
+diff -ru -x Cargo.toml -x myshell.patch -x MYSHELL-PATCHES.md -x Cargo.toml.orig -x .cargo_vcs_info.json -x .cargo-ok /home/akhil/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/smithay-0.7.0/src/wayland/input_method/input_method_handle.rs vendor/smithay/src/wayland/input_method/input_method_handle.rs
+--- /home/akhil/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/smithay-0.7.0/src/wayland/input_method/input_method_handle.rs	2006-07-24 06:51:28.000000000 +0530
++++ vendor/smithay/src/wayland/input_method/input_method_handle.rs	2026-11-01 13:49:06.740286822 +0530
+@@ -3,7 +3,7 @@
+     sync::{Arc, Mutex},
+ };
+ 
+-use tracing::warn;
++use tracing::{debug, warn};
+ use wayland_protocols_misc::zwp_input_method_v2::server::{
+     zwp_input_method_keyboard_grab_v2::ZwpInputMethodKeyboardGrabV2,
+     zwp_input_method_v2::{self, ZwpInputMethodV2},
+@@ -38,6 +38,20 @@
+ pub(crate) struct Instance {
+     pub object: ZwpInputMethodV2,
+     pub serial: u32,
++    /// MyShell: the double-buffered state, applied on commit (the protocol
++    /// says so; upstream forwarded each request at once).
++    pub pending: PendingCommit,
++    /// MyShell: the preedit of the last applied commit, re-sent before a
++    /// text input's commit is acknowledged (its `done` would clear it).
++    pub preedit: Option<(String, i32, i32)>,
++}
++
++/// What the input method has asked for since its last commit.
++#[derive(Debug, Default)]
++pub(crate) struct PendingCommit {
++    commit_string: Option<String>,
++    preedit: Option<(String, i32, i32)>,
++    delete: Option<(u32, u32)>,
+ }
+ 
+ impl Instance {
+@@ -57,18 +71,50 @@
+ impl InputMethodHandle {
+     pub(super) fn add_instance(&self, instance: &ZwpInputMethodV2) {
+         let mut inner = self.inner.lock().unwrap();
+-        if let Some(instance) = inner.instance.as_mut() {
+-            instance.serial = 0;
+-            instance.object.unavailable();
++        if inner.instance.as_ref().is_some_and(|i| i.object.is_alive()) {
++            // MyShell: the newcomer is the one turned away (upstream told
++            // the input method already holding the seat, and kept neither).
++            instance.unavailable();
+         } else {
+             inner.instance = Some(Instance {
+                 object: instance.clone(),
+                 serial: 0,
++                pending: PendingCommit::default(),
++                preedit: None,
+             });
+         }
+     }
+ 
+     /// Whether there's an acitve instance of input-method.
++    /// MyShell: `f` on the holder's pending state, if `object` is the holder.
++    fn with_pending(&self, object: &ZwpInputMethodV2, f: impl FnOnce(&mut PendingCommit)) {
++        let mut inner = self.inner.lock().unwrap();
++        if let Some(instance) = inner.instance.as_mut().filter(|i| i.object == *object) {
++            f(&mut instance.pending);
++        }
++    }
++
++    /// MyShell: the holder's pending state, taken, with its current serial.
++    fn take_pending(&self, object: &ZwpInputMethodV2) -> Option<(PendingCommit, u32)> {
++        let mut inner = self.inner.lock().unwrap();
++        let instance = inner.instance.as_mut().filter(|i| i.object == *object)?;
++        Some((std::mem::take(&mut instance.pending), instance.serial))
++    }
++
++    /// MyShell: the input method's preedit as last committed.
++    pub(crate) fn current_preedit(&self) -> Option<(String, i32, i32)> {
++        let inner = self.inner.lock().unwrap();
++        inner.instance.as_ref().and_then(|i| i.preedit.clone())
++    }
++
++    /// MyShell: remember the committed preedit.
++    fn set_preedit(&self, object: &ZwpInputMethodV2, preedit: Option<(String, i32, i32)>) {
++        let mut inner = self.inner.lock().unwrap();
++        if let Some(instance) = inner.instance.as_mut().filter(|i| i.object == *object) {
++            instance.preedit = preedit;
++        }
++    }
++
+     pub(crate) fn has_instance(&self) -> bool {
+         self.inner.lock().unwrap().instance.is_some()
+     }
+@@ -152,6 +198,7 @@
+             if let Some(instance) = im.instance.as_mut() {
+                 instance.object.deactivate();
+                 instance.done();
++                instance.preedit = None;
+                 if let Some(popup) = im.popup_handle.surface.as_mut() {
+                     let data = instance.object.data::<InputMethodUserData<D>>().unwrap();
+                     if popup.get_parent().is_some() {
+@@ -205,40 +252,53 @@
+         data_init: &mut DataInit<'_, D>,
+     ) {
+         match request {
++            // MyShell: buffered until commit, and only for the input method
++            // holding the seat (one turned away is inert).
+             zwp_input_method_v2::Request::CommitString { text } => {
+-                data.text_input_handle.with_active_text_input(|ti, _surface| {
+-                    ti.commit_string(Some(text.clone()));
+-                });
++                data.handle.with_pending(seat, |p| p.commit_string = Some(text));
+             }
+             zwp_input_method_v2::Request::SetPreeditString {
+                 text,
+                 cursor_begin,
+                 cursor_end,
+             } => {
+-                data.text_input_handle.with_active_text_input(|ti, _surface| {
+-                    ti.preedit_string(Some(text.clone()), cursor_begin, cursor_end);
+-                });
++                data.handle
++                    .with_pending(seat, |p| p.preedit = Some((text, cursor_begin, cursor_end)));
+             }
+             zwp_input_method_v2::Request::DeleteSurroundingText {
+                 before_length,
+                 after_length,
+             } => {
+-                data.text_input_handle.with_active_text_input(|ti, _surface| {
+-                    ti.delete_surrounding_text(before_length, after_length);
+-                });
++                data.handle
++                    .with_pending(seat, |p| p.delete = Some((before_length, after_length)));
+             }
+             zwp_input_method_v2::Request::Commit { serial } => {
+-                let current_serial = data
+-                    .handle
+-                    .inner
+-                    .lock()
+-                    .unwrap()
+-                    .instance
+-                    .as_ref()
+-                    .map(|i| i.serial)
+-                    .unwrap_or(0);
+-
+-                data.text_input_handle.done(serial != current_serial);
++                let Some((pending, current_serial)) = data.handle.take_pending(seat) else {
++                    return;
++                };
++                // MyShell: a deletion worked out against text that has
++                // changed since (typing ran ahead of the input method)
++                // would remove the wrong characters: drop the whole commit,
++                // the input method gets the new state anyway (as wlroots).
++                // Upstream applied it and sent the client a wrong serial,
++                // which clients apply all the same.
++                if serial != current_serial && pending.delete.is_some_and(|(before, _)| before > 0) {
++                    debug!(serial, current_serial, "dropping a stale input-method commit");
++                    return;
++                }
++                data.handle.set_preedit(seat, pending.preedit.clone());
++                data.text_input_handle.with_active_text_input(|ti, _surface| {
++                    if let Some((before, after)) = pending.delete {
++                        ti.delete_surrounding_text(before, after);
++                    }
++                    if let Some(text) = pending.commit_string.clone() {
++                        ti.commit_string(Some(text));
++                    }
++                    if let Some((text, begin, end)) = pending.preedit.clone() {
++                        ti.preedit_string(Some(text), begin, end);
++                    }
++                });
++                data.text_input_handle.done(false);
+             }
+             zwp_input_method_v2::Request::GetInputPopupSurface { id, surface } => {
+                 if compositor::give_role(&surface, INPUT_POPUP_SURFACE_ROLE).is_err()
+@@ -326,7 +386,13 @@
+         _input_method: &ZwpInputMethodV2,
+         data: &InputMethodUserData<D>,
+     ) {
+-        data.handle.inner.lock().unwrap().instance = None;
+-        data.text_input_handle.leave();
++        // MyShell: only the holder's end frees the seat (upstream: any
++        // input method's, the turned-away ones included).
++        let mut inner = data.handle.inner.lock().unwrap();
++        if inner.instance.as_ref().is_some_and(|i| i.object == *_input_method) {
++            inner.instance = None;
++            drop(inner);
++            data.text_input_handle.leave();
++        }
+     }
+ }
+diff -ru -x Cargo.toml -x myshell.patch -x MYSHELL-PATCHES.md -x Cargo.toml.orig -x .cargo_vcs_info.json -x .cargo-ok /home/akhil/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/smithay-0.7.0/src/wayland/selection/data_device/dnd_grab.rs vendor/smithay/src/wayland/selection/data_device/dnd_grab.rs
+--- /home/akhil/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/smithay-0.7.0/src/wayland/selection/data_device/dnd_grab.rs	2006-07-24 06:51:28.000000000 +0530
++++ vendor/smithay/src/wayland/selection/data_device/dnd_grab.rs	2026-11-09 06:35:45.642894078 +0530
+@@ -45,6 +45,8 @@
+     icon: Option<WlSurface>,
+     origin: WlSurface,
+     seat: Seat<D>,
++    // MyShell: over one of the compositor's drop targets (dnd_foreign_motion's answer).
++    foreign: Option<(Option<String>, DndAction)>,
+ }
+ 
+ impl<D: SeatHandler + 'static> fmt::Debug for DnDGrab<D> {
+@@ -84,6 +86,7 @@
+             origin,
+             icon,
+             seat,
++            foreign: None,
+         }
+     }
+ 
+@@ -106,6 +109,7 @@
+             origin,
+             icon,
+             seat,
++            foreign: None,
+         }
+     }
+ }
+@@ -224,7 +228,51 @@
+         }
+     }
+ 
++    // MyShell: a client's drag over no client surface: the compositor's drop targets are asked.
++    fn update_foreign(&mut self, data: &mut D, location: Point<f64, Logical>) {
++        let source = match (&self.data_source, &self.current_focus) {
++            (Some(s), None) => s.clone(),
++            _ => {
++                if self.foreign.take().is_some() {
++                    data.dnd_foreign_leave();
++                }
++                return;
++            }
++        };
++        let Ok(metadata) = with_source_metadata(&source, |m| m.clone()) else { return };
++        let now = data.dnd_foreign_motion(location, &metadata, false);
++        if now.is_none() && self.foreign.is_some() {
++            data.dnd_foreign_leave();
++        }
++        let before = std::mem::replace(&mut self.foreign, now.clone());
++        let (mime, action) = now.unwrap_or((None, DndAction::empty()));
++        let (old_mime, old_action) = before.unwrap_or((None, DndAction::empty()));
++        if mime != old_mime {
++            source.target(mime);
++        }
++        if action != old_action && source.version() >= wl_data_source::EVT_ACTION_SINCE {
++            source.action(action);
++        }
++    }
++
+     fn drop(&mut self, data: &mut D) {
++        // MyShell: dropped on the compositor's own target: it reads the data itself.
++        if self.current_focus.is_none() {
++            if let (Some((Some(mime), action)), Some(source)) = (self.foreign.take(), self.data_source.clone()) {
++                if !action.is_empty() {
++                    if source.version() >= wl_data_source::EVT_DND_DROP_PERFORMED_SINCE {
++                        source.dnd_drop_performed();
++                    }
++                    data.dnd_foreign_drop(mime, action, Some(source));
++                    ClientDndGrabHandler::dropped(data, None, true, self.seat.clone());
++                    self.icon = None;
++                    return;
++                }
++                data.dnd_foreign_leave();
++            }
++        } else if self.foreign.take().is_some() {
++            data.dnd_foreign_leave();
++        }
+         // the user dropped, proceed to the drop
+         let seat_data = self
+             .seat
+@@ -295,6 +343,7 @@
+         handle.motion(data, None, event);
+ 
+         self.update_focus(focus, event.location, event.serial, event.time);
++        self.update_foreign(data, event.location); // MyShell
+     }
+ 
+     fn relative_motion(
+diff -ru -x Cargo.toml -x myshell.patch -x MYSHELL-PATCHES.md -x Cargo.toml.orig -x .cargo_vcs_info.json -x .cargo-ok /home/akhil/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/smithay-0.7.0/src/wayland/selection/data_device/mod.rs vendor/smithay/src/wayland/selection/data_device/mod.rs
+--- /home/akhil/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/smithay-0.7.0/src/wayland/selection/data_device/mod.rs	2006-07-24 06:51:28.000000000 +0530
++++ vendor/smithay/src/wayland/selection/data_device/mod.rs	2026-11-09 06:35:45.639134491 +0530
+@@ -119,6 +119,28 @@
+     fn action_choice(&mut self, available: DndAction, preferred: DndAction) -> DndAction {
+         default_action_chooser(available, preferred)
+     }
++
++    // MyShell: drop targets of the compositor's own (drawn by it: no client surface under them).
++    /// A drag (a client's, or the compositor's own when `own`) is over no client surface, at
++    /// `location`: whether one of the compositor's drop targets is there. `Some((mime, action))`:
++    /// it is, wanting `mime` (None: none it takes) by `action` (empty: it refuses); `None`: nothing.
++    fn dnd_foreign_motion(
++        &mut self,
++        location: crate::utils::Point<f64, crate::utils::Logical>,
++        metadata: &SourceMetadata,
++        own: bool,
++    ) -> Option<(Option<String>, DndAction)> {
++        let _ = (location, metadata, own);
++        None
++    }
++    /// MyShell: the drag left the compositor's drop target (or ended elsewhere).
++    fn dnd_foreign_leave(&mut self) {}
++    /// MyShell: dropped on the compositor's drop target, as `mime` by `action`. A client's drag:
++    /// `source` is its data source, to `send` the data and then `dnd_finished` (the drop is
++    /// performed already); the compositor's own: None.
++    fn dnd_foreign_drop(&mut self, mime: String, action: DndAction, source: Option<WlDataSource>) {
++        let _ = (mime, action, source);
++    }
+ }
+ 
+ /// Events that are generated during client initiated drag'n'drop
+diff -ru -x Cargo.toml -x myshell.patch -x MYSHELL-PATCHES.md -x Cargo.toml.orig -x .cargo_vcs_info.json -x .cargo-ok /home/akhil/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/smithay-0.7.0/src/wayland/selection/data_device/server_dnd_grab.rs vendor/smithay/src/wayland/selection/data_device/server_dnd_grab.rs
+--- /home/akhil/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/smithay-0.7.0/src/wayland/selection/data_device/server_dnd_grab.rs	2006-07-24 06:51:28.000000000 +0530
++++ vendor/smithay/src/wayland/selection/data_device/server_dnd_grab.rs	2026-11-09 06:35:45.647924674 +0530
+@@ -44,6 +44,8 @@
+     pending_offers: Vec<wl_data_offer::WlDataOffer>,
+     offer_data: Option<Arc<Mutex<ServerDndOfferData>>>,
+     seat: Seat<D>,
++    // MyShell: over one of the compositor's drop targets (dnd_foreign_motion's answer).
++    foreign: Option<(Option<String>, DndAction)>,
+ }
+ 
+ impl<D: SeatHandler + 'static> fmt::Debug for ServerDnDGrab<D> {
+@@ -74,6 +76,7 @@
+             touch_start_data: None,
+             metadata,
+             current_focus: None,
++            foreign: None,
+             pending_offers: Vec::with_capacity(1),
+             offer_data: None,
+             seat,
+@@ -92,6 +95,7 @@
+             touch_start_data: Some(start_data),
+             metadata,
+             current_focus: None,
++            foreign: None,
+             pending_offers: Vec::with_capacity(1),
+             offer_data: None,
+             seat,
+@@ -197,7 +201,44 @@
+         }
+     }
+ 
++    // MyShell: the compositor's drag over no client surface: its own drop targets are asked.
++    fn update_foreign(&mut self, data: &mut D, location: Point<f64, Logical>) {
++        if self.current_focus.is_some() {
++            if self.foreign.take().is_some() {
++                data.dnd_foreign_leave();
++            }
++            return;
++        }
++        let now = data.dnd_foreign_motion(location, &self.metadata, true);
++        if now.is_none() && self.foreign.is_some() {
++            data.dnd_foreign_leave();
++        }
++        let before = std::mem::replace(&mut self.foreign, now.clone());
++        let (mime, action) = now.unwrap_or((None, DndAction::empty()));
++        let (old_mime, old_action) = before.unwrap_or((None, DndAction::empty()));
++        if mime != old_mime {
++            ServerDndGrabHandler::accept(data, mime, self.seat.clone());
++        }
++        if action != old_action {
++            ServerDndGrabHandler::action(data, action, self.seat.clone());
++        }
++    }
++
+     fn drop(&mut self, data: &mut D) {
++        // MyShell: dropped on the compositor's own target: nothing to send, it has the data.
++        if self.current_focus.is_none() {
++            if let Some((Some(mime), action)) = self.foreign.take() {
++                if !action.is_empty() {
++                    ServerDndGrabHandler::dropped(data, self.seat.clone());
++                    data.dnd_foreign_drop(mime, action, None);
++                    ServerDndGrabHandler::finished(data, self.seat.clone());
++                    return;
++                }
++                data.dnd_foreign_leave();
++            }
++        } else if self.foreign.take().is_some() {
++            data.dnd_foreign_leave();
++        }
+         // the user dropped, proceed to the drop
+         let seat_data = self
+             .seat
+@@ -265,6 +306,7 @@
+         handle.motion(data, None, event);
+ 
+         self.update_focus(focus, location, serial, time);
++        self.update_foreign(data, location); // MyShell
+     }
+ 
+     fn relative_motion(
+diff -ru -x Cargo.toml -x myshell.patch -x MYSHELL-PATCHES.md -x Cargo.toml.orig -x .cargo_vcs_info.json -x .cargo-ok /home/akhil/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/smithay-0.7.0/src/wayland/text_input/mod.rs vendor/smithay/src/wayland/text_input/mod.rs
+--- /home/akhil/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/smithay-0.7.0/src/wayland/text_input/mod.rs	2006-07-24 06:51:28.000000000 +0530
++++ vendor/smithay/src/wayland/text_input/mod.rs	2026-11-01 12:16:46.408038705 +0530
+@@ -55,7 +55,7 @@
+     zwp_text_input_manager_v3::{self, ZwpTextInputManagerV3},
+     zwp_text_input_v3::ZwpTextInputV3,
+ };
+-use wayland_server::{backend::GlobalId, Client, DataInit, Dispatch, DisplayHandle, GlobalDispatch, New};
++use wayland_server::{backend::GlobalId, Client, DataInit, Dispatch, DisplayHandle, GlobalDispatch, New, Resource};
+ 
+ use crate::input::{Seat, SeatHandler};
+ 
+@@ -160,8 +160,17 @@
+                     },
+                 );
+                 handle.add_instance(&instance);
++                // MyShell: enter only the new text input, and only if its
++                // client has the keyboard. Upstream sent `enter` again to
++                // every text input of the focused client whenever any
++                // client made one, so the focused app re-enabled its field
++                // and the input method was activated afresh mid-word.
+                 if input_method_handle.has_instance() {
+-                    handle.enter();
++                    if let Some(focus) = handle.focus() {
++                        if focus.id().same_client_as(&instance.id()) {
++                            instance.enter(&focus);
++                        }
++                    }
+                 }
+             }
+             zwp_text_input_manager_v3::Request::Destroy => {
+diff -ru -x Cargo.toml -x myshell.patch -x MYSHELL-PATCHES.md -x Cargo.toml.orig -x .cargo_vcs_info.json -x .cargo-ok /home/akhil/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/smithay-0.7.0/src/wayland/text_input/text_input_handle.rs vendor/smithay/src/wayland/text_input/text_input_handle.rs
+--- /home/akhil/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/smithay-0.7.0/src/wayland/text_input/text_input_handle.rs	2006-07-24 06:51:28.000000000 +0530
++++ vendor/smithay/src/wayland/text_input/text_input_handle.rs	2026-11-01 13:49:33.786272648 +0530
+@@ -19,6 +19,8 @@
+     instances: Vec<Instance>,
+     focus: Option<WlSurface>,
+     active_text_input_id: Option<ObjectId>,
++    /// MyShell: what the input method was last sent (None after enable).
++    last_sent: Option<SentState>,
+ }
+ 
+ impl TextInput {
+@@ -76,6 +78,7 @@
+             instance: instance.clone(),
+             serial: 0,
+             pending_state: Default::default(),
++            current: Default::default(),
+         });
+     }
+ 
+@@ -205,10 +208,51 @@
+         _data_init: &mut wayland_server::DataInit<'_, D>,
+     ) {
+         // Always increment serial to not desync with clients.
+-        if matches!(request, zwp_text_input_v3::Request::Commit) {
++        let commit = matches!(request, zwp_text_input_v3::Request::Commit);
++        if commit {
+             data.handle.increment_serial(resource);
+         }
+ 
++        handle_request(state, resource, request, data);
++
++        // MyShell: answer every commit with a `done` carrying its serial, as
++        // wlroots-based compositors, Mutter and KWin do. Clients may hold
++        // further state until they see it, and Chromium/Electron do: if only
++        // input-method commits ever produce a `done`, Chromium's first
++        // commit after enable is never answered and it stops sending
++        // surrounding text (upstream sent none). `done` also applies the
++        // pending preedit, empty unless just sent: re-send the input
++        // method's composition first so the acknowledgement keeps it.
++        if commit {
++            let preedit = data.input_method_handle.current_preedit();
++            let inner = data.handle.inner.lock().unwrap();
++            if let Some(instance) = inner.instances.iter().find(|i| i.instance == *resource) {
++                if inner.active_text_input_id == Some(resource.id()) {
++                    if let Some((text, begin, end)) = preedit {
++                        resource.preedit_string(Some(text), begin, end);
++                    }
++                }
++                resource.done(instance.serial);
++            }
++        }
++    }
++
++    fn destroyed(state: &mut D, _client: ClientId, text_input: &ZwpTextInputV3, data: &TextInputUserData) {
++        destroyed(state, text_input, data)
++    }
++}
++
++fn handle_request<D>(
++    state: &mut D,
++    resource: &ZwpTextInputV3,
++    request: zwp_text_input_v3::Request,
++    data: &TextInputUserData,
++) where
++    D: SeatHandler,
++    D: 'static,
++{
++    {
++
+         // Discard requsets without any active input method instance.
+         if !data.input_method_handle.has_instance() {
+             debug!("discarding text-input request without IME running");
+@@ -261,6 +305,30 @@
+             zwp_text_input_v3::Request::Commit => {
+                 let mut new_state = mem::take(pending_state);
+                 let _ = pending_state;
++                // MyShell: keep the client's whole current state (enable
++                // resets it): the input method's surrounding text and
++                // content type are set to initial values on each `done`, so
++                // every `done` must carry them all (upstream sent only what
++                // this commit changed, blanking the rest).
++                let changed = {
++                    let instance = guard
++                        .instances
++                        .iter_mut()
++                        .find(|i| i.instance == *resource)
++                        .unwrap();
++                    if new_state.enable == Some(true) {
++                        instance.current = SentState::default();
++                    }
++                    if let Some(surrounding) = new_state.surrounding_text.take() {
++                        instance.current.surrounding_text = Some(surrounding);
++                    }
++                    instance.current.text_change_cause =
++                        new_state.text_change_cause.take().unwrap_or(ChangeCause::InputMethod);
++                    if let Some(content_type) = new_state.content_type.take() {
++                        instance.current.content_type = Some(content_type);
++                    }
++                    instance.current.clone()
++                };
+                 let active_text_input_id = &mut guard.active_text_input_id;
+ 
+                 if active_text_input_id.is_some() && *active_text_input_id != Some(resource.id()) {
+@@ -271,12 +339,14 @@
+                 match new_state.enable {
+                     Some(true) => {
+                         *active_text_input_id = Some(resource.id());
++                        guard.last_sent = None;
+                         // Drop the guard before calling to other subsystem.
+                         drop(guard);
+                         data.input_method_handle.activate_input_method(state, &focus);
+                     }
+                     Some(false) => {
+                         *active_text_input_id = None;
++                        guard.last_sent = None;
+                         // Drop the guard before calling to other subsystem.
+                         drop(guard);
+                         data.input_method_handle.deactivate_input_method(state);
+@@ -293,30 +363,37 @@
+                     }
+                 }
+ 
+-                if let Some((text, cursor, anchor)) = new_state.surrounding_text.take() {
+-                    data.input_method_handle.with_instance(move |input_method| {
+-                        input_method.object.surrounding_text(text, cursor, anchor)
+-                    });
+-                }
+-
+-                if let Some(cause) = new_state.text_change_cause.take() {
+-                    data.input_method_handle.with_instance(move |input_method| {
+-                        input_method.object.text_change_cause(cause);
+-                    });
+-                }
+-
+-                if let Some((hint, purpose)) = new_state.content_type.take() {
+-                    data.input_method_handle.with_instance(move |input_method| {
+-                        input_method.object.content_type(hint, purpose);
+-                    });
+-                }
+-
+                 if let Some(rect) = new_state.cursor_rectangle.take() {
+                     data.input_method_handle
+                         .set_text_input_rectangle::<D>(state, rect);
+                 }
+ 
+-                data.input_method_handle.with_instance(|input_method| {
++                // MyShell: a commit that changes nothing the input method
++                // sees (Chromium follows every text change with a
++                // cursor-rectangle-only commit) gets no `done`: each one
++                // bumps the serial the input method's commit must echo, so
++                // a redundant one landing while it works out a correction
++                // would make that correction stale (as wlroots).
++                {
++                    let mut inner = data.handle.inner.lock().unwrap();
++                    if inner.last_sent.as_ref() == Some(&changed) {
++                        return;
++                    }
++                    inner.last_sent = Some(changed.clone());
++                }
++                let SentState {
++                    surrounding_text,
++                    text_change_cause,
++                    content_type,
++                } = changed;
++                data.input_method_handle.with_instance(move |input_method| {
++                    if let Some((text, cursor, anchor)) = surrounding_text {
++                        input_method.object.surrounding_text(text, cursor, anchor);
++                        input_method.object.text_change_cause(text_change_cause);
++                    }
++                    if let Some((hint, purpose)) = content_type {
++                        input_method.object.content_type(hint, purpose);
++                    }
+                     input_method.done();
+                 });
+             }
+@@ -326,8 +403,14 @@
+             _ => unreachable!(),
+         }
+     }
++}
+ 
+-    fn destroyed(state: &mut D, _client: ClientId, text_input: &ZwpTextInputV3, data: &TextInputUserData) {
++fn destroyed<D>(state: &mut D, text_input: &ZwpTextInputV3, data: &TextInputUserData)
++where
++    D: SeatHandler,
++    D: 'static,
++{
++    {
+         let destroyed_id = text_input.id();
+         let deactivate_im = {
+             let mut inner = data.handle.inner.lock().unwrap();
+@@ -358,6 +441,26 @@
+     instance: ZwpTextInputV3,
+     serial: u32,
+     pending_state: TextInputState,
++    /// MyShell: the state as of the last commit.
++    current: SentState,
++}
++
++/// MyShell: what the input method is told on `done`.
++#[derive(Debug, Clone, PartialEq)]
++struct SentState {
++    surrounding_text: Option<(String, u32, u32)>,
++    text_change_cause: ChangeCause,
++    content_type: Option<(ContentHint, ContentPurpose)>,
++}
++
++impl Default for SentState {
++    fn default() -> Self {
++        Self {
++            surrounding_text: None,
++            text_change_cause: ChangeCause::InputMethod,
++            content_type: None,
++        }
++    }
+ }
+ 
+ #[derive(Debug, Default)]

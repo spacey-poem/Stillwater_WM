@@ -1,0 +1,58 @@
+package stillwater:plugin@1.0.0;
+
+/// An app window's frame (manifest `apps[].windows[].frame`). stillwater-app draws the frame: up
+/// to four glass pieces round the opaque content, the title, the window buttons and the left pane's
+/// pages. The app draws its own controls in the frame's areas, with the same `draw` and `controls`
+/// as everywhere else, in the window's coordinates. A window with no frame (the default) has no
+/// areas: the app draws it all.
+///
+///   top     a glass bar along the top: the title and the window buttons (bar material)
+///   bottom  a glass bar along the bottom (bar material)
+///   left    a glass pane between the bars: its pages, then the app's own; folds to a rail (shelf material)
+///   right   a glass pane between the bars (shelf material); it goes first when the window is narrow
+///   sheet   all of it glass: a top bar over shelf glass
+///
+/// The manifest: { "top": true, "left": { "width": 220, "pages": [...] }, "right": { "width": 260 },
+/// "bottom": { "height": 88 } } (a frame object has a top bar unless "top": false), or a shorthand:
+/// "sheet", "titlebar" (top), "sidebar" (top, left), "sidebar-bottom" (top, left, bottom).
+/// A pane with "opaque": true has the bar's material without the glass (an editor's tool strip or
+/// inspector). A left pane with "fold": false never folds and has no fold button: a tool strip,
+/// 48 px wide and up (its pages, if any, are icons with tooltips).
+interface frame {
+    use types.{rect};
+    use surface.{surface};
+
+    /// The pointer's shape (the CSS cursor names; cursor-shape-v1).
+    enum cursor {
+        default, pointer, text, crosshair, move, grab, grabbing, not-allowed, zoom-in, zoom-out,
+        cell, copy, alias, help, wait, progress, context-menu, all-scroll,
+        ew-resize, ns-resize, nesw-resize, nwse-resize, col-resize, row-resize,
+    }
+
+    /// Where one of the window's areas is now, in logical px (the window's top-left at 0,0):
+    ///   "content"  the page (opaque; glass in a sheet), below the header row
+    ///   "header"   the free part of the header row, between the title and the window buttons
+    ///   "left"     the left pane below its pages (all of it with no pages); 68 px wide while it
+    ///              is folded to a rail ("sidebar" is the same)
+    ///   "right"    the right pane (none while the window is too narrow for it)
+    ///   "bottom"   the bottom bar
+    /// None when the frame has no such area. Areas move when the window resizes and when a pane
+    /// opens or folds: ask in each paint.
+    area: func(window: borrow<surface>, name: string) -> option<rect>;
+
+    /// The left pane's page shown ("" when the frame has no pages). A click on a page shows it and
+    /// calls the window's `control("frame.page", edited(<page id>))`.
+    page: func(window: borrow<surface>) -> string;
+
+    /// Shows one of the manifest's pages (no `control` call follows); "" selects none of them (the
+    /// app shows something of its own, such as a playlist; not remembered).
+    set-page: func(window: borrow<surface>, id: string);
+
+    /// The title in the header row ("": the page's title, else the window's).
+    set-title: func(window: borrow<surface>, title: string);
+
+    /// The pointer's shape over the window wherever no control is under it (controls keep their
+    /// own: a hand over a button; the frame's edges their resize arrows). Kept until changed: set it
+    /// from `pointer` as the pointer moves over what the app draws. Works on frameless windows too.
+    set-cursor: func(window: borrow<surface>, shape: cursor);
+}

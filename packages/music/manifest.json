@@ -1,0 +1,35 @@
+{
+  "id": "dev.stillwater.music",
+  "name": "Music",
+  "version": "1.0.0",
+  "sdk": "1",
+  "description": "Your music library and player: albums, artists, songs, genres, years, playlists and the queue, in the system's media controls.",
+  "permissions": ["files", "media"],
+  "folders": [
+    { "id": "music", "title": "Your music library", "access": "read", "suggest": "MUSIC" }
+  ],
+  "limits": { "memoryMiB": 256 },
+  "commands": [
+    { "id": "scan", "title": "Music: read the library again" },
+    { "id": "play-all", "title": "Music: play every song" },
+    { "id": "status", "title": "Music: what the library holds" }
+  ],
+  "parts": { "app": "app.wasm" },
+  "contributes": {
+    "apps": [
+      { "id": "music", "title": "Music", "icon": "library_music",
+        "windows": [ { "id": "main", "title": "Music", "kind": "window", "size": [1180, 760], "minSize": [560, 420],
+                       "frame": { "top": true,
+                                  "left": { "width": 232,
+                                            "pages": [ { "id": "albums", "title": "Albums", "icon": "album" },
+                                                       { "id": "artists", "title": "Artists", "icon": "person" },
+                                                       { "id": "songs", "title": "Songs", "icon": "music_note" },
+                                                       { "id": "genres", "title": "Genres", "icon": "category" },
+                                                       { "id": "years", "title": "Years", "icon": "calendar_month" },
+                                                       { "id": "queue", "title": "Queue", "icon": "queue_music" },
+                                                       { "id": "recent", "title": "Recently played", "icon": "history" } ] },
+                                  "right": { "width": 280 },
+                                  "bottom": { "height": 92 } } } ] }
+    ]
+  }
+}

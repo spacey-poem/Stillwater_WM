@@ -1,0 +1,52 @@
+package stillwater:plugin@1.0.0;
+
+/// Read-only access to the language package's files (dictionaries, tries, tables).
+interface ime-assets {
+    read: func(path: string, offset: u64, len: u32) -> result<list<u8>, string>;
+    size: func(path: string) -> result<u64, string>;
+}
+
+/// Exported by `ime.wasm` (`world ime`), run by the Stillwater IM host while a text field is
+/// focused and this input source is active.
+interface ime-engine {
+    use input-types.{key-event};
+
+    record preedit {
+        text: string,
+        /// UTF-8 byte offsets of cursor/selection inside `text`.
+        cursor-begin: u32,
+        cursor-end: u32,
+    }
+
+    record candidate {
+        text: string,
+        annotation: option<string>,
+    }
+
+    record outcome {
+        /// True when the engine consumed the key (do not forward to the app).
+        handled: bool,
+        /// Text to commit before preedit.
+        commit: option<string>,
+        /// UTF-8 bytes to delete around the cursor before committing.
+        delete-before: u32,
+        delete-after: u32,
+        /// Current composition string (absent = clear preedit).
+        preedit: option<preedit>,
+        /// Candidate choices for the host popout (empty = hide popout).
+        candidates: list<candidate>,
+        /// Highlighted candidate index (0-based).
+        selected: u32,
+    }
+
+    /// Text input activated or deactivated (`hint` and `purpose` from Wayland text-input-v3).
+    focus: func(active: bool, hint: u32, purpose: u32);
+    /// Reset any in-progress composition (focus lost, workspace switch, click).
+    reset: func();
+    /// Key press/release while the IM keyboard grab is active.
+    key: func(e: key-event) -> outcome;
+    /// Surrounding text update from text-input-v3 (`text`, UTF-8 byte `cursor`).
+    surrounding: func(text: string, cursor: u32) -> option<outcome>;
+    /// User picked candidate `index` (click or Alt+1..9) from the host popout.
+    pick-candidate: func(index: u32) -> outcome;
+}

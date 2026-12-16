@@ -1,0 +1,15 @@
+<svg viewBox="0 0 48 48" xmlns="http://www.w3.org/2000/svg">
+ <defs>
+  <linearGradient id="body" x1="10" y1="2" x2="38" y2="46" gradientUnits="userSpaceOnUse">
+   <stop offset="0" stop-color="#6fc3ff"/>
+   <stop offset=".55" stop-color="#4a7cf0"/>
+   <stop offset="1" stop-color="#6a3fd8"/>
+  </linearGradient>
+  <linearGradient id="ring" x1="24" y1="11" x2="24" y2="37" gradientUnits="userSpaceOnUse">
+   <stop offset="0" stop-color="#ffffff" stop-opacity=".55"/>
+   <stop offset="1" stop-color="#ffffff" stop-opacity=".08"/>
+  </linearGradient>
+ </defs>
+ <path fill="url(#body)" fill-rule="evenodd" d="M20.566 6.738L21.005 1.700A22.5 22.5 0 0 1 26.995 1.700L27.434 6.738A17.6 17.6 0 0 1 33.778 9.366L33.778 9.366L37.650 6.114A22.5 22.5 0 0 1 41.886 10.350L38.634 14.222A17.6 17.6 0 0 1 41.262 20.566L41.262 20.566L46.300 21.005A22.5 22.5 0 0 1 46.300 26.995L41.262 27.434A17.6 17.6 0 0 1 38.634 33.778L38.634 33.778L41.886 37.650A22.5 22.5 0 0 1 37.650 41.886L33.778 38.634A17.6 17.6 0 0 1 27.434 41.262L27.434 41.262L26.995 46.300A22.5 22.5 0 0 1 21.005 46.300L20.566 41.262A17.6 17.6 0 0 1 14.222 38.634L14.222 38.634L10.350 41.886A22.5 22.5 0 0 1 6.114 37.650L9.366 33.778A17.6 17.6 0 0 1 6.738 27.434L6.738 27.434L1.700 26.995A22.5 22.5 0 0 1 1.700 21.005L6.738 20.566A17.6 17.6 0 0 1 9.366 14.222L9.366 14.222L6.114 10.350A22.5 22.5 0 0 1 10.350 6.114L14.222 9.366A17.6 17.6 0 0 1 20.566 6.738ZM24 16.8A7.2 7.2 0 1 0 24 31.2A7.2 7.2 0 1 0 24 16.8Z"/>
+ <circle cx="24" cy="24" r="11.6" fill="none" stroke="url(#ring)" stroke-width="1.6"/>
+</svg>

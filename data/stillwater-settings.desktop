@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=Settings
+GenericName=Settings
+Comment=Configure system preferences and appearance
+Exec=stillwater-settings %U
+Icon=stillwater-settings
+Terminal=false
+Categories=Settings;System;Utility;Core;
+Keywords=settings;preferences;system;wifi;bluetooth;display;sound;appearance;
+StartupWMClass=stillwater-settings
+StartupNotify=true
+X-MyShell-App=true

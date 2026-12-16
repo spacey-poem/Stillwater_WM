@@ -1,0 +1,8 @@
+libvterm 0.3.3 (MIT, Paul Evans), the terminal state machine behind the item page's terminal in
+Files (libs/ui/ui/kit/terminal.*). Only src/, include/ and LICENSE of the release, unchanged:
+  https://launchpad.net/libvterm/trunk/v0.3/+download/libvterm-0.3.3.tar.gz
+  sha256 09156f43dd2128bd347cbeebe50d9a571d32c64e0cf18d211197946aff7226e0
+  (the same bytes as Ubuntu's libvterm_0.3.3.orig.tar.gz)
+Built static by CMakeLists.txt here (the target `vterm`), hidden visibility, so nothing outside
+the program that links it sees its symbols. To update: replace src/ and include/ with a new
+release's and note its checksum here.

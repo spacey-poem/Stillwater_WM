@@ -1,0 +1,50 @@
+package stillwater:plugin@1.0.0;
+
+/// Bar widgets: a button on the bar and the popout it opens.
+interface bar-widget {
+    use surface.{surface};
+    use draw.{canvas};
+    use input-types.{pointer-event, key-event, control-value};
+
+    /// What the bar shows for the widget. `icon` as in `canvas.icon`.
+    record face {
+        icon: string,
+        label: option<string>,
+        badge: option<string>,
+    }
+
+    /// Asked when the widget is added and after `bar-widget-host.refresh-face`.
+    get-face: func(widget-id: string) -> face;
+
+    /// One per open popout; dropped when it closes.
+    resource popout {
+        constructor(widget-id: string, host: surface);
+        frame: func(now-ms: u64);
+        paint: func(c: borrow<canvas>);
+        pointer: func(e: pointer-event) -> bool;
+        key: func(e: key-event) -> bool;
+        control: func(id: string, v: control-value);
+    }
+}
+
+/// Imported: lets a bar widget change its button.
+interface bar-widget-host {
+    /// The host calls `bar-widget.get-face` again.
+    refresh-face: func(widget-id: string);
+}
+
+/// Desktop widgets: cards on the desktop grid. Several instances of one widget can exist.
+interface desktop-widget {
+    use surface.{surface};
+    use draw.{canvas};
+    use input-types.{pointer-event, control-value};
+
+    resource card {
+        /// `instance` is stable across sessions: key per-instance storage by it.
+        constructor(widget-id: string, instance: u32, host: surface);
+        frame: func(now-ms: u64);
+        paint: func(c: borrow<canvas>);
+        pointer: func(e: pointer-event) -> bool;
+        control: func(id: string, v: control-value);
+    }
+}

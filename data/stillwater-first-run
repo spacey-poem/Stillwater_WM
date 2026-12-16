@@ -1,0 +1,60 @@
+#!/bin/bash
+# stillwater-first-run: an account's first settings, before anything reads them.
+#
+#   stillwater-first-run            called by stillwater-session and myshell-user-session.sh
+#
+# An account with no ~/.config/MyShell/TelemetryService.conf has never run the session. It gets:
+#   - the look this project ships (share/stillwater-core/defaults/TelemetryService.conf: the
+#     theme, glass, lens, shadows, bloom; the top bar's pinned actions);
+#   - the bar layout (defaults/shell_layout), as this account's line of shell_layout.conf;
+#   - the 12 or 24 hour clock the system already uses: the desktop's own setting
+#     (org.gnome.desktop.interface clock-format), else the locale's time format.
+# An account that has the file is left alone, whatever is in it. Not here: the wallpaper (the
+# plugin generates one when none is set), light/dark (the plugin asks gsettings, light unless the
+# system says dark) and the time zone (settingsd, svc/timezone.cpp).
+set -u
+
+here="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
+defaults="${STILLWATER_DEFAULTS_DIR:-$(dirname "$here")/share/stillwater-core/defaults}"
+cfg="${XDG_CONFIG_HOME:-$HOME/.config}"
+conf="$cfg/MyShell/TelemetryService.conf"
+
+[ -e "$conf" ] && exit 0
+if [ ! -r "$defaults/TelemetryService.conf" ]; then
+    echo "stillwater-first-run: no defaults in $defaults" >&2
+    exit 1
+fi
+
+# "12h" or "24h", as this system shows the time now.
+clock_format() {
+    local v="" t
+    if command -v gsettings >/dev/null 2>&1; then
+        v="$(timeout 2 gsettings get org.gnome.desktop.interface clock-format 2>/dev/null)"
+    fi
+    case "$v" in
+        *12h*) echo 12h; return ;;
+        *24h*) echo 24h; return ;;
+    esac
+    t="$(locale t_fmt 2>/dev/null)"
+    case "$t" in
+        *%r* | *%I* | *%l* | *%p*) echo 12h ;;
+        *) echo 24h ;;
+    esac
+}
+
+mkdir -p "$cfg/MyShell" "$cfg/stillwater" || exit 1
+
+layout="$cfg/stillwater/shell_layout.conf"
+if [ ! -e "$layout" ] && [ -r "$defaults/shell_layout" ]; then
+    echo "$(id -u) $(head -n1 "$defaults/shell_layout")" >"$layout"
+fi
+
+# Last, and by a rename: the file being there is what says the first run is done.
+tmp="$conf.first-run.$$"
+if { cat "$defaults/TelemetryService.conf" && printf '\n[Time]\nformat=%s\n' "$(clock_format)"; } >"$tmp"; then
+    mv -f "$tmp" "$conf"
+    echo "first run: the default look and layout are in $cfg"
+else
+    rm -f "$tmp"
+    exit 1
+fi

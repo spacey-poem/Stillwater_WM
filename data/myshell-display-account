@@ -1,0 +1,140 @@
+#!/bin/bash
+# myshell-display-account: the compositor's own account (docs/updates.md, phase 7).
+#
+# The compositor runs as an account of its own whose only UI is the greeter (the lock with a tile
+# per person). Every person signs in on it and runs as a second account (their agent and mirror),
+# so switching between people is the switch that already exists. Until autologin, that account
+# signs in from GDM by hand (its name under "Not listed?", and the password set here).
+#
+#   sudo data/myshell-display-account           make the account, or bring it up to date
+#   sudo data/myshell-display-account --undo    userswitchd back to the account it had before
+#
+# What it does:
+#   - the account (MYSHELL_DISPLAY_ACCOUNT, default "myshell"): an ordinary uid, home
+#     /var/lib/myshell (its machine settings live there already), not in wheel, hidden from
+#     GDM's list (AccountsService SystemAccount), MyShell as its session;
+#   - its password, for the manual GDM login;
+#   - /var/lib/myshell owned by it and its group, group-writable (a default ACL), and you in
+#     that group: install.sh's slot writes and the machine settings keep working from your
+#     account;
+#   - /etc/myshell/user-switch.conf: primary = the account, you among `users` (a copy of the
+#     old file stays as user-switch.conf.pre-display), then userswitchd restarts.
+#
+# Afterwards either way works: GDM starting the compositor's account (autologin, Settings > Lock
+# screen > "Start MyShell at boot"), or you logging in as yourself; both can switch accounts.
+set -eu
+
+acct="${MYSHELL_DISPLAY_ACCOUNT:-myshell}"
+admin="${SUDO_USER:-}"
+state=/var/lib/myshell
+conf=/etc/myshell/user-switch.conf
+
+if [ "$(id -u)" -ne 0 ]; then
+    echo "run it with sudo" >&2
+    exit 1
+fi
+
+restart_helper() {
+    systemctl try-restart myshell-userswitch.service 2>/dev/null || true
+}
+
+if [ "${1:-}" = "--undo" ]; then
+    if [ -f "$conf.pre-display" ]; then
+        cp -p "$conf.pre-display" "$conf"
+        restart_helper
+        echo "user-switch.conf is back to what it was (the account $acct is left in place)"
+    else
+        echo "no $conf.pre-display: nothing to undo" >&2
+    fi
+    exit 0
+fi
+
+if [ -z "$admin" ] || [ "$admin" = root ]; then
+    echo "run it with sudo from your own account (SUDO_USER names who joins the group)" >&2
+    exit 1
+fi
+
+# The account.
+mkdir -p "$state"
+if ! getent passwd "$acct" >/dev/null; then
+    useradd --user-group --home-dir "$state" --no-create-home --shell /bin/bash --comment "MyShell" "$acct"
+    echo "made the account $acct (home $state)"
+fi
+if id -nG "$acct" | tr ' ' '\n' | grep -qx wheel; then
+    gpasswd -d "$acct" wheel >/dev/null
+    echo "took $acct out of wheel: it is never an administrator"
+fi
+
+# Its password, for the manual GDM login (until autologin).
+case "$(passwd -S "$acct" 2>/dev/null | awk '{print $2}')" in
+    P|PS) ;;
+    *)
+        echo "set a password for $acct (you type it at GDM to start the compositor):"
+        passwd "$acct"
+        ;;
+esac
+
+# The state folder: its, and yours through the group.
+usermod -aG "$acct" "$admin"
+chown -R "$acct:$acct" "$state"
+find "$state" -type d -exec chmod g+rwxs {} +
+find "$state" -type f -exec chmod g+rw {} +
+if command -v setfacl >/dev/null 2>&1; then
+    setfacl -R -d -m "g::rwX" "$state"
+fi
+command -v restorecon >/dev/null 2>&1 && restorecon -R "$state" 2>/dev/null || true
+
+# The display's own settings the compositor kept in your home while it ran as you: copied
+# once into its home (yours stay where they are).
+admin_home="$(getent passwd "$admin" | cut -d: -f6)"
+mkdir -p "$state/.config/myshell"
+for f in scale.conf; do
+    if [ -f "$admin_home/.config/myshell/$f" ] && [ ! -e "$state/.config/myshell/$f" ]; then
+        cp -p "$admin_home/.config/myshell/$f" "$state/.config/myshell/$f"
+        chown "$acct:$acct" "$state/.config/myshell/$f"
+        echo "copied $f from $admin's settings"
+    fi
+done
+# The keyboard is the machine's: the core loads its layout (the Chromebook one,
+# ~/.config/xkb/symbols/mychromebook) and config.toml from the account it runs as.
+for d in xkb myshell-core; do
+    if [ -d "$admin_home/.config/$d" ] && [ ! -e "$state/.config/$d" ]; then
+        cp -a "$admin_home/.config/$d" "$state/.config/$d"
+        chown -R "$acct:$acct" "$state/.config/$d"
+        echo "copied .config/$d from $admin's settings"
+    fi
+done
+
+# Hidden from GDM's list (typed under "Not listed?"), MyShell as its session.
+if [ -d /var/lib/AccountsService/users ]; then
+    printf '[User]\nSession=myshell-core\nXSession=myshell-core\nSystemAccount=true\n' >"/var/lib/AccountsService/users/$acct"
+    chmod 600 "/var/lib/AccountsService/users/$acct"
+    systemctl try-restart accounts-daemon.service 2>/dev/null || true
+fi
+
+# The switch helper: the new account is the one it serves, and you are one of the people.
+mkdir -p /etc/myshell
+[ -f "$conf" ] || printf 'primary = %s\nusers =\nremember = true\nbackground_audio = mute\n' "$admin" >"$conf"
+[ -f "$conf.pre-display" ] || cp -p "$conf" "$conf.pre-display"
+old_primary="$(sed -n 's/^[[:space:]]*primary[[:space:]]*=[[:space:]]*\([^#]*\).*/\1/p' "$conf" | tail -n1 | tr ',' ' ')"
+users="$(sed -n 's/^[[:space:]]*users[[:space:]]*=[[:space:]]*\(.*\)$/\1/p' "$conf" | tail -n1 | tr ',' ' ')"
+list=""
+for u in $old_primary $admin $users; do
+    [ "$u" = "$acct" ] && continue
+    case " $list " in *" $u "*) ;; *) list="$list $u" ;; esac
+done
+list="${list# }"
+tmp="$(mktemp "$conf.XXXXXX")"
+sed -e '/^[[:space:]]*primary[[:space:]]*=/d' -e '/^[[:space:]]*users[[:space:]]*=/d' "$conf" >"$tmp"
+# Both ways in: GDM starting the compositor's own account (it comes first: autologin is for it),
+# or you logging in as yourself; either one's compositor may switch.
+printf 'primary = %s %s\nusers = %s\n' "$acct" "$admin" "$list" >>"$tmp"
+chmod --reference="$conf" "$tmp"
+mv -f "$tmp" "$conf"
+restart_helper
+
+echo
+echo "done: the compositor's account is $acct; people: $list"
+echo "next: log out, then at GDM pick \"Not listed?\", type $acct and its password."
+echo "      The greeter shows a tile per person. Undo: sudo $0 --undo"
+echo "      (your group membership in $acct takes effect at your next login)"

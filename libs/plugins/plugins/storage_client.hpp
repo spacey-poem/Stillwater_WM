@@ -1,0 +1,35 @@
+// The apps' encrypted storage, from the asking side (docs/storage.md; the daemon is
+// system/storage/storaged.cpp). No dependencies: stillwater-app, files and the stillwater-storage
+// tool share it.
+//
+// An app's storage is a folder that no path reaches: the daemon mounts the app's image in its own
+// mount namespace and hands the folder over as an open descriptor; the asker works beneath it
+// (openat2 RESOLVE_BENEATH, or "/proc/self/fd/<n>/..." for path-based code in the same process).
+//
+// STILLWATER_STORAGE_DIR (tests, development; NOT encrypted): <dir>/<app id> plain folders instead
+// of the daemon, made 0700 on first use.
+#pragma once
+
+#include <string>
+#include <vector>
+
+namespace stillwater::storage {
+
+// The daemon's socket (STILLWATER_STORAGED_SOCKET overrides it, for tests).
+std::string socketPath();
+
+// One request (docs/storage.md), its reply line ("OK ..." / "ERR ..."); "" when nobody answers.
+// *fd: a descriptor that came with the reply (else -1); the caller closes it.
+std::string request(const std::string &req, int *fd = nullptr, int timeoutMs = 15000);
+
+// App `appId`'s folder, O_RDONLY | O_DIRECTORY (the caller closes it); -1 and why not.
+int openApp(const std::string &appId, std::string &why);
+// The apps that have storage (made at least once), for the files app.
+std::vector<std::string> listApps(std::string &why);
+
+enum class State { Missing, Unset, Locked, Unlocked };  // Missing: no daemon
+State state(int *imagesOpen = nullptr);
+// The person's password, to open storage after a sign-in that had none (autologin). "" ok, else why.
+std::string unlock(const std::string &password);
+
+}  // namespace stillwater::storage

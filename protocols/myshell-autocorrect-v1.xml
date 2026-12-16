@@ -1,0 +1,111 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<protocol name="myshell_autocorrect_v1">
+  <copyright>
+    Copyright © 2026 MyShell
+    Permission is hereby granted, free of charge, to any person obtaining a
+    copy of this software and associated documentation files (the "Software"),
+    to deal in the Software without restriction, including without limitation
+    the rights to use, copy, modify, merge, publish, distribute, sublicense,
+    and/or sell copies of the Software, and to permit persons to whom the
+    Software is furnished to do so, subject to the following conditions:
+    The above copyright notice and this permission notice (including the next
+    paragraph) shall be included in all copies or substantial portions of the
+    Software.
+    THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+    IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+    FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.  IN NO EVENT SHALL
+    THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+    LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+    FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+    DEALINGS IN THE SOFTWARE.
+  </copyright>
+
+  <interface name="zmyshell_autocorrect_v1" version="4">
+    <description summary="keyboard picks for the autocorrect popout">
+      myshell-autocorrect (an input-method-v2 client) shows a popout of
+      alternatives under the text cursor, but deliberately never grabs the
+      keyboard. This lets it still offer Alt+1..9: it tells the compositor
+      how many numbered choices are on screen, and while that's non-zero
+      the compositor keeps Alt+digit presses away from the focused app and
+      reports them here instead.
+
+      Picks are only delivered to the client that is the seat's active
+      input method; for any other client this object stays inert.
+
+      The same client's input popup surfaces are this popout: rather than
+      following the caret as it moves, they stay where set_choices
+      pinned them (see there), and the compositor fades them in and out.
+    </description>
+
+    <request name="destroy" type="destructor">
+      <description summary="destroy the object"/>
+    </request>
+
+    <request name="set_choices">
+      <description summary="number of choices currently on screen">
+        Alt+1 .. Alt+count are routed to this object until the next
+        set_choices; 0 (the popout is hidden) releases them back to apps.
+        Values above 9 are clamped.
+
+        A non-zero count also pins the client's input popup surfaces at
+        the text cursor as it is now: the popout is about the word just
+        before it, and should stay by that word while typing goes on.
+        Send it before committing the popout's new contents, so they
+        appear in the new place.
+      </description>
+      <arg name="count" type="uint"/>
+    </request>
+
+    <event name="pick">
+      <description summary="the user pressed Alt+(index + 1)">
+        index is 0-based and below the last count sent with set_choices.
+      </description>
+      <arg name="index" type="uint"/>
+    </event>
+
+    <event name="dismiss" since="2">
+      <description summary="the user pressed Escape">
+        Sent instead of delivering a plain Escape press to the app while
+        choices are on screen: the popout should hide.
+      </description>
+    </event>
+
+    <request name="set_undo" since="3">
+      <description summary="whether Backspace would undo the last correction">
+        Non-zero once a correction this client made has landed and the
+        cursor is still right after it; 0 when that's no longer so. While
+        it is non-zero, the compositor keeps the next plain Backspace away
+        from the app and sends undo instead. Any other key press clears it
+        on the compositor's side too (typing moved on).
+
+        Compositors advertising version 2 or lower revert corrections on
+        Backspace themselves.
+      </description>
+      <arg name="armed" type="uint"/>
+    </request>
+
+    <event name="undo" since="3">
+      <description summary="the user pressed Backspace right after a correction">
+        Sent instead of delivering the Backspace while set_undo is armed:
+        the client should put back what the correction replaced. Disarms.
+      </description>
+    </event>
+
+    <request name="step_back" since="4">
+      <description summary="move the text cursor back over what was just put in front">
+        An input method can only insert text at the cursor, which then
+        lands after it. To put text in front of the cursor (the closing
+        bracket of a pair the user just opened), the client commits it and
+        then sends this: the compositor taps Left `count` times to the
+        focused app, with held modifiers let go for the taps (a Shift still
+        down from typing the opening bracket must not select).
+
+        Send it right after the zwp_input_method_v2.commit that inserted
+        the text: the app gets the taps after that commit. Counts above 64
+        are clamped. Ignored while this client isn't the seat's active
+        input method.
+      </description>
+      <arg name="count" type="uint"/>
+    </request>
+  </interface>
+</protocol>

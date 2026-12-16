@@ -1,0 +1,8 @@
+# Build output and vendored third-party code: they drown the graph
+# (CLAUDE.md: vendor/smithay dominates; narrow queries to crates/ or plugin/).
+target/
+build/
+vendor/
+graphify-out/
+# bpftool's kernel BTF dump (3.5 MB of structs): the C extractor stalls on it.
+system/netmon/vmlinux.h

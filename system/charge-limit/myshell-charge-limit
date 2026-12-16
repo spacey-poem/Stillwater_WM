@@ -1,0 +1,242 @@
+#!/usr/bin/bash
+#
+# Battery charge limit for an EC too old for `ectool chargecontrol normal
+# <lower> <upper>` (the battery sustainer): this does the sustainer's job
+# with the two modes the old EC has. At or above UPPER the EC is set to
+# `idle` (the laptop runs from the charger, the battery neither charges
+# nor drains); at or below LOWER back to `normal` (it charges). Between
+# the two the last mode is kept, so the charge settles inside the band.
+# Before sleep anything above LOWER is held (idle): nothing runs during
+# suspend to stop the charge at UPPER.
+#
+# Charge current: before sleep, above TRICKLE_ABOVE %, the battery's charge
+# current is capped at TRICKLE_MA (`ectool chargecurrentlimit`), a slow
+# trickle while suspended (not during a "charge to 100% once", nor with
+# ENABLED=0); on wake (and at any other time) it goes back to MAX_MA, a
+# value above anything the battery draws, i.e. no cap. The EC
+# keeps the cap until it's replaced, so it's set again after every wake.
+#
+#   myshell-charge-limit apply [why]   decide and set the mode (root)
+#   myshell-charge-limit status        print the state file
+#
+# Run as root by: the udev rule (every power_supply change, through
+# myshell-charge-limit.service), the sleep hook (before suspend and after
+# wake), the path unit (the shell's "charge to 100% once" request) and a
+# one-minute timer (a missed uevent never lets it run away).
+#
+# "Charge to 100% once": the shell (any member of `wheel`) creates
+# $REQ_DIR/full-once. While it exists the EC charges normally. Once the
+# battery reaches 100 % the request is marked done; when the charger is
+# next unplugged the request is removed and the limit applies again.
+# Removing the file earlier cancels it.
+#
+# Config: /etc/myshell/charge-limit.conf (shell syntax)
+#   LOWER=75   UPPER=80   ENABLED=1
+#   TRICKLE_MA=500   TRICKLE_ABOVE=15   MAX_MA=10000   (TRICKLE_MA=0: never cap)
+#
+set -u
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+LOWER=75
+UPPER=80
+ENABLED=1
+TRICKLE_MA=500
+TRICKLE_ABOVE=15
+MAX_MA=10000
+CONF=/etc/myshell/charge-limit.conf
+# Only these keys are taken from the config, never anything else.
+if [[ -r $CONF ]]; then
+    while IFS='=' read -r key val; do
+        val=${val%%#*}; val=${val//[[:space:]\"\']/}
+        case $key in
+            LOWER)   [[ $val =~ ^[0-9]+$ ]] && LOWER=$val ;;
+            UPPER)   [[ $val =~ ^[0-9]+$ ]] && UPPER=$val ;;
+            ENABLED) [[ $val =~ ^[01]$ ]] && ENABLED=$val ;;
+            TRICKLE_MA|TRICKLE_ABOVE|MAX_MA) [[ $val =~ ^[0-9]+$ ]] && printf -v "$key" %s "$val" ;;
+        esac
+    done < "$CONF"
+fi
+(( LOWER < UPPER && UPPER <= 100 )) || { LOWER=75; UPPER=80; }
+
+RUN_DIR=/run/myshell-charge-limit          # root's: state, lock, marker
+REQ_DIR=$RUN_DIR/request                   # root:wheel 2775, the shell's
+REQUEST=$REQ_DIR/full-once
+STATE=$RUN_DIR/state
+REACHED=$RUN_DIR/full-once-reached
+LOCK=$RUN_DIR/lock
+# Between the sleep hook's pre and post: a uevent's run in that window
+# (the hook's own ectool calls cause some) keeps the sleep settings.
+SLEEPING=$RUN_DIR/sleeping
+
+log() { logger -t myshell-charge-limit -- "$*" 2>/dev/null || echo "$*" >&2; }
+
+battery_dir() {
+    local d
+    for d in /sys/class/power_supply/*; do
+        [[ $(cat "$d/type" 2>/dev/null) == Battery ]] && { echo "$d"; return 0; }
+    done
+    return 1
+}
+
+# The ACPI AC device on this Chromebook never sends uevents but reads true;
+# the USB-PD chargers report too. Any Mains/USB supply online counts.
+on_charger() {
+    local d t
+    for d in /sys/class/power_supply/*; do
+        t=$(cat "$d/type" 2>/dev/null)
+        [[ $t == Mains || $t == USB ]] || continue
+        [[ $(cat "$d/online" 2>/dev/null) == 1 ]] && return 0
+    done
+    return 1
+}
+
+# The request is the shell's file in a wheel-writable directory: only its
+# existence counts. A symlink or anything not a plain file is removed
+# unread, and root never writes into that directory.
+request_present() {
+    if [[ -L $REQUEST || ( -e $REQUEST && ! -f $REQUEST ) ]]; then
+        rm -f -- "$REQUEST"
+        return 1
+    fi
+    [[ -f $REQUEST ]]
+}
+
+read_state_mode() {
+    [[ -f $STATE ]] || return 0
+    sed -n 's/^mode=\(normal\|idle\)$/\1/p' "$STATE" | head -n1
+}
+
+read_state_current() {
+    [[ -f $STATE ]] || return 0
+    sed -n 's/^current_ma=\([0-9]\+\)$/\1/p' "$STATE" | head -n1
+}
+
+set_current() {
+    local out
+    if ! out=$(ectool chargecurrentlimit "$1" 2>&1); then
+        log "ectool chargecurrentlimit $1 failed: $out"
+        return 1
+    fi
+}
+
+set_mode() {
+    local out
+    if ! out=$(ectool chargecontrol "$1" 2>&1); then
+        log "ectool chargecontrol $1 failed: $out"
+        return 1
+    fi
+}
+
+write_state() {
+    local tmp
+    tmp=$(mktemp "$RUN_DIR/.state.XXXXXX") || return
+    {
+        echo "mode=$1"
+        echo "lower=$LOWER"
+        echo "upper=$UPPER"
+        echo "enabled=$ENABLED"
+        echo "full_once=$2"
+        echo "capacity=$3"
+        echo "charger=$4"
+        echo "current_ma=$5"
+        echo "sleeping=$6"
+        echo "updated=$(date +%s)"
+    } > "$tmp"
+    chmod 644 "$tmp"
+    mv -f -- "$tmp" "$STATE"
+}
+
+apply() {
+    local why=${1:-event} bat cap status charger=0 full_once=off last want
+    local sleeping=0 last_ma want_ma
+
+    bat=$(battery_dir) || { log "no battery"; return 0; }
+    cap=$(cat "$bat/capacity" 2>/dev/null)
+    [[ $cap =~ ^[0-9]+$ ]] || { log "unreadable capacity"; return 0; }
+    status=$(cat "$bat/status" 2>/dev/null)
+    on_charger && charger=1
+    last=$(read_state_mode)
+    last_ma=$(read_state_current)
+    case $why in
+        sleep-pre*)  : > "$SLEEPING" ;;
+        sleep-post*) rm -f -- "$SLEEPING" ;;
+    esac
+    [[ -e $SLEEPING ]] && sleeping=1
+
+    if request_present; then
+        full_once=pending
+        if [[ -e $REACHED ]] || (( cap >= 100 )) || [[ $status == Full ]]; then
+            : > "$REACHED"
+            full_once=reached
+            if (( ! charger )); then
+                # Reached 100 % and now on battery: back to the limit.
+                rm -f -- "$REQUEST" "$REACHED"
+                full_once=off
+                log "full charge done; limit back on"
+            fi
+        fi
+    else
+        rm -f -- "$REACHED"
+    fi
+
+    if [[ $full_once != off || $ENABLED != 1 ]]; then
+        want=normal
+    elif (( cap >= UPPER )); then
+        want=idle
+    elif (( sleeping && cap > LOWER )); then
+        # Nothing runs while suspended to stop a charge at UPPER, so hold it
+        # wherever it is in the band. After wake it stays idle (the band's
+        # last mode) until it drains to LOWER.
+        want=idle
+    elif (( cap <= LOWER )); then
+        want=normal
+    else
+        want=${last:-normal}
+    fi
+
+    # Set every time, not only on a change: the EC may drop back to normal
+    # on its own (charger replugged, resume), and there's no GET to ask.
+    set_mode "$want" || want=${last:-unknown}
+    [[ $want != "$last" ]] && log "$why: ${cap}% charger=$charger → $want (band $LOWER–$UPPER, full-once $full_once)"
+
+    # The cap: a trickle while asleep above TRICKLE_ABOVE, none otherwise.
+    # Mid-sleep runs keep what sleep-pre chose. Sent at the sleep edges
+    # and whenever it changes; a failure is logged once, not every minute.
+    if [[ $why == sleep-pre* ]]; then
+        want_ma=$MAX_MA
+        # Not while "charge to 100% once" is on (or the limit is off):
+        # that charge goes at full speed, asleep too.
+        [[ $full_once == off && $ENABLED == 1 ]] \
+            && (( TRICKLE_MA > 0 && cap > TRICKLE_ABOVE )) && want_ma=$TRICKLE_MA
+    elif (( sleeping )); then
+        want_ma=${last_ma:-$MAX_MA}
+    else
+        want_ma=$MAX_MA
+    fi
+    if [[ $why == sleep-* || $want_ma != "$last_ma" ]]; then
+        set_current "$want_ma"
+        [[ $want_ma != "$last_ma" ]] && log "$why: charge current cap ${want_ma} mA"
+    fi
+
+    write_state "$want" "$full_once" "$cap" "$charger" "$want_ma" "$sleeping"
+}
+
+case ${1:-apply} in
+    apply)
+        [[ $EUID -eq 0 ]] || { echo "run as root" >&2; exit 1; }
+        install -d -m 755 "$RUN_DIR"
+        [[ -d $REQ_DIR && ! -L $REQ_DIR ]] || { rm -rf -- "$REQ_DIR"; install -d -m 2775 -g wheel "$REQ_DIR"; }
+        exec 9> "$LOCK"
+        flock -w 10 9 || { log "lock busy"; exit 0; }
+        apply "${2:-event}"
+        ;;
+    status)
+        cat "$STATE" 2>/dev/null || echo "no state yet"
+        [[ -f $REQUEST ]] && echo "request=full-once"
+        ;;
+    *)
+        echo "usage: $0 apply [why] | status" >&2
+        exit 2
+        ;;
+esac
+exit 0

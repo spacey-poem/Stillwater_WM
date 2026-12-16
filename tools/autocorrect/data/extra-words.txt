@@ -1,0 +1,52 @@
+# Words the corpus lists can't supply as-is, merged into en_US.freq by
+# gen-freq.py as "word count" (counts on the en_full.txt subtitle scale).
+#
+# Contractions: both source lists tokenize "don't" as "don" + "'t", so
+# their counts are approximated from the stem's count there.
+don't 4150000
+I'm 4380000
+it's 3500000
+that's 1500000
+can't 1100000
+didn't 1000000
+what's 900000
+I'll 900000
+you're 1000000
+I've 700000
+we're 600000
+he's 700000
+there's 500000
+doesn't 500000
+isn't 450000
+won't 400000
+let's 450000
+they're 350000
+wasn't 300000
+she's 400000
+we'll 250000
+you've 200000
+haven't 250000
+wouldn't 250000
+couldn't 200000
+aren't 150000
+you'll 250000
+I'd 450000
+you'd 150000
+shouldn't 80000
+hasn't 50000
+weren't 60000
+we've 120000
+they'll 60000
+they've 50000
+he'll 60000
+she'll 40000
+who's 120000
+where's 100000
+how's 50000
+here's 120000
+# Chat words hunspell doesn't know but people type constantly — kept as
+# valid targets so they're never "corrected" into something else.
+lol 953000
+omg 557000
+btw 200000
+thx 50000

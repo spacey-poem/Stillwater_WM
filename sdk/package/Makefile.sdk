@@ -1,0 +1,75 @@
+# Stillwater WM Application & Plugin SDK (Standalone Package Makefile)
+#
+# Targets:
+#   make skia                  - Install Skia (chrome/m157) if not already installed
+#   make settings              - Build the Settings starter app against the packaged UI Kit
+#   make files-plugin          - Build the sample stillwater-files-neo plugin (.so)
+#   make install-files-plugin  - Install the sample plugin to ~/.local/share/stillwater/files-plugins
+#   make clean                 - Clean build artifacts
+
+SDK_ROOT   := $(abspath .)
+SKIA_DIR   ?= $(HOME)/.local/opt/skia-m157
+BUILD_DIR  ?= $(SDK_ROOT)/build
+BUILD_TYPE ?= RelWithDebInfo
+JOBS       ?= $(shell nproc 2>/dev/null || echo 4)
+
+SKIA_CMAKE := $(SKIA_DIR)/lib/cmake/Skia/SkiaConfig.cmake
+
+.PHONY: all skia settings files-plugin install-files-plugin bar-widget install-bar-widget desktop-widget install-desktop-widget clean help
+
+all: settings files-plugin bar-widget desktop-widget
+
+help:
+	@echo "Stillwater WM SDK (Standalone) targets:"
+	@echo "  make skia                  Install Skia m157 if needed (SKIA_DIR=$(SKIA_DIR))"
+	@echo "  make settings              Build the Settings starter app (stillwater-settings)"
+	@echo "  make files-plugin          Build sample files-neo plugin (.so)"
+	@echo "  make install-files-plugin  Install sample plugin to ~/.local/share/stillwater/files-plugins"
+	@echo "  make clean                 Clean $(BUILD_DIR)"
+
+skia:
+	@chmod +x $(SDK_ROOT)/scripts/install-skia.sh $(SDK_ROOT)/scripts/skia-build.sh
+	@MYSHELL_SKIA_DIR="$(SKIA_DIR)" $(SDK_ROOT)/scripts/install-skia.sh
+
+$(SKIA_CMAKE):
+	@echo "Skia not found at $(SKIA_DIR). Running scripts/install-skia.sh..."
+	@$(MAKE) skia
+
+settings: $(SKIA_CMAKE)
+	cmake -S $(SDK_ROOT)/starters/settings -B $(BUILD_DIR)/settings \
+		-DCMAKE_BUILD_TYPE=$(BUILD_TYPE) \
+		-DBUILD_TESTING=OFF \
+		-DSTILLWATER_SDK_DIR="$(SDK_ROOT)" \
+		-DMYSHELL_SKIA_DIR="$(SKIA_DIR)" \
+		-DMYSHELL_SKIA_RPATH="$(SKIA_DIR)/lib"
+	cmake --build $(BUILD_DIR)/settings -j$(JOBS)
+
+files-plugin:
+	$(MAKE) -C $(SDK_ROOT)/examples/files-plugin \
+		SDK_ROOT="$(SDK_ROOT)" SKIA_DIR="$(SKIA_DIR)" BUILD_DIR="$(BUILD_DIR)/files-plugin"
+
+install-files-plugin: files-plugin
+	$(MAKE) -C $(SDK_ROOT)/examples/files-plugin \
+		SDK_ROOT="$(SDK_ROOT)" SKIA_DIR="$(SKIA_DIR)" BUILD_DIR="$(BUILD_DIR)/files-plugin" install
+
+bar-widget:
+	$(MAKE) -C $(SDK_ROOT)/examples/bar-widget \
+		SDK_ROOT="$(SDK_ROOT)" SKIA_DIR="$(SKIA_DIR)" BUILD_DIR="$(BUILD_DIR)/bar-widget"
+
+install-bar-widget: bar-widget
+	$(MAKE) -C $(SDK_ROOT)/examples/bar-widget \
+		SDK_ROOT="$(SDK_ROOT)" SKIA_DIR="$(SKIA_DIR)" BUILD_DIR="$(BUILD_DIR)/bar-widget" install
+
+desktop-widget:
+	$(MAKE) -C $(SDK_ROOT)/examples/desktop-widget \
+		SDK_ROOT="$(SDK_ROOT)" SKIA_DIR="$(SKIA_DIR)" BUILD_DIR="$(BUILD_DIR)/desktop-widget"
+
+install-desktop-widget: desktop-widget
+	$(MAKE) -C $(SDK_ROOT)/examples/desktop-widget \
+		SDK_ROOT="$(SDK_ROOT)" SKIA_DIR="$(SKIA_DIR)" BUILD_DIR="$(BUILD_DIR)/desktop-widget" install
+
+clean:
+	rm -rf "$(BUILD_DIR)"
+	$(MAKE) -C $(SDK_ROOT)/examples/files-plugin clean
+	$(MAKE) -C $(SDK_ROOT)/examples/bar-widget clean
+	$(MAKE) -C $(SDK_ROOT)/examples/desktop-widget clean

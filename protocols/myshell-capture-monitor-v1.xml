@@ -1,0 +1,207 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<protocol name="myshell_capture_monitor_v1">
+
+  <copyright>
+    Copyright © 2026 MyShell
+    Permission is hereby granted, free of charge, to any person obtaining a
+    copy of this software and associated documentation files (the "Software"),
+    to deal in the Software without restriction, including without limitation
+    the rights to use, copy, modify, merge, publish, distribute, sublicense,
+    and/or sell copies of the Software, and to permit persons to whom the
+    Software is furnished to do so, subject to the following conditions:
+    The above copyright notice and this permission notice (including the next
+    paragraph) shall be included in all copies or substantial portions of the
+    Software.
+    THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+    IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+    FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.  IN NO EVENT SHALL
+    THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+    LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+    FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+    DEALINGS IN THE SOFTWARE.
+  </copyright>
+
+  <interface name="zmyshell_capture_monitor_v1" version="2">
+    <description summary="report which clients are capturing the screen">
+      Lets the privileged shell client (telemetry-service) see every client
+      that captures screen contents through the compositor, so it can show
+      a screen-recording indicator and log screenshots. It is the
+      compositor half of the shell's privacy monitor; camera and microphone
+      use come from PipeWire instead (see
+      dbus/org.myshell.PrivacyMonitor1.xml).
+
+      Covered capture paths are wlr-screencopy-unstable-v1 and
+      ext-image-copy-capture-v1, whether capturing a whole output, a region
+      of one, or a single window (ext-foreign-toplevel-image-capture-source).
+
+      Captures are reported in one of two shapes:
+
+      - A continuous capture (screen recording, screen sharing, a live
+        preview) is a zmyshell_capture_session_v1 object, created by the
+        session event and ended by its stopped event.
+      - A one-off frame (a screenshot) is a single screenshot event.
+
+      ext-image-copy-capture-v1 has explicit sessions, and each one still
+      open 1 second after it was created becomes a capture session here,
+      back-dated to its creation; one closed again within that second was
+      a screenshot (grim, for one, opens a session per screenshot). A
+      pointer-cursor session doesn't count as a capture of its own: it
+      marks the same client's capture as including the cursor.
+      wlr-screencopy has no sessions,
+      only individual frames. For it, the compositor groups frames by
+      (client, source): the first frame starts a pending capture; a second
+      frame within 1 second turns it into a session, back-dated to the
+      first frame; no second frame makes it a screenshot. The session stops
+      once the client has requested no frame for 2 seconds.
+
+      Screen-cast portal backends: xdg-desktop-portal-wlr captures on
+      behalf of the app that asked the portal, so for portal captures the
+      client described here is the portal backend, not that app. The
+      shell identifies the actual app as the consumer of the portal's
+      PipeWire stream. The executable argument of the client event is
+      what lets the shell recognise a portal backend.
+
+      This global exposes what other clients are doing, so the compositor
+      must advertise it only to the shell client, never to ordinary apps.
+    </description>
+
+    <enum name="source_type">
+      <entry name="output" value="0" summary="a whole output, or a region of one"/>
+      <entry name="toplevel" value="1" summary="a single window"/>
+    </enum>
+
+    <enum name="capture_protocol">
+      <entry name="wlr_screencopy_v1" value="0"/>
+      <entry name="ext_image_copy_capture_v1" value="1"/>
+    </enum>
+
+    <request name="destroy" type="destructor">
+      <description summary="stop receiving capture reports">
+        Destroys the monitor. Session objects it created stay valid, but
+        receive no further events except stopped, which the compositor
+        sends to each of them immediately.
+      </description>
+    </request>
+
+    <event name="session">
+      <description summary="a continuous capture started">
+        A client started capturing continuously. The new object's events
+        describe it, followed by done.
+
+        When the monitor is first bound, this event is sent once for every
+        capture already in progress, so a shell that restarts mid-recording
+        sees it straight away.
+      </description>
+      <arg name="session" type="new_id" interface="zmyshell_capture_session_v1"/>
+    </event>
+
+    <event name="screenshot">
+      <description summary="a client captured a single frame">
+        A client captured one frame and requested no more (see the
+        wlr-screencopy grouping rule above). Sent once per screenshot,
+        after that grouping delay, and only to log it: it doesn't change
+        what is in use.
+      </description>
+      <arg name="pid" type="int" summary="capturing client's pid, 0 if unknown"/>
+      <arg name="executable" type="string" summary="capturing client's /proc/pid/exe target, empty if unknown"/>
+      <arg name="app_id" type="string" summary="app_id of the capturing client's first mapped toplevel, empty if it has none"/>
+      <arg name="source_type" type="uint" enum="source_type"/>
+      <arg name="source_name" type="string" summary="output name (e.g. eDP-1) for output, window title for toplevel"/>
+      <arg name="window_id" type="uint" summary="compositor window id (as in the shell IPC's window list) for toplevel, 0 for output"/>
+      <arg name="protocol" type="uint" enum="capture_protocol"/>
+    </event>
+    <request name="set_blank" since="2">
+      <description summary="send gray frames to an executable's captures">
+        While set, every capture made by a client whose executable (the
+        executable argument of the client event) is exactly this path gets
+        frames filled with solid gray instead of screen contents. It takes
+        effect from the very first frame, so a screenshot or a capture that
+        starts later is covered too, and immediately for captures already
+        running. The capture otherwise carries on as normal: the client isn't
+        told, and its sessions and screenshots are still reported.
+
+        Sending it again for the same path with blank 0 lifts it. The set is
+        per monitor object and is dropped with it.
+      </description>
+      <arg name="executable" type="string"/>
+      <arg name="blank" type="uint" summary="1 to send gray frames, 0 for the real contents"/>
+    </request>
+  </interface>
+
+  <interface name="zmyshell_capture_session_v1" version="2">
+    <description summary="one continuous screen capture">
+      Describes a single continuous capture: which client, of what, and
+      how. The compositor sends client, source and protocol, then cursor
+      if applicable, then done. Any of them may be sent again later
+      (for example, if a captured window's title changes), each batch
+      followed by done again. The description applies atomically at each
+      done.
+
+      The capture remains in use until stopped. Since version 2 the
+      description also includes blanked.
+    </description>
+
+    <request name="destroy" type="destructor">
+      <description summary="destroy the session object">
+        Only releases this object; it does not affect the capture itself.
+        Clients should destroy the object after stopped.
+      </description>
+    </request>
+
+    <event name="client">
+      <description summary="who is capturing"/>
+      <arg name="pid" type="int" summary="capturing client's pid, 0 if unknown"/>
+      <arg name="executable" type="string" summary="capturing client's /proc/pid/exe target, empty if unknown"/>
+      <arg name="app_id" type="string" summary="app_id of the capturing client's first mapped toplevel, empty if it has none"/>
+    </event>
+
+    <event name="source">
+      <description summary="what is being captured"/>
+      <arg name="source_type" type="uint" enum="zmyshell_capture_monitor_v1.source_type"/>
+      <arg name="source_name" type="string" summary="output name for output, window title for toplevel"/>
+      <arg name="window_id" type="uint" summary="compositor window id for toplevel, 0 for output"/>
+    </event>
+
+    <event name="protocol">
+      <description summary="which capture protocol the client uses"/>
+      <arg name="protocol" type="uint" enum="zmyshell_capture_monitor_v1.capture_protocol"/>
+    </event>
+
+    <event name="cursor">
+      <description summary="the capture includes the pointer">
+        Sent if the frames include the cursor. Informational only.
+      </description>
+    </event>
+
+    <event name="done">
+      <description summary="the description is complete">
+        All events describing the capture so far have been sent.
+      </description>
+    </event>
+
+    <event name="stopped">
+      <description summary="the capture ended">
+        The client stopped capturing, or disconnected. No further events
+        are sent for this session.
+      </description>
+    </event>
+    <request name="set_blank" since="2">
+      <description summary="send gray frames to this capture">
+        Like zmyshell_capture_monitor_v1.set_blank, for this one capture
+        only. For a capture made by a screen-cast portal backend, which
+        captures on behalf of several apps, this is how a single one of them
+        is given gray frames.
+      </description>
+      <arg name="blank" type="uint" summary="1 to send gray frames, 0 for the real contents"/>
+    </request>
+
+    <event name="blanked" since="2">
+      <description summary="whether this capture receives gray frames">
+        Sent as part of the description (before done) whenever it changes:
+        1 while this capture receives gray frames, through either set_blank
+        request, 0 when it receives the real contents.
+      </description>
+      <arg name="blanked" type="uint"/>
+    </event>
+  </interface>
+</protocol>

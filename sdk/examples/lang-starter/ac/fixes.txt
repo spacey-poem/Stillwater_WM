@@ -1,0 +1,3 @@
+# typo	correction
+langage	langue
+claver	clavier

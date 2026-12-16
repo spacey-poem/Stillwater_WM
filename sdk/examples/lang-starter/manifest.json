@@ -1,0 +1,34 @@
+{
+  "id": "org.example.lang.starter",
+  "name": "French Starter Pack",
+  "version": "1.0.0",
+  "sdk": "1",
+  "author": "Stillwater",
+  "description": "Data-only .swlang template: UI plural-map catalog, AZERTY XKB layout, and UTF-8 autocorrect lexicon.",
+  "contributes": {
+    "languages": [
+      {
+        "locale": "fr_FR",
+        "nativeName": "Français",
+        "direction": "ltr",
+        "ui": {
+          "catalog": "ui/fr_FR.json"
+        },
+        "inputs": [
+          {
+            "id": "fr-azerty",
+            "title": "Français (AZERTY)",
+            "badge": "FR",
+            "xkb": { "layout": "fr", "variant": "" },
+            "ime": { "kind": "none" },
+            "autocorrect": {
+              "freq": "ac/fr.freq",
+              "fixes": "ac/fixes.txt",
+              "keyboard": "ac/keyboard.json"
+            }
+          }
+        ]
+      }
+    ]
+  }
+}

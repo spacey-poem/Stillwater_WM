@@ -1,0 +1,18 @@
+# The packages a prebuilt Stillwater needs on each distribution: the libraries in system-libs.txt
+# plus what the session uses at run time (keyboard maps, a font, Mesa's drivers, D-Bus).
+# The release's install.sh reads this file (beside it in the tarball) to name what's missing,
+# and scripts/dist/smoke-test.sh installs exactly these in clean containers, so the lists are
+# tested, not guessed.
+#
+#   IDS KIND PACKAGE...
+#   IDS: /etc/os-release ID values, comma separated (ID_LIKE is tried after ID)
+#   KIND: required (the session doesn't start without it) or recommended (a feature needs it)
+
+debian,ubuntu required libegl1 libgles2 libgbm1 libdrm2 libgl1-mesa-dri libwayland-client0 libwayland-server0 libwayland-egl1 libwayland-cursor0 libxkbcommon0 xkb-data libinput10 libudev1 libseat1 libsystemd0 libpam0g zlib1g libpulse0 libcurl4 libglib2.0-0 libcairo2 libpango-1.0-0 libpangocairo-1.0-0 libfreetype6 libfontconfig1 fonts-dejavu-core libharfbuzz0b libharfbuzz-subset0 libpixman-1-0 libxcb1 libexpat1 libsqlite3-0 libsecret-1-0 libpng16-16 libwebp7 libwebpdemux2 libwebpmux3 dbus
+debian,ubuntu recommended adwaita-icon-theme libmpv2 libargon2-1 libssl3 cryptsetup-bin libbpf1 swayidle swaylock wl-clipboard xdg-utils tesseract-ocr hunspell-en-us fuse3
+
+fedora required mesa-libEGL mesa-libgbm mesa-dri-drivers libglvnd-egl libglvnd-gles libdrm libwayland-client libwayland-server libwayland-egl libwayland-cursor libxkbcommon xkeyboard-config libinput systemd-libs libseat pam zlib-ng-compat pulseaudio-libs libcurl glib2 cairo pango freetype fontconfig dejavu-sans-fonts harfbuzz pixman libxcb expat sqlite-libs libsecret libpng libwebp dbus-daemon
+fedora recommended adwaita-icon-theme mpv-libs libargon2 openssl-libs cryptsetup libbpf swayidle swaylock wl-clipboard xdg-utils tesseract hunspell-en fuse3
+
+arch required mesa libglvnd libdrm wayland libxkbcommon xkeyboard-config libinput systemd-libs seatd pam zlib libpulse curl glib2 cairo pango freetype2 fontconfig ttf-dejavu harfbuzz pixman libxcb expat sqlite libsecret libpng libwebp dbus
+arch recommended adwaita-icon-theme mpv argon2 openssl cryptsetup libbpf swayidle swaylock wl-clipboard xdg-utils tesseract hunspell-en_us fuse3

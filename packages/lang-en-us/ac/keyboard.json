@@ -1,0 +1,5 @@
+{
+  "rows": ["qwertyuiop", "asdfghjkl", "zxcvbnm"],
+  "offsets": [0.0, 0.25, 0.75],
+  "soundAlike": ["ck", "cs", "sz", "iy", "fv", "gj"]
+}

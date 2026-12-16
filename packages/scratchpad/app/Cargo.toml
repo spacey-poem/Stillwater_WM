@@ -1,0 +1,19 @@
+# The scratchpad's app part (app.wasm, world standalone).
+# Built by ../build.sh for wasm32-unknown-unknown, then made a component.
+[package]
+name = "scratchpad-app"
+version = "1.0.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+wit-bindgen = "0.64"
+
+[profile.release]
+opt-level = "s"
+panic = "abort"
+
+[workspace]

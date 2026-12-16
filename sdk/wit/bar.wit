@@ -1,0 +1,82 @@
+package stillwater:plugin@1.0.0;
+
+/// What a bar is given: a stable subset of the host's bar model.
+interface bar-model {
+    use wm.{window-id, workspace-id};
+
+    enum edge { top, bottom, left, right }
+
+    record cell {
+        window: window-id,
+        app-id: string,
+        title: string,
+        focused: bool,
+    }
+
+    record group {
+        workspace: workspace-id,
+        active: bool,
+        cells: list<cell>,
+    }
+
+    /// `key` is what `status:<key>` targets refer to.
+    record status-item {
+        key: string,
+        icon: string,
+        label: option<string>,
+        active: bool,
+    }
+
+    record media {
+        playing: bool,
+        title: string,
+        artist: string,
+    }
+
+    record bar-state {
+        /// Logical px of the bar's area, and device px per logical px.
+        width: f32,
+        height: f32,
+        scale: f32,
+        /// For mirrorable styles: the edge Settings chose.
+        edge: edge,
+        groups: list<group>,
+        minimized: list<cell>,
+        /// Pinned apps not running (icon keys `app:<app-id>`).
+        pins: list<string>,
+        status: list<status-item>,
+        media: option<media>,
+        /// The host's formatted clock ("14:05", "Thu 4 Dec").
+        clock: string,
+        overview: bool,
+        fullscreen: bool,
+        /// The target key of the open popout, if any.
+        open-popout: option<string>,
+    }
+}
+
+/// A whole bar. The style's spec (edge, frame, thickness, ...) is in the manifest.
+interface bar-style {
+    use types.{rect};
+    use surface.{surface};
+    use draw.{canvas};
+    use input-types.{pointer-event, key-event};
+    use bar-model.{bar-state};
+
+    resource bar {
+        /// `stash` is what `stash` returned before a reload, if any.
+        constructor(style-id: string, host: surface, stash: option<list<u8>>);
+        /// Only when the state changed.
+        update: func(state: bar-state);
+        frame: func(now-ms: u64);
+        paint: func(c: borrow<canvas>);
+        pointer: func(e: pointer-event) -> bool;
+        key: func(e: key-event) -> bool;
+        /// The target under the pointer: "start", "clock", "status:<key>", "media", "quick:<n>",
+        /// "cell:<window-id>", "ws:<workspace-id>". The host opens popouts and runs actions for them.
+        hovered: func() -> option<string>;
+        /// Where a target is, so the host can anchor its popout.
+        target-rect: func(target: string) -> option<rect>;
+        stash: func() -> list<u8>;
+    }
+}

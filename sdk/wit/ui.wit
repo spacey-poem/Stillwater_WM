@@ -1,0 +1,488 @@
+package stillwater:plugin@1.0.0;
+
+/// The system look. Changes (dark mode, palette) arrive as `surface` invalidations.
+interface theme {
+    use types.{color};
+
+    record palette {
+        background: color,
+        surface: color,
+        surface-variant: color,
+        on-surface: color,
+        on-surface-variant: color,
+        primary: color,
+        on-primary: color,
+        accent: color,
+        outline: color,
+        error: color,
+    }
+
+    record metrics {
+        /// Card and control corner radius.
+        radius: f32,
+        /// Window frame radius.
+        window-radius: f32,
+        font-size: f32,
+        /// Device pixels per logical pixel of the surface being painted.
+        scale: f32,
+    }
+
+    current-palette: func() -> palette;
+    current-metrics: func() -> metrics;
+    is-dark: func() -> bool;
+}
+
+interface input-types {
+    use types.{point};
+
+    enum mouse-button { left, right, middle }
+
+    flags modifiers { shift, ctrl, alt, super }
+
+    variant pointer-event {
+        enter(point),
+        motion(point),
+        leave,
+        press(tuple<point, mouse-button>),
+        release(tuple<point, mouse-button>),
+        /// Position, then dx and dy in logical px.
+        scroll(tuple<point, f32, f32>),
+    }
+
+    record key-event {
+        /// An XKB keysym.
+        sym: u32,
+        mods: modifiers,
+        /// False: the key was let go. Apps (stillwater-app) hear releases, Shift and Space included,
+        /// to know what is held; popouts and widgets hear presses only.
+        pressed: bool,
+        /// The text the key produced, if any.
+        text: option<string>,
+    }
+
+    /// What a control did (see `controls`).
+    variant control-value {
+        clicked,
+        toggled(bool),
+        changed(f32),
+        edited(string),
+        submitted(string),
+    }
+}
+
+/// The host's handle on one of the plugin's surfaces (a popout, a desktop widget, the bar, a page).
+interface surface {
+    use types.{extent};
+
+    resource surface {
+        /// Logical size.
+        extent: func() -> extent;
+        /// Paint again before the next frame.
+        invalidate: func();
+        /// Call `frame` then `paint` on the next display frame (ask again each frame while animating).
+        request-frame: func();
+        /// Popouts and app windows: close it (an app window closes without `close-requested`).
+        close: func();
+        /// Starts moving the window with the pointer (from a press on the app's own header). Only an
+        /// app's window moves; elsewhere nothing happens.
+        begin-move: func();
+    }
+}
+
+/// Drawing. Calls are recorded by the host and replayed until the next paint.
+interface draw {
+    use types.{color, point, extent, rect};
+
+    record radii { tl: f32, tr: f32, br: f32, bl: f32 }
+
+    /// stroke-width 0 fills.
+    record paint {
+        color: color,
+        stroke-width: f32,
+    }
+
+    enum weight { regular, medium, bold }
+    enum align { start, center, end }
+
+    record text-style {
+        size: f32,
+        weight: weight,
+        color: color,
+        align: align,
+        /// Wrap (or ellipsize past max-lines) at this width; center / end align within it, from the x of
+        /// `text`'s `at` (the top-left of the text's box).
+        max-width: option<f32>,
+        /// 0: unlimited.
+        max-lines: u32,
+    }
+
+
+    /// How what is drawn lands on what is there (Porter-Duff and the usual separable modes).
+    enum blend { normal, multiply, screen, overlay, darken, lighten, plus, source, clear, dest-in, dest-out, source-in, source-atop }
+    enum cap { butt, round, square }
+    enum join { miter, round, bevel }
+    /// A gradient's colour at `offset` (0..1 along it).
+    record stop { offset: f32, color: color }
+    variant fill {
+        solid(color),
+        /// From the first point to the second.
+        linear(tuple<point, point, list<stop>>),
+        /// From a centre out to a radius.
+        radial(tuple<point, f32, list<stop>>),
+    }
+    /// The full form of `paint`, for `draw-path` and `draw-run`.
+    record pen {
+        fill: fill,
+        /// 0 fills the shape (or the glyphs); else its outline, this wide.
+        stroke-width: f32,
+        cap: cap,
+        join: join,
+        /// Dash lengths, on then off, repeating (empty: solid); `dash-offset` shifts them along.
+        dash: list<f32>,
+        dash-offset: f32,
+        blend: blend,
+        antialias: bool,
+    }
+    record drop-shadow { dx: f32, dy: f32, blur: f32, color: color }
+    /// One step a `layer` goes through before it is composed, in canvas units.
+    variant effect {
+        /// Gaussian, sigma across and down.
+        blur(tuple<f32, f32>),
+        /// The layer's own shadow under it: offset, blur sigma, colour.
+        shadow(drop-shadow),
+        /// 20 numbers, row-major: each of r, g, b, a out = row . [r, g, b, a, 1], on straight
+        /// (unpremultiplied) 0..1 values; clamped after.
+        color-matrix(list<f32>),
+        /// Levels per channel (2..255).
+        posterize(f32),
+        /// 0 none; 1 a strong unsharp edge.
+        sharpen(f32),
+        /// Square blocks this many canvas units wide, from the layer's origin.
+        pixelate(f32),
+    }
+    /// A font from the system's fonts (fontconfig picks the nearest; missing glyphs fall back).
+    record font {
+        /// "" for the system's UI family.
+        family: string,
+        size: f32,
+        /// 100 (thin) .. 400 (regular) .. 900 (black).
+        weight: u16,
+        /// 1 (ultra-condensed) .. 5 (normal) .. 9 (ultra-expanded).
+        width: u8,
+        italic: bool,
+    }
+    record font-metrics {
+        /// Above the baseline (positive).
+        ascent: f32,
+        descent: f32,
+        /// Baseline to baseline.
+        line-height: f32,
+    }
+    enum image-format { png, jpeg, webp }
+    /// nearest: hard pixels (zoomed-in editing); linear; smooth: mipmapped, for scaling down.
+    enum sampling { nearest, linear, smooth }
+
+    resource path {
+        constructor();
+        move-to: func(p: point);
+        line-to: func(p: point);
+        quad-to: func(c: point, p: point);
+        cubic-to: func(c1: point, c2: point, p: point);
+        close: func();
+    }
+
+    resource image {
+        /// width * height * 4 bytes, RGBA, not premultiplied.
+        from-rgba: static func(width: u32, height: u32, pixels: list<u8>) -> result<image, string>;
+        /// PNG, JPEG, WebP or SVG bytes (e.g. from assets/ or storage).
+        decode: static func(bytes: list<u8>) -> result<image, string>;
+        extent: func() -> extent;
+        /// The pixels, width * height * 4 bytes RGBA, not premultiplied.
+        pixels: func() -> result<list<u8>, string>;
+        /// The image as a file. quality: 1..100 for JPEG and WebP (PNG ignores it).
+        encode: func(format: image-format, quality: u8) -> result<list<u8>, string>;
+        /// Decodes on the system's worker threads, so a paint never waits for a picture: returns a
+        /// ticket at once. When it is done the app's `setting-changed` gets ("image:<ticket>",
+        /// boolean ok); then `take-decoded(ticket)` gives the image, once. `max-side` > 0 scales a
+        /// larger picture down to it (a thumbnail from a photo). Use it for anything that arrives
+        /// while the app is on screen (downloads, a cache on disk); `decode` blocks the app.
+        /// An error: this host decodes only at once (use `decode`).
+        decode-later: static func(bytes: list<u8>, max-side: u32) -> result<u32, string>;
+        take-decoded: static func(ticket: u32) -> result<image, string>;
+    }
+
+    resource canvas {
+        extent: func() -> extent;
+        save: func();
+        restore: func();
+        translate: func(dx: f32, dy: f32);
+        scale: func(sx: f32, sy: f32);
+        clip: func(r: rect, corners: radii);
+        /// Until the matching restore, everything is drawn at this opacity.
+        opacity: func(alpha: f32);
+
+        clear: func(c: color);
+        rect: func(r: rect, corners: radii, p: paint);
+        oval: func(r: rect, p: paint);
+        line: func(a: point, b: point, p: paint);
+        path: func(shape: borrow<path>, p: paint);
+        text: func(s: string, at: point, style: text-style);
+        /// A kit glyph name, `app:<app-id>`, or an `assets/` file; tint none keeps its colors.
+        icon: func(name: string, r: rect, tint: option<color>);
+        image: func(img: borrow<image>, r: rect, corners: radii);
+        /// The compositor's shadow, height `elevation`.
+        shadow: func(r: rect, corners: radii, elevation: f32);
+        /// The compositor's blur of what is behind the surface, inside this shape.
+        glass: func(r: rect, corners: radii);
+
+        /// Turns what follows about the current origin, clockwise.
+        rotate: func(degrees: f32);
+        /// Until the matching restore, nothing is drawn outside this shape (antialiased).
+        clip-path: func(shape: borrow<path>);
+        /// Until the matching restore, everything is drawn into a layer of its own; at the restore
+        /// the layer goes through `effects` in order and lands at `alpha` with `blend`. `bounds`
+        /// (none: all of it) limits the layer's size, not what effects may spread into.
+        layer: func(bounds: option<rect>, alpha: f32, mode: blend, effects: list<effect>);
+        draw-path: func(shape: borrow<path>, p: pen);
+        /// The part `src` of the image (in its pixels) into `dst`, without edge antialiasing, so
+        /// tiles drawn side by side meet without seams (clip-path gives a smooth outer edge).
+        /// Sampling may read up to a pixel past `src`: a tile carries a pixel of its neighbours
+        /// round it (an apron) to blend across the join.
+        draw-image: func(img: borrow<image>, src: rect, dst: rect, alpha: f32, sampling: sampling);
+        /// One line of text, shaped (kerning, ligatures, fallback for missing glyphs), its baseline
+        /// starting at `at`. A pen with a stroke width draws the glyphs' outline.
+        draw-run: func(s: string, at: point, f: font, p: pen);
+        /// Begins a tiled FBO-cached scroll box for `id` in `viewport` (content height `content-height`,
+        /// scroll offset `scroll-y`, invalidation hash `content-hash`). Returns `true` when content
+        /// must be drawn in content-local coordinates (0, 0)..(viewport.width, content-height), or
+        /// `false` when cached FBO tiles are still valid. Always pair with `end-scroll-box`.
+        begin-scroll-box: func(id: string, viewport: rect, content-height: f32, scroll-y: f32, content-hash: u64) -> bool;
+        end-scroll-box: func();
+    }
+
+    /// An offscreen picture to draw into (outside a paint, any time): exporting, flattening,
+    /// reading back what was drawn. At most 8192 px a side.
+    resource raster {
+        constructor(width: u32, height: u32);
+        /// Its canvas, starting clear; the same pixels each time it is asked for.
+        canvas: func() -> canvas;
+        /// What it holds now, as an image.
+        snapshot: func() -> result<image, string>;
+    }
+
+    measure-text: func(s: string, style: text-style) -> extent;
+    /// Asset bytes from the plugin's own assets/ folder.
+    asset: func(name: string) -> option<list<u8>>;
+
+    metrics-of: func(f: font) -> font-metrics;
+    /// The caret's x after each character of `s` (one number per Unicode scalar value), shaped as
+    /// `draw-run` draws it: the run's width is the last.
+    measure-run: func(s: string, f: font) -> list<f32>;
+    /// Whether fontconfig has this family (else another stands in).
+    has-font: func(family: string) -> bool;
+}
+
+/// Native controls: drawn now, interactive through ids. The host tracks hover, press and focus by
+/// id and calls the surface's exported `control(id, value)` when one is used.
+interface controls {
+    use types.{rect};
+    use draw.{canvas, image};
+
+    enum emphasis { filled, tonal, outlined, text }
+    /// Where a tooltip stands beside its control (the other side when there's no room).
+    enum tip-side { above, below, right, left }
+
+    button: func(c: borrow<canvas>, id: string, r: rect, label: string, icon: option<string>, kind: emphasis);
+    icon-button: func(c: borrow<canvas>, id: string, r: rect, icon: string);
+    toggle: func(c: borrow<canvas>, id: string, r: rect, on: bool);
+    slider: func(c: borrow<canvas>, id: string, r: rect, v: f32, min: f32, max: f32);
+    text-field: func(c: borrow<canvas>, id: string, r: rect, text: string, placeholder: string);
+    /// A multi-line editor. The host keeps the caret, the selection, undo, the clipboard (cut, copy,
+    /// paste never reach the plugin) and scrolling; `edited` reports each change. Pass back the
+    /// text you were last told: different text replaces the editor's (a new page, a reset).
+    text-area: func(c: borrow<canvas>, id: string, r: rect, text: string, placeholder: string);
+    /// A row with a title, an optional subtitle and icon: clicked as a whole.
+    list-row: func(c: borrow<canvas>, id: string, r: rect, title: string, subtitle: option<string>, icon: option<string>);
+    /// A navigation row (a side pane's page or list): the theme's radius, never a pill; `selected`
+    /// fills it from where it was clicked (or its centre) and empties it the same way. Clicked as a
+    /// whole; a right click goes to the surface's `pointer`, for the row's menu.
+    nav-row: func(c: borrow<canvas>, id: string, r: rect, title: string, icon: option<string>, selected: bool);
+    /// Gives a text field or text area the keyboard, as a click in it would. Takes effect at the
+    /// next paint that draws the control; an unknown id does nothing.
+    focus: func(id: string);
+    /// A tooltip for the control `id` drawn earlier in this paint: shown once the pointer has rested
+    /// on it half a second. Each "\n" starts a line: the first is the title (a name and its key),
+    /// the rest dimmer (what it does), wrapped at 320 px. At most 6 lines given.
+    tip: func(c: borrow<canvas>, id: string, text: string, side: tip-side);
+    /// Selects bytes [start, end) of a text area's text and scrolls them into view, without moving
+    /// the keyboard (a find's match, shown while the find field keeps typing). At the next paint.
+    select: func(id: string, start: u32, end: u32);
+
+    record segment {
+        value: string,
+        label: string,
+        icon: option<string>,
+    }
+    /// A filter or action chip (32 px high, placed at `r.x, r.y`); `selected` fills it with a check.
+    chip: func(c: borrow<canvas>, id: string, r: rect, label: string, icon: option<string>, selected: bool);
+    /// A segmented pill control (36 px high); clicking a segment emits `control(id, edited(value))`.
+    segmented: func(c: borrow<canvas>, id: string, r: rect, options: list<segment>, value: string);
+    /// A single-line search field with search icon and clear button; emits `edited` and `submitted`.
+    search-field: func(c: borrow<canvas>, id: string, r: rect, text: string, placeholder: string);
+    /// A circular play/pause button (with loading arc) sized to `min(r.w, r.h)`.
+    play-button: func(c: borrow<canvas>, id: string, r: rect, playing: bool, loading: bool);
+    /// A scrollbar thumb along `r`; dragging or clicking emits `changed(new-offset)` in `[0, content - viewport]`.
+    scroll-bar: func(c: borrow<canvas>, id: string, r: rect, offset: f32, content: f32, viewport: f32, horizontal: bool);
+    /// Elevated menu card surface with shadow and pointer blocker (draw before `menu-row`s).
+    menu-card: func(c: borrow<canvas>, id: string, r: rect);
+    /// A menu row with optional icon, shortcut, checkmark, and unfurl tooltip when elided.
+    menu-row: func(c: borrow<canvas>, id: string, r: rect, label: string, icon: option<string>, shortcut: option<string>, checked: bool, destructive: bool);
+    // ---- Content controls: what a media or catalogue app shows (posters, covers, shelves, a
+    // featured banner, ratings, episode or track rows, empty states). Pictures are the app's own
+    // `image`s (decoded from what it downloaded or read): each control cover-crops one to its frame,
+    // shows a glyph in its place until there is one, and fades it in when it arrives. A control with
+    // parts reports a part as `edited(part)`: a tile's menu button "menu", a row's action its value.
+
+    /// A glyph in a disc on a tile's art (a status: "bookmark", "check"). `accent`: the primary
+    /// colour; else the primary container's.
+    record tile-badge { icon: string, accent: bool }
+    record tile-spec {
+        title: string,
+        subtitle: string,
+        /// The glyph shown until the art arrives ("movie", "album", "person").
+        placeholder: string,
+        /// The art's height over its width: 1.5 a poster, 1.0 a cover, 0.5625 a 16:9 still.
+        aspect: f32,
+        /// A circle (a person, an artist).
+        round: bool,
+        badges: list<tile-badge>,
+        /// 0..1: a line along the art's foot (a show half watched).
+        progress: option<f32>,
+        /// A menu button on the art while hovered: `edited("menu")` (a right click asks too).
+        menu: bool,
+        /// A blank, breathing tile while its row loads.
+        loading: bool,
+        enabled: bool,
+    }
+    /// A poster, cover or face over a title (2 lines) and a subtitle (2 lines), `r.w` wide: the art is
+    /// round(r.w * aspect) high. Its cell (8 px round it) lights under the pointer, so leave 16 px
+    /// between tiles. A click is `clicked`.
+    media-tile: func(c: borrow<canvas>, id: string, r: rect, art: option<borrow<image>>, spec: tile-spec);
+    /// Like `media-tile`, with explicit `selected` highlight state for multi-select grids.
+    media-tile-selectable: func(c: borrow<canvas>, id: string, r: rect, art: option<borrow<image>>, spec: tile-spec, selected: bool);
+    /// A media timeline scrubber in `[0, duration-s]` with live hover/drag timestamp preview;
+    /// emits `changed(position-s)`.
+    seek-slider: func(c: borrow<canvas>, id: string, r: rect, position-s: f32, duration-s: f32);
+    enum toast-kind { info, warning, error }
+    /// An in-window pill toast/banner centred at the bottom of `r`.
+    toast: func(c: borrow<canvas>, r: rect, message: string, icon: option<string>, kind: toast-kind);
+    /// The height a tile `width` wide takes at most (two lines of title and two of subtitle): one
+    /// row's height in a grid or a shelf.
+    media-tile-height: func(c: borrow<canvas>, width: f32, aspect: f32) -> f32;
+    /// A picture cut to its corners and cover-cropped to `r` (a glyph on the container colour until
+    /// there is one). radius < 0: the theme's.
+    art: func(c: borrow<canvas>, r: rect, img: option<borrow<image>>, placeholder: string, radius: f32, round: bool);
+
+    record shelf-spec {
+        title: string,
+        /// Dimmer, after the title ("3 of 10 watched").
+        subtitle: option<string>,
+        /// A text button at the right ("See all"): `edited("action")`.
+        action: option<string>,
+        /// Arrows to page the row: `edited("back")`, `edited("forward")`.
+        paging: bool,
+        can-back: bool,
+        can-forward: bool,
+    }
+    /// A heading over a horizontal row of tiles (40 px high). Paging the row is the app's: keep its
+    /// offset and draw it at `ease`.
+    shelf-header: func(c: borrow<canvas>, id: string, r: rect, spec: shelf-spec);
+
+    record hero-action { value: string, label: string, icon: option<string> }
+    record hero-spec {
+        /// A small capitalised line over the title ("Trending").
+        eyebrow: string,
+        title: string,
+        meta: string,
+        /// Shown when the banner is over 260 px high (3 lines).
+        body: string,
+        /// Pills (the first filled, the others tonal): `edited(value)`.
+        actions: list<hero-action>,
+    }
+    /// A featured item: its picture under a scrim, white text and actions at its bottom left. A click
+    /// elsewhere on it is `clicked`.
+    hero-banner: func(c: borrow<canvas>, id: string, r: rect, art: option<borrow<image>>, spec: hero-spec);
+    /// A wide picture at a page's top (its top kept when cropped), fading into the window below it.
+    backdrop: func(c: borrow<canvas>, r: rect, art: option<borrow<image>>, opacity: f32);
+
+    /// Five stars `r.h` high, half steps, `value` 0..10, then the value ("4.5"). Editable: the
+    /// pointer previews, a click is `changed(1..10)` (taking the value it has as "clear" is the app's).
+    rating: func(c: borrow<canvas>, id: string, r: rect, value: f32, editable: bool);
+    /// A determinate line, 0..1, its height `r.h`.
+    progress-bar: func(c: borrow<canvas>, r: rect, value: f32);
+
+    /// An icon button at the right of a row or header: `edited(value)`.
+    record row-action { value: string, icon: string, tip: option<string>, filled: bool }
+    record row-spec {
+        title: string,
+        meta: string,
+        body: string,
+        body-lines: u32,
+        placeholder: string,
+        /// The art's size (0 x 0: none); e.g. 128 x 72 a still, 48 x 48 a cover.
+        art-width: f32,
+        art-height: f32,
+        /// Not available yet: drawn faint, not clickable.
+        dimmed: bool,
+        selected: bool,
+        actions: list<row-action>,
+    }
+    /// An episode, a track, a podcast: its art, a title, a meta line, a line or two of text and
+    /// actions at the right. A click is `clicked`; a right click `edited("menu")`.
+    media-row: func(c: borrow<canvas>, id: string, r: rect, art: option<borrow<image>>, spec: row-spec);
+    /// The height a row `width` wide takes.
+    media-row-height: func(c: borrow<canvas>, width: f32, spec: row-spec) -> f32;
+
+    record disclosure-spec {
+        title: string,
+        subtitle: string,
+        expanded: bool,
+        /// 0..1: a line under the subtitle.
+        progress: option<f32>,
+        actions: list<row-action>,
+    }
+    /// A header that opens what is under it (a season, a group): its chevron turns. A click is
+    /// `clicked` (the app flips `expanded`). Draw it on a `card` with what it opens.
+    disclosure: func(c: borrow<canvas>, id: string, r: rect, spec: disclosure-spec);
+
+    record page-state-spec {
+        loading: bool,
+        icon: string,
+        title: string,
+        message: string,
+        /// A tonal pill under the message: `edited("action")`.
+        action: option<string>,
+    }
+    /// In place of a page's content: three breathing dots while loading, else a glyph, a title, a
+    /// message and an action, centred in `r` (at most 420 px wide).
+    page-state: func(c: borrow<canvas>, id: string, r: rect, spec: page-state-spec);
+    /// A block standing in for content still loading (a shimmer crosses it). radius < 0: the theme's.
+    skeleton: func(c: borrow<canvas>, r: rect, radius: f32);
+    /// The window's card (what a disclosure and its rows sit on).
+    card: func(c: borrow<canvas>, r: rect);
+    /// `icon-button` with a look: `filled`, `tonal`, `outlined` or `text` (plain); `selected` lights it
+    /// (a done tick, a liked thumb); a tooltip.
+    styled-icon-button: func(c: borrow<canvas>, id: string, r: rect, icon: string, kind: emphasis, selected: bool, tip: option<string>);
+
+    /// The width `chip` draws this chip at (chips size to their label): for laying out a row of them.
+    chip-width: func(c: borrow<canvas>, label: string, icon: option<string>, selected: bool) -> f32;
+    /// The width `segmented` draws these options at.
+    segmented-width: func(c: borrow<canvas>, options: list<segment>) -> f32;
+
+    /// How `ease` moves: the theme's curves; `snap` jumps (a wheel's scroll).
+    enum curve { standard, quick, emphasized, fade, snap }
+    /// A value easing to `target` under `key` (what QML's Behaviors do): the first call starts at the
+    /// target; while it moves the host paints again. Call it in `paint`, each paint the value is used
+    /// (a key not used for a paint is forgotten).
+    ease: func(c: borrow<canvas>, key: string, target: f32, how: curve) -> f32;
+}

@@ -1,0 +1,21 @@
+{
+  "id": "dev.stillwater.scratchpad",
+  "name": "Scratchpad",
+  "version": "1.0.0",
+  "sdk": "^1.0",
+  "author": "Stillwater",
+  "description": "A notepad of pages that keeps itself: opened from the bar, found from the command palette.",
+  "enabledByDefault": true,
+  "parts": { "shell": "shell.wasm", "app": "app.wasm" },
+  "contributes": {
+    "apps": [
+      { "id": "scratchpad", "title": "Scratchpad", "icon": "edit_note",
+        "windows": [
+          { "id": "main", "kind": "popout", "layer": "pip", "place": "last",
+            "size": [400, 480], "minSize": [320, 260] }
+        ] }
+    ],
+    "barWidgets": [ { "id": "scratchpad", "title": "Scratchpad", "icon": "edit_note", "opens": "scratchpad", "slot": "shortcut" } ],
+    "palette": { "group": "Scratchpad", "abbr": "scpd" }
+  }
+}

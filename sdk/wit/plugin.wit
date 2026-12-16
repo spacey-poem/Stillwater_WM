@@ -1,0 +1,17 @@
+package stillwater:plugin@1.0.0;
+
+/// Every part of a plugin exports this.
+interface plugin {
+    use types.{value};
+
+    /// After instantiation; `stash` is what `stash` returned before a reload. An error disables
+    /// the plugin and is shown in Settings > Plugins.
+    init: func(stash: option<list<u8>>) -> result<_, string>;
+    /// Before a reload or disable.
+    stash: func() -> list<u8>;
+
+    timer: func(id: u32);
+    setting-changed: func(key: string, v: value);
+    /// A command from the manifest, from the palette, a key binding or `msg`.
+    run-command: func(id: string, args: list<string>) -> result<string, string>;
+}

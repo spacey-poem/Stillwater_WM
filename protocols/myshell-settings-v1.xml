@@ -1,0 +1,491 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<protocol name="myshell_settings">
+
+  <copyright>
+    Copyright © 2026 MyShell
+    Permission is hereby granted, free of charge, to any person obtaining a
+    copy of this software and associated documentation files (the "Software"),
+    to deal in the Software without restriction, including without limitation
+    the rights to use, copy, modify, merge, publish, distribute, sublicense,
+    and/or sell copies of the Software, and to permit persons to whom the
+    Software is furnished to do so, subject to the following conditions:
+    The above copyright notice and this permission notice (including the next
+    paragraph) shall be included in all copies or substantial portions of the
+    Software.
+    THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+    IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+    FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.  IN NO EVENT SHALL
+    THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+    LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+    FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+    DEALINGS IN THE SOFTWARE.
+  </copyright>
+
+  <interface name="zmyshell_settings_v1" version="29">
+    <description summary="MyShell global settings protocol">
+      This protocol allows a privileged shell client (like telemetry-service)
+      to communicate global configuration changes to the compositor.
+    </description>
+
+    <request name="set_cursor_size">
+      <description summary="set global cursor size">
+        Sets the global cursor size used by the compositor.
+        The compositor will reload the hardware cursor and update the
+        XCURSOR_SIZE environment variable for future applications.
+      </description>
+      <arg name="size" type="uint" summary="cursor size in pixels"/>
+    </request>
+
+    <request name="set_screensaver_inhibited">
+      <description summary="inhibit or release idle/dim/lock behavior">
+        Sent by telemetry-service's org.freedesktop.ScreenSaver D-Bus
+        service (see screensaverinhibit.cpp) whenever the number of active
+        D-Bus Inhibit() callers (Firefox/Chromium playing video, etc.)
+        transitions to/from zero. Purely a boolean flag, not tied to any
+        particular surface — unlike idle-inhibit-unstable-v1, which
+        requires binding to a specific wl_surface and stops applying the
+        moment that surface loses visibility, which is the wrong shape for
+        "some background process says don't idle right now" coming over
+        D-Bus rather than from a mapped, focused client surface.
+      </description>
+      <arg name="inhibited" type="uint" summary="0 = not inhibited, nonzero = inhibited"/>
+    </request>
+
+    <request name="destroy" type="destructor" since="1">
+      <description summary="destroy the settings object">
+        Destroy the settings object.
+      </description>
+    </request>
+
+    <!-- Requests below were added after the interface's initial version 1
+         (set_cursor_size, set_screensaver_inhibited, destroy) — kept after
+         destroy, in since order, since wayland-scanner requires an
+         interface's requests to appear in non-decreasing since order. -->
+    <request name="set_window_frame" since="2">
+      <description summary="configure the compositor-drawn window frame">
+        Sets the thin border the compositor draws around every normal
+        window's real (XDG-declared) content box — independent of
+        xdg-decoration's CSD/SSD negotiation, which the compositor always
+        forces client-side. Colors are packed 0xAARRGGBB, premultiplied.
+        radius_px &gt; 0 rounds each window's corners — content, border and
+        shadow — to that radius, drawn by SceneFX in the compositor's own
+        render pass; 0 keeps square corners.
+      </description>
+      <arg name="border_px" type="uint" summary="border thickness in pixels"/>
+      <arg name="radius_px" type="uint" summary="corner radius in pixels, 0 for square corners"/>
+      <arg name="focused_argb" type="uint" summary="border color when the window is focused, 0xAARRGGBB"/>
+      <arg name="unfocused_argb" type="uint" summary="border color when the window is not focused, 0xAARRGGBB"/>
+    </request>
+
+    <request name="set_window_shadow" since="3">
+      <description summary="configure the compositor-drawn window drop shadow">
+        Sets the soft drop shadow the compositor draws behind every normal
+        window — a SceneFX analytic rounded-box shadow following the
+        window's corner radius. blur_px &lt;= 0 turns the shadow off
+        entirely. color is packed
+        0xAARRGGBB, premultiplied, and applies regardless of the window's
+        focus state (unlike the frame border's focused/unfocused colors).
+      </description>
+      <arg name="blur_px" type="uint" summary="shadow blur/spread radius in pixels, 0 to disable"/>
+      <arg name="offset_y" type="uint" summary="vertical offset in pixels, simulating light from above"/>
+      <arg name="argb" type="uint" summary="shadow color, 0xAARRGGBB"/>
+    </request>
+
+    <request name="set_desktop_background" since="4">
+      <description summary="set the desktop background color">
+        Sets the solid color the compositor draws behind every output as
+        the desktop surface itself (see Server's backgroundRect_ / each
+        Output's own backgroundRect_) — the one piece of "theming" that
+        lives outside QML's reach, since it's drawn directly by the
+        compositor rather than by any client surface. Sent by
+        AppearanceManager (see appearance.cpp's pushDesktopBackground())
+        alongside its own dark/light switch, so the desktop background
+        tracks the same system dark/light preference every other themed
+        surface in the shell does.
+      </description>
+      <arg name="argb" type="uint" summary="background color, 0xAARRGGBB"/>
+    </request>
+
+    <request name="set_wallpaper" since="5">
+      <description summary="set the desktop wallpaper image">
+        Sets (or clears, with an empty path) the image the compositor draws
+        as the desktop surface, above set_desktop_background's flat color
+        (which stays visible as a fallback around/behind it, e.g. before
+        any wallpaper has been set, or if the file can't be read). The
+        shell does its own image decoding and cover-fit scale/crop (Qt has
+        a real image stack; the compositor doesn't link one) and writes the
+        result as a raw, straight RGBA8, row-major top-to-bottom pixel
+        dump to `path` — the compositor just reads those width*height*4
+        bytes back and hands them to the scene graph unchanged (see
+        rgba_buffer.hpp). Sent by AppearanceManager whenever the wallpaper
+        changes (see SettingsAppWindow.qml's Desktop section) — the
+        compositor remembers path/width/height and reapplies them to any
+        output added afterwards on its own, same as set_desktop_background.
+      </description>
+      <arg name="path" type="string" summary="filesystem path to a raw RGBA8 pixel dump, or empty to clear"/>
+      <arg name="width" type="uint" summary="image width in pixels"/>
+      <arg name="height" type="uint" summary="image height in pixels"/>
+    </request>
+    <request name="set_layer_shadow" since="6">
+      <description summary="configure compositor-drawn shadows for shell overlay popouts">
+        Sets the blur radius for the hardware-composed drop shadows the
+        compositor draws behind LayerOverlay surfaces (the shell's floating
+        popouts: calendar, quick-settings, notifications, etc.). These are
+        drawn the same way as window shadows (see shadow_rig.hpp) but are
+        controlled independently so they can be sized or disabled without
+        touching the window shadow setting.
+        blur_px = 0 turns layer overlay shadows off entirely while leaving
+        window shadows intact. Values > 0 are additionally capped at the
+        current window shadow blur so a layer shadow is never larger than a
+        window shadow. Sent by AppearanceManager when the user changes the
+        corresponding slider in SettingsAppWindow.qml's Shadow section.
+      </description>
+      <arg name="blur_px" type="uint" summary="shadow blur radius in pixels for overlay popouts, 0 to disable"/>
+    </request>
+
+    <request name="set_shadow_renderer" since="6">
+      <description summary="obsolete: shadow renderer switch">
+        Used to pick between the CPU and GPU shadow renderers. Every
+        shadow is now drawn by SceneFX, so this is accepted and ignored.
+      </description>
+      <arg name="mode" type="uint" summary="0=CPU, 1=GPU"/>
+    </request>
+
+    <request name="set_color_adjustment" since="7">
+      <description summary="adjust whole-screen color in the display hardware">
+        Sets a color adjustment applied to every output, now and hotplugged
+        later. It is loaded into each CRTC's hardware gamma LUT rather than
+        rendered, so it costs nothing per frame. Only per-channel curves
+        fit that LUT, so saturation or grayscale are not offered here.
+        Outputs without a hardware LUT (nested or headless backends) ignore
+        it. All defaults (6500, 100, 100, 0) put the LUT back in bypass.
+        Values out of range are clamped. Sent by AppearanceManager from
+        SettingsWindow.qml's Display page.
+      </description>
+      <arg name="temperature_k" type="uint" summary="white point in Kelvin, 1000-6500; 6500 is neutral"/>
+      <arg name="contrast_pct" type="uint" summary="contrast around mid-grey, 50-150; 100 is unchanged"/>
+      <arg name="gamma_pct" type="uint" summary="gamma x100, 50-200; above 100 lifts shadows"/>
+      <arg name="invert" type="uint" summary="nonzero inverts colors"/>
+    </request>
+
+    <request name="set_paper_grain" since="8">
+      <description summary="draw a paper-like grain over the desktop">
+        Sets a static grain texture the compositor draws over every output,
+        above windows and the shell and below the lock screen, to soften
+        large flat areas of color. strength_pct = 0 turns it off and frees
+        the texture. Changing only strength_pct is cheap; grain_px and
+        texture_pct regenerate the texture. With hide_fullscreen nonzero the
+        grain is hidden while the active workspace shows a fullscreen
+        window, so that window can still be scanned out directly. Values
+        out of range are clamped. Sent by AppearanceManager from
+        SettingsWindow.qml's Display page.
+      </description>
+      <arg name="strength_pct" type="uint" summary="grain strength, 0-100; 0 is off"/>
+      <arg name="grain_px" type="uint" summary="speck size in logical pixels, 1-4"/>
+      <arg name="texture_pct" type="uint" summary="paper mottling and fiber mixed in, 0-100"/>
+      <arg name="hide_fullscreen" type="uint" summary="nonzero hides the grain over fullscreen windows"/>
+    </request>
+
+    <request name="set_overview_style" since="9">
+      <description summary="configure how the overview looks">
+        Styles the compositor-drawn overview. All zeros except
+        frame_tint_pct = 100 is the original look.
+
+        Deprecated: that overview is gone and the compositor ignores this.
+      </description>
+      <arg name="dim_pct" type="uint" summary="darkening behind the workspace frames, 0-100; 0 is off"/>
+      <arg name="wallpaper_frames" type="uint" summary="nonzero shows the wallpaper across each workspace's whole screen"/>
+      <arg name="frame_tint_pct" type="uint" summary="strength of the frames' color tint, 0-100"/>
+      <arg name="icon_px" type="uint" summary="app icon badge size on each thumbnail in logical pixels, 0 is off"/>
+    </request>
+
+    <request name="set_overview_extras" since="10">
+      <description summary="more overview options">
+        The rest of the overview's look, alongside set_overview_style.
+        desktop_shrink = 0, icon_anim = 0, zoom_pct = 50, offset_pct = 12
+        is the original overview.
+
+        Deprecated: that overview is gone and the compositor ignores this.
+      </description>
+      <arg name="desktop_shrink" type="uint" summary="nonzero shrinks the real desktop into the first workspace's slot"/>
+      <arg name="icon_shadow_pct" type="uint" summary="shade around each icon badge, 0-100"/>
+      <arg name="icon_anim" type="uint" summary="0 = badges fade with the zoom, 1 = they pop in at its end"/>
+      <arg name="zoom_pct" type="uint" summary="overview zoom, 25-90 percent of full size"/>
+      <arg name="offset_pct" type="uint" summary="how far left of centre the overview sits, 0-30 percent of the screen width"/>
+    </request>
+
+    <request name="set_overview_motion" since="11">
+      <description summary="how overview highlights move">
+        animate_drop = 0 (the original) switches the drop slot, split
+        divider and workspace frame tints instantly; nonzero eases them.
+
+        Deprecated: that overview is gone and the compositor ignores this.
+      </description>
+      <arg name="animate_drop" type="uint" summary="nonzero animates drop targets and frame tints"/>
+    </request>
+
+    <request name="set_overview_drop" since="12">
+      <description summary="where the overview's drop target is drawn">
+        on_top = 0 (the original) draws the drop slot as a tint behind the
+        windows, or over them only when the drop would split a half.
+        Nonzero always draws it over the windows, as an outline with
+        fill_pct of fill inside.
+
+        Deprecated: that overview is gone and the compositor ignores this.
+      </description>
+      <arg name="on_top" type="uint" summary="nonzero draws the drop target over the windows"/>
+      <arg name="fill_pct" type="uint" summary="fill inside the outline, 0-60; 0 leaves the window fully visible"/>
+    </request>
+
+    <request name="set_overview_fit" since="13">
+      <description summary="split direction on an overview drop">
+        Nonzero (the default): when a drop would split a half and a
+        window's declared minimum size doesn't fit the usual direction but
+        does the other, the half splits the other way. Zero always splits
+        the usual way (the original behaviour).
+
+        Deprecated: that overview is gone and the compositor ignores this.
+      </description>
+      <arg name="fit_min_size" type="uint" summary="nonzero picks the split direction by minimum window size"/>
+    </request>
+
+    <request name="set_splash_palette" since="14">
+      <description summary="boot splash and lock screen colors">
+        The colors the boot splash and built-in lock screen are drawn in,
+        from the shell's theme. colors is 11 packed uint32 0xAARRGGBB
+        values (alpha ignored), in order: base (the gradient ground and the
+        lock's blanking), the three sweep hues (start, middle, end), the
+        comet dot's halo and core, the lock screen's keypress, caps lock
+        and backspace flashes, and the two wrong-password ring colors.
+        strength_pct is how far the gradient pulls from base toward the
+        sweep hues, shade_pct how much darker its bottom edge settles.
+        Remembered across restarts; takes effect the next time the splash
+        or lock screen is drawn.
+      </description>
+      <arg name="colors" type="array" summary="11 packed 0xAARRGGBB colors"/>
+      <arg name="strength_pct" type="uint" summary="gradient tint strength, 0-100"/>
+      <arg name="shade_pct" type="uint" summary="bottom-edge darkening, 0-100"/>
+    </request>
+
+    <request name="set_blur" since="15">
+      <description summary="frosted-glass blur behind translucent surfaces">
+        Which surfaces get a blur of what's behind them, and how strong.
+        It only shows through pixels the client draws translucent; behind
+        opaque ones it costs nothing. Tiled windows and the dock use a blur
+        of the wallpaper cached once per output; floating windows and
+        popouts blur whatever is underneath, live. A popout is only blurred
+        behind the rect it declares through myshell-layer-shadow-v1 (its
+        glass backdrop), never across its whole surface. radius is the per-pass
+        blur radius in px and passes the number of passes; either 0 turns
+        all blur off. Sent by AppearanceManager from SettingsWindow.qml's
+        Appearance page.
+      </description>
+      <arg name="windows" type="uint" summary="nonzero blurs behind windows"/>
+      <arg name="popouts" type="uint" summary="nonzero blurs behind shell popouts"/>
+      <arg name="dock" type="uint" summary="nonzero blurs behind the dock"/>
+      <arg name="radius" type="uint" summary="per-pass blur radius in px, 0-20"/>
+      <arg name="passes" type="uint" summary="blur passes, 0-6"/>
+    </request>
+
+    <request name="set_blur_tone" since="16">
+      <description summary="tone of what shows through the blur">
+        Color adjustments applied to every blur (see set_blur) after
+        blurring, in SceneFX's order: saturation, then contrast around mid
+        grey, then brightness as an offset (brightness - 1). The shell uses
+        them to squeeze whatever is underneath glass into a band its text
+        stays readable on — dark in dark mode, light in light mode — so a
+        white window under a dark-mode popout can't wash its text out.
+        Values are per-mille: 1000 = 1.0, unchanged. Until this is sent
+        the compositor uses SceneFX's defaults.
+      </description>
+      <arg name="brightness" type="uint" summary="per-mille, 0-2000"/>
+      <arg name="contrast" type="uint" summary="per-mille, 0-2000"/>
+      <arg name="saturation" type="uint" summary="per-mille, 0-2000"/>
+    </request>
+
+    <request name="reset_window_rules" since="17">
+      <description summary="start a new list of per-app window rules">
+        Window blur is a whitelist: a window gets a blur node only if a
+        rule (or the compositor's own built-in list — the shell's Settings
+        window) asks for it; every other window is drawn opaque-as-sent
+        with nothing behind it. reset_window_rules starts a new list,
+        add_window_rule appends to it and apply_window_rules swaps it in
+        and re-applies every window, so a list never lands half-sent.
+      </description>
+    </request>
+
+    <request name="add_window_rule" since="17">
+      <description summary="one app's rule, for the list being built">
+        app_id matches a window's xdg app_id (X11: WM_CLASS class),
+        case-insensitively, with or without a trailing ".desktop".
+        opacity_pct (10-100) fades the window's own content; it doesn't
+        apply while the window is fullscreen. blur puts the blur behind
+        the window, which shows through wherever it is translucent.
+      </description>
+      <arg name="app_id" type="string"/>
+      <arg name="blur" type="uint" summary="nonzero blurs behind the app's windows"/>
+      <arg name="opacity_pct" type="uint" summary="window content opacity, 10-100"/>
+    </request>
+
+    <request name="apply_window_rules" since="17">
+      <description summary="swap in the list built since reset_window_rules"/>
+    </request>
+
+    <request name="set_motion_style" since="18">
+      <description summary="pick the motion style every compositor animation rides">
+        The style's named curves (compositor/include/motion_styles.hpp,
+        shared with the shell, which draws its own animations from the same
+        table): 0 = Glide, 1 = Brisk, 2 = Bouncy; anything else is Glide.
+        Takes effect on the next frame, motions already in flight included.
+      </description>
+      <arg name="style" type="uint" summary="motion::Style index"/>
+    </request>
+
+    <request name="set_window_rule_edge" since="19">
+      <description summary="cover an app's own edge pixels, for the list being built">
+        Sent after add_window_rule for the same app_id (ignored otherwise).
+        inset_px &gt; 0 draws a ring of the window border's color over the
+        outermost inset_px of the app's content, above its surfaces, so
+        the app's own edge artifacts (a client-drawn top hairline or fake
+        shadow, say) don't show along the rounded edge. 0 = none.
+      </description>
+      <arg name="app_id" type="string"/>
+      <arg name="inset_px" type="uint" summary="content edge to cover, 0-8 px"/>
+    </request>
+
+    <request name="set_popout_shadows" since="20">
+      <description summary="obsolete: popout shadows follow set_shadow_elevation">
+        Popout shadows used to be set apart from window shadows. They now
+        come from the same light model (set_shadow_elevation), so this is
+        accepted and ignored.
+      </description>
+      <arg name="near_blur_px" type="uint" summary="near-field blur radius in pixels, 0 to disable"/>
+      <arg name="far_blur_px" type="uint" summary="far-field blur radius in pixels, 0 to disable"/>
+      <arg name="near_opacity_pct" type="uint" summary="near-field shadow opacity percentage, 0-100"/>
+      <arg name="far_opacity_pct" type="uint" summary="far-field shadow opacity percentage, 0-100"/>
+    </request>
+
+    <request name="set_shadow_elevation" since="21">
+      <description summary="configure the height model every shadow is drawn from">
+        Every drop shadow comes from one light model: things float at a
+        height above the desktop, and the shadow one casts on what's below
+        grows with the gap — blur and offset in proportion to it. A window
+        floats at height 1 and casts set_window_shadow's blur and offset
+        on the desktop, so those are the per-height rates; this sets the
+        rest. popout_height_pct: how high popouts (and the dock as the
+        launcher) float, as a share of a window's height — 150 casts 1.5x
+        the window shadow on the desktop and 0.5x on a window below.
+        window_receiver_pct: how dark a shadow falling on a window is, as
+        a share of one on the desktop.
+      </description>
+      <arg name="popout_height_pct" type="uint" summary="popout height, % of a window's; 100-300"/>
+      <arg name="window_receiver_pct" type="uint" summary="shadow strength on windows, % of the desktop's; 0-100"/>
+    </request>
+
+    <request name="set_blur_rim" since="22">
+      <description summary="how lively the rim of live glass is">
+        Live glass (popouts, hero boxes, floating glass windows) keeps a
+        thin band at its edge more vivid than its body, without a second
+        blur: the scene's blur is toned livelier than set_blur_tone asks,
+        and a flat veil over each blur's body brings it back to that tone.
+        boost: how far the rim goes from set_blur_tone's tone toward the
+        plain blur of what's behind; 0 = no veils, every blur as
+        set_blur_tone says. Per-mille, 0-1000. Until this is sent, 0.
+      </description>
+      <arg name="boost" type="uint" summary="per-mille, 0-1000"/>
+    </request>
+
+    <request name="set_window_rule_app_blur" since="23">
+      <description summary="whether an app's own blur request is honoured, for the list being built">
+        Sent after add_window_rule for the same app_id (ignored otherwise).
+        An app can ask for blur behind parts of its windows itself
+        (ext-background-effect-v1); every app's request is honoured unless
+        its rule sends 0 here. A rule's own blur (add_window_rule) covers
+        the whole window and wins either way.
+      </description>
+      <arg name="app_id" type="string"/>
+      <arg name="honor" type="uint" summary="nonzero honours the app's blur region"/>
+    </request>
+
+    <request name="set_shadow_heights" since="24">
+      <description summary="configure the height model every shadow is drawn from">
+        Supersedes set_shadow_elevation (still accepted; it leaves the
+        window height and ambient occlusion as they are). Things float at
+        a height above the desktop, and the drop shadow one casts on what's
+        below grows with the gap: set_window_shadow's blur and offset are
+        the rates for a gap of 100%. Each also casts ambient occlusion, a
+        tight crease with no offset that is darkest when the gap is small.
+        window_height_pct: how high windows float (and the resting dock).
+        popout_height_pct: how high popouts (and the dock as the launcher)
+        float; held at least at the window height. window_receiver_pct:
+        how dark a shadow falling on a window is, as a share of one on the
+        desktop. ambient_pct: the occlusion's darkness where a surface all
+        but touches what's below; 0 = none.
+      </description>
+      <arg name="window_height_pct" type="uint" summary="window height; 10-100"/>
+      <arg name="popout_height_pct" type="uint" summary="popout height; 10-300"/>
+      <arg name="window_receiver_pct" type="uint" summary="shadow strength on windows, % of the desktop's; 0-100"/>
+      <arg name="ambient_pct" type="uint" summary="ambient occlusion darkness at contact; 0-100"/>
+    </request>
+
+    <request name="set_decoration_palette" since="25">
+      <description summary="colors of server-side window decorations">
+        The island of window controls and the title text the compositor
+        draws on windows that ask for server-side decoration, from the
+        shell's theme: the island is the theme's base surface, the text its
+        on-surface ink. Colors are packed 0xAARRGGBB (alpha ignored).
+      </description>
+      <arg name="island_argb" type="uint" summary="island ground, 0xAARRGGBB"/>
+      <arg name="text_argb" type="uint" summary="title and glyph color, 0xAARRGGBB"/>
+    </request>
+
+    <request name="set_edge_bloom" since="26">
+      <description summary="the bloom of glass edges' highlights">
+        A glass edge's light (its top, and its bottom more faintly, as the
+        highlight falls) blooms a little either side of the edge in the
+        edge's own colour, drawn over everything and dimmed only where the
+        edge itself is shaded or covered. strength_pct: how bright the bloom
+        is right at the edge, as a share of the edge's colour times the
+        highlight's strength there; 0 = none, up to 300. size_px: its reach
+        either way, logical px. tail_pct: how slowly it falls off; 0 = tight
+        against the edge, 100 = out to the reach.
+      </description>
+      <arg name="strength_pct" type="uint" summary="brightness at the edge, % of the edge's light; 0-300"/>
+      <arg name="size_px" type="uint" summary="reach of the widest glow, px; 1-64"/>
+      <arg name="tail_pct" type="uint" summary="how slowly it falls off; 0-100"/>
+    </request>
+
+    <request name="set_edge_bloom_shadows" since="27">
+      <description summary="whether shadows dim the glass edges' bloom">
+        1: a shadow falling on a glass edge dims its bloom there, as it
+        dims the highlight. 0 (the default): shadows are ignored, which
+        saves the per-frame work of tracking them; whatever covers an edge
+        still hides its bloom.
+      </description>
+      <arg name="follow" type="uint" summary="1 = shadows dim the bloom, 0 = ignored"/>
+    </request>
+
+    <request name="set_edge_bloom_back_light" since="28">
+      <description summary="the bloom of the light through glass edges">
+        The bloom off the side of a glass edge facing away from the light
+        (the bottom, under a light from above), relative to what the
+        highlight's back light gives it: there the edge's light is what
+        comes through the glass, so its glow takes the colour of what's
+        behind it. 100 = as the highlight has it (the default), 0 = none,
+        up to 500.
+      </description>
+      <arg name="back_light_pct" type="uint" summary="the far side's glow, % of the highlight's; 0-500"/>
+    </request>
+
+    <request name="set_edge_bloom_transmission" since="29">
+      <description summary="reflection scale and all-sides transmission for edge bloom">
+        reflect_pct: scale on the white reflected edge bloom (0-300, 100 = default).
+        all_sides: 1 to show transmissive edge bloom on all sides regardless of light direction, 0 = highlight-weighted.
+      </description>
+      <arg name="reflect_pct" type="uint" summary="reflected edge bloom %, 0-300"/>
+      <arg name="all_sides" type="uint" summary="1 = transmit on all sides, 0 = light-facing only"/>
+    </request>
+  </interface>
+
+</protocol>
+

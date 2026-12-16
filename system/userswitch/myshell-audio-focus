@@ -1,0 +1,142 @@
+#!/usr/bin/python3
+# myshell-audio-focus: with instant user switching (system/userswitch/), only
+# the account on screen is heard.
+#
+# Every account's apps play through the primary user's audio server (the
+# helper points them there), so this runs as the primary user, started by
+# the compositor on the first switch: it mutes the playback streams of the
+# accounts that aren't on screen and unmutes them when theirs comes back.
+# Who is on screen is in $XDG_RUNTIME_DIR/myshell/audio-focus, which the
+# compositor rewrites on every switch:
+#
+#   active=<account>
+#   users=<account> <account>...
+#
+# Only streams of those accounts are touched — by the account of the stream,
+# or else of its client (native PipeWire streams carry it only there), and
+# only ones this muted are unmuted again — a stream muted by hand stays
+# muted. Exits on SIGTERM unmuting everything it muted.
+# background_audio = play in /etc/myshell/user-switch.conf: not started.
+
+import json
+import os
+import pwd
+import select
+import signal
+import subprocess
+import sys
+
+STATE = os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/tmp"), "myshell", "audio-focus")
+
+muted = set()  # sink-input indexes muted here
+
+
+def read_state():
+    active, users = "", set()
+    try:
+        with open(STATE) as f:
+            for line in f:
+                key, _, value = line.strip().partition("=")
+                if key == "active":
+                    active = value
+                elif key == "users":
+                    users = set(value.split())
+    except OSError:
+        pass
+    return active, users
+
+
+def sink_inputs():
+    try:
+        out = subprocess.run(["pactl", "-f", "json", "list", "sink-inputs"],
+                             capture_output=True, text=True, timeout=5).stdout
+        return json.loads(out or "[]")
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return []
+
+
+def clients():
+    try:
+        out = subprocess.run(["pactl", "-f", "json", "list", "clients"],
+                             capture_output=True, text=True, timeout=5).stdout
+        # By index as a string: pactl gives a stream's "client" as one.
+        return {str(c.get("index")): c.get("properties") or {} for c in json.loads(out or "[]")}
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return {}
+
+
+def account_of(stream, by_client):
+    props = stream.get("properties") or {}
+    user = props.get("application.process.user")
+    if user:
+        return user
+    client = by_client.get(str(stream.get("client")), {})
+    user = client.get("application.process.user")
+    if user:
+        return user
+    try:
+        return pwd.getpwuid(int(client.get("pipewire.sec.uid"))).pw_name
+    except (TypeError, ValueError, KeyError):
+        return ""
+
+
+def set_mute(index, mute):
+    subprocess.run(["pactl", "set-sink-input-mute", str(index), "1" if mute else "0"],
+                   capture_output=True, timeout=5)
+
+
+def apply():
+    active, users = read_state()
+    if not active:
+        return
+    live = set()
+    by_client = clients()
+    for stream in sink_inputs():
+        index = stream.get("index")
+        user = account_of(stream, by_client)
+        live.add(index)
+        if user not in users:
+            continue
+        if user != active and not stream.get("mute") and index not in muted:
+            set_mute(index, True)
+            muted.add(index)
+        elif user == active and index in muted:
+            set_mute(index, False)
+            muted.discard(index)
+    muted.intersection_update(live)
+
+
+def finish(*_):
+    for index in list(muted):
+        set_mute(index, False)
+    sys.exit(0)
+
+
+def main():
+    signal.signal(signal.SIGTERM, finish)
+    signal.signal(signal.SIGINT, finish)
+    events = subprocess.Popen(["pactl", "subscribe"], stdout=subprocess.PIPE, text=True)
+    last = None
+    apply()
+    while True:
+        ready, _, _ = select.select([events.stdout], [], [], 1.0)
+        changed = False
+        if ready:
+            line = events.stdout.readline()
+            if not line:  # the audio server went away: start over
+                events = subprocess.Popen(["pactl", "subscribe"], stdout=subprocess.PIPE, text=True)
+                continue
+            changed = "sink-input" in line and ("'new'" in line or "'change'" in line)
+        try:
+            stamp = os.stat(STATE).st_mtime_ns
+        except OSError:
+            stamp = None
+        if stamp != last:
+            last = stamp
+            changed = True
+        if changed:
+            apply()
+
+
+if __name__ == "__main__":
+    main()

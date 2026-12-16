@@ -1,0 +1,6 @@
+# files-neo as xdg-desktop-portal's file chooser backend (service.cpp), chosen by
+# myshellcore-portals.conf. xdg-desktop-portal reads these from /usr/share only.
+[portal]
+DBusName=org.freedesktop.impl.portal.desktop.filesneo
+Interfaces=org.freedesktop.impl.portal.FileChooser;
+UseIn=MyShellCore

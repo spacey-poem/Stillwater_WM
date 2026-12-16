@@ -1,0 +1,155 @@
+package stillwater:plugin@1.0.0;
+
+/// Playback and the tags of audio files (docs/plugins.md, "Access"). Permission `media`; apps only.
+/// Files come from the folders the person granted (files.wit): the host opens them beneath the
+/// folder, reads their tags, decodes and plays them (libmpv). The samples never pass through the
+/// plugin.
+///
+/// The queue is the system's media player under the app's name (MPRIS: media keys, the bar's media
+/// card and its "Up next" list, the lock screen). What those do arrives here as changes. While it
+/// plays, the app's process stays after its last window closes; opening the app again finds the same
+/// process (`app.activate`) and the same queue.
+///
+/// Events, through the exported `plugin.setting-changed`:
+///   "media:status"    integer(serial)  the state, the current item, the volume, shuffle or repeat
+///                     changed (not the position while it runs: read `status` while it plays)
+///   "media:queue"     integer(serial)  the queue changed (also from outside: the bar's "Up next")
+///   "media:scan"      integer(id)      scan `id` has results to take (`scan-take`)
+///   "media:cover"     integer(id)      cover request `id` is done (`cover-take`)
+///   "media:need-url"  integer(index)   stream item at `index` needs its URL via `update-stream`
+interface media {
+    /// A file in granted folder `folder` (files.wit's folder id): its path inside it.
+    record source {
+        folder: string,
+        path: string,
+    }
+
+    /// What the host read from a file. Text is "" and numbers 0 when the file doesn't say.
+    record tags {
+        /// Inside the scanned folder.
+        path: string,
+        title: string,
+        artist: string,
+        album: string,
+        album-artist: string,
+        genre: string,
+        composer: string,
+        year: u32,
+        track: u32,
+        disc: u32,
+        duration-ms: u32,
+        /// "mp3", "flac", "aac", "opus", "vorbis"...
+        codec: string,
+        /// kbit/s
+        bitrate: u32,
+        sample-rate: u32,
+        size: u64,
+        /// Seconds since the epoch.
+        modified: s64,
+        /// It has a picture of its own, or its folder has one (cover.jpg, folder.png...).
+        has-cover: bool,
+    }
+
+    /// One part of a scan's results.
+    record scan-batch {
+        /// Files that are new, or changed since the `known` modification time.
+        found: list<tags>,
+        /// `known` paths that are no longer there (in the last batch only).
+        removed: list<string>,
+        /// Audio files seen so far, changed or not.
+        seen: u32,
+        /// The last batch.
+        done: bool,
+    }
+
+    /// What is queued: where it plays from, and what the system's media controls show for it.
+    record item {
+        source: source,
+        title: string,
+        artist: string,
+        album: string,
+        duration-ms: u32,
+    }
+
+    /// A remote audio stream (http:// for local network or https://, approved by manifest `net`).
+    /// `url` may be empty when queued so the app can supply it lazily via `update-stream` when
+    /// `"media:need-url"` arrives for that index.
+    record stream-item {
+        url: string,
+        headers: list<tuple<string, string>>,
+        cookies: option<string>,
+        art-url: option<string>,
+        title: string,
+        artist: string,
+        album: string,
+        duration-ms: u32,
+    }
+
+    enum play-state { stopped, playing, paused }
+    enum repeat-mode { off, all, one }
+
+    record player-status {
+        state: play-state,
+        /// The queue index playing or paused; none when stopped.
+        current: option<u32>,
+        position-ms: u64,
+        duration-ms: u64,
+        /// 0 to 1.
+        volume: f32,
+        muted: bool,
+        shuffle: bool,
+        repeat: repeat-mode,
+        /// Changes with every change to the queue.
+        queue-serial: u32,
+        /// Why the last item failed to play ("" none): it is skipped.
+        error: string,
+    }
+
+    /// Reads every audio file in folder `folder` (mp3, flac, ogg, opus, m4a, wav, aiff, wma) on a
+    /// worker thread; its id, or why not. `known`: the paths and modification times the app has
+    /// already: those that haven't changed are counted, not read again. Results come in batches
+    /// ("media:scan"); one scan at a time per folder (a new one stops the old).
+    scan: func(folder: string, known: list<tuple<string, s64>>) -> result<u32, string>;
+    /// The results since the last take; none before any (or for an unknown id).
+    scan-take: func(id: u32) -> option<scan-batch>;
+    scan-cancel: func(id: u32);
+    /// One file's tags, now.
+    probe: func(src: source) -> result<tags, string>;
+    /// The file's picture (else its folder's), scaled to fit `size` px (0: as it is), as PNG or
+    /// JPEG bytes for `draw.image.decode`; its id, or why not. Done on a worker ("media:cover").
+    cover: func(src: source, size: u32) -> result<u32, string>;
+    /// The picture once "media:cover" came: once; none before.
+    cover-take: func(id: u32) -> option<result<list<u8>, string>>;
+
+    /// Replaces the queue (at most 20000 items) and makes `start` current; plays it if `play`.
+    set-queue: func(items: list<item>, start: u32, play: bool) -> result<_, string>;
+    /// Puts items before index `at` (the length: at the end).
+    insert: func(at: u32, items: list<item>) -> result<_, string>;
+    /// Replaces the queue with remote stream items (requires `media` and `net` permissions).
+    set-stream-queue: func(items: list<stream-item>, start: u32, play: bool) -> result<_, string>;
+    /// Inserts remote stream items before index `at` (the length: at the end).
+    insert-stream: func(at: u32, items: list<stream-item>) -> result<_, string>;
+    /// Supplies or refreshes the stream URL, headers and cookies for queued stream item `index`.
+    update-stream: func(index: u32, url: string, headers: list<tuple<string, string>>, cookies: option<string>) -> result<_, string>;
+    remove: func(at: u32, count: u32);
+    move-item: func(%from: u32, to: u32);
+    queue: func() -> list<item>;
+    /// The queue indexes that play after the current one, in the order they will (shuffle and
+    /// repeat followed), at most `count` (at most 500).
+    upcoming: func(count: u32) -> list<u32>;
+
+    play: func();
+    pause: func();
+    toggle: func();
+    stop: func();
+    next: func();
+    /// To the start of the item when past its first 3 s, else the one before.
+    previous: func();
+    jump: func(index: u32);
+    seek: func(position-ms: u64);
+    set-volume: func(volume: f32);
+    set-muted: func(muted: bool);
+    set-shuffle: func(on: bool);
+    set-repeat: func(mode: repeat-mode);
+    status: func() -> player-status;
+}

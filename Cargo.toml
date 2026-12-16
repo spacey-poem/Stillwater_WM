@@ -1,0 +1,47 @@
+[workspace]
+resolver = "2"
+members = ["crates/common", "crates/compositor", "crates/plugin-runtime"]
+# The plugin runtime (wasmtime) builds on its own: cargo build --release -p stillwater-wasm
+default-members = ["crates/common", "crates/compositor"]
+# The runtime test's plugin builds for wasm32 on its own (crates/plugin-runtime/tests/run.sh).
+exclude = ["crates/plugin-runtime/tests/guest"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+rust-version = "1.85"
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+anyhow = "1"
+
+[profile.release]
+lto = "thin"
+codegen-units = 4
+debug = 1
+
+# Release builds for distribution (CI: cargo build --profile dist; binaries in target/dist/).
+# Whole-program LTO in one unit: smaller, a little faster, and far slower to build than release
+# (minutes on a CI runner, hours on a small laptop), so install.sh keeps using release.
+# Line tables only: enough for backtraces with file:line. scripts/dist/split-debuginfo.sh moves
+# them into a separate .debug file, so the shipped binary is stripped (the core: ~15 MB, not 112).
+[profile.dist]
+inherits = "release"
+lto = "fat"
+codegen-units = 1
+debug = "line-tables-only"
+
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 3
+
+# smithay 0.7.0 with MyShell's fixes (input method / text input); see
+# vendor/smithay/MYSHELL-PATCHES.md.
+[patch.crates-io]
+smithay = { path = "vendor/smithay" }

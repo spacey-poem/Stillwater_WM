@@ -1,0 +1,19 @@
+# The starter app's app part (app.wasm, world "standalone"). Copy this folder to start an app;
+# build it with ./build.sh (the SDK's scripts/build-app.sh).
+[package]
+name = "app-starter"
+version = "1.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+wit-bindgen = "0.64"
+
+[profile.release]
+opt-level = "s"
+panic = "abort"
+
+[workspace]

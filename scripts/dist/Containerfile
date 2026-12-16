@@ -1,0 +1,88 @@
+# The build machine for prebuilt Stillwater releases (docs/distribution.md): AlmaLinux 9, glibc 2.34,
+# so the binaries run on every distribution from 2021 on. C++ with gcc-toolset-14: GCC 14 for the
+# code, and its libstdc++_nonshared.a links the parts of the C++ library newer than AlmaLinux's own
+# (GCC 11) into each binary, so they need only GLIBCXX_3.4.29 at run time. Rust from rustup.
+#
+#   scripts/dist/container.sh image      (builds this; podman)
+#
+# Skia and FFmpeg are not baked in: container.sh builds them once into a volume (/deps), so a
+# change here doesn't cost the hour Skia takes.
+FROM docker.io/library/almalinux:9
+
+RUN dnf -y install epel-release dnf-plugins-core \
+ && dnf config-manager --set-enabled crb \
+ && dnf -y install \
+        gcc-toolset-14-gcc gcc-toolset-14-gcc-c++ gcc-toolset-14-binutils gcc-toolset-14-libstdc++-devel \
+        clang lld llvm cmake ninja-build meson libffi-devel make git python3 pkgconf-pkg-config xz tar patch file \
+        diffutils findutils which binutils \
+        wayland-devel libxkbcommon-devel libinput-devel systemd-devel libseat-devel \
+        mesa-libgbm-devel libdrm-devel mesa-libEGL-devel libglvnd-devel pixman-devel \
+        cairo-devel pango-devel pam-devel libxcrypt-devel pulseaudio-libs-devel libcurl-devel \
+        sqlite-devel libsecret-devel glib2-devel freetype-devel fontconfig-devel harfbuzz-devel \
+        libpng-devel libwebp-devel zlib-devel expat-devel libbpf-devel openssl-devel \
+ && dnf clean all
+
+# Newer protocol XMLs than AlmaLinux's (stable tablet-v2, staging cursor-shape): data only, so
+# copied in place with a pkg-config file rather than built.
+ARG WLP_VERSION=1.45
+ARG WLP_SHA256=4d2b2a9e3e099d017dc8107bf1c334d27bb87d9e4aff19a0c8d856d17cd41ef0
+RUN curl -fsSL -o /tmp/wlp.tar.xz https://gitlab.freedesktop.org/wayland/wayland-protocols/-/releases/${WLP_VERSION}/downloads/wayland-protocols-${WLP_VERSION}.tar.xz \
+ && echo "${WLP_SHA256}  /tmp/wlp.tar.xz" | sha256sum -c --quiet \
+ && mkdir -p /usr/local/share/wayland-protocols /usr/local/share/pkgconfig \
+ && tar -xf /tmp/wlp.tar.xz -C /tmp \
+ && cd /tmp/wayland-protocols-${WLP_VERSION} \
+ && for d in stable staging unstable; do find $d -name '*.xml' -exec install -Dm644 {} /usr/local/share/wayland-protocols/{} \; ; done \
+ && printf 'prefix=/usr/local\ndatarootdir=${prefix}/share\npkgdatadir=${datarootdir}/wayland-protocols\n\nName: Wayland Protocols\nDescription: Wayland protocol files\nVersion: %s\n' "${WLP_VERSION}" > /usr/local/share/pkgconfig/wayland-protocols.pc \
+ && rm -rf /tmp/wlp.tar.xz /tmp/wayland-protocols-${WLP_VERSION}
+
+# libwayland 1.22: AlmaLinux's 1.19 predates wl_surface v6 and wl_seat v9, which the sources use.
+# The oldest target, Debian 12, has 1.21: the binaries cap every bind by the run-time library's
+# own interface version (wl_X_interface.version), so a 1.22 build never asks 1.21 for more than it
+# knows. Only the client and server libraries and the scanner; to /usr/local, ahead of the RPM's.
+ARG WL_VERSION=1.22.0
+ARG WL_SHA256=1540af1ea698a471c2d8e9d288332c7e0fd360c8f1d12936ebb7e7cbc2425842
+RUN curl -fsSL -o /tmp/wl.tar.xz https://gitlab.freedesktop.org/wayland/wayland/-/releases/${WL_VERSION}/downloads/wayland-${WL_VERSION}.tar.xz \
+ && echo "${WL_SHA256}  /tmp/wl.tar.xz" | sha256sum -c --quiet \
+ && tar -xf /tmp/wl.tar.xz -C /tmp && cd /tmp/wayland-${WL_VERSION} \
+ && meson setup build --prefix=/usr/local --libdir=lib64 --buildtype=release \
+      -Ddocumentation=false -Dtests=false -Ddtd_validation=false \
+ && ninja -C build install \
+ && cd / && rm -rf /tmp/wl.tar.xz /tmp/wayland-${WL_VERSION} \
+ && echo /usr/local/lib64 > /etc/ld.so.conf.d/usr-local.conf && ldconfig
+
+# libmpv's API headers: AlmaLinux has no mpv, and the build needs only these (libmpv is opened at
+# run time, from whatever mpv the user's distribution has). mpv 0.41.0; a .pc for pkg_check_modules.
+ARG MPV_TAG=v0.41.0
+RUN mkdir -p /usr/local/include/mpv /usr/local/lib/pkgconfig && cd /usr/local/include/mpv \
+ && for h in client.h render.h render_gl.h; do curl -fsSLO https://raw.githubusercontent.com/mpv-player/mpv/${MPV_TAG}/include/mpv/$h; done \
+ && printf '%s\n' \
+      '3c073236a09cb456c6e80587d5523c8771c32fb22ca014e0f99cc3d43905b75c  client.h' \
+      '192691941602052f00df0587f126246c48785a1cf21de68d22a92ea1908d1c55  render.h' \
+      '48662c0ed9872a14dd9e1684105c97f69f94a0414709c254c5d372adc41d2e69  render_gl.h' | sha256sum -c --quiet \
+ && printf 'prefix=/usr/local\nincludedir=${prefix}/include\n\nName: mpv\nDescription: mpv client API (headers only)\nVersion: 2.5.0\nCflags: -I${includedir}\nLibs:\n' > /usr/local/lib/pkgconfig/mpv.pc
+
+# Rust, its wasm32 target (the system plugin packages) and wasm-tools.
+ENV RUSTUP_HOME=/opt/rust CARGO_HOME=/opt/cargo PATH=/opt/cargo/bin:$PATH
+RUN curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable --no-modify-path \
+ && rustup target add wasm32-unknown-unknown \
+ && cargo install --locked wasm-tools \
+ && rm -rf /opt/cargo/registry /opt/cargo/git
+
+# GCC 14 first in the PATH (cc, c++, ld); pkg-config sees /usr/local (wayland, the protocols, mpv) first.
+ENV PATH=/opt/rh/gcc-toolset-14/root/usr/bin:/opt/cargo/bin:/usr/local/bin:/usr/bin:/bin \
+    PKG_CONFIG_PATH=/usr/local/share/pkgconfig:/usr/local/lib/pkgconfig:/usr/local/lib64/pkgconfig
+
+# libfuse, static, for myshell-archive and myshell-vault: distributions ship libfuse3.so.3 or .so.4
+# (Fedora 45, Arch), so neither can be linked to, and AlmaLinux's 3.10 lacks the 3.12 loop API.
+# fusermount3 still comes from the user's system (the fuse3 package): /usr/bin, else the PATH.
+ARG FUSE_VERSION=3.16.2
+ARG FUSE_SHA256=f797055d9296b275e981f5f62d4e32e089614fc253d1ef2985851025b8a0ce87
+RUN curl -fsSL -o /tmp/fuse.tar.gz https://github.com/libfuse/libfuse/releases/download/fuse-${FUSE_VERSION}/fuse-${FUSE_VERSION}.tar.gz \
+ && echo "${FUSE_SHA256}  /tmp/fuse.tar.gz" | sha256sum -c --quiet \
+ && tar -xf /tmp/fuse.tar.gz -C /tmp && cd /tmp/fuse-${FUSE_VERSION} \
+ && meson setup build --prefix=/usr/local --libdir=lib64 --bindir=/usr/bin --buildtype=release --default-library=static \
+      -Dutils=false -Dexamples=false -Dtests=false -Duseroot=false \
+ && ninja -C build install \
+ && cd / && rm -rf /tmp/fuse.tar.gz /tmp/fuse-${FUSE_VERSION}
+
+WORKDIR /work

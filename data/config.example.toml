@@ -1,0 +1,91 @@
+# ~/.config/myshell-core/config.toml — every key is optional; the values
+# below are the defaults, taken from the original compositor
+# (server.hpp WindowFrameConfig / BlurConfig, glass_rim.hpp RimStyle,
+# shadow_model.hpp ShadowModel, motion_styles.hpp).
+
+# Super+Return. Empty: the first of foot, alacritty, kitty, ... on PATH.
+terminal = ""
+# glide | brisk | bouncy (Settings > Motion in the original)
+motion_style = "glide"
+workspaces = 5
+# Between tiles and round the screen edges (kShellGap)
+gaps = 5
+# Every window's corners (WindowFrameConfig::radiusPx)
+corner_radius = 12
+# PNG/JPEG; empty draws the built-in gradient
+wallpaper = ""
+# Output scale, fractional (MYSHELL_CORE_SCALE overrides); changed live
+# from the shell's panel (Display > Scale)
+scale = 1.0
+# vertical: workspaces in a column, the sidebar layout's (three-finger
+# swipe up/down); horizontal: a row, the top bar layout's (left/right)
+workspace_axis = "vertical"
+# Three-finger swipe speed: 3.2 camera px per finger px at 1.0
+touchpad_swipe = 1.0
+# Window rules: every app window is glass, the blurred desktop behind it and
+# its content at this opacity. Off: opaque windows with a 2 px ring.
+glass_windows = true
+window_opacity = 0.88
+# Start xwayland-satellite for X11 apps when installed
+xwayland = true
+# Commands run at startup, after the shell
+autostart = []
+# The interface layer: a .so with the C ABI of plugin/include/myshell/plugin.h,
+# reloaded whenever it changes (MYSHELL_CORE_PLUGIN, --plugin). Empty: none.
+plugin = ""
+# A shell to start unsupervised (a command line, e.g. "telemetry-service");
+# --shell overrides. Empty: none (the session's plugin supervises the shell:
+# see data/myshell-core-session).
+shell_command = ""
+# Log a frame-time summary every N seconds (0 = never)
+stats_log_secs = 0
+
+[effects]
+blur = true
+shadows = true
+rounding = true
+bloom = true
+animations = true
+
+# Dual-kawase blur and its tone (SceneFX's blur_data defaults)
+[blur]
+radius = 5.0
+passes = 2
+noise = 0.02
+brightness = 0.9
+contrast = 0.9
+saturation = 1.1
+
+# The light model: blur/offset/alpha per unit of height, how high windows
+# and popouts float, the ambient-occlusion crease's darkness.
+[shadow]
+blur_per_z = 24.0
+offset_per_z = 8.0
+alpha = 0.45
+window_z = 1.0
+popout_z = 1.5
+ambient = 0.4
+
+# The glass rim (lit from straight above) and its edge bloom
+[rim]
+specular = 0.55
+shininess = 5.0
+back_light = 0.45
+focus_tint = 0.45
+lift = 0.16
+focus_color = [0.816, 0.737, 1.0]
+bloom = 0.25
+bloom_px = 5.0
+bloom_tail = 0.5
+bloom_back = 1.0
+bloom_reflect = 1.0
+bloom_all_sides = false
+
+[keyboard]
+# Empty: XKB_DEFAULT_LAYOUT, else ~/.config/xkb/symbols/mychromebook
+# ("basic") when it exists (the Chromebook top row as media keys), else us.
+layout = ""
+variant = ""
+options = ""
+repeat_rate = 25
+repeat_delay = 600

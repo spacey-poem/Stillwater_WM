@@ -1,0 +1,12 @@
+package stillwater:plugin@1.0.0;
+
+/// This plugin's own settings, as declared in its manifest. Changes made anywhere (Settings,
+/// another part of the plugin) arrive through the exported `plugin.setting-changed`.
+interface settings {
+    use types.{value};
+
+    /// The stored value, or the manifest default; none for an undeclared key.
+    get: func(key: string) -> option<value>;
+    /// Refused if the key is undeclared or the value doesn't fit its schema (type, range, choices).
+    set: func(key: string, v: value) -> result<_, string>;
+}

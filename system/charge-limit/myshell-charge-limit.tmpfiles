@@ -1,0 +1,4 @@
+# /run/myshell-charge-limit: root's state; request/ is where the shell
+# (members of wheel) asks for one full charge.
+d /run/myshell-charge-limit         0755 root root  -
+d /run/myshell-charge-limit/request 2775 root wheel -

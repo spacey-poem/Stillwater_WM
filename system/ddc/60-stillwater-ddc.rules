@@ -1,0 +1,6 @@
+# DDC/CI: the person on screen may open the display adapters' I2C buses
+# (/dev/i2c-N of a PCI display controller, class 0x03....), so the session sets
+# an external monitor's brightness (Settings > Display > Brightness, the
+# brightness keys). Never the SMBus (memory modules, sensors). uaccess is
+# applied by 73-seat-late.rules: this file's number must stay below 73.
+SUBSYSTEM=="i2c-dev", KERNEL=="i2c-[0-9]*", ATTRS{class}=="0x03[0-9]*", TAG+="uaccess"

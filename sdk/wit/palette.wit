@@ -1,0 +1,44 @@
+package stillwater:plugin@1.0.0;
+
+/// The command palette (manifest `"palette": { "group": "...", "abbr": "..." }`): rows that
+/// concern this plugin, in a group of its own. The system's groups (apps, windows, settings,
+/// power, accounts...) stay the system's: a plugin can't add rows to them, take their titles or
+/// their words, or act outside its own package (a pick either calls the plugin back or starts one
+/// of the package's own apps).
+///
+/// Time: the palette answers at once with the system's rows and asks plugins after that first
+/// answer, one call each. Every call is timed. One past the palette's ceiling (16 ms) is left out of
+/// that answer; three such calls and the plugin's rows stay out until it is reloaded. A call past
+/// 100 ms traps (the plugin stops, as any trap). Heavy content is allowed when it is deferred:
+/// pictures named in `icon` are decoded by the host after the palette has answered, a few a frame.
+interface palette {
+    record entry {
+        /// Unique among this plugin's rows.
+        id: string,
+        title: string,
+        /// The second line ("" none).
+        detail: string,
+        /// A kit glyph name, `asset:<path>` (a picture in the package) or `storage:<key>` (a picture
+        /// the plugin keeps in its storage).
+        icon: string,
+        /// The id of the row this one is under (Enter on that row descends); "" at the top.
+        parent: string,
+        /// A query row: typed after the group's word ("scpd hello"), it shows as "<title> for
+        /// “hello”" and `activate` gets the text.
+        query: bool,
+    }
+
+    /// What a pick asks the host to do once `activate` returns.
+    variant outcome {
+        none,
+        /// Start one of this package's apps (apps[].id) with these args, or hand them to the
+        /// running one (`app.activate`).
+        open-app(tuple<string, list<string>>),
+    }
+
+    /// Every row, asked each time the palette opens (after its first answer). Keep it cheap: read
+    /// what you keep, don't compute.
+    entries: func() -> list<entry>;
+    /// A row was chosen. `query`: the typed text for a query row, else "".
+    activate: func(id: string, query: string) -> outcome;
+}

@@ -1,0 +1,82 @@
+# smithay 0.7.0, vendored for MyShell
+
+Upstream 0.7.0 from crates.io, used through `[patch.crates-io]` in
+`preview-rs/Cargo.toml`. Every change is marked `// MyShell:` in the source;
+`myshell.patch` is the whole diff against upstream (regenerate it with
+`diff -ru <registry>/smithay-0.7.0 vendor/smithay -x Cargo.toml -x myshell.patch -x MYSHELL-PATCHES.md`).
+
+## The changes (2026-11-01)
+
+1. **Input method slot** (`wayland/input_method/input_method_handle.rs`):
+   a second `get_input_method` now gets `unavailable` itself (upstream sent
+   it to the input method already holding the seat and kept neither), and
+   only the holder's destruction frees the seat (upstream: any input
+   method's). The core also gates the manager (`protocols.rs`), so a
+   turned-away input method never gets smithay's user data at all.
+2. **Double-buffered input method state** (same file): `commit_string`,
+   `delete_surrounding_text` and `set_preedit_string` are held until
+   `commit` (upstream forwarded each at once), and a commit whose serial is
+   stale and that deletes text is dropped whole, as wlroots does: the
+   deletion was worked out against text that has changed since, and would
+   remove the wrong characters. Other commits are applied with the
+   client's real serial (upstream sent `done(0)`, which clients apply
+   anyway).
+3. **Text input `enter`** (`wayland/text_input/mod.rs`): a new text input
+   gets `enter` only itself and only if its client has the keyboard.
+   Upstream re-sent `enter` to every text input of the focused client
+   whenever any client made one, re-activating the input method mid-word.
+4. **Text input acknowledgement** (`wayland/text_input/text_input_handle.rs`,
+   plus the committed preedit kept in `input_method_handle.rs`): every
+   text-input `commit` is answered with `done(serial)`, the input method's
+   composition re-sent first (as wlroots compositors, Mutter and KWin do).
+   Upstream answered only input-method commits; Chromium/Electron wait for
+   the `done` of each commit before sending more, so they went silent after
+   enable and autocorrect never saw their text. The input method is now
+   told the client's whole current state on each `done` (upstream sent
+   only what that commit changed, and input-method state resets on `done`),
+   and a commit that changes nothing it sees (Chromium's cursor-rectangle
+   commits) sends it no `done`, which would make a correction in flight
+   stale.
+5. `Cargo.toml`: `[lints.rust] warnings = "allow"` (a path dependency's
+   warnings aren't capped like a registry crate's).
+6. **Frame gain** (`backend/renderer/gles/mod.rs`, `GlesFrame::set_gain`):
+   every colour drawn multiplied by a gain through the blend constant
+   (`BlendColor` + `CONSTANT_COLOR, ONE_MINUS_SRC_ALPHA`), with the opaque
+   paths (texture opaque regions, opaque `draw_solid`) blended too while
+   it's set, and `clear` restoring the gain's blend func. Adaptive
+   brightness's shroud as a colour transform (the core's `Gained`
+   element); upstream has no per-element colour scale.
+7. **One FBO per texture** (`backend/renderer/gles/{mod,texture}.rs`,
+   `GlesTextureInternal::fbo` / `fbo_ctx`, `bind_texture`): binding a
+   texture as a render target makes its framebuffer object once and keeps
+   it with the texture (deleted with it), instead of GenFramebuffers +
+   attach + CheckFramebufferStatus + delete on every bind. A live blur is
+   2 + 2·passes binds a frame, the desktop picture 13. Only when the
+   binding renderer made the texture (FBOs aren't shared between
+   contexts); otherwise the old per-bind FBO (`owned_fbo`).
+
+Checked by `ime/autocorrect/eval/ime-live-test.c` in the headless rig
+(0 failed), gnome-text-editor and Google Chrome (no flags: "teh i" →
+"the I", popout shown) typed through `msg testkey`.
+
+## Moving to a newer smithay
+
+Re-apply (or drop, if fixed upstream) the seven changes above; then
+`cargo build --release` and rerun the live test (see preview-rs/docs/testing.md).
+
+## Drop targets of the compositor's own (2026-11-09)
+
+5. **`dnd_foreign_*`** (`wayland/selection/data_device/{mod.rs,dnd_grab.rs,
+   server_dnd_grab.rs}`): three default methods on `DataDeviceHandler`
+   (`dnd_foreign_motion`, `dnd_foreign_leave`, `dnd_foreign_drop`; the
+   defaults do nothing, so upstream behaviour is unchanged). Both drag grabs,
+   a client's (`DnDGrab`) and the compositor's (`ServerDnDGrab`), ask
+   `dnd_foreign_motion` on each motion while the pointer is over no client
+   surface: the compositor answers whether one of its own drop targets (the
+   plugin's canvases) is there, wanting which type by which action. A
+   client's source is then told `target` and `action` as a client target
+   would tell it. On the drop over such a target: a client's source gets
+   `dnd_drop_performed`, and `dnd_foreign_drop` hands the compositor the
+   source to `send` the data to it and then `dnd_finished` (no `cancelled`).
+   For the compositor's own drag it is `dropped`, `dnd_foreign_drop`,
+   `finished`. The core's side: crates/compositor/src/dnd.rs.

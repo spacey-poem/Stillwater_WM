@@ -1,0 +1,38 @@
+[Unit]
+Description=Scaphandre power metrics exporter (RAPL, per-process) for myshell
+Documentation=https://github.com/hubblo-org/scaphandre
+After=network.target
+
+[Service]
+Type=simple
+# Root is needed to read /sys/class/powercap/intel-rapl*/energy_uj (0400 since CVE-2020-8694).
+# Bound to loopback only; the default 0.0.0.0 would expose per-process data to the LAN.
+# By name: systemd looks in /usr/local/bin, /usr/bin and the other system folders (its own package, or
+# a cargo install --root /usr/local).
+ExecStart=scaphandre prometheus --address 127.0.0.1 --port 8089
+Restart=on-failure
+RestartSec=5
+
+# Hardening: the exporter only reads /proc and /sys and serves HTTP on localhost.
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+# Keep the sampler itself cheap so it doesn't skew the numbers it reports.
+Nice=10
+CPUSchedulingPolicy=batch
+
+[Install]
+WantedBy=multi-user.target

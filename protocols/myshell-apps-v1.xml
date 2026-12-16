@@ -1,0 +1,50 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<protocol name="myshell_apps_v1">
+  <copyright>
+    This protocol is private to the Stillwater session (the interface layer, plugin/stillwater,
+    implements it through the protocol bridge). It is not a freedesktop protocol.
+  </copyright>
+
+  <interface name="zmyshell_apps_v1" version="1">
+    <description summary="the session's own apps">
+      Apps that exist only while this session runs: the enabled plugin packages' apps
+      (docs/plugins.md "Apps: in the app list"). Nothing is written to an applications folder,
+      so another desktop on the same account never lists them; a client of this session that
+      lists apps (a launcher, an "Open with" menu) adds these from here.
+
+      On bind the compositor sends an app event for each app, then done. Later changes (a
+      package turned on or off, an update) send app events for the new or changed ones and
+      removed events for the ones that went, then done.
+    </description>
+
+    <request name="destroy" type="destructor">
+      <description summary="stop hearing about the apps"/>
+    </request>
+
+    <request name="launch">
+      <description summary="start an app">
+        Starts the app (or raises it when it runs), as its bar button or the app list would.
+        An unknown id is ignored.
+      </description>
+      <arg name="id" type="string" summary="the app id, as the app event gave it"/>
+      <arg name="args" type="string" summary="what to pass it, one argument per line; empty for none"/>
+    </request>
+
+    <event name="app">
+      <description summary="an app, new or changed"/>
+      <arg name="id" type="string" summary="the app id its windows carry: sw.(package id).(app id)"/>
+      <arg name="name" type="string" summary="its title"/>
+      <arg name="comment" type="string" summary="the package's description; may be empty"/>
+      <arg name="icon" type="string" summary="an icon file (PNG or SVG) this client can read; may be empty"/>
+    </event>
+
+    <event name="removed">
+      <description summary="an app went (its package was turned off or removed)"/>
+      <arg name="id" type="string"/>
+    </event>
+
+    <event name="done">
+      <description summary="the list is complete as of now"/>
+    </event>
+  </interface>
+</protocol>

@@ -1,0 +1,19 @@
+package stillwater:plugin@1.0.0;
+
+/// Drawn settings pages (manifest `"from": "settings.wasm"`). Schema pages need none of this.
+interface settings-page {
+    use surface.{surface};
+    use draw.{canvas};
+    use input-types.{pointer-event, key-event, control-value};
+
+    resource page {
+        constructor(page-id: string, host: surface);
+        /// The page scrolls; the host asks its content height at a width.
+        height: func(width: f32) -> f32;
+        frame: func(now-ms: u64);
+        paint: func(c: borrow<canvas>);
+        pointer: func(e: pointer-event) -> bool;
+        key: func(e: key-event) -> bool;
+        control: func(id: string, v: control-value);
+    }
+}

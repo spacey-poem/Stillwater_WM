@@ -1,0 +1,286 @@
+// The plugin's Skia port of the SDK (MyShell.Ui, sdk/qml/MyShell/Ui in the
+// MyShell repo): the frame context every component draws through.
+//
+// Immediate mode: a popout draws its whole content each frame by calling
+// the components (controls.hpp) with its state; each component draws itself
+// and registers where it takes the pointer (hit()). The pointer between
+// frames is tested against the regions the last frame registered, so the
+// layout is written once, in the drawing, never again in a separate hit
+// table. What a click did comes back from the input calls as an Event with
+// the region's id, for the popout to act on outside the paint.
+//
+// What QML keeps in Behaviors lives here too, keyed by a string: ease(key,
+// target, curve) is a `Behavior on x { MotionAnimation {...} }` (the first
+// call starts at the target, later ones animate to a new one from wherever
+// the value is). A key not used for a frame is forgotten, as a delegate
+// that went away.
+//
+// While anything eases (or a component asked with wake()), moving() is true
+// after end(): the popout paints the next frame; at rest nothing is drawn.
+#pragma once
+
+#include "ui/bar_theme.hpp"
+#include "ui/kit/palette.hpp"
+#include "ui/motion.hpp"
+
+#include "include/core/SkPoint.h"
+#include "include/core/SkRect.h"
+
+#include <algorithm>
+#include <cstdint>
+#include <functional>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+class SkCanvas;
+
+namespace stillwater::ui {
+class Gpu;
+}
+
+namespace stillwater::ui::kit {
+
+struct Box {
+    float x = 0, y = 0, w = 0, h = 0;
+    bool contains(float px, float py) const { return px >= x && px < x + w && py >= y && py < y + h; }
+    float right() const { return x + w; }
+    float bottom() const { return y + h; }
+    float cx() const { return x + w / 2; }
+    float cy() const { return y + h / 2; }
+    Box inset(float d) const { return {x + d, y + d, w - 2 * d, h - 2 * d}; }
+    Box inset(float dx, float dy) const { return {x + dx, y + dy, w - 2 * dx, h - 2 * dy}; }
+    Box moved(float dx, float dy) const { return {x + dx, y + dy, w, h}; }
+    // The box scaled about its centre.
+    Box scaled(float k) const { return {x + w * (1 - k) / 2, y + h * (1 - k) / 2, w * k, h * k}; }
+    SkRect sk() const { return SkRect::MakeXYWH(x, y, w, h); }
+};
+
+// How a region takes the pointer.
+enum HitFlag : uint32_t {
+    kClick = 1,      // left click (a press and a release over it)
+    kRightClick = 2,      // the right button too (TapHandler acceptedButtons)
+    kDrag = 4,       // a press holds the pointer until the release, wherever it goes (a slider)
+    kHold = 8,       // a long press (the popout runs the timer: holdPending(), then hold())
+    kWheel = 16,     // a scroll target (a list); never hovered, never pressed
+    kNoHover = 32,   // takes presses but draws no hover (a list that follows its selection)
+    kTrack = 64,     // every move over it repaints (what it draws follows the pointer: a chart's crosshair)
+};
+
+struct Event {
+    enum Kind { None, Press, Click, Hold, Drag, Release } kind = None;
+    std::string id;
+    uint32_t button = 0;     // BTN_LEFT 0x110, BTN_RIGHT 0x111
+    float x = 0, y = 0;      // the pointer in the region's box (0,0 at its top-left)
+    float w = 0, h = 0;      // the region's size
+    float ratio() const { return w > 0 ? std::clamp(x / w, 0.f, 1.f) : 0.f; }
+    bool is(const std::string &key) const { return id == key; }
+    // id starts with `prefix`; the rest (a list index, ...) in `rest`.
+    bool under(const std::string &prefix, std::string *rest = nullptr) const;
+    explicit operator bool() const { return kind != None; }
+};
+
+class Ui {
+public:
+    static constexpr uint32_t kLeftButton = 0x110, kRightButton = 0x111;
+
+    // ── The frame (inside a paint) ──
+    // `w`, `h`: the canvas in logical px (tooltips stay inside it).
+    void begin(SkCanvas *canvas, Gpu &gpu, const Theme &theme, uint64_t now, float windowRadius, float w, float h);
+    // Draws what floats over everything (a tooltip) and takes this frame's
+    // regions for the input that comes before the next one.
+    void end();
+
+    SkCanvas *canvas() const { return canvas_; }
+    // Draws into another canvas (an offscreen surface) until swapped back; returns the one it had.
+    // Swap back with no Scope opened in between still open.
+    SkCanvas *swapCanvas(SkCanvas *c) { SkCanvas *was = canvas_; canvas_ = c; return was; }
+    // Text drawn while the canvas is being scaled (a grow/shrink): no hinting, no baseline snap,
+    // so glyphs move on subpixel positions instead of stepping between pixel rows.
+    void setSmoothText(bool on) { smoothText_ = on; }
+    bool smoothText() const { return smoothText_; }
+    Gpu &gpu() const { return *gpu_; }
+    const Theme &theme() const { return *theme_; }
+    const Palette &pal() const { return pal_; }
+    uint64_t now() const { return now_; }
+    float windowRadius() const { return windowRadius_; }
+    float shapeRadius(float h) const { return kit::shapeRadius(windowRadius_, h); }
+
+    // A clip (for the pointer, and for the drawing when `clipCanvas`) and an
+    // offset for what is drawn inside it, until the scope ends: a scrolling
+    // list is a Scope with the list's viewport and its scroll as dy.
+    class Scope {
+    public:
+        Scope(Ui &ui, Box clip, float dx = 0, float dy = 0, bool clipCanvas = true);
+        ~Scope();
+        Scope(const Scope &) = delete;
+        Scope &operator=(const Scope &) = delete;
+
+    private:
+        Ui &ui_;
+        bool canvas_;
+    };
+
+    // ── The pointer, as components see it ──
+    // Registers where `id` takes the pointer, in the current scope's
+    // coordinates. Later regions are over earlier ones. True while hovered.
+    bool hit(const std::string &id, Box b, float radius = 0, uint32_t flags = kClick);
+    bool hovered(const std::string &id) const { return !hot_.empty() && hot_ == id; }
+    // Pressed and not yet released (TapHandler.pressed: also while the
+    // pointer has wandered off it).
+    bool pressed(const std::string &id) const { return !active_.empty() && active_ == id; }
+    // Pressed and moved past a few px (a drag, not a click).
+    bool dragging(const std::string &id) const { return pressed(id) && dragMoved_; }
+    // The pointer in the current scope's coordinates (it may be outside everything).
+    SkPoint pointer() const { return {px_ - ox_, py_ - oy_}; }
+    bool pointerIn() const { return pointerIn_; }
+    // The region under the pointer ("" when none), a kNoHover one included.
+    std::string over() const { return hot_.size() > 1 && hot_[0] == '#' ? hot_.substr(1) : hot_; }
+    bool over(const std::string &id) const { return !id.empty() && (hot_ == id || (hot_.size() == id.size() + 1 && hot_[0] == '#' && hot_.compare(1, std::string::npos, id) == 0)); }
+
+    struct Hit {
+        std::string id;
+        Box box;            // canvas logical px
+        Box clip;
+        float radius = 0;
+        uint32_t flags = 0;
+    };
+    size_t hitCount() const { return building_.size(); }
+    std::vector<Hit> takeHitsFrom(size_t mark);
+    void replayHits(const std::vector<Hit> &hits, Box clip, float dx, float dy);
+
+    // ── What QML's Behaviors keep ──
+    // The value easing to `target` on a named curve (Theme.motion; "quick",
+    // "fade", "standard", "emphasized", ...). The first call for a key
+    // starts at the target. `durationScale` stretches the curve's duration for a move that
+    // starts now (a ripple across a long row: the same speed, not the same time).
+    float ease(const std::string &key, float target, const char *curve = "standard", bool firm = false,
+               float durationScale = 1.f);
+    // The system hero's glide: the window hero spring at the theme's "hero" rate.
+    float easeHero(const std::string &key, float target);
+    // NumberAnimation { duration: ms; easing.type: Easing.Linear }.
+    float easeLinear(const std::string &key, float target, float ms);
+    // Jumps a key to `v`, with no animation (Behavior disabled for a moment).
+    void snap(const std::string &key, float v);
+    // Scratch a component keeps between frames, alive while it is used.
+    struct Memo {
+        std::string s[2];
+        float f[4] = {0, 0, 0, 0};
+        int i[2] = {0, 0};
+        uint64_t t = 0;
+        bool init = false;
+    };
+    Memo &memo(const std::string &key);
+
+    // Another frame, please (a caret, a spinner, a delay counting down).
+    void wake() { wake_ = true; }
+    // After end(): something is still on its way.
+    bool moving() const { return moving_ || wake_; }
+    const std::vector<std::string> &movingKeys() const { return movingKeys_; }
+
+    // Drawn at end(), over everything, with the canvas back at the frame's
+    // origin: a pill that must not be clipped by a list. origin() maps the
+    // current scope's coordinates there (add it to what the lambda draws).
+    void later(std::function<void()> draw) { later_.push_back(std::move(draw)); }
+    SkPoint origin() const { return {ox_, oy_}; }
+    float width() const { return w_; }
+    float height() const { return h_; }
+
+    // A tooltip for `id` (ToolTip.text with ToolTip.delay 500): shown once the region has been
+    // hovered that long, on `side` of it (the other side when there's no room). Each '\n' starts a
+    // line: the first is the title, the rest are dimmer.
+    enum class TipSide { Above, Below, Right, Left };
+    void tip(const std::string &id, const std::string &text, TipSide side = TipSide::Above);
+
+    // ── Input (between frames; canvas logical px) ──
+    // The pointer moved. True: a repaint is due (the hover changed, a drag moved).
+    bool pointerMove(double x, double y);
+    void pointerLeave();
+    // A button. A press over nothing returns None, and so does a release
+    // that wasn't a click; a press on a kDrag region returns Press, its
+    // moves Drag (from drag()), its release Release, wherever it lands.
+    Event press(uint32_t button);
+    Event release(uint32_t button);
+    // While a kDrag region is held: the move as an Drag event (None otherwise).
+    Event drag() const;
+    // The press is on a kHold region: start a timer and call hold() when it fires.
+    bool holdPending() const { return holdPending_; }
+    // The long press: a Hold for the region still held (the release then isn't a click).
+    Event hold();
+    // The top region under the pointer that takes `flags` (a scroll: kWheel or kDrag).
+    std::string under(uint32_t flags) const;
+    // The pointer (or the frame) gave cause to repaint since the last call.
+    bool takeDirty() {
+        const bool d = dirty_;
+        dirty_ = false;
+        return d;
+    }
+    // True if a click (or active press) occurred in `b` for this frame; writes scope-local coords to `out`.
+    bool lastClickIn(Box b, SkPoint *out = nullptr) const;
+    // Forgets the pointer, the press and every eased value (the popout closed).
+    void reset();
+
+private:
+    struct Ease {
+        Anim anim;
+        uint64_t frame = 0;
+    };
+    struct MemoSlot {
+        Memo memo;
+        uint64_t frame = 0;
+    };
+    struct Tip {
+        std::string id, text;
+        Box box;
+        TipSide side = TipSide::Above;
+    };
+    const Hit *find(const std::string &id) const;
+    std::string topAt(float x, float y, uint32_t want) const;
+    void rehover();
+    Event eventFor(Event::Kind kind, const Hit &h, uint32_t button) const;
+    void drawTip();
+
+    SkCanvas *canvas_ = nullptr;
+    bool smoothText_ = false;
+    Gpu *gpu_ = nullptr;
+    const Theme *theme_ = nullptr;
+    Theme themeSeen_;
+    Palette pal_;
+    bool palReady_ = false;
+    uint64_t now_ = 0, frame_ = 0;
+    float windowRadius_ = 12, w_ = 0, h_ = 0;
+
+    // The scope stack.
+    float ox_ = 0, oy_ = 0;
+    Box clip_{-1e9f, -1e9f, 2e9f, 2e9f};
+    std::vector<std::pair<SkPoint, Box>> scopes_;
+
+    std::vector<Hit> building_, live_;
+    std::unordered_map<std::string, Ease> eases_;
+    std::unordered_map<std::string, MemoSlot> memos_;
+
+    float px_ = -1e9f, py_ = -1e9f;
+    bool pointerIn_ = false;
+    std::string hot_, active_;
+    uint32_t activeButton_ = 0;
+    float pressX_ = 0, pressY_ = 0;
+    std::string lastClickId_;
+    float lastClickX_ = 0, lastClickY_ = 0;
+    uint64_t lastClickFrame_ = 0;
+    bool dragMoved_ = false, holdPending_ = false, holdFired_ = false;
+    uint64_t hotSince_ = 0;
+
+    std::vector<Tip> tips_;
+    std::vector<std::function<void()>> later_;
+    std::vector<std::string> movingKeys_;
+    bool moving_ = false, wake_ = false, dirty_ = false;
+};
+
+// Converts a compositor / Wayland pointer axis event into logical scroll pixels.
+// `source == 0` matches both MS_AXIS_WHEEL and WL_POINTER_AXIS_SOURCE_WHEEL;
+// `v120` is in 1/120-notch units (already scaled by the compositor's scroll speed).
+inline double scrollDelta(double dy, int32_t v120, uint32_t source) {
+    return source == 0 && v120 != 0 ? double(v120) / 120.0 * 48.0 : dy;
+}
+
+}  // namespace stillwater::ui::kit

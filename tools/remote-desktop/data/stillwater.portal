@@ -1,0 +1,6 @@
+# stillwater-remote-desktop as xdg-desktop-portal's remote desktop backend (tools/remote-desktop),
+# chosen by myshellcore-portals.conf. xdg-desktop-portal reads these from /usr/share only.
+[portal]
+DBusName=org.freedesktop.impl.portal.desktop.stillwater
+Interfaces=org.freedesktop.impl.portal.RemoteDesktop;
+UseIn=MyShellCore

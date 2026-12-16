@@ -1,0 +1,47 @@
+{
+  "id": "dev.stillwater.hello",
+  "name": "Hello",
+  "version": "0.1.0",
+  "sdk": "^1.0",
+  "author": "Stillwater",
+  "description": "A sample plugin: floats probe-float windows, counts clicks on the desktop.",
+  "parts": { "shell": "shell.wasm" },
+  "permissions": ["wm.read", "wm.manage", "wm.rules", "notify"],
+  "events": ["windows", "focus"],
+  "contributes": {
+    "desktopWidgets": [
+      { "id": "counter", "title": "Hello counter", "icon": "waving_hand", "cells": [3, 2], "minCells": [2, 2] }
+    ],
+    "barWidgets": [
+      { "id": "hello", "title": "Hello", "icon": "waving_hand", "popout": { "width": 320, "height": 220 } }
+    ],
+    "barStyles": [
+      { "id": "hello-bar", "title": "Hello bar", "description": "A slim top bar drawn by the Hello plugin",
+        "edge": "top", "frame": "island", "thickness": 32 }
+    ],
+    "commands": [
+      { "id": "float", "title": "Float the focused window", "keys": "Super+Alt+H" },
+      { "id": "count", "title": "Count one up" },
+      { "id": "status", "title": "Hello status" },
+      { "id": "notify", "title": "Say hello" },
+      { "id": "trap", "title": "Stop with a trap (tests)" }
+    ],
+    "windowRules": [
+      { "match": { "appId": "probe-float" }, "floating": true, "size": [360, 240] }
+    ],
+    "palette": { "group": "Hello", "abbr": "helo" },
+    "settingsPages": [
+      { "id": "main", "group": "accounts", "title": "Hello", "icon": "waving_hand", "from": "schema" }
+    ]
+  },
+  "settings": [
+    { "key": "greeting", "type": "text", "default": "Hello", "title": "Greeting" },
+    { "key": "glow", "type": "boolean", "default": true, "title": "Glow on hover" },
+    { "key": "clock", "type": "choice", "default": "24h", "title": "Clock",
+      "choices": [["24h", "24-hour"], ["12h", "12-hour"], ["off", "Hidden"]] },
+    { "key": "accent", "type": "choice", "default": "primary", "title": "Bar accent",
+      "choices": [["primary", "Primary"], ["secondary", "Secondary"], ["tertiary", "Tertiary"], ["error", "Error"], ["neutral", "Neutral"]] },
+    { "key": "glow-ms", "type": "integer", "default": 150, "min": 0, "max": 600, "unit": "ms", "title": "Glow fade" },
+    { "key": "step", "type": "integer", "default": 1, "title": "Count step" }
+  ]
+}

@@ -1,0 +1,17 @@
+package stillwater:plugin@1.0.0;
+
+/// Needs `notify`.
+interface notify {
+    /// A notification in the shell's banners and center; the id withdraws it.
+    send: func(title: string, body: string, icon: option<string>) -> u32;
+    withdraw: func(id: u32);
+    /// The on-screen display: an icon, a line, and an optional level 0..1.
+    osd: func(icon: string, text: string, level: option<f32>);
+}
+
+/// Needs `launch`.
+interface launch {
+    /// Starts an installed application by its desktop id (`org.gnome.Calculator`). No other
+    /// commands can be run.
+    app: func(desktop-id: string) -> result<_, string>;
+}

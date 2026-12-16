@@ -1,0 +1,31 @@
+# 7-Zip run and read (sevenzip.*), shared by myshell-archive and Files' archive page, and
+# myshell-archive itself: an archive served as a FUSE folder (main.cpp; Files' archives.cpp runs it).
+cmake_minimum_required(VERSION 3.20)
+project(stillwater-archive LANGUAGES CXX)
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+find_package(PkgConfig REQUIRED)
+find_package(Threads REQUIRED)
+
+add_library(sw_sevenzip STATIC sevenzip.cpp)
+target_include_directories(sw_sevenzip PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+set_target_properties(sw_sevenzip PROPERTIES POSITION_INDEPENDENT_CODE ON)
+target_compile_options(sw_sevenzip PRIVATE -Wall -Wextra)
+target_link_libraries(sw_sevenzip PUBLIC Threads::Threads)
+
+pkg_check_modules(FUSE3 IMPORTED_TARGET fuse3)
+if(FUSE3_FOUND)
+    add_executable(myshell-archive main.cpp)
+    target_compile_options(myshell-archive PRIVATE -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers)
+    target_link_libraries(myshell-archive PRIVATE sw_sevenzip PkgConfig::FUSE3 Threads::Threads)
+    # Beside stillwater-files-neo, where Files looks first (archives.cpp program())
+    set_target_properties(myshell-archive PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/tools/files-neo)
+else()
+    message(STATUS "myshell-archive: no fuse3 (libfuse3-dev / fuse3-devel): archives won't open as folders in Files")
+endif()
+
+if(BUILD_TESTING)
+    add_executable(sevenzip_test tests/sevenzip_test.cpp)
+    target_link_libraries(sevenzip_test PRIVATE sw_sevenzip)
+    add_test(NAME archive-sevenzip COMMAND sevenzip_test)
+endif()

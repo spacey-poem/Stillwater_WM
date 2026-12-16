@@ -1,0 +1,7 @@
+[Unit]
+Description=MyShell battery charge limit (ectool chargecontrol idle/normal)
+After=systemd-tmpfiles-setup.service
+
+[Service]
+Type=oneshot
+ExecStart=@LIBEXECDIR@/myshell/myshell-charge-limit apply service

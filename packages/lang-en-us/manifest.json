@@ -1,0 +1,32 @@
+{
+  "id": "dev.stillwater.lang.en-us",
+  "name": "English (US)",
+  "version": "1.0.0",
+  "sdk": "1",
+  "author": "Stillwater",
+  "description": "Default English (US) language pack: plural-map template, US QWERTY keyboard adjacency, and prebuilt autocorrect fallback.",
+  "contributes": {
+    "languages": [
+      {
+        "locale": "en_US",
+        "nativeName": "English (United States)",
+        "direction": "ltr",
+        "ui": {
+          "catalog": "ui/en_US.json"
+        },
+        "inputs": [
+          {
+            "id": "us-qwerty",
+            "title": "English (US)",
+            "badge": "EN",
+            "xkb": { "layout": "us", "variant": "" },
+            "ime": { "kind": "none" },
+            "autocorrect": {
+              "keyboard": "ac/keyboard.json"
+            }
+          }
+        ]
+      }
+    ]
+  }
+}

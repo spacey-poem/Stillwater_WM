@@ -1,0 +1,48 @@
+# Hand-written entries for data/fixes.txt, merged over the LibreOffice list
+# by gen-fixes.py ("typo replacement"; the replacement may contain spaces).
+# Unlike LibreOffice entries these aren't dropped when hunspell accepts the
+# typo ("i" is valid to hunspell) — every line here is a deliberate choice.
+#
+# Contractions typed without the apostrophe. Omitted on purpose because
+# the bare form is a real word: cant, wont, well, were, hell, shell, ill,
+# id, its, lets, shed, wed, hows.
+i I
+im I'm
+ive I've
+dont don't
+didnt didn't
+doesnt doesn't
+isnt isn't
+wasnt wasn't
+arent aren't
+werent weren't
+havent haven't
+hasnt hasn't
+hadnt hadn't
+couldnt couldn't
+wouldnt wouldn't
+shouldnt shouldn't
+mustnt mustn't
+neednt needn't
+youre you're
+youve you've
+youll you'll
+youd you'd
+theyre they're
+theyve they've
+theyll they'll
+theyd they'd
+weve we've
+thats that's
+whats what's
+wheres where's
+theres there's
+heres here's
+whos who's
+itll it'll
+shes she's
+wouldve would've
+couldve could've
+shouldve should've
+mightve might've
+yall y'all

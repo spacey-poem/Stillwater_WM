@@ -1,0 +1,22 @@
+package stillwater:plugin@1.0.0;
+
+/// Types shared by every interface. Lengths are logical pixels.
+interface types {
+    record point { x: f32, y: f32 }
+    record extent { w: f32, h: f32 }
+    record rect { x: f32, y: f32, w: f32, h: f32 }
+
+    /// 0xAARRGGBB, not premultiplied.
+    type color = u32;
+
+    /// A settings value; which case a key holds is fixed by the manifest's `settings` schema.
+    variant value {
+        boolean(bool),
+        integer(s64),
+        number(f64),
+        text(string),
+        choice(string),
+    }
+
+    enum severity { debug, info, warn, error }
+}

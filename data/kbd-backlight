@@ -1,0 +1,465 @@
+#!/bin/bash
+# kbd-backlight: keyboard backlight control for the session (Fn-keys, Settings
+# sliders, idle fade, login restore, hardware sync).
+#
+#   kbd-backlight list                 list detected keyboard backlights
+#   kbd-backlight init                 at login: restore each device's last level
+#   kbd-backlight set 40%              set (and remember) primary device (or --device ID)
+#   kbd-backlight sync                 sync remembered level(s) from hardware (unless rolled down)
+#   kbd-backlight roll-down            roll lit devices smoothly to 0 (not remembered)
+#   kbd-backlight roll-up              roll each device back to its own remembered level
+#   kbd-backlight roll-to 40%          roll target device(s) to N% (not remembered)
+#   kbd-backlight get                  level now in percent (0..100) of target device
+#
+# Options (before subcommand):
+#   --device ID | -d ID    target a specific device (sysfs dir, basename, or state key)
+#   --all                  apply set/roll-down/roll-to to all connected devices
+#                          (bypasses MYSHELL_EXT_KBD_SCREEN_OFF on roll-down)
+#   --screen-off           for roll-down: include external keyboards even when
+#                          MYSHELL_EXT_KBD_SCREEN_OFF=1 keeps them lit on idle
+#
+# Discovery:
+#   - OpenRazer keyboards (/sys/bus/hid/drivers/razerkbd/*/matrix_brightness, 0..255)
+#   - Any kernel LED class keyboard backlight (/sys/class/leds/*kbd*backlight* or
+#     *keyboard*backlight*), classified as external (USB/Bluetooth/HID) or built-in.
+#
+# Each keyboard keeps its own remembered percentage (0..100) under
+# ~/.config/myshell/kbd_brightness/<key>, so turning one keyboard to 0 keeps
+# it at 0 across idle roll-down/roll-up and adjustments to other keyboards.
+
+set -u
+
+STATE_DIR="$HOME/.config/myshell/kbd_brightness"
+POWER_CONF="${MYSHELL_POWER_CONF:-$HOME/.config/myshell/power.conf}"
+UID_NUM="${UID:-$(id -u)}"
+GEN_FILE="${XDG_RUNTIME_DIR:-/tmp}/kbd-backlight-${UID_NUM}.gen"
+ROLLED_DIR="${XDG_RUNTIME_DIR:-/tmp}/kbd-backlight-${UID_NUM}.rolled"
+ROLL_MS=250   # target duration of a roll; each device paces across its own range
+ROLL_STEPS=16
+
+KINDS=()
+ROLES=()
+DEVS=()
+FILES=()
+NAMES=()
+KEYS=()
+SERIALS=()
+LABELS=()
+MAXS=()
+
+sanitize_key() {
+    printf '%s' "$1" | tr -c 'A-Za-z0-9._-' '_'
+}
+
+razer_serial() {
+    local d=$1
+    if [ -r "$d/device_serial" ]; then
+        tr -cd 'A-Za-z0-9_-' < "$d/device_serial" 2>/dev/null
+    fi
+}
+
+razer_key() {
+    local d=$1 base serial
+    base=$(basename "$d")
+    serial=$(razer_serial "$d")
+    if [ -n "$serial" ]; then
+        printf 'razer_%s' "$serial"
+        return
+    fi
+    # Strip transient HID instance suffix (e.g. 0003:1532:0235.0014 -> 0003:1532:0235)
+    printf 'razer_%s' "$(sanitize_key "${base%.*}")"
+}
+
+is_external_led_dir() {
+    local d=$1 real
+    real=$(readlink -f "$d" 2>/dev/null || printf '%s' "$d")
+    case "$real" in
+        */usb[0-9]*/*|*/uhid/*|*/bluetooth/*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+add_dir() {
+    local d=$1
+    if [ -r "$d/matrix_brightness" ]; then
+        KINDS+=("razer")
+        ROLES+=("external")
+        DEVS+=("$d")
+        FILES+=("$d/matrix_brightness")
+        NAMES+=("$(basename "$d")")
+        KEYS+=("$(razer_key "$d")")
+        SERIALS+=("$(razer_serial "$d")")
+        LABELS+=("External keyboard")
+        MAXS+=(255)
+        return 0
+    fi
+    if [ -r "$d/brightness" ] && [ -r "$d/max_brightness" ]; then
+        local m
+        m=$(cat "$d/max_brightness" 2>/dev/null)
+        if [ "$m" -gt 0 ] 2>/dev/null; then
+            local name role label
+            name=$(basename "$d")
+            if is_external_led_dir "$d"; then
+                role="external"
+                label="External keyboard"
+            else
+                role="builtin"
+                label="Built-in keyboard"
+            fi
+            KINDS+=("leds")
+            ROLES+=("$role")
+            DEVS+=("$d")
+            FILES+=("$d/brightness")
+            NAMES+=("$name")
+            KEYS+=("leds_$(sanitize_key "$name")")
+            SERIALS+=("")
+            LABELS+=("$label")
+            MAXS+=("$m")
+            return 0
+        fi
+    fi
+    return 1
+}
+
+is_kbd_led_name() {
+    case "${1,,}" in
+        *kbd_backlight*|*kbd-backlight*|*keyboard_backlight*|*keyboard-backlight*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+if [ -n "${MYSHELL_KBD_BACKLIGHT_DIR:-}" ]; then
+    add_dir "$MYSHELL_KBD_BACKLIGHT_DIR" || true
+else
+    for f in /sys/bus/hid/drivers/razerkbd/*/matrix_brightness; do
+        [ -e "$f" ] || continue
+        add_dir "$(dirname "$f")" || true
+    done
+    if [ -d /sys/class/leds/chromeos::kbd_backlight ]; then
+        add_dir /sys/class/leds/chromeos::kbd_backlight || true
+    fi
+    for d in /sys/class/leds/*; do
+        [ -d "$d" ] || continue
+        [ "$d" = "/sys/class/leds/chromeos::kbd_backlight" ] && continue
+        is_kbd_led_name "$(basename "$d")" || continue
+        add_dir "$d" || true
+    done
+fi
+
+[ "${#FILES[@]}" -gt 0 ] || {
+    echo "kbd-backlight: no keyboard backlight device" >&2
+    exit 1
+}
+
+TARGET_DEV=""
+TARGET_ALL=0
+SCREEN_OFF=0
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --device|-d)
+            [ $# -ge 2 ] || { echo "kbd-backlight: $1 requires an argument" >&2; exit 2; }
+            TARGET_DEV=$2; shift 2 ;;
+        --device=*)
+            TARGET_DEV=${1#--device=}; shift ;;
+        --all)
+            TARGET_ALL=1; shift ;;
+        --screen-off)
+            SCREEN_OFF=1; shift ;;
+        --)
+            shift; break ;;
+        -*)
+            echo "kbd-backlight: unknown option: $1" >&2; exit 2 ;;
+        *)
+            break ;;
+    esac
+done
+
+ext_kbd_until_screen_off() {
+    local v=""
+    if [ -r "$POWER_CONF" ]; then
+        v=$(awk -F= '/^[[:space:]]*MYSHELL_EXT_KBD_SCREEN_OFF[[:space:]]*=/{val=$2} END{gsub(/["'\''[:space:]]/, "", val); print tolower(val)}' "$POWER_CONF" 2>/dev/null)
+    fi
+    case "$v" in
+        1|true|yes) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+resolve_indices() {
+    local mode=$1 i
+    RESOLVED=()
+    if [ -n "$TARGET_DEV" ]; then
+        for i in "${!FILES[@]}"; do
+            if [ "${DEVS[$i]}" = "$TARGET_DEV" ] || [ "${NAMES[$i]}" = "$TARGET_DEV" ] || [ "${KEYS[$i]}" = "$TARGET_DEV" ]; then
+                RESOLVED+=("$i")
+                return 0
+            fi
+        done
+        echo "kbd-backlight: unknown device: $TARGET_DEV" >&2
+        return 1
+    fi
+    if [ "$TARGET_ALL" = 1 ] || [ "$mode" = "all" ]; then
+        for i in "${!FILES[@]}"; do
+            RESOLVED+=("$i")
+        done
+    else
+        RESOLVED+=(0)
+    fi
+    return 0
+}
+
+current_at() {
+    local idx=$1 v
+    v=$(cat "${FILES[$idx]}" 2>/dev/null)
+    [ "$v" -ge 0 ] 2>/dev/null && echo "$v" || echo 0
+}
+
+clamp_raw() {
+    local v=$1 max=$2
+    [ "$v" -lt 0 ] && v=0
+    [ "$v" -gt "$max" ] && v=$max
+    echo "$v"
+}
+
+clamp_pct() {
+    local p=$1
+    [ "$p" -lt 0 ] && p=0
+    [ "$p" -gt 100 ] && p=100
+    echo "$p"
+}
+
+raw_to_pct() {
+    local raw=$1 max=$2
+    clamp_pct $(( (raw * 100 + max / 2) / max ))
+}
+
+pct_to_raw() {
+    local p max=$2
+    p=$(clamp_pct "$1")
+    clamp_raw $(( (p * max + 50) / 100 )) "$max"
+}
+
+write_raw_at() {
+    local idx=$1 max=${MAXS[$1]} v
+    v=$(clamp_raw "$2" "$max")
+    local file=${FILES[$idx]} kind=${KINDS[$idx]} name=${NAMES[$idx]}
+    if [ "$kind" = "razer" ]; then
+        if [ ! -w "$file" ]; then
+            echo "kbd-backlight: $file is not writable (check plugdev group)" >&2
+            return 1
+        fi
+        printf '%s' "$v" > "$file"
+    elif [ -w "$file" ]; then
+        printf '%s' "$v" > "$file"
+    else
+        busctl call --quiet org.freedesktop.login1 /org/freedesktop/login1/session/auto \
+            org.freedesktop.login1.Session SetBrightness ssu leds "$name" "$v"
+    fi
+}
+
+# For persistent writes (set/init) on Razer: update openrazer-daemon over DBus
+# when available so its cached brightness (used by Fn+F11/F12) stays in sync.
+set_persistent_raw_at() {
+    local idx=$1 raw=$2 max=${MAXS[$1]}
+    if [ "${KINDS[$idx]}" = "razer" ] && [ -n "${SERIALS[$idx]}" ] && [ -z "${MYSHELL_KBD_BACKLIGHT_DIR:-}" ]; then
+        local dpct
+        dpct=$(awk -v r="$raw" -v m="$max" 'BEGIN { printf "%.4f", r * 100.0 / m }')
+        if busctl --user call --quiet org.razer "/org/razer/device/${SERIALS[$idx]}" \
+                razer.device.lighting.brightness setBrightness d "$dpct" 2>/dev/null; then
+            return 0
+        fi
+    fi
+    write_raw_at "$idx" "$raw"
+}
+
+state_file_for() {
+    printf '%s/%s' "$STATE_DIR" "${KEYS[$1]}"
+}
+
+rolled_file_for() {
+    printf '%s/%s' "$ROLLED_DIR" "${KEYS[$1]}"
+}
+
+remember_pct_at() {
+    local idx=$1 p sf
+    p=$(clamp_pct "$2")
+    sf=$(state_file_for "$idx")
+    mkdir -p "$STATE_DIR"
+    echo "$p" > "$sf.tmp" && mv -f "$sf.tmp" "$sf"
+}
+
+has_remembered_at() {
+    local sf v
+    sf=$(state_file_for "$1")
+    [ -s "$sf" ] || return 1
+    v=$(cat "$sf" 2>/dev/null)
+    [ "$v" -ge 0 ] 2>/dev/null && [ "$v" -le 100 ] 2>/dev/null
+}
+
+remembered_pct_at() {
+    local idx=$1 sf
+    sf=$(state_file_for "$idx")
+    if has_remembered_at "$idx"; then
+        cat "$sf"
+    else
+        raw_to_pct "$(current_at "$idx")" "${MAXS[$idx]}"
+    fi
+}
+
+# Target percent from argument against device idx's current level.
+target_pct_of() {
+    local idx=$1 arg=$2 now max=${MAXS[$1]} n step raw
+    now=$(current_at "$idx")
+    case "$arg" in
+        *%+)
+            n=${arg%\%+}
+            step=$(( (max * n + 50) / 100 ))
+            [ "$n" -gt 0 ] && [ "$step" -eq 0 ] && step=1
+            raw=$(clamp_raw $(( now + step )) "$max")
+            raw_to_pct "$raw" "$max" ;;
+        *%-)
+            n=${arg%\%-}
+            step=$(( (max * n + 50) / 100 ))
+            [ "$n" -gt 0 ] && [ "$step" -eq 0 ] && step=1
+            raw=$(clamp_raw $(( now - step )) "$max")
+            raw_to_pct "$raw" "$max" ;;
+        *%)
+            clamp_pct "${arg%\%}" ;;
+        *)
+            raw=$(clamp_raw "$arg" "$max")
+            raw_to_pct "$raw" "$max" ;;
+    esac
+}
+
+bump_gen() {
+    MY_GEN="$$-${RANDOM:-0}"
+    printf '%s' "$MY_GEN" > "$GEN_FILE" 2>/dev/null || true
+}
+
+roll_one() {
+    local idx=$1 to=$2 max=${MAXS[$1]} kind=${KINDS[$1]}
+    local from dist steps delay i next last
+    from=$(current_at "$idx")
+    to=$(clamp_raw "$to" "$max")
+    [ "$to" -eq "$from" ] && return 0
+
+    dist=$(( to > from ? to - from : from - to ))
+    steps=$(( dist < ROLL_STEPS ? dist : ROLL_STEPS ))
+
+    # USB HID control writes (~7ms) and logind D-Bus calls take a few ms per
+    # step; account for that so multi-step rolls still finish around ROLL_MS.
+    local overhead_ms=5
+    [ "$kind" = "razer" ] && overhead_ms=7
+    delay=$(awk -v ms="$ROLL_MS" -v s="$steps" -v oh="$overhead_ms" \
+        'BEGIN { d = (ms / s - oh) / 1000; if (d < 0.005) d = 0.005; printf "%.3f", d }')
+
+    last=$from
+    for (( i = 1; i <= steps; i++ )); do
+        [ "$(cat "$GEN_FILE" 2>/dev/null)" = "$MY_GEN" ] || return 0
+        next=$(( from + (to - from) * i / steps ))
+        if [ "$next" -ne "$last" ]; then
+            write_raw_at "$idx" "$next" || return $?
+            last=$next
+        fi
+        [ "$i" -lt "$steps" ] && sleep "$delay"
+    done
+    return 0
+}
+
+cmd=${1:-}
+case "$cmd" in
+    list)
+        for i in "${!FILES[@]}"; do
+            printf '%s\t%s\t%s\t%s\t%s\n' \
+                "${KEYS[$i]}" "${ROLES[$i]}" "${LABELS[$i]}" \
+                "$(raw_to_pct "$(current_at "$i")" "${MAXS[$i]}")" "${DEVS[$i]}"
+        done ;;
+    init)
+        resolve_indices all || exit $?
+        bump_gen
+        for i in "${RESOLVED[@]}"; do
+            rm -f "$(rolled_file_for "$i")"
+            if has_remembered_at "$i"; then
+                set_persistent_raw_at "$i" "$(pct_to_raw "$(remembered_pct_at "$i")" "${MAXS[$i]}")"
+            else
+                remember_pct_at "$i" "$(raw_to_pct "$(current_at "$i")" "${MAXS[$i]}")"
+            fi
+        done ;;
+    set)
+        [ -n "${2:-}" ] || { echo "usage: kbd-backlight [--device ID|--all] set N%|N%+|N%-|RAW" >&2; exit 2; }
+        resolve_indices primary || exit $?
+        bump_gen
+        for i in "${RESOLVED[@]}"; do
+            rm -f "$(rolled_file_for "$i")"
+            if [[ "$2" == *% || "$2" == *%+ || "$2" == *%- ]]; then
+                pct=$(target_pct_of "$i" "$2")
+                remember_pct_at "$i" "$pct"
+                set_persistent_raw_at "$i" "$(pct_to_raw "$pct" "${MAXS[$i]}")"
+            else
+                raw=$(clamp_raw "$2" "${MAXS[$i]}")
+                remember_pct_at "$i" "$(raw_to_pct "$raw" "${MAXS[$i]}")"
+                set_persistent_raw_at "$i" "$raw"
+            fi
+        done ;;
+    sync)
+        resolve_indices all || exit $?
+        for i in "${RESOLVED[@]}"; do
+            [ -e "$(rolled_file_for "$i")" ] && continue
+            remember_pct_at "$i" "$(raw_to_pct "$(current_at "$i")" "${MAXS[$i]}")"
+        done ;;
+    roll-down)
+        resolve_indices all || exit $?
+        bump_gen
+        skip_ext=0
+        if [ "$SCREEN_OFF" = 0 ] && [ "$TARGET_ALL" = 0 ] && [ -z "$TARGET_DEV" ] && ext_kbd_until_screen_off; then
+            skip_ext=1
+        fi
+        mkdir -p "$ROLLED_DIR"
+        pids=(); rc=0
+        for i in "${RESOLVED[@]}"; do
+            if [ "$skip_ext" = 1 ] && [ "${ROLES[$i]}" = "external" ]; then
+                continue
+            fi
+            rf=$(rolled_file_for "$i")
+            if [ ! -e "$rf" ]; then
+                remember_pct_at "$i" "$(raw_to_pct "$(current_at "$i")" "${MAXS[$i]}")"
+                : > "$rf"
+            fi
+            roll_one "$i" 0 &
+            pids+=("$!")
+        done
+        for pid in "${pids[@]}"; do wait "$pid" || rc=$?; done
+        exit "$rc" ;;
+    roll-up)
+        resolve_indices all || exit $?
+        bump_gen
+        pids=(); rc=0
+        for i in "${RESOLVED[@]}"; do
+            rm -f "$(rolled_file_for "$i")"
+            pct=$(remembered_pct_at "$i")
+            target=$(pct_to_raw "$pct" "${MAXS[$i]}")
+            [ "$target" -eq 0 ] && continue
+            roll_one "$i" "$target" &
+            pids+=("$!")
+        done
+        for pid in "${pids[@]}"; do wait "$pid" || rc=$?; done
+        exit "$rc" ;;
+    roll-to)
+        arg=${2:?usage: kbd-backlight [--device ID|--all] roll-to N%}
+        resolve_indices all || exit $?
+        bump_gen
+        pids=(); rc=0
+        for i in "${RESOLVED[@]}"; do
+            pct=$(target_pct_of "$i" "$arg")
+            roll_one "$i" "$(pct_to_raw "$pct" "${MAXS[$i]}")" &
+            pids+=("$!")
+        done
+        for pid in "${pids[@]}"; do wait "$pid" || rc=$?; done
+        exit "$rc" ;;
+    get)
+        resolve_indices primary || exit $?
+        i=${RESOLVED[0]}
+        raw_to_pct "$(current_at "$i")" "${MAXS[$i]}" ;;
+    *)
+        sed -n '2,19p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2 ;;
+esac

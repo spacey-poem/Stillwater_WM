@@ -1,0 +1,447 @@
+#include "ui/kit/ui.hpp"
+
+#include "ui/kit/paint.hpp"
+
+#include "include/core/SkCanvas.h"
+
+#include <cmath>
+
+namespace stillwater::ui::kit {
+
+namespace {
+constexpr float kDragSlop = 3;       // px before a press is a drag (SeekLine, ThinSlider)
+constexpr uint64_t kTipDelay = 500;  // ToolTip.delay
+}  // namespace
+
+bool Event::under(const std::string &prefix, std::string *rest) const {
+    if (id.size() < prefix.size() || id.compare(0, prefix.size(), prefix) != 0) return false;
+    if (rest) *rest = id.substr(prefix.size());
+    return true;
+}
+
+// ── The frame ──
+
+void Ui::begin(SkCanvas *canvas, Gpu &gpu, const Theme &theme, uint64_t now, float windowRadius, float w, float h) {
+    canvas_ = canvas;
+    gpu_ = &gpu;
+    theme_ = &theme;
+    if (!palReady_ || !(theme == themeSeen_)) {
+        pal_ = Palette::from(theme);
+        themeSeen_ = theme;
+        palReady_ = true;
+    }
+    now_ = now;
+    ++frame_;
+    windowRadius_ = windowRadius;
+    w_ = w, h_ = h;
+    ox_ = oy_ = 0;
+    clip_ = {-1e9f, -1e9f, 2e9f, 2e9f};
+    scopes_.clear();
+    building_.clear();
+    tips_.clear();
+    later_.clear();
+    movingKeys_.clear();
+    moving_ = wake_ = false;
+}
+
+void Ui::end() {
+    ox_ = oy_ = 0;
+    clip_ = {-1e9f, -1e9f, 2e9f, 2e9f};
+    for (auto &f : later_) f();
+    later_.clear();
+    drawTip();
+    live_.swap(building_);
+    building_.clear();
+    std::erase_if(eases_, [&](auto &kv) { return kv.second.frame != frame_; });
+    std::erase_if(memos_, [&](auto &kv) { return kv.second.frame != frame_; });
+    if (!lastClickId_.empty() && frame_ > lastClickFrame_) lastClickId_.clear();
+    // Content that moved under a still pointer changes what it is over.
+    const std::string before = hot_;
+    rehover();
+    if (hot_ != before) wake_ = true;
+    canvas_ = nullptr;
+}
+
+Ui::Scope::Scope(Ui &ui, Box clip, float dx, float dy, bool clipCanvas) : ui_(ui), canvas_(clipCanvas && ui.canvas_) {
+    ui_.scopes_.push_back({{ui_.ox_, ui_.oy_}, ui_.clip_});
+    // The clip in canvas px, inside the one around it.
+    const Box abs = clip.moved(ui_.ox_, ui_.oy_);
+    const float x0 = std::max(abs.x, ui_.clip_.x), y0 = std::max(abs.y, ui_.clip_.y);
+    const float x1 = std::min(abs.right(), ui_.clip_.right()), y1 = std::min(abs.bottom(), ui_.clip_.bottom());
+    ui_.clip_ = {x0, y0, std::max(0.f, x1 - x0), std::max(0.f, y1 - y0)};
+    if (canvas_) {
+        ui_.canvas_->save();
+        ui_.canvas_->clipRect(clip.sk(), true);
+        ui_.canvas_->translate(dx, dy);
+    }
+    ui_.ox_ += dx, ui_.oy_ += dy;
+}
+
+Ui::Scope::~Scope() {
+    if (canvas_) ui_.canvas_->restore();
+    ui_.ox_ = ui_.scopes_.back().first.fX;
+    ui_.oy_ = ui_.scopes_.back().first.fY;
+    ui_.clip_ = ui_.scopes_.back().second;
+    ui_.scopes_.pop_back();
+}
+
+bool Ui::hit(const std::string &id, Box b, float radius, uint32_t flags) {
+    Hit h;
+    h.id = id;
+    h.box = b.moved(ox_, oy_);
+    h.clip = clip_;
+    h.radius = radius;
+    h.flags = flags;
+    building_.push_back(std::move(h));
+    return hovered(id);
+}
+
+std::vector<Ui::Hit> Ui::takeHitsFrom(size_t mark) {
+    if (mark >= building_.size()) return {};
+    std::vector<Hit> out(std::make_move_iterator(building_.begin() + mark),
+                         std::make_move_iterator(building_.end()));
+    building_.erase(building_.begin() + mark, building_.end());
+    return out;
+}
+
+void Ui::replayHits(const std::vector<Hit> &hits, Box clip, float dx, float dy) {
+    const float cx0 = ox_ + clip.x, cy0 = oy_ + clip.y;
+    const float cx1 = cx0 + clip.w, cy1 = cy0 + clip.h;
+    const Box worldClip{std::max(clip_.x, cx0), std::max(clip_.y, cy0),
+                        std::max(0.f, std::min(clip_.right(), cx1) - std::max(clip_.x, cx0)),
+                        std::max(0.f, std::min(clip_.bottom(), cy1) - std::max(clip_.y, cy0))};
+    for (const auto &h : hits) {
+        Hit r = h;
+        r.box = h.box.moved(ox_ + dx, oy_ + dy);
+        if (r.box.bottom() <= worldClip.y || r.box.y >= worldClip.bottom()) continue;
+        r.clip = worldClip;
+        building_.push_back(std::move(r));
+    }
+}
+
+float Ui::ease(const std::string &key, float target, const char *curve, bool firm, float durationScale) {
+    auto [it, fresh] = eases_.try_emplace(key);
+    Ease &e = it->second;
+    e.frame = frame_;
+    if (fresh) {
+        e.anim = Anim(target);
+        return target;
+    }
+    if (e.anim.target() != target) {
+        if (durationScale == 1.f) {
+            e.anim.set(target, theme_->curve(curve), firm, now_);
+        } else {
+            Motion m = theme_->curve(curve);
+            m.duration = int(float(m.duration) * durationScale);
+            m.firmDuration = int(float(m.firmDuration) * durationScale);
+            e.anim.set(target, m, firm, now_);
+        }
+    }
+    if (e.anim.moving(now_)) {
+        moving_ = true;
+        movingKeys_.push_back(key);
+    }
+    return e.anim.at(now_);
+}
+
+float Ui::easeHero(const std::string &key, float target) {
+    auto [it, fresh] = eases_.try_emplace(key);
+    Ease &e = it->second;
+    e.frame = frame_;
+    if (fresh) {
+        e.anim = Anim(target);
+        return target;
+    }
+    const auto &motion = theme_->motion();
+    const auto hero = motion.find("hero");
+    const float omega = hero != motion.end() && hero->second.omega > 0 ? hero->second.omega : 14.142136f;
+    e.anim.setSpring(target, omega, now_);
+    if (e.anim.moving(now_)) {
+        moving_ = true;
+        movingKeys_.push_back(key);
+    }
+    return e.anim.at(now_);
+}
+
+float Ui::easeLinear(const std::string &key, float target, float ms) {
+    auto [it, fresh] = eases_.try_emplace(key);
+    Ease &e = it->second;
+    e.frame = frame_;
+    if (fresh) {
+        e.anim = Anim(target);
+        return target;
+    }
+    if (e.anim.target() != target) {
+        Motion m;
+        m.curve = m.firmCurve = {0, 0, 1, 1, 1, 1};
+        m.duration = m.firmDuration = int(ms);
+        e.anim.set(target, m, false, now_);
+    }
+    if (e.anim.moving(now_)) {
+        moving_ = true;
+        movingKeys_.push_back(key);
+    }
+    return e.anim.at(now_);
+}
+
+void Ui::snap(const std::string &key, float v) {
+    Ease &e = eases_[key];
+    e.frame = frame_;
+    e.anim = Anim(v);
+}
+
+Ui::Memo &Ui::memo(const std::string &key) {
+    MemoSlot &m = memos_[key];
+    m.frame = frame_;
+    return m.memo;
+}
+
+void Ui::tip(const std::string &id, const std::string &text, TipSide side) {
+    if (text.empty() || !hovered(id)) return;
+    const Hit *h = nullptr;
+    for (const Hit &b : building_)
+        if (b.id == id) h = &b;
+    if (!h) return;
+    tips_.push_back({id, text, h->box, side});
+}
+
+void Ui::drawTip() {
+    if (tips_.empty() || !canvas_) return;
+    const Tip &t = tips_.back();
+    const uint64_t since = now_ > hotSince_ ? now_ - hotSince_ : 0;
+    const float shown = ease("tip#" + t.id, since >= kTipDelay ? 1.f : 0.f, "fade");
+    if (since < kTipDelay) {
+        wake();  // the delay counts down in frames (only while hovering a button with a tip)
+        return;
+    }
+    if (shown <= 0.01f) return;
+    // A small dark box beside the region: a pill for one line, a card for more.
+    std::vector<std::string> lines;
+    for (size_t at = 0; lines.size() < 6;) {
+        const size_t nl = t.text.find('\n', at);
+        lines.push_back(t.text.substr(at, nl == std::string::npos ? std::string::npos : nl - at));
+        if (nl == std::string::npos) break;
+        at = nl + 1;
+    }
+    const Font tf = type::labelMedium, bf = type::bodySmall;
+    constexpr float kLine = 17, kMaxW = 320;
+    // Lines past the width wrap at spaces (the title only elides).
+    {
+        std::vector<std::string> wrapped;
+        for (size_t i = 0; i < lines.size() && wrapped.size() < 10; ++i) {
+            if (i == 0 || textWidth(*this, lines[i], bf) <= kMaxW) {
+                wrapped.push_back(lines[i]);
+                continue;
+            }
+            std::string cur;
+            size_t at = 0;
+            const std::string &l = lines[i];
+            while (at <= l.size() && wrapped.size() < 10) {
+                size_t sp = l.find(' ', at);
+                if (sp == std::string::npos) sp = l.size();
+                const std::string word = l.substr(at, sp - at);
+                const std::string tryLine = cur.empty() ? word : cur + " " + word;
+                if (!cur.empty() && textWidth(*this, tryLine, bf) > kMaxW) {
+                    wrapped.push_back(cur);
+                    cur = word;
+                } else {
+                    cur = tryLine;
+                }
+                at = sp + 1;
+            }
+            if (!cur.empty() && wrapped.size() < 10) wrapped.push_back(cur);
+        }
+        lines.swap(wrapped);
+    }
+    float tw = 0;
+    for (size_t i = 0; i < lines.size(); ++i) tw = std::max(tw, textWidth(*this, lines[i], i ? bf : tf));
+    tw = std::min(tw, kMaxW);
+    const float w = tw + 16, h = lines.size() == 1 ? 24.f : 10 + kLine * float(lines.size());
+    float x = 0, y = 0;
+    auto place = [&](TipSide s) {
+        switch (s) {
+        case TipSide::Above: x = t.box.cx() - w / 2, y = t.box.y - h - 6; return y >= 4;
+        case TipSide::Below: x = t.box.cx() - w / 2, y = t.box.bottom() + 6; return y + h <= h_ - 4;
+        case TipSide::Right: x = t.box.right() + 8, y = t.box.cy() - h / 2; return x + w <= w_ - 4;
+        case TipSide::Left: x = t.box.x - w - 8, y = t.box.cy() - h / 2; return x >= 4;
+        }
+        return false;
+    };
+    const TipSide other = t.side == TipSide::Above ? TipSide::Below
+                          : t.side == TipSide::Below ? TipSide::Above
+                          : t.side == TipSide::Right ? TipSide::Left
+                                                     : TipSide::Right;
+    if (!place(t.side) && !place(other)) place(t.side);
+    x = std::clamp(x, 4.f, std::max(4.f, w_ - w - 4));
+    y = std::clamp(y, 4.f, std::max(4.f, h_ - h - 4));
+    const float r = lines.size() == 1 ? radiusSm : radiusSm + 2;
+    fill(*this, {x, y, w, h}, r, {0.08f, 0.08f, 0.09f, 0.92f * shown});
+    if (lines.size() == 1) {
+        text(*this, elided(*this, lines[0], tf, tw + 1), x + w / 2, midBaseline(*this, tf, y, h), tf, {1, 1, 1, shown}, Align::Center);
+        return;
+    }
+    for (size_t i = 0; i < lines.size(); ++i) {
+        const Font f = i ? bf : tf;
+        text(*this, elided(*this, lines[i], f, tw + 1), x + 8, midBaseline(*this, f, y + 5 + kLine * float(i), kLine), f,
+             {1, 1, 1, (i ? 0.72f : 1.f) * shown});
+    }
+}
+
+// ── Input ──
+
+const Ui::Hit *Ui::find(const std::string &id) const {
+    for (auto it = live_.rbegin(); it != live_.rend(); ++it)
+        if (it->id == id) return &*it;
+    return nullptr;
+}
+
+std::string Ui::topAt(float x, float y, uint32_t want) const {
+    for (auto it = live_.rbegin(); it != live_.rend(); ++it) {
+        const Hit &h = *it;
+        if (!(h.flags & want)) continue;
+        if (!h.box.contains(x, y) || !h.clip.contains(x, y)) continue;
+        // Outside the rounded corners isn't over it.
+        if (h.radius > 0) {
+            const float r = std::min(h.radius, std::min(h.box.w, h.box.h) / 2);
+            const float qx = std::max({h.box.x + r - x, 0.f, x - (h.box.right() - r)});
+            const float qy = std::max({h.box.y + r - y, 0.f, y - (h.box.bottom() - r)});
+            if (qx > 0 && qy > 0 && qx * qx + qy * qy > r * r) continue;
+        }
+        return h.id;
+    }
+    return {};
+}
+
+void Ui::rehover() {
+    std::string next;
+    if (pointerIn_) next = topAt(px_, py_, kClick | kRightClick | kDrag | kHold | kTrack);
+    if (next.empty() == false) {
+        // A region that draws no hover isn't hovered (it still takes the press).
+        const Hit *h = find(next);
+        if (h && (h->flags & kNoHover)) next = "#" + next;  // pressable, unhovered
+    }
+    if (next != hot_) {
+        hot_ = next;
+        hotSince_ = now_;
+        dirty_ = true;
+    }
+}
+
+bool Ui::pointerMove(double x, double y) {
+    px_ = float(x), py_ = float(y);
+    pointerIn_ = true;
+    const std::string before = hot_;
+    rehover();
+    bool repaint = hot_ != before;
+    // Over a slider (a drag region), what it draws follows the pointer (SeekBar's and
+    // LevelSlider's hover preview): every move repaints.
+    if (!hot_.empty() && !repaint)
+        if (const Hit *h = find(hot_); h && (h->flags & (kDrag | kTrack))) repaint = true;
+    if (!active_.empty()) {
+        if (!dragMoved_ && (std::fabs(px_ - pressX_) > kDragSlop || std::fabs(py_ - pressY_) > kDragSlop)) dragMoved_ = true;
+        if (const Hit *h = find(active_); h && (h->flags & kDrag)) repaint = true;
+    }
+    if (repaint) dirty_ = true;
+    return repaint;
+}
+
+void Ui::pointerLeave() {
+    pointerIn_ = false;
+    if (!hot_.empty()) dirty_ = true;
+    hot_.clear();
+}
+
+Event Ui::eventFor(Event::Kind kind, const Hit &h, uint32_t button) const {
+    Event e;
+    e.kind = kind;
+    e.id = h.id;
+    e.button = button;
+    e.x = px_ - h.box.x, e.y = py_ - h.box.y;
+    e.w = h.box.w, e.h = h.box.h;
+    return e;
+}
+
+Event Ui::press(uint32_t button) {
+    holdPending_ = holdFired_ = false;
+    dragMoved_ = false;
+    // A no-hover region shows as "#id" in hot_.
+    std::string id = hot_.size() > 1 && hot_[0] == '#' ? hot_.substr(1) : hot_;
+    const Hit *h = id.empty() ? nullptr : find(id);
+    if (!h) return {};
+    const bool left = button == kLeftButton, right = button == kRightButton;
+    if (!(left || (right && (h->flags & kRightClick)))) return {};
+    active_ = id;
+    activeButton_ = button;
+    pressX_ = px_, pressY_ = py_;
+    dirty_ = true;
+    holdPending_ = left && (h->flags & kHold);
+    return eventFor(Event::Press, *h, button);
+}
+
+Event Ui::drag() const {
+    if (active_.empty()) return {};
+    const Hit *h = find(active_);
+    if (!h || !(h->flags & kDrag)) return {};
+    return eventFor(Event::Drag, *h, activeButton_);
+}
+
+Event Ui::hold() {
+    holdPending_ = false;
+    if (active_.empty() || dragMoved_) return {};
+    const Hit *h = find(active_);
+    const std::string over = hot_.size() > 1 && hot_[0] == '#' ? hot_.substr(1) : hot_;
+    if (!h || over != active_) return {};
+    holdFired_ = true;
+    dirty_ = true;
+    return eventFor(Event::Hold, *h, activeButton_);
+}
+
+Event Ui::release(uint32_t button) {
+    if (active_.empty() || button != activeButton_) return {};
+    const std::string id = active_;
+    active_.clear();
+    holdPending_ = false;
+    dirty_ = true;
+    const Hit *h = find(id);
+    if (!h) return {};
+    if (h->flags & kDrag) return eventFor(Event::Release, *h, button);
+    const std::string over = hot_.size() > 1 && hot_[0] == '#' ? hot_.substr(1) : hot_;
+    if (holdFired_ || over != id) return {};
+    lastClickId_ = id;
+    lastClickX_ = px_;
+    lastClickY_ = py_;
+    lastClickFrame_ = frame_;
+    return eventFor(Event::Click, *h, button);
+}
+
+bool Ui::lastClickIn(Box b, SkPoint *out) const {
+    if (!lastClickId_.empty() && lastClickFrame_ + 1 >= frame_) {
+        const float lx = lastClickX_ - ox_, ly = lastClickY_ - oy_;
+        if (b.contains(lx, ly)) {
+            if (out) *out = {lx, ly};
+            return true;
+        }
+    } else if (!active_.empty()) {
+        const float lx = pressX_ - ox_, ly = pressY_ - oy_;
+        if (b.contains(lx, ly)) {
+            if (out) *out = {lx, ly};
+            return true;
+        }
+    }
+    return false;
+}
+
+std::string Ui::under(uint32_t flags) const { return pointerIn_ ? topAt(px_, py_, flags) : std::string(); }
+
+void Ui::reset() {
+    hot_.clear();
+    active_.clear();
+    lastClickId_.clear();
+    holdPending_ = holdFired_ = dragMoved_ = false;
+    live_.clear();
+    eases_.clear();
+    memos_.clear();
+    dirty_ = true;
+}
+
+}  // namespace stillwater::ui::kit

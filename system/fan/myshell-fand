@@ -1,0 +1,1108 @@
+#!/usr/bin/python3
+#
+# myshell fan daemon: root-side fan and CPU power control that the shell
+# calls over the system bus (org.myshell.FanControl), because /dev/cros_ec,
+# the ACPI fan and RAPL limits are root-only.
+#
+# Modes:
+#   auto    the stock behaviour: thermald drives the DPTF fan (TFN1) from
+#           the firmware tables, the EC does the rest. On this Kled the
+#           generated thermald config has unparsable trip temperatures, which
+#           is why the fan runs loud at idle.
+#   custom  the user's steps: CPU temperature -> fan rpm, and CPU
+#           temperature -> sustained power limit (PL1; PL2 untouched, so
+#           bursts still turbo). Fan rpm is closed-loop on the tach.
+#   learn   steps the fan through LEARN_DUTIES for the fan model.
+#   manual  a constant duty held by a bus caller (SetDuty).
+#
+# Every mode other than auto stops thermald (it rewrites TFN1 every few
+# seconds and undoes any duty we set) and restarts it on the way back.
+# Custom and learn are persisted in STATE_PATH and survive restarts.
+#
+# Safety:
+#   - the guard reads the median of the last GUARD_SAMPLES seconds of the
+#     hottest CPU zone: a PL2 burst takes the die from 65 to 90 °C in six
+#     seconds with the fan already flat out, which is not a runaway;
+#     at TEMP_LIMIT everything goes back to auto until TEMP_RESUME. The CPU
+#     throttles itself at 90 °C (TCC) and the EC still has its own shutdown.
+#   - auto (fan, thermald, PL1) is restored on SIGTERM, at startup after a
+#     crash, and by `--restore` from the unit's ExecStopPost.
+#   - custom mode lifts its CPU limit while the system is struggling
+#     (CPU or memory pressure), so a long build never crawls; the fan
+#     steps take the heat instead.
+#
+# It also logs a thermal sample every second (fansampler.py) to LOG_PATH
+# for the fan model learner, whatever mode the fan is in.
+#
+# MYSHELL_FAND_BUS=session, MYSHELL_FAND_ECTOOL, MYSHELL_FAND_LOG,
+# MYSHELL_FAND_THERMALD=none and the path overrides in fansampler.py exist
+# so it can be tested on a private session bus with fakes.
+#
+import json
+import os
+import random
+import signal
+import statistics
+import subprocess
+import sys
+
+import dbus
+import dbus.mainloop.glib
+import dbus.service
+from gi.repository import GLib
+
+from fansampler import Sampler, SampleLog, POWERCAP, read_int
+
+BUS_NAME = "org.myshell.FanControl"
+OBJ_PATH = "/org/myshell/FanControl"
+IFACE = "org.myshell.FanControl"
+PROPS = "org.freedesktop.DBus.Properties"
+
+ECTOOL = os.environ.get("MYSHELL_FAND_ECTOOL", "/usr/bin/ectool")
+THERMALD = os.environ.get("MYSHELL_FAND_THERMALD", "thermald.service")  # "none" to leave it alone
+# systemd StateDirectory=myshell-fan
+LOG_PATH = os.environ.get("MYSHELL_FAND_LOG", "/var/lib/myshell-fan/samples.sqlite")
+STATE_PATH = os.path.join(os.path.dirname(LOG_PATH), "state.json")
+TEMP_LIMIT = 80.0
+TEMP_RESUME = 70.0
+GUARD_SAMPLES = 20             # a runaway is sustained; a burst is the CPU's own business (TCC at 90 °C)
+POLL_SECONDS = 1
+REASSERT_SECONDS = 10         # re-send the duty in case something else wrote the fan
+THERMALD_CHECK_SECONDS = 30
+
+# duty -> weight; a level is picked when its logged seconds / weight is lowest
+LEARN_DUTIES = {0: 4, 3: 2, 6: 2, 9: 2, 12: 2, 15: 1.5, 20: 1, 30: 1, 45: 0.7, 70: 0.5}
+LEARN_HOLD = tuple(float(x) for x in os.environ.get("MYSHELL_FAND_LEARN_HOLD", "150,300").split(","))  # seconds per level
+LEARN_HOT = 75.0              # low duties hand over to LEARN_COOL_DUTY here...
+LEARN_COOL = 65.0             # ...until the CPU is back under this
+LEARN_COOL_DUTY = 45
+LEARN_LOW = 20                # duties below this are "low"
+LEARN_LOW_START = 68.0        # don't start a low level above this
+LEARN_MAX_HOURS = 24
+
+# custom mode
+STEP_DWELL = 20.0             # seconds in a step before stepping down
+RPM_MAX = 8000
+RPM_UP = 500                  # target slew, rpm per second
+RPM_DOWN = 150
+RPM_DEADBAND = 150
+TACH_LOST_SECONDS = 10        # duty well up but the tach says 0 (or nothing): sensor lost
+TACH_LOST_DUTY = 20
+DUTY_OVER_GUESS = 25          # the loop never strays further above its estimate
+DUTY_GAIN = 0.0015            # duty % per rpm of error per second
+DUTY_STEP_MAX = 3.0
+PL1_MIN = 4.0
+PL1_MAX = 25.0                # the i5-10310U's configurable TDP-up; firmware default is 15
+PL1_RETRY = 60.0              # seconds before rewriting a limit the firmware refused
+# Sustained limit per power mode (tuned-ppd's net.hadess.PowerProfiles);
+# 0 = firmware default. Applies in every fan mode; custom steps go lower.
+DEFAULT_PROFILE_LIMITS = {"power-saver": 10.0, "balanced": 0.0, "performance": 0.0}
+RELEASE_WINDOW = 60           # seconds of pressure history
+RELEASE_CPU = 0.6             # mean CPU "some" pressure that lifts the limit
+RELEASE_MEM_FULL = 0.1        # ...or mean memory "full" pressure
+RELEASE_CLEAR = 0.2           # pressure under which the limit comes back
+RELEASE_HOLD = 120.0          # seconds the limit stays lifted, at least
+
+DEFAULT_CURVE = {
+    # temp: from this CPU temperature up; the first step starts at 0 °C
+    "fan": [{"temp": 0, "rpm": 0}, {"temp": 62, "rpm": 1100},
+            {"temp": 70, "rpm": 2500}, {"temp": 75, "rpm": 4500}],
+    # watts: sustained limit, 0 = no limit
+    "cpu": [{"temp": 0, "watts": 0}, {"temp": 70, "watts": 10}, {"temp": 75, "watts": 7}],
+    "hysteresis": 4,
+    "release": True,
+}
+
+
+def log(msg):
+    print(msg, flush=True)
+
+
+def clamp(v, lo, hi):
+    return max(lo, min(hi, v))
+
+
+def now_mono():
+    return GLib.get_monotonic_time() / 1e6
+
+
+def now_real():
+    return GLib.get_real_time() / 1e6
+
+
+def load_state():
+    try:
+        with open(STATE_PATH) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def save_state(state):
+    try:
+        with open(STATE_PATH + ".tmp", "w") as f:
+            json.dump(state, f, indent=1)
+        os.replace(STATE_PATH + ".tmp", STATE_PATH)
+    except OSError as e:
+        log(f"state: {e}")
+
+
+def ectool(*args):
+    try:
+        subprocess.run([ECTOOL, *args], check=True, timeout=5,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    except subprocess.CalledProcessError as e:
+        raise dbus.DBusException(
+            f"{IFACE}.Error.EcFailed",
+            f"ectool {' '.join(args)} failed: {e.stderr.decode(errors='replace').strip()}")
+    except (OSError, subprocess.TimeoutExpired) as e:
+        raise dbus.DBusException(f"{IFACE}.Error.EcFailed", f"ectool: {e}")
+
+
+def validate_curve(c):
+    """A clean copy of a curve, or ValueError saying what's wrong."""
+    if not isinstance(c, dict):
+        raise ValueError("curve must be an object")
+
+    def steps(key, value_key, lo, hi, allow_zero):
+        raw = c.get(key)
+        if not isinstance(raw, list) or not 1 <= len(raw) <= 8:
+            raise ValueError(f"{key}: 1-8 steps")
+        out, last = [], None
+        for i, s in enumerate(raw):
+            try:
+                t, v = float(s["temp"]), float(s[value_key])
+            except (KeyError, TypeError, ValueError):
+                raise ValueError(f"{key}[{i}]: needs temp and {value_key}")
+            if i == 0:
+                t = 0.0
+            elif not 30 <= t < TEMP_LIMIT:
+                raise ValueError(f"{key}[{i}]: temperature must be 30-{TEMP_LIMIT - 1:.0f} °C")
+            elif t <= last:
+                raise ValueError(f"{key}: temperatures must rise step by step")
+            if not (allow_zero and v == 0) and not lo <= v <= hi:
+                raise ValueError(f"{key}[{i}]: {value_key} must be {lo:g}-{hi:g}")
+            out.append({"temp": t, value_key: v})
+            last = t
+        return out
+
+    return {
+        "fan": steps("fan", "rpm", 0, RPM_MAX, True),
+        "cpu": steps("cpu", "watts", PL1_MIN, PL1_MAX, True),
+        "hysteresis": clamp(float(c.get("hysteresis", 4)), 1, 10),
+        "release": bool(c.get("release", True)),
+    }
+
+
+class Fan:
+    """Duty out through ectool fanduty. Not also through the DPTF fan
+    (TFN1): the EC runs that path as an rpm target, and two writers left it
+    switching modes every few seconds."""
+
+    def __init__(self):
+        self.kind = "ectool"
+        self.duty = None
+
+    def set(self, duty):
+        duty = int(round(clamp(duty, 0, 100)))
+        ectool("fanduty", str(duty))
+        self.duty = duty
+
+    def auto(self):
+        self.duty = None
+        ectool("autofanctrl")
+
+
+class PowerLimit:
+    """Sustained package power limit (PL1) and short-term burst limit (PL2)
+    on both RAPL interfaces; the lower of the two wins, so both are written."""
+
+    def __init__(self, state):
+        self.dirs = [d for d in (os.path.join(POWERCAP, "intel-rapl:0"),
+                                 os.path.join(POWERCAP, "intel-rapl-mmio:0"))
+                     if os.path.exists(os.path.join(d, "constraint_0_power_limit_uw"))]
+        self.dirs_pl2 = [d for d in (os.path.join(POWERCAP, "intel-rapl:0"),
+                                     os.path.join(POWERCAP, "intel-rapl-mmio:0"))
+                         if os.path.exists(os.path.join(d, "constraint_1_power_limit_uw"))]
+        self.error = None
+        self.watts = None          # what we last applied; None = firmware default
+        self.refused = False
+        self._retry_at = 0.0
+        if state.get("pl1_applied") and state.get("pl1_default"):
+            self.default = float(state["pl1_default"])
+            self._write(self.default)   # a crashed run left a cap behind
+        else:
+            self.default = self.current()
+        state["pl1_default"] = self.default
+        state["pl1_applied"] = False
+
+        if state.get("pl2_applied") and state.get("pl2_default"):
+            self.pl2_default = float(state["pl2_default"])
+            self._write_pl2(self.pl2_default)
+        else:
+            self.pl2_default = self.current_pl2()
+        state["pl2_default"] = self.pl2_default
+        state["pl2_applied"] = False
+        self.clamp_bursts = bool(state.get("clamp_bursts", False))
+
+    def available(self):
+        return bool(self.dirs) and self.default is not None
+
+    def values(self):
+        vals = [read_int(os.path.join(d, "constraint_0_power_limit_uw")) for d in self.dirs]
+        return [v / 1e6 for v in vals if v]
+
+    def current(self):
+        vals = [read_int(os.path.join(d, "constraint_0_power_limit_uw")) for d in self.dirs]
+        vals = [v / 1e6 for v in vals if v]
+        return min(vals) if vals else None
+
+    def values_pl2(self):
+        vals = [read_int(os.path.join(d, "constraint_1_power_limit_uw")) for d in self.dirs_pl2]
+        return [v / 1e6 for v in vals if v]
+
+    def current_pl2(self):
+        vals = self.values_pl2()
+        return min(vals) if vals else None
+
+    def _write(self, watts):
+        ok = True
+        for d in self.dirs:
+            try:
+                with open(os.path.join(d, "constraint_0_power_limit_uw"), "w") as f:
+                    f.write(str(int(watts * 1e6)))
+            except OSError as e:
+                self.error = f"{os.path.basename(d)}: {e.strerror}"
+                log(f"pl1: {self.error}")
+                ok = False
+        return ok
+
+    def _write_pl2(self, watts):
+        ok = True
+        for d in self.dirs_pl2:
+            try:
+                with open(os.path.join(d, "constraint_1_power_limit_uw"), "w") as f:
+                    f.write(str(int(watts * 1e6)))
+            except OSError as e:
+                log(f"pl2: {os.path.basename(d)}: {e.strerror}")
+                ok = False
+        return ok
+
+    def set_clamp_bursts(self, clamp_it):
+        self.clamp_bursts = bool(clamp_it)
+        if not self.clamp_bursts and self.dirs_pl2 and self.pl2_default:
+            self._write_pl2(self.pl2_default)
+
+    def apply(self, watts):
+        """Hold PL1 at `watts` (None or 0 = firmware default).
+        If clamp_bursts is active, hold PL2 to the same target; otherwise
+        keep PL2 at pl2_default."""
+        if not self.available():
+            return
+        target = self.default if not watts else clamp(watts, PL1_MIN, PL1_MAX)
+        vals = self.values()
+        cur = max(vals) if vals else None   # the one that drifted, if any
+        holding = bool(vals) and all(abs(v - target) < 0.2 for v in vals)
+
+        target_pl2 = target if self.clamp_bursts else self.pl2_default
+        vals_pl2 = self.values_pl2()
+        holding_pl2 = bool(vals_pl2) and (target_pl2 is None or all(abs(v - target_pl2) < 0.5 for v in vals_pl2))
+
+        if self.watts == target and holding and holding_pl2:
+            return
+        now = now_mono()
+        if self.watts == target and now < self._retry_at:
+            return  # refused before; don't hammer the firmware
+        if self.watts == target and not self.refused and not holding:
+            log(f"pl1: reset to {cur} W by something else; back to {target:g} W")
+
+        ok = self._write(target)
+        self.watts = target
+
+        if self.dirs_pl2 and target_pl2:
+            self._write_pl2(target_pl2)
+
+        after = self.values()
+        if ok and any(abs(v - target) >= 0.2 for v in after):
+            after = max(after, key=lambda v: abs(v - target))
+            self.refused = True
+            self.error = f"firmware keeps the limit at {after:g} W"
+            self._retry_at = now + PL1_RETRY
+        elif ok:
+            self.refused = False
+            self.error = None
+
+    def restore(self):
+        """Back to the firmware default (stopping, or a crashed run)."""
+        if self.available() and any(v != self.default for v in self.values()):
+            self._write(self.default)
+        if self.dirs_pl2 and self.pl2_default and any(abs(v - self.pl2_default) >= 0.5 for v in self.values_pl2()):
+            self._write_pl2(self.pl2_default)
+        self.watts = None
+
+
+class CpuFrequencyControl:
+    """CPU Turbo Boost and max performance scaling percentage control via intel_pstate."""
+
+    def __init__(self, state):
+        pstate_dir = "/sys/devices/system/cpu/intel_pstate"
+        self.no_turbo_path = os.path.join(pstate_dir, "no_turbo")
+        self.max_perf_path = os.path.join(pstate_dir, "max_perf_pct")
+        self.available = os.path.exists(self.no_turbo_path) and os.path.exists(self.max_perf_path)
+        self.turbo = bool(state.get("turbo", True))
+        self.max_perf_pct = int(state.get("max_perf_pct", 100))
+        if self.available:
+            self.apply(self.turbo, self.max_perf_pct)
+
+    def apply(self, turbo=None, max_perf_pct=None):
+        if not self.available:
+            return
+        if turbo is not None:
+            self.turbo = bool(turbo)
+        if max_perf_pct is not None:
+            self.max_perf_pct = clamp(int(max_perf_pct), 20, 100)
+
+        # In intel_pstate: no_turbo=0 means turbo enabled, 1 means turbo disabled
+        target_no_turbo = 0 if self.turbo else 1
+        cur_no_turbo = read_int(self.no_turbo_path)
+        if cur_no_turbo is not None and cur_no_turbo != target_no_turbo:
+            try:
+                with open(self.no_turbo_path, "w") as f:
+                    f.write(str(target_no_turbo))
+            except OSError as e:
+                log(f"pstate: error setting no_turbo: {e}")
+
+        cur_max_perf = read_int(self.max_perf_path)
+        if cur_max_perf is not None and cur_max_perf != self.max_perf_pct:
+            try:
+                with open(self.max_perf_path, "w") as f:
+                    f.write(str(self.max_perf_pct))
+            except OSError as e:
+                log(f"pstate: error setting max_perf_pct: {e}")
+
+    def restore(self):
+        if not self.available:
+            return
+        try:
+            with open(self.no_turbo_path, "w") as f:
+                f.write("0")
+            with open(self.max_perf_path, "w") as f:
+                f.write("100")
+        except OSError:
+            pass
+
+
+class FanControl(dbus.service.Object):
+    def __init__(self, bus, loop):
+        super().__init__(bus, OBJ_PATH)
+        self._bus = bus
+        self._loop = loop
+        self._state = load_state()
+        self._mode = "auto"
+        self._duty = 0
+        self._owner = None
+        self._watch = None
+        self._locked_out = False
+        self._sampler = Sampler()
+        self._log = SampleLog(LOG_PATH)
+        self._fan = Fan()
+        self._pl1 = PowerLimit(self._state)
+        self._freq = CpuFrequencyControl(self._state)
+        save_state(self._state)
+        self._last = {}
+        self._rpms = []
+        self._temps = []
+        self._pressure = []        # (psi_cpu, psi_mem_full) per second
+        self._learn_until = 0.0
+        self._level_end = 0.0
+        self._cooling = False
+        self._last_assert = 0.0
+        self._last_thermald_check = 0.0
+        self._tach_bad_since = None
+        self._tach_ok = True
+        self._thermald = "unknown"
+        try:
+            self._curve = validate_curve(self._state.get("curve", DEFAULT_CURVE))
+        except ValueError:
+            self._curve = validate_curve(DEFAULT_CURVE)
+        self._profile = ""
+        self._reset_custom()
+        self._watch_power_profile()
+        self._fan.auto()
+        self._log.event("start", f"{self._fan.kind} v3")  # fanlearn trusts duty labels from v3 on
+        mode = self._state.get("mode")
+        until = self._state.get("learn_until", 0)
+        if mode == "learn" and until > now_real():
+            self._start_learning(until, "restored")
+        elif mode == "custom":
+            self._start_custom("restored")
+        else:
+            self._thermald_run(True)
+        bus.add_signal_receiver(self._sleeping, "PrepareForSleep",
+                                "org.freedesktop.login1.Manager", "org.freedesktop.login1")
+        GLib.timeout_add_seconds(POLL_SECONDS, self._tick)
+
+    # --- state -----------------------------------------------------------
+
+    def _persist(self, **kv):
+        self._state.update(kv)
+        self._state["pl1_applied"] = self._pl1.watts not in (None, self._pl1.default)
+        self._state["pl2_applied"] = self._pl1.clamp_bursts
+        self._state["clamp_bursts"] = self._pl1.clamp_bursts
+        self._state["turbo"] = self._freq.turbo
+        self._state["max_perf_pct"] = self._freq.max_perf_pct
+        save_state(self._state)
+
+    def _leave_mode(self):
+        if self._mode == "learn":
+            self._learn_until = 0.0
+            self._cooling = False
+        self._reset_custom()
+
+    def _set_auto(self, reason, persist=True):
+        was_forced = self._mode != "auto"
+        self._leave_mode()
+        try:
+            self._fan.auto()
+        except dbus.DBusException as e:
+            log(f"auto: {e}")
+        self._mode, self._duty = "auto", 0
+        self._drop_owner()
+        self._thermald_run(True)
+        if persist:
+            self._persist(mode="auto", learn_until=0)
+        if was_forced:
+            self._announce(reason)
+
+    def _take_fan(self):
+        """Entering a forced mode: thermald off so it stops rewriting TFN1."""
+        self._thermald_run(False)
+
+    def _apply_duty(self, duty):
+        self._fan.set(duty)
+        self._duty = int(round(duty))
+        self._last_assert = now_mono()
+
+    def _guard_temp(self):
+        return statistics.median(self._temps) if self._temps else None
+
+    def _too_hot(self):
+        t = self._guard_temp()
+        return self._locked_out or (t is not None and t >= TEMP_LIMIT)
+
+    # --- thermald --------------------------------------------------------
+
+    def _systemd(self):
+        obj = self._bus.get_object("org.freedesktop.systemd1", "/org/freedesktop/systemd1")
+        return dbus.Interface(obj, "org.freedesktop.systemd1.Manager")
+
+    def _thermald_run(self, run):
+        if THERMALD == "none":
+            self._thermald = "ignored"
+            return
+        try:
+            mgr = self._systemd()
+            if run:
+                mgr.StartUnit(THERMALD, "replace", timeout=5)
+            else:
+                mgr.StopUnit(THERMALD, "replace", timeout=5)
+            self._thermald = "running" if run else "stopped"
+        except dbus.DBusException as e:
+            name = e.get_dbus_name() or ""
+            self._thermald = "absent" if "NoSuchUnit" in name else "error"
+            if self._thermald == "error":
+                log(f"thermald: {e}")
+
+    def _thermald_active(self):
+        if THERMALD == "none":
+            return False
+        try:
+            path = self._systemd().GetUnit(THERMALD, timeout=2)
+            unit = self._bus.get_object("org.freedesktop.systemd1", path)
+            state = unit.Get("org.freedesktop.systemd1.Unit", "ActiveState",
+                             dbus_interface=PROPS, timeout=2)
+            return str(state) in ("active", "activating", "reloading")
+        except dbus.DBusException:
+            return False
+
+    # --- learning ----------------------------------------------------------
+
+    def _start_learning(self, until, reason):
+        self._leave_mode()
+        self._drop_owner()
+        self._learn_until = until
+        self._mode = "learn"
+        self._take_fan()
+        self._persist(mode="learn", learn_until=until)
+        self._log.event("learn", f"until {until:.0f} {reason}")
+        self._next_level()
+
+    def _next_level(self):
+        t = self._guard_temp()
+        seconds = self._log.learn_seconds(int(bool(self._last.get("ac"))))
+        choices = [d for d in LEARN_DUTIES
+                   if d >= LEARN_LOW or t is None or t < LEARN_LOW_START]
+        best = min(choices, key=lambda d: (seconds.get(d, 0) / LEARN_DUTIES[d],
+                                                -LEARN_DUTIES[d], random.random()))
+        self._level_end = now_mono() + random.uniform(*LEARN_HOLD)
+        self._apply_learn_duty(best, "level")
+
+    def _apply_learn_duty(self, duty, reason):
+        try:
+            self._apply_duty(duty)
+        except dbus.DBusException as e:
+            log(f"learn: {e}")
+            self._set_auto("ec-failed")
+            return
+        self._announce(reason)
+
+    def _learn_tick(self, t):
+        if now_real() >= self._learn_until:
+            log("learning finished")
+            self._set_auto("learn-done")
+            return
+        if t is None:
+            return
+        if not self._cooling and self._duty < LEARN_COOL_DUTY and t >= LEARN_HOT:
+            self._cooling = True
+            self._apply_learn_duty(LEARN_COOL_DUTY, "learn-cool")
+        elif self._cooling and t < LEARN_COOL:
+            self._cooling = False
+            self._next_level()
+        elif not self._cooling and now_mono() >= self._level_end:
+            self._next_level()
+
+    # --- custom steps ------------------------------------------------------
+
+    def _reset_custom(self):
+        self._fan_step = 0
+        self._cpu_step = 0
+        self._fan_since = 0.0
+        self._cpu_since = 0.0
+        self._target = 0.0         # slewed rpm target
+        self._duty_f = 0.0         # controller duty, fractional
+        self._released = False
+        self._released_at = 0.0
+
+    def _start_custom(self, reason):
+        self._leave_mode()
+        self._drop_owner()
+        self._mode = "custom"
+        self._take_fan()
+        t = self._guard_temp()
+        if t is not None:  # start in the right step instead of climbing to it
+            self._fan_step = self._step_for(self._curve["fan"], t)
+            self._cpu_step = self._step_for(self._curve["cpu"], t)
+        self._fan_since = self._cpu_since = now_mono()
+        self._target = self._curve["fan"][self._fan_step]["rpm"]
+        self._duty_f = self._duty_guess(self._target)
+        try:
+            self._apply_duty(self._duty_f)
+        except dbus.DBusException as e:
+            log(f"custom: {e}")
+            self._set_auto("ec-failed")
+            return
+        self._apply_cpu_limit()
+        self._persist(mode="custom", learn_until=0)
+        self._announce(reason)
+
+    @staticmethod
+    def _step_for(steps, t):
+        return max(i for i, s in enumerate(steps) if t >= s["temp"])
+
+    def _pick_step(self, steps, current, since, t):
+        want = self._step_for(steps, t)
+        if want > current:
+            return want
+        if want < current and now_mono() - since >= STEP_DWELL \
+                and t < steps[current]["temp"] - self._curve["hysteresis"]:
+            return current - 1  # one at a time
+        return current
+
+    def _duty_guess(self, rpm):
+        """Starting duty for an rpm: what held that rpm last time, else a
+        straight line from the tach's top speed."""
+        if rpm <= 0:
+            return 0.0
+        seen = self._state.get("duty_for_rpm", {})
+        key = str(int(round(rpm / 250.0) * 250))
+        if key in seen:
+            return float(seen[key])
+        return clamp(rpm / RPM_MAX * 90.0, 3.0, 100.0)
+
+    def _remember_duty(self, rpm, duty):
+        seen = self._state.setdefault("duty_for_rpm", {})
+        key = str(int(round(rpm / 250.0) * 250))
+        if seen.get(key) != round(duty, 1):
+            seen[key] = round(duty, 1)
+            self._dirty_duty_map = True
+
+    def _check_tach(self, rpm):
+        """The tach is lost when it gives nothing, or 0 for a while with the
+        fan driven well up (auto included: the EC then cycles the fan
+        chasing its target). Lone 0s are glitches and don't count."""
+        driven = self._mode == "auto" or (self._fan.duty or 0) >= TACH_LOST_DUTY
+        bad = rpm is None or (rpm == 0 and driven)
+        now = now_mono()
+        if not bad and not self._tach_ok and not rpm:
+            return  # lost stays lost until it reads a speed again
+        if not bad:
+            self._tach_bad_since = None
+            if not self._tach_ok:
+                self._tach_ok = True
+                log("fan tach is back")
+                self._announce("tach-ok")
+            return
+        if self._tach_bad_since is None:
+            self._tach_bad_since = now
+        elif self._tach_ok and now - self._tach_bad_since >= TACH_LOST_SECONDS:
+            self._tach_ok = False
+            log("fan tach reads nothing; custom steps run on estimated duty")
+            self._announce("tach-lost")
+
+    def _profile_limits(self):
+        limits = dict(DEFAULT_PROFILE_LIMITS)
+        limits.update(self._state.get("profile_pl1", {}))
+        return limits
+
+    def _cpu_target(self):
+        """The sustained limit to hold now: the power mode's, or the active
+        custom step's when that is lower (unless lifted for a busy system).
+        None = firmware default."""
+        caps = [self._profile_limits().get(self._profile, 0.0)]
+        if self._mode == "custom" and not self._released:
+            caps.append(self._curve["cpu"][self._cpu_step]["watts"])
+        caps = [c for c in caps if c]
+        return min(caps) if caps else None
+
+    def _apply_cpu_limit(self):
+        self._pl1.apply(self._cpu_target())
+
+    # --- power mode ------------------------------------------------------
+
+    def _watch_power_profile(self):
+        self._bus.add_signal_receiver(
+            self._profile_props, "PropertiesChanged", PROPS,
+            path="/net/hadess/PowerProfiles", sender_keyword=None)
+        self._bus.add_signal_receiver(
+            lambda name, old, new: new and self._query_profile(),
+            "NameOwnerChanged", "org.freedesktop.DBus",
+            arg0="net.hadess.PowerProfiles")
+        self._query_profile()
+
+    def _query_profile(self):
+        def done(value):
+            self._set_profile(str(value))
+
+        def failed(_e):
+            self._set_profile("")
+        try:
+            obj = self._bus.get_object("net.hadess.PowerProfiles", "/net/hadess/PowerProfiles",
+                                       introspect=False)
+            obj.Get("net.hadess.PowerProfiles", "ActiveProfile", dbus_interface=PROPS,
+                    reply_handler=done, error_handler=failed, timeout=5)
+        except dbus.DBusException:
+            self._set_profile("")
+
+    def _profile_props(self, iface, changed, _invalidated):
+        if iface == "net.hadess.PowerProfiles" and "ActiveProfile" in changed:
+            self._set_profile(str(changed["ActiveProfile"]))
+
+    def _set_profile(self, profile):
+        if profile == self._profile:
+            return
+        self._profile = profile
+        self._apply_cpu_limit()
+        self._announce("power-mode")
+
+    def _custom_tick(self, t):
+        now = now_mono()
+        changed = False
+        if t is not None:
+            fs = self._pick_step(self._curve["fan"], self._fan_step, self._fan_since, t)
+            if fs != self._fan_step:
+                self._fan_step, self._fan_since, changed = fs, now, True
+            cs = self._pick_step(self._curve["cpu"], self._cpu_step, self._cpu_since, t)
+            if cs != self._cpu_step:
+                self._cpu_step, self._cpu_since, changed = cs, now, True
+
+        # Lift the CPU limit while the system struggles under it.
+        capped = self._curve["cpu"][self._cpu_step]["watts"] > 0
+        if len(self._pressure) >= RELEASE_WINDOW // 2:
+            cpu = statistics.fmean(p[0] for p in self._pressure)
+            mem = statistics.fmean(p[1] for p in self._pressure[-10:])
+            if not self._released and capped and self._curve["release"] \
+                    and (cpu >= RELEASE_CPU or mem >= RELEASE_MEM_FULL):
+                self._released, self._released_at, changed = True, now, True
+                log(f"CPU limit lifted (cpu pressure {cpu:.2f}, memory {mem:.2f})")
+            elif self._released and (not capped or (now - self._released_at >= RELEASE_HOLD
+                                                    and cpu < RELEASE_CLEAR and mem < RELEASE_CLEAR / 2)):
+                self._released, changed = False, True
+        self._apply_cpu_limit()
+
+        # Fan: slew the target, then steer duty on the tach.
+        goal = self._curve["fan"][self._fan_step]["rpm"]
+        if goal > self._target:
+            self._target = min(goal, self._target + RPM_UP)
+        else:
+            self._target = max(goal, self._target - RPM_DOWN)
+        if self._target <= 0:
+            duty = 0.0
+        elif not self._tach_ok:
+            # No speed reading to steer on: the remembered or estimated duty.
+            duty = self._duty_guess(self._target)
+        else:
+            if self._duty_f <= 0:
+                self._duty_f = self._duty_guess(self._target)
+            rpm = statistics.median(self._rpms) if self._rpms else 0
+            err = self._target - rpm
+            if abs(err) > RPM_DEADBAND:
+                self._duty_f += clamp(err * DUTY_GAIN, -DUTY_STEP_MAX, DUTY_STEP_MAX)
+            elif self._target == goal:
+                self._remember_duty(goal, self._duty_f)
+            self._duty_f = clamp(self._duty_f, 1.0,
+                                 min(100.0, self._duty_guess(self._target) + DUTY_OVER_GUESS))
+            duty = self._duty_f
+        self._duty_f = duty
+        if int(round(duty)) != self._fan.duty or now - self._last_assert >= REASSERT_SECONDS:
+            try:
+                self._apply_duty(duty)
+            except dbus.DBusException as e:
+                log(f"custom: {e}")
+                self._set_auto("ec-failed")
+                return
+        if changed:
+            self._announce("step")
+
+    # --- bus plumbing ------------------------------------------------------
+
+    def _drop_owner(self):
+        if self._watch is not None:
+            self._watch.cancel()
+            self._watch = None
+        self._owner = None
+
+    def _announce(self, reason):
+        self._log.event("mode", f"{self._mode} {self._duty} {reason}")
+        self.PropertiesChanged(IFACE, self._discrete_props(), [])
+        self.Changed(self._mode, dbus.UInt32(self._duty), reason)
+
+    def _owner_left(self, name):
+        if not name:
+            log(f"caller {self._owner} left the bus; fan back to auto")
+            self._watch = None
+            self._owner = None
+            self._set_auto("owner-left")
+
+    def _sleeping(self, going):
+        self._log.event("suspend" if going else "resume")
+        if not going:
+            self._sampler.sample(self._mode, self._duty)  # restart the rate counters
+            self._temps = []
+            self._pressure = []
+            if self._mode != "auto":  # in case the EC reset itself on resume
+                try:
+                    self._apply_duty(self._duty_f if self._mode == "custom" else self._duty)
+                except dbus.DBusException as e:
+                    log(f"resume: {e}")
+                    self._set_auto("ec-failed")
+                    return
+            self._pl1.watts = None  # rewrite the limit after resume
+
+    def _tick(self):
+        try:
+            extra = None
+            if self._mode == "custom":
+                extra = {"fan_target": int(self._target), "fan_step": self._fan_step,
+                         "cpu_step": self._cpu_step, "cpu_released": int(self._released)}
+            row = self._sampler.sample(self._mode, self._duty, extra)
+            if row is not None:
+                self._last = row
+                self._log.add(row)
+                self._pressure = (self._pressure + [(row.get("psi_cpu") or 0.0,
+                                                     row.get("psi_mem_full") or 0.0)])[-RELEASE_WINDOW:]
+            rpm = self._sampler.rpm()
+            if rpm is not None:
+                self._rpms = (self._rpms + [rpm])[-3:]
+            self._check_tach(rpm)
+        except Exception as e:  # logging must never stop the guard below
+            log(f"sample: {e!r}")
+        raw = self._sampler.cpu_temp()
+        if raw is not None:
+            self._temps = (self._temps + [raw])[-GUARD_SAMPLES:]
+        t = self._guard_temp()
+        if t is not None:
+            if self._mode != "auto" and t >= TEMP_LIMIT:
+                log(f"CPU at {t:.0f}°C; back to auto")
+                self._locked_out = True
+                # custom stays the saved mode: it comes back once cool
+                self._set_auto("overtemp", persist=self._mode != "custom")
+            elif self._locked_out and t < TEMP_RESUME:
+                self._locked_out = False
+                if self._mode == "auto" and self._state.get("mode") == "custom":
+                    self._start_custom("cooled")
+        now = now_mono()
+        if self._mode != "auto" and now - self._last_thermald_check >= THERMALD_CHECK_SECONDS:
+            self._last_thermald_check = now
+            if self._thermald_active():  # something restarted it
+                log("thermald came back; stopping it again")
+                self._thermald_run(False)
+        if self._mode == "learn":
+            self._learn_tick(t)
+        elif self._mode == "custom":
+            self._custom_tick(t)
+        if self._mode != "custom":  # custom applies it itself, after its steps
+            self._apply_cpu_limit()
+        elif self._mode == "manual" and now - self._last_assert >= REASSERT_SECONDS:
+            try:
+                self._apply_duty(self._duty)
+            except dbus.DBusException as e:
+                log(f"manual: {e}")
+        self._freq.apply()
+        if getattr(self, "_dirty_duty_map", False) and int(now) % 60 == 0:
+            self._dirty_duty_map = False
+            self._persist()
+        return True
+
+    def shutdown(self):
+        self._set_auto("stop", persist=False)
+        self._pl1.restore()
+        self._freq.restore()
+        self._persist()
+        self._log.event("stop")
+        self._log.close()
+
+    # --- org.myshell.FanControl -----------------------------------------
+
+    @dbus.service.method(IFACE, in_signature="", out_signature="")
+    def SetAuto(self):
+        """Hand the fan back to thermald and the EC, and lift any CPU limit."""
+        self._set_auto("requested")
+
+    @dbus.service.method(IFACE, in_signature="u", out_signature="", sender_keyword="sender")
+    def SetDuty(self, percent, sender=None):
+        """Force a constant fan duty, 0-100. Reverts to auto if the caller
+        leaves the bus, or the CPU passes TEMP_LIMIT."""
+        if percent > 100:
+            raise dbus.DBusException(f"{IFACE}.Error.InvalidArgs", "duty must be 0-100")
+        if self._too_hot():
+            raise dbus.DBusException(f"{IFACE}.Error.TooHot",
+                                     f"CPU too hot for manual fan control (needs < {TEMP_RESUME:.0f}°C)")
+        if self._mode != "manual":
+            self._leave_mode()
+            self._take_fan()
+        self._apply_duty(int(percent))
+        if sender != self._owner:
+            self._drop_owner()
+            self._owner = sender
+            self._watch = self._bus.watch_name_owner(sender, self._owner_left)
+        self._mode = "manual"
+        self._persist(mode="auto", learn_until=0)  # manual never outlives its caller
+        self._announce("requested")
+
+    @dbus.service.method(IFACE, in_signature="d", out_signature="")
+    def StartLearning(self, hours):
+        """Step the fan through the learning levels for `hours` (max 24).
+        Ends by itself; SetAuto/SetDuty/UseCurve/StopLearning end it early."""
+        if not 0 < hours <= LEARN_MAX_HOURS:
+            raise dbus.DBusException(f"{IFACE}.Error.InvalidArgs",
+                                     f"hours must be in (0, {LEARN_MAX_HOURS}]")
+        if self._too_hot():
+            raise dbus.DBusException(f"{IFACE}.Error.TooHot",
+                                     f"CPU too hot for learning (needs < {TEMP_RESUME:.0f}°C)")
+        self._start_learning(now_real() + hours * 3600, "requested")
+
+    @dbus.service.method(IFACE, in_signature="", out_signature="")
+    def StopLearning(self):
+        if self._mode == "learn":
+            self._set_auto("learn-stopped")
+
+    @dbus.service.method(IFACE, in_signature="", out_signature="")
+    def UseCurve(self):
+        """Run the saved steps (SetCurve) until SetAuto. Survives restarts;
+        above TEMP_LIMIT it drops to auto and comes back once cool."""
+        if self._too_hot():
+            raise dbus.DBusException(f"{IFACE}.Error.TooHot",
+                                     f"CPU too hot to take over (needs < {TEMP_RESUME:.0f}°C)")
+        self._start_custom("requested")
+
+    @dbus.service.method(IFACE, in_signature="s", out_signature="")
+    def SetCurve(self, text):
+        """Save the steps, as JSON: {fan: [{temp, rpm}], cpu: [{temp, watts}],
+        hysteresis, release}. The first step of each starts at 0 °C; watts 0
+        is no limit. Applies at once in custom mode."""
+        try:
+            curve = validate_curve(json.loads(text))
+        except (ValueError, TypeError) as e:
+            raise dbus.DBusException(f"{IFACE}.Error.InvalidArgs", str(e))
+        self._curve = curve
+        if self._mode == "custom":
+            self._fan_step = min(self._fan_step, len(curve["fan"]) - 1)
+            self._cpu_step = min(self._cpu_step, len(curve["cpu"]) - 1)
+            self._apply_cpu_limit()
+        self._persist(curve=curve)
+        self._log.event("curve", json.dumps(curve, separators=(",", ":")))
+        self._announce("curve")
+
+    @dbus.service.method(IFACE, in_signature="s", out_signature="")
+    def SetProfileLimits(self, text):
+        """Sustained limit per power mode, as JSON {profile: watts}; 0 = the
+        firmware default. Applies at once, in every fan mode."""
+        try:
+            given = json.loads(text)
+            limits = self._profile_limits()
+            for k, v in given.items():
+                if k not in DEFAULT_PROFILE_LIMITS:
+                    raise ValueError(f"unknown power mode {k}")
+                v = float(v)
+                if v and not PL1_MIN <= v <= PL1_MAX:
+                    raise ValueError(f"{k}: limit must be {PL1_MIN:g}-{PL1_MAX:g} W, or 0")
+                limits[k] = v
+        except (ValueError, TypeError, AttributeError) as e:
+            raise dbus.DBusException(f"{IFACE}.Error.InvalidArgs", str(e))
+        self._persist(profile_pl1=limits)
+        self._apply_cpu_limit()
+        self._log.event("profile-limits", json.dumps(limits, separators=(",", ":")))
+        self._announce("profile-limits")
+
+    @dbus.service.method(IFACE, in_signature="b", out_signature="")
+    def SetTurbo(self, enable):
+        """Enable (True) or disable (False) CPU Turbo Boost."""
+        self._freq.apply(turbo=bool(enable))
+        self._persist()
+        self._announce("turbo")
+
+    @dbus.service.method(IFACE, in_signature="u", out_signature="")
+    def SetMaxPerfPct(self, pct):
+        """Cap maximum CPU frequency percentage (20..100)."""
+        self._freq.apply(max_perf_pct=int(pct))
+        self._persist()
+        self._announce("max-perf")
+
+    @dbus.service.method(IFACE, in_signature="b", out_signature="")
+    def SetClampBursts(self, clamp_it):
+        """Clamp PL2 burst power to the sustained PL1 limit (True) or stock (False)."""
+        self._pl1.set_clamp_bursts(bool(clamp_it))
+        self._apply_cpu_limit()
+        self._persist()
+        self._announce("clamp-bursts")
+
+    @dbus.service.signal(IFACE, signature="sus")
+    def Changed(self, mode, duty, reason):
+        pass
+
+    # --- org.freedesktop.DBus.Properties ---------------------------------
+
+    def _discrete_props(self):
+        return {
+            "Mode": dbus.String(self._mode),
+            "SavedMode": dbus.String(self._state.get("mode", "auto")),
+            "Duty": dbus.UInt32(self._duty),
+            "Curve": dbus.String(json.dumps(self._curve)),
+            "FanStep": dbus.Int32(self._fan_step if self._mode == "custom" else -1),
+            "CpuStep": dbus.Int32(self._cpu_step if self._mode == "custom" else -1),
+            "CpuReleased": dbus.Boolean(self._released),
+            "Thermald": dbus.String(self._thermald),
+            "Actuator": dbus.String(self._fan.kind),
+            "LearnUntil": dbus.Double(self._learn_until),  # unix seconds; 0 when not learning
+            "LockedOut": dbus.Boolean(self._locked_out),
+            "TachOk": dbus.Boolean(self._tach_ok),
+            "PowerProfile": dbus.String(self._profile),
+            "ProfileLimits": dbus.String(json.dumps(self._profile_limits())),
+            "Pl1Max": dbus.Double(PL1_MAX),
+            "TurboEnabled": dbus.Boolean(self._freq.turbo),
+            "MaxPerfPct": dbus.UInt32(self._freq.max_perf_pct),
+            "ClampBursts": dbus.Boolean(self._pl1.clamp_bursts),
+            "PstateAvailable": dbus.Boolean(self._freq.available),
+        }
+
+    def _props(self):
+        t = self._guard_temp()
+        power = self._last.get("power_w")
+        pl1 = self._pl1.current()
+        props = self._discrete_props()
+        props.update({
+            # Median of the last three readings hides the tach's lone 0s.
+            "Rpm": dbus.UInt32(statistics.median(self._rpms) if self._rpms else 0),
+            "TargetRpm": dbus.UInt32(int(self._target) if self._mode == "custom" else 0),
+            "Temperature": dbus.Double(t if t is not None else -1.0),
+            "TemperatureLimit": dbus.Double(TEMP_LIMIT),
+            "Power": dbus.Double(power if power is not None else -1.0),
+            "Pl1": dbus.Double(pl1 if pl1 is not None else -1.0),
+            "Pl1Default": dbus.Double(self._pl1.default or -1.0),
+            "Pl2": dbus.Double(self._pl1.current_pl2() or -1.0),
+            "Pl2Default": dbus.Double(self._pl1.pl2_default or -1.0),
+            "CpuFreqMhz": dbus.Double(self._last.get("freq_mhz") or 0.0),
+            "CpuLimitError": dbus.String(self._pl1.error or ""),
+            "Pl1Target": dbus.Double(self._pl1.watts or -1.0),
+            "PressureCpu": dbus.Double(self._last.get("psi_cpu") or 0.0),
+            "OnAc": dbus.Boolean(bool(self._last.get("ac"))),
+            "LogPath": dbus.String(LOG_PATH),
+        })
+        return props
+
+    @dbus.service.method(PROPS, in_signature="ss", out_signature="v")
+    def Get(self, iface, name):
+        props = self._props()
+        if iface != IFACE or name not in props:
+            raise dbus.DBusException("org.freedesktop.DBus.Error.UnknownProperty", name)
+        return props[name]
+
+    @dbus.service.method(PROPS, in_signature="s", out_signature="a{sv}")
+    def GetAll(self, iface):
+        return self._props() if iface == IFACE else {}
+
+    @dbus.service.method(PROPS, in_signature="ssv", out_signature="")
+    def Set(self, iface, name, value):
+        raise dbus.DBusException("org.freedesktop.DBus.Error.PropertyReadOnly", name)
+
+    @dbus.service.signal(PROPS, signature="sa{sv}as")
+    def PropertiesChanged(self, iface, changed, invalidated):
+        pass
+
+
+def restore():
+    """ExecStopPost: whatever happened to the daemon, leave the stock setup."""
+    state = load_state()
+    if (state.get("pl1_applied") and state.get("pl1_default")) or (state.get("pl2_applied") and state.get("pl2_default")):
+        PowerLimit(state)  # writes the default back
+        save_state(state)
+    CpuFrequencyControl({}).restore()
+    try:
+        ectool("autofanctrl")
+    except dbus.DBusException as e:
+        log(str(e))
+    if THERMALD != "none":
+        subprocess.run(["systemctl", "start", "--no-block", THERMALD], check=False)
+
+
+def main():
+    if "--restore" in sys.argv:
+        restore()
+        return 0
+    dbus.mainloop.glib.DBusGMainLoop(set_as_default=True)
+    bus = dbus.SessionBus() if os.environ.get("MYSHELL_FAND_BUS") == "session" else dbus.SystemBus()
+    loop = GLib.MainLoop()
+    name = dbus.service.BusName(BUS_NAME, bus, do_not_queue=True)  # noqa: F841 (keeps the name)
+    fan = FanControl(bus, loop)
+
+    def stop(*_):
+        fan.shutdown()
+        loop.quit()
+        return False
+
+    try:
+        import gi
+        gi.require_version("GLibUnix", "2.0")
+        from gi.repository import GLibUnix
+        signal_add = GLibUnix.signal_add
+    except (ImportError, ValueError):  # older PyGObject
+        signal_add = GLib.unix_signal_add
+    signal_add(GLib.PRIORITY_DEFAULT, signal.SIGTERM, stop)
+    signal_add(GLib.PRIORITY_DEFAULT, signal.SIGINT, stop)
+    log("myshell-fand ready")
+    loop.run()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

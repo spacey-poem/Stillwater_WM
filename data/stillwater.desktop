@@ -1,0 +1,7 @@
+[Desktop Entry]
+Name=Stillwater
+Comment=Stillwater Wayland compositor (Smithay core with hot-reloaded Skia C++ UI)
+Exec=stillwater-session
+TryExec=stillwater-core
+Type=Application
+DesktopNames=Stillwater;MyShell

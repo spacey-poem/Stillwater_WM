@@ -1,0 +1,43 @@
+package stillwater:plugin@1.0.0;
+
+/// Stacks of the app's own files, shown in Files (its stacks button and a stack page of its own,
+/// `stack://<package id>/<stack id>`), standalone apps only. No permission: a stack lists files
+/// of the app's own storage ("app" in `files`), which the system's file manager can open anyway;
+/// the person sees the app's working files without the app exporting them.
+///
+/// Adding to a stack: the person drops or pastes files on the stack's page in Files, or picks it
+/// in "Add to stack…". Files offers them to the app: `activate` gets
+/// `--offer <stack id> --files <opened id>...` (the app is started for it when it isn't running).
+/// Each file is an opened file (`files`, "opened:<n>"): the app reads it and takes it in (a copy
+/// in its storage; the original is never changed) or turns it down, and says which with `answer`,
+/// once per file, within 30 s (a file not answered by then counts as turned down). Files shows
+/// the answers to the person.
+interface stacks {
+    record item {
+        /// A file in the app's storage ("app"), relative to its top: "projects/x/assets/a.png".
+        path: string,
+        /// What Files shows for it ("Background"); "" shows the file's own name.
+        name: string,
+    }
+
+    record stack {
+        /// Names it within the app: 1-40 of [a-z0-9-] ("current").
+        id: string,
+        /// Shown in Files ("Poster for Sunday").
+        title: string,
+        items: list<item>,
+        /// What it takes when offered (MIME types or patterns: "image/*"); empty takes nothing,
+        /// and Files offers no adding.
+        accepts: list<string>,
+    }
+
+    /// Shows the stack in Files, or replaces the one with its id. At most 16 stacks and 1000
+    /// items each; a stack stays while the app's storage is there (sign-out ends it), until
+    /// `withdraw` or the app's next `publish` of that id.
+    publish: func(s: stack) -> result<_, string>;
+    /// Takes stack `id` out of Files.
+    withdraw: func(id: string);
+    /// The answer for an offered file (`--offer`): taken in, or turned down with a reason the person
+    /// reads ("not a picture"). An id that wasn't offered, or was answered already, is ignored.
+    answer: func(file: string, accepted: bool, reason: string);
+}
