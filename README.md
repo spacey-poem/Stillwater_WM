@@ -2,21 +2,48 @@
 
 A Wayland compositor that shows rich desktop effects can be cheap: glass
 with real gaussian blur, height-based shadows with variable penumbra, lit
-rims with edge bloom, spring animations everywhere. The trick is to **work
-out each effect once and keep it until its inputs change**.
+rims with edge bloom. The trick is to **work
+out each effect once and keep it until its inputs change. This 
+hands over some of the work of your GPU to the CPU which now 
+tracks window and UI damage aggressively**.
 
 That's where the name comes from. When nothing moves, the compositor does
 nothing: a frame whose inputs match the last one draws zero pixels. When
 something does move, only the part that changed is redrawn. A shadow that
 slides with its window is a baked texture drawn somewhere new. A workspace
-slide moves a camera over a picture that's already blurred. The water stays
-still unless something actually disturbs it.
+slide moves a virtual camera over a picture that's already blurred. The water
+stays still unless something actually disturbs it and the desktop is literally
+a set of blurred static images unless something changes on it.
 
+This is the why of the dwindle layout and why the workspace scroll direction
+is parallel to the UI. Other effects such as edge bloom too are either fully
+cached or cheaply redone from an existing cache.
+
+Basically this is an AI written version of my personal compositor I built over
+four years with wlroots and Qt, translated to smithay and skia. Smithay because
+wlroots is looking old at this stage and skia because I love how sharp the
+text tuned out to be, especially on a hiDPI monitor. And I cannot work with
+rust and large chunks of the code was already written with C++.
+Most of the UI is what I built for myself and might seem odd but I suppose it
+can inspire someone to build something better. I am a surgeon and my definition 
+of productivity might be different from yours. The UI is full of odd features
+like autocorrect(if you read 'sahdes' in this document, it's the 
+autocorrect working on a 'shader'), automatically closing brackets, keyboard and 
+mouse debounce (because the old razer can still serve a few more years and the 
+mousewheel is really not gone).
+
+Super key takes you to an unimaginatively named command pallette which can work
+as your start, even though another launcher is provided. It's basically my vision
+of a UI wide single tool that can tap into every application but it certainly
+do not support any third party applications as of yet but uses a workaround
+(Type `this ` in the pallette over an app and it might surprise you - Google 
+Chrome would for sure).
+ 
 ![Stillwater desktop](image.png)
 
 ## Limitations
 
-Know these before you install:
+Disclaimers before you install:
 
 - **Multi-monitor support is poor.** One main monitor holds the workspaces, the
   bar and the overview. Every other monitor is a single tiled desktop with no bar
@@ -26,10 +53,11 @@ Know these before you install:
   interface is in English, and autocorrect and the bundled keyboard pack are US
   English.
 - **Logins are slow on NVIDIA.** With an NVIDIA card as the main GPU, the screen
-  can stay black for about 12 seconds at every login while the effect shaders
-  compile. On Intel or AMD it's about 3 seconds, the first time only.
+  can stay black for about 12 seconds at every login while the effect shades
+  compile. On Intel or AMD it's about 3 seconds after the slow first one.
 - **Few distributions are tested on real machines.** It's developed on Fedora and
   Ubuntu. On the others, releases are only checked in containers.
+- **I have't really worked out how drag and drop works.** Ctrl V works though.
 
 ## Installation
 
