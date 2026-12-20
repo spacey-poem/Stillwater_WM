@@ -10,6 +10,9 @@
 //   fields    a text field or text area being typed in is the host's (caret, selection, undo, the
 //             clipboard); the plugin's text stands otherwise. A text area scrolls on the pixel grid
 //             (kit::pixelOffset): text never jitters against its box
+//   text drags  a field or area takes dropped text, an area's selection drags out, and a plugin's
+//             own regions do either (controls drag-text, drop-text). The host brings the drag
+//             (surfaceDragOver/Drop/Leave) and starts one (Owner::startTextDrag)
 //
 // Nothing here is reentrant: a plugin is called through Owner::call, which refuses a nested call.
 #pragma once
@@ -64,10 +67,11 @@ struct Surface {
     void *user = nullptr;        // the host's own
     // The controls the last paint drew, by id: how a use of one is told to the plugin.
     struct Control {
-        enum Kind { Button, Toggle, Slider, Field, Row, Area, Segmented, SearchField, ScrollBar, Parts, Rating } kind = Button;
+        enum Kind { Button, Toggle, Slider, Field, Row, Area, Segmented, SearchField, ScrollBar, Parts, Rating, DragText, DropText } kind = Button;
         bool on = false;
         float min = 0, max = 1;
         kit::Box box;  // where it was drawn (the surface's coordinates)
+        std::string text;  // DragText: what it drags
     };
     std::map<std::string, Control> controls;
     // Text fields and areas: the host keeps their editing state between paints.
@@ -78,6 +82,16 @@ struct Surface {
     std::string preedit;                          // an input method's composition in it ("" none)
     int preeditCursor = -1;                       // its caret, bytes into it (-1 its end)
     kit::Ui *ui = nullptr;                        // the ui of the last paint (text areas lay out with it)
+    // Drag and drop of text. A press that becomes a drag once it moves (on a selection, a drag-text
+    // region), the drag of its own in flight, and the control a drag is over now.
+    struct TextDrag {
+        std::string id;          // the control's ("" none)
+        std::string text;
+        float x = 0, y = 0;      // the press, in the control's box
+        size_t from = 0, to = 0; // an area's: the selection
+    };
+    TextDrag textPress, textDrag;
+    std::string dropId;
     struct ScrollTile {
         uint64_t hash = 0;
         float w = 0.f, h = 0.f, scale = 0.f;
@@ -212,6 +226,11 @@ public:
     virtual Surface *surface(uint64_t cookie) const = 0;
 
     virtual const ui::Theme &theme() const = 0;
+    // Blinded: the plugin is told a fixed reference palette instead of the person's (theme.wit), and
+    // its reference colours become the real ones only on the paint canvas, which it can't read back
+    // (rasters keep them). What a third party could fingerprint someone by. True unless the host
+    // knows the package is the system's own (Package::system).
+    virtual bool blinded() const { return true; }
     virtual float windowRadius() const = 0;
     virtual float scale() const = 0;
     virtual ui::Gpu *gpu() const = 0;  // for measure-text outside a paint (null: an estimate)
@@ -226,12 +245,22 @@ public:
     virtual void frameWanted(Surface &s) = 0;  // request-frame (s.wantsFrame is set)
     virtual void closeWanted(Surface &s) = 0;  // close (s.closeAsked is set): act after the call
     virtual void moveWanted(Surface &s) {}     // begin-move (an app window)
+    // A press in the surface became a drag of `text` (a copy). `box`: what is dragged, in the ui's
+    // coordinates, the pointer at hotX, hotY in it. False: this host has no drag and drop. When it
+    // ends, surfaceDragEnded().
+    virtual bool startTextDrag(Surface &s, const std::string &text, const kit::Box &box, float hotX, float hotY) { return false; }
     // A field or area took or let go of the keyboard (s.focusedField).
     virtual void keyboardChanged(Surface &s) {}
     // The clipboard for text fields and areas ("" / false: none here).
     virtual void copyText(const std::string &text) {}
     virtual std::string pasteText() { return {}; }
 };
+
+// The reference palette a blinded plugin is given (dark or light, by the theme's darkness), as
+// swr_palette's ten colours in order, and the person's colour for one of them (`c` with its own
+// alpha), or `c` itself when it isn't one.
+const uint32_t *referencePalette(bool dark);
+uint32_t unblind(const ui::Theme &theme, uint32_t c);
 
 // The drawing callbacks (theme, surface, draw, images, controls) into a host's table.
 void fillCallbacks(swr_host &h);
@@ -246,6 +275,16 @@ bool surfaceEvent(Surface &s, const kit::Event &e);
 bool surfaceKey(Surface &s, uint32_t sym, uint32_t mods, const std::string &text);
 // A wheel over the surface at (x, y) (its coordinates): a text area under it scrolls. True if one did.
 bool surfaceScroll(Surface &s, float x, float y, float dy);
+
+// A drag of text over the surface, at its ui's pointer (the host has moved it there): true where
+// something takes it (a field, an area, a drop-text region), which is then shown.
+bool surfaceDragOver(Surface &s);
+void surfaceDragLeave(Surface &s);
+// Dropped there: inserted into the field or area, or told to the plugin (edited(text)). False if
+// nothing took it.
+bool surfaceDrop(Surface &s, const std::string &text);
+// The drag startTextDrag began is over, dropped or not.
+void surfaceDragEnded(Surface &s);
 
 // Rasterizes any scroll-box FBO tiles queued while recording onto `gpuSurface` (with GL current).
 void flushScrollTiles(Surface &s, SkSurface *gpuSurface);

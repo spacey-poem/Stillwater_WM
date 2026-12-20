@@ -17,7 +17,7 @@ using namespace kit;
 namespace {
 // ScreenshotMenuPopout.qml: a 176 wide panel, 4 px in, rows 34 high, 2 apart.
 constexpr float kW = 176, kPad = 4, kRowH = 34, kGapRows = 2;
-constexpr float kH = kPad * 2 + kRowH * 2 + kGapRows;
+constexpr float kH = kPad * 2 + kRowH * 3 + kGapRows * 2;
 constexpr float kGap = 8;
 constexpr uint32_t kCloseMs = 400, kEscape = 0xff1b;
 }  // namespace
@@ -88,7 +88,7 @@ void ScreenshotMenu::pick(const std::string &what) {
 
 void ScreenshotMenu::update(const ShotMenuConfig &cfg) {
     const bool redo = cfg.scale != cfg_.scale || cfg.z != cfg_.z;
-    const bool repaint = redo || !(cfg.theme == cfg_.theme) || cfg.castEnabled != cfg_.castEnabled;
+    const bool repaint = redo || !(cfg.theme == cfg_.theme) || cfg.castEnabled != cfg_.castEnabled || cfg.scrollEnabled != cfg_.scrollEnabled;
     cfg_ = cfg;
     if (!canvas_ || closing_) return;
     if (redo) {
@@ -136,6 +136,7 @@ bool ScreenshotMenu::button(uint32_t button, bool pressed) {
     if (e.kind == Event::Click) {
         if (e.is("screen")) return pick("screen"), true;
         if (e.is("screencast") && cfg_.castEnabled) return pick("screencast"), true;
+        if (e.is("scroll") && cfg_.scrollEnabled) return pick("scroll"), true;
     }
     if (ui_.takeDirty() && canvas_) host_.canvasDamage(canvas_);
     return mine;
@@ -176,6 +177,8 @@ void ScreenshotMenu::paint(const ms_canvas_target &t) {
     listRow(ui_, "screen", {kPad, kPad, kW - 2 * kPad, kRowH}, r);
     r.icon = "screen_record", r.text = "Screencast", r.enabled = cfg_.castEnabled;
     listRow(ui_, "screencast", {kPad, kPad + kRowH + kGapRows, kW - 2 * kPad, kRowH}, r);
+    r.icon = "swipe_vertical", r.text = "Scrolling capture", r.enabled = cfg_.scrollEnabled;
+    listRow(ui_, "scroll", {kPad, kPad + 2 * (kRowH + kGapRows), kW - 2 * kPad, kRowH}, r);
     ui_.end();
     c->restore();
     painting.done();

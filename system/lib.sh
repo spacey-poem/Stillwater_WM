@@ -42,7 +42,7 @@ _sw_install() {
     local mode=$1 src=$2 to=$DESTDIR$3 dir
     dir=$(dirname "$to")
     install -d "$dir"
-    [[ -f $to && $(stat -c %a "$to") == "$mode" ]] && cmp -s "$src" "$to" && return 0
+    [[ -f $to && $(stat -c %a "$to" | tail -c 4) == "$mode" ]] && cmp -s "$src" "$to" && return 0
     install -m "$mode" "$src" "$dir/.$(basename "$to").new"
     mv -f "$dir/.$(basename "$to").new" "$to"
 }

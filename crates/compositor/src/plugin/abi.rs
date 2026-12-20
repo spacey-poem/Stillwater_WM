@@ -708,7 +708,13 @@ pub struct MsHost {
     pub remote_input: unsafe extern "C" fn(Ctx, *const MsRemoteInput) -> c_int,
     pub remote_input_now: unsafe extern "C" fn(Ctx) -> u32,
     pub pointer_warp: unsafe extern "C" fn(Ctx, f64, f64) -> c_int,
+    pub window_damage: unsafe extern "C" fn(Ctx, u64, *mut MsRect, c_int) -> c_int,
+    pub window_read: unsafe extern "C" fn(Ctx, u64, f64, *mut u8, usize, *mut i32, *mut i32) -> c_int,
+    pub window_scroll: unsafe extern "C" fn(Ctx, u64, f64, f64, f64, f64, u32) -> c_int,
 }
+
+pub const MS_SCROLL_END: u32 = 1;
+pub const MS_SCROLL_HOLD: u32 = 2;
 
 /// ms_outline_piece: one piece of a declared outline (a segment, side 0, or
 /// an arc of (cx, cy, r) on its left/right half, side -1/+1, doubled when concave).
@@ -906,7 +912,10 @@ mod tests {
         assert_eq!(size_of::<MsLayerStyle>(), 24);
         assert_eq!(size_of::<MsArg>(), 4 * 4 + 8 + 8 + 8 + 8);
         assert_eq!(size_of::<MsSurfaceInfo>(), 4 + 4 + 8 + 16 + 4 + 4);
-        assert_eq!(size_of::<MsHost>(), 1184);
+        assert_eq!(size_of::<MsHost>(), 1208);
+        assert_eq!(std::mem::offset_of!(MsHost, window_damage), 1184);
+        assert_eq!(std::mem::offset_of!(MsHost, window_read), 1192);
+        assert_eq!(std::mem::offset_of!(MsHost, window_scroll), 1200);
         assert_eq!(std::mem::offset_of!(MsHost, pointer_warp), 1176);
         assert_eq!(std::mem::offset_of!(MsHost, remote_input), 1160);
         assert_eq!(std::mem::offset_of!(MsHost, remote_input_now), 1168);

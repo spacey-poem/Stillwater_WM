@@ -35,7 +35,7 @@ foreach(xml
 endforeach()
 
 set(_ext ${CMAKE_CURRENT_SOURCE_DIR}/../../plugin/stillwater)
-add_executable(stillwater-app main.cpp app.cpp stacks.cpp wl.cpp frame.cpp folders.cpp net.cpp media.cpp media_tags.cpp mpris.cpp video.cpp resolver.cpp installer.cpp ${_ext}/ext/swr_dl.cpp ${_proto})
+add_executable(stillwater-app main.cpp app.cpp stacks.cpp wl.cpp dnd.cpp frame.cpp folders.cpp net.cpp media.cpp media_tags.cpp mpris.cpp video.cpp resolver.cpp installer.cpp compiled.cpp ${_ext}/ext/swr_dl.cpp ${_proto})
 target_include_directories(stillwater-app PRIVATE ${_gen} ${CMAKE_CURRENT_SOURCE_DIR} ${_ext}
     ${CMAKE_CURRENT_SOURCE_DIR}/../../crates/plugin-runtime/include
     ${CMAKE_CURRENT_SOURCE_DIR}/../../plugin/include

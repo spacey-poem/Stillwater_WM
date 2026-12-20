@@ -112,7 +112,10 @@ private:
     void mockupSkeleton(kit::Box b, const std::string &label, int rows,
                         stillwater::ui::Rgba accent, float shimmerPhase);
 
-    bool sidebarAutoCollapsed() const { return wl_.width < 860; }
+    bool sidebarAutoCollapsed() const {
+        const int threshold = wl_.outputWidth > 0 ? wl_.outputWidth / 2 : 960;
+        return wl_.width <= threshold;
+    }
     bool panelAutoHidden() const { return wl_.width < 720; }
     float folderPanelW() const {
         if (panelDragging_) return panelW_;
@@ -176,6 +179,7 @@ private:
     float panelDragStartX_ = 0.f;
     float panelDragStartW_ = 0.f;
     float panelScroll_ = 0.f;
+    float sidebarScroll_ = 0.f, sidebarMaxScroll_ = 0.f;  // the sidebar's places list
     float panelMaxScroll_ = 0.f;
     std::string panelLocationPath_;
 
@@ -455,6 +459,25 @@ private:
     void confirmName();
     void nameDialog();
 
+    // Name conflict resolution before a copy/move transfer
+    struct ConflictDialog {
+        bool open = false;
+        std::string dest;
+        bool move = false;
+        std::vector<std::string> sources;
+        size_t index = 0;
+        std::unordered_map<std::string, Transfers::ItemOptions> options;
+        std::unordered_set<std::string> skipped;
+        kit::LineEdit edit;
+        std::string error;
+    } conflictDlg_;
+    void advanceConflicts();
+    void resolveConflictReplace();
+    void resolveConflictKeepBoth();
+    void resolveConflictRename();
+    void resolveConflictSkip();
+    void conflictDialog();
+
     // ── File stacks (stacks.hpp) ──
     // A stack is a location (stack://<slug>): the folder view of its files with the stack's
     // toolbar above them (in the strip's place: stripH_). The status bar's stacks button is the
@@ -521,6 +544,7 @@ private:
     // Clipboard: our cut/copy, or what another app put there (wl/dnd.hpp)
     void copyPaths(const std::vector<std::string> &paths, bool cut);
     bool canPaste() const { return dnd_.available() ? dnd_.clipboardHasFiles() : !clipboardPaths_.empty(); }
+    bool canPasteHere() const;
 
     std::unique_ptr<Automounter> automounter_;
     Details details_{[w = waker_] { if (w) w->wake(); }};  // the details pane's reading (details.hpp)

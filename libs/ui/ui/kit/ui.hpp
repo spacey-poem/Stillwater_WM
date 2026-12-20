@@ -65,6 +65,7 @@ enum HitFlag : uint32_t {
     kWheel = 16,     // a scroll target (a list); never hovered, never pressed
     kNoHover = 32,   // takes presses but draws no hover (a list that follows its selection)
     kTrack = 64,     // every move over it repaints (what it draws follows the pointer: a chart's crosshair)
+    kDrop = 128,     // takes a drag and drop (underEvent); alone, never hovered, never pressed
 };
 
 struct Event {
@@ -99,6 +100,10 @@ public:
     // so glyphs move on subpixel positions instead of stepping between pixel rows.
     void setSmoothText(bool on) { smoothText_ = on; }
     bool smoothText() const { return smoothText_; }
+    // The scale the canvas is replayed at, when it records in logical units (FrameDamage's
+    // picture: its matrix has no output scale). Snapping to device pixels multiplies it in.
+    void setPixelScale(float s) { pixelScale_ = s > 0 ? s : 1.f; }
+    float pixelScale() const { return pixelScale_; }
     Gpu &gpu() const { return *gpu_; }
     const Theme &theme() const { return *theme_; }
     const Palette &pal() const { return pal_; }
@@ -209,6 +214,10 @@ public:
     Event hold();
     // The top region under the pointer that takes `flags` (a scroll: kWheel or kDrag).
     std::string under(uint32_t flags) const;
+    // The same, with the pointer in that region's box (kind None, id "" when there is none).
+    Event underEvent(uint32_t flags) const;
+    // Forgets the press in progress: its release isn't a click (it became a drag and drop).
+    void cancelPress();
     // The pointer (or the frame) gave cause to repaint since the last call.
     bool takeDirty() {
         const bool d = dirty_;
@@ -235,6 +244,7 @@ private:
         TipSide side = TipSide::Above;
     };
     const Hit *find(const std::string &id) const;
+    const Hit *topHit(float x, float y, uint32_t want) const;
     std::string topAt(float x, float y, uint32_t want) const;
     void rehover();
     Event eventFor(Event::Kind kind, const Hit &h, uint32_t button) const;
@@ -242,6 +252,7 @@ private:
 
     SkCanvas *canvas_ = nullptr;
     bool smoothText_ = false;
+    float pixelScale_ = 1.f;
     Gpu *gpu_ = nullptr;
     const Theme *theme_ = nullptr;
     Theme themeSeen_;

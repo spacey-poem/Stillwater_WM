@@ -1,0 +1,3 @@
+# The group only stillwater-storage-pass runs with (setgid; nobody is a member): how
+# stillwater-storaged knows a request for a pass comes from it (docs/storage.md).
+g stillwater-storage -

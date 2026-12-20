@@ -48,8 +48,8 @@ void Interface::loadSettings() {
     loadShellLayout();
     if (std::ifstream in(machineOrConfig("workspace_limits.conf")); in) {
         int cap = 0, spawn = 0;
-        if (in >> cap) settings_.maxWindowsPerWorkspace = std::clamp(cap, 1, 8);
-        if (in >> spawn) settings_.spawnLimit = std::clamp(spawn, 1, settings_.maxWindowsPerWorkspace);
+        if (in >> cap) settings_.maxWindowsPerWorkspace = std::clamp(cap, 1, 16);  // before monitors are known only (roles/capacity.cpp)
+        if (in >> spawn) settings_.spawnLimit = std::clamp(spawn, 1, 16);
     }
     for (auto &kv : kInputDefaults) settings_.input[kv[0]] = kv[1];
     settings_.input["MYSHELL_SENTENCE_GESTURES_ENABLED"] = "0";
@@ -72,6 +72,7 @@ void Interface::loadShellLayout() {
     settings_.sideStyle = "islands";
     settings_.barEdge = "right";
     settings_.barStyle.clear();
+    settings_.barStyleHeight = 0;
     styleThickness_ = 0;
     std::string styleWord;
     // The compositor's file first; without a line for this account there, the account's own
@@ -108,6 +109,7 @@ void Interface::loadShellLayout() {
                 if (w == "islands" || w == "bar") settings_.sideStyle = w;
                 else if (w == "right" || w == "left") settings_.barEdge = w;
                 else if (w.rfind("style=", 0) == 0) styleWord = w.substr(6);
+                else if (w.rfind("height=", 0) == 0) settings_.barStyleHeight = std::max(0, std::atoi(w.c_str() + 7));
                 else if (w == "bottom" && settings_.shellLayout == "sidebar" && settings_.sideStyle == "bar") {
                     settings_.shellLayout = "bottombar";
                 }
@@ -140,7 +142,8 @@ void Interface::saveShellLayout() const {
     if (std::ofstream out(path, std::ios::trunc); out) {
         out << kept << me << " " << settings_.shellLayout
             << (settings_.shellCompact == 1 ? " compact" : "") << " " << settings_.sideStyle << " "
-            << settings_.barEdge << (settings_.barStyle.empty() ? "" : " style=" + settings_.barStyle) << "\n";
+            << settings_.barEdge << (settings_.barStyle.empty() ? "" : " style=" + settings_.barStyle)
+            << (settings_.barStyle.empty() || settings_.barStyleHeight <= 0 ? "" : " height=" + std::to_string(settings_.barStyleHeight)) << "\n";
     }
 }
 

@@ -108,6 +108,17 @@ Canvas *C(void *ctx, swr_cookie cookie) { return I(ctx).canvas(cookie); }
 // The paint in progress only: controls and kit text need its ui and surface.
 Canvas *CP(void *ctx, swr_cookie cookie) { return I(ctx).paintCanvas(cookie); }
 
+// A colour as drawn on `cookie`: a blinded plugin's reference colour is the person's on the paint
+// canvas (never read back), and stays itself on a raster (which can be).
+swr_color tone(void *ctx, swr_cookie cookie, swr_color c) {
+    Owner &o = I(ctx);
+    return o.blinded() && o.paintCanvas(cookie) ? unblind(o.theme(), c) : c;
+}
+swr_paint tone(void *ctx, swr_cookie cookie, swr_paint p) {
+    p.color = tone(ctx, cookie, p.color);
+    return p;
+}
+
 // The plugin's transform, from the paint's base: where a local rect lands in the scope.
 kit::Box mapped(const Canvas &cv, swr_rect r) {
     SkM44 inv;
@@ -185,7 +196,19 @@ sk_sp<SkImage> decodeImage(const uint8_t *bytes, size_t n) {
 
 // ---- theme ----
 
+void realPalette(const ui::Theme &theme, uint32_t out[10]) {
+    const kit::Palette P = kit::Palette::from(theme);
+    const ui::Rgba v[10] = {P.background, P.surfaceContainer, P.surfaceContainerHighest, P.colorOnSurface, P.colorOnSurfaceVariant,
+                            P.primary, P.colorOnPrimary, P.tertiary, P.outlineVariant, P.errorColor};
+    for (int i = 0; i < 10; ++i) out[i] = argb(v[i]);
+}
+
 void cbPalette(void *ctx, swr_palette *out) {
+    if (I(ctx).blinded()) {
+        const uint32_t *r = referencePalette(I(ctx).theme().dark);
+        *out = {r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7], r[8], r[9]};
+        return;
+    }
     const kit::Palette P = kit::Palette::from(I(ctx).theme());
     out->background = argb(P.background);
     out->surface = argb(P.surfaceContainer);
@@ -202,7 +225,7 @@ void cbPalette(void *ctx, swr_palette *out) {
 void cbMetrics(void *ctx, swr_metrics *out) {
     Owner &o = I(ctx);
     out->radius = kit::radiusMd;
-    out->window_radius = o.windowRadius();
+    out->window_radius = o.blinded() ? 18.f : o.windowRadius();  // the person's choice: not a blinded plugin's to know
     out->font_size = 14;
     out->scale = o.scale();
 }
@@ -277,24 +300,24 @@ void cbOpacity(void *ctx, swr_cookie c, float alpha) {
 void cbClear(void *ctx, swr_cookie c, swr_color col) {
     if (Canvas *cv = C(ctx, c)) {
         SkPaint p;
-        p.setColor(sk(col));
+        p.setColor(sk(tone(ctx, c, col)));
         p.setBlendMode(SkBlendMode::kSrc);
         cv->c->drawRect(SkRect::MakeWH(cv->w, cv->h), p);
     }
 }
 
 void cbRect(void *ctx, swr_cookie c, swr_rect r, swr_radii k, swr_paint p) {
-    if (Canvas *cv = C(ctx, c); cv && sane(r)) cv->c->drawRRect(rrect(r, k), paintOf(p));
+    if (Canvas *cv = C(ctx, c); cv && sane(r)) cv->c->drawRRect(rrect(r, k), paintOf(tone(ctx, c, p)));
 }
 
 void cbOval(void *ctx, swr_cookie c, swr_rect r, swr_paint p) {
-    if (Canvas *cv = C(ctx, c); cv && sane(r)) cv->c->drawOval(skr(r), paintOf(p));
+    if (Canvas *cv = C(ctx, c); cv && sane(r)) cv->c->drawOval(skr(r), paintOf(tone(ctx, c, p)));
 }
 
 void cbLine(void *ctx, swr_cookie c, swr_point a, swr_point b, swr_paint p) {
     Canvas *cv = C(ctx, c);
     if (!cv || !sane(a.x) || !sane(a.y) || !sane(b.x) || !sane(b.y)) return;
-    SkPaint sp = paintOf(p);
+    SkPaint sp = paintOf(tone(ctx, c, p));
     sp.setStyle(SkPaint::kStroke_Style);
     if (p.stroke_width <= 0) sp.setStrokeWidth(1);
     cv->c->drawLine(a.x, a.y, b.x, b.y, sp);
@@ -317,7 +340,7 @@ void cbPath(void *ctx, swr_cookie c, const swr_path_cmd *cmds, size_t n, swr_pai
         default: break;
         }
     }
-    cv->c->drawPath(b.detach(), paintOf(p));
+    cv->c->drawPath(b.detach(), paintOf(tone(ctx, c, p)));
 }
 
 void cbText(void *ctx, swr_cookie c, swr_str s, swr_point at, const swr_text_style *style) {
@@ -350,7 +373,7 @@ void cbText(void *ctx, swr_cookie c, swr_str s, swr_point at, const swr_text_sty
     else if (limited && al == kit::Align::Right) x += style->max_width;
     float baseline = at.y - fm.fAscent;
     for (const std::string &l : lines) {
-        kit::text(ui, l, x, baseline, f, rgba(style->color), al);
+        kit::text(ui, l, x, baseline, f, rgba(tone(ctx, c, style->color)), al);
         baseline += lh;
     }
 }
@@ -372,12 +395,12 @@ void cbIcon(void *ctx, swr_cookie c, swr_str nameS, swr_rect r, int32_t hasTint,
         if (!img) return;
         SkPaint p;
         p.setAntiAlias(true);
-        if (hasTint) p.setColorFilter(tintFilter(tint));
+        if (hasTint) p.setColorFilter(tintFilter(tone(ctx, c, tint)));
         cv->c->drawImageRect(img, skr(r), SkSamplingOptions(SkFilterMode::kLinear, SkMipmapMode::kLinear), &p);
         return;
     }
     if (name.rfind("app:", 0) == 0 || name.rfind("assets/", 0) == 0 || !plugins::validLocalId(name)) return;
-    const ui::Rgba col = hasTint ? rgba(tint) : kit::Palette::from(inst.theme()).colorOnSurface;
+    const ui::Rgba col = hasTint ? rgba(tone(ctx, c, tint)) : kit::Palette::from(inst.theme()).colorOnSurface;
     kit::glyph(*cv->ui, name, r.x + r.w / 2, r.y + r.h / 2, std::min(r.w, r.h), col);
 }
 
@@ -590,11 +613,17 @@ kit::LineEdit prepareLineEdit(Canvas &cv, const std::string &cid, swr_str text, 
     return e;
 }
 
+// A field's drop region ("<id>/drop", apart from its press region), lit while a drag is over it.
+void fieldTakesDrops(Canvas &cv, const std::string &cid, const kit::Box &b) {
+    cv.ui->hit(cv.surface->prefix() + cid + "/drop", b, 0, kit::kDrop);
+    if (cv.surface->dropId == cid) kit::rect(*cv.ui, b, cv.ui->shapeRadius(b.h), kit::transparent(), 2.f, cv.ui->pal().primary);
+}
+
 void cbTextField(void *ctx, swr_cookie c, swr_str id, swr_rect r, swr_str text, swr_str placeholder) {
     Canvas *cv = CP(ctx, c);
     if (!cv || !sane(r) || !id.ptr) return;
     const std::string cid = str(id);
-    note(*cv, cid, Surface::Control::Field);
+    note(*cv, cid, Surface::Control::Field).box = mapped(*cv, r);
     bool focused = false;
     const kit::LineEdit shown = prepareLineEdit(*cv, cid, text, focused);
     kit::TextFieldSpec s;
@@ -603,13 +632,14 @@ void cbTextField(void *ctx, swr_cookie c, swr_str id, swr_rect r, swr_str text, 
     const kit::Box b = mapped(*cv, r);
     AtBase at(*cv);
     kit::textField(*cv->ui, cv->surface->prefix() + cid, b, shown, s);
+    fieldTakesDrops(*cv, cid, b);
 }
 
 void cbSearchField(void *ctx, swr_cookie c, swr_str id, swr_rect r, swr_str text, swr_str placeholder) {
     Canvas *cv = CP(ctx, c);
     if (!cv || !sane(r) || !id.ptr) return;
     const std::string cid = str(id);
-    note(*cv, cid, Surface::Control::SearchField);
+    note(*cv, cid, Surface::Control::SearchField).box = mapped(*cv, r);
     bool focused = false;
     const kit::LineEdit shown = prepareLineEdit(*cv, cid, text, focused);
     kit::SearchSpec s;
@@ -618,6 +648,7 @@ void cbSearchField(void *ctx, swr_cookie c, swr_str id, swr_rect r, swr_str text
     const kit::Box b = mapped(*cv, r);
     AtBase at(*cv);
     kit::searchField(*cv->ui, cv->surface->prefix() + cid, b, shown, s);
+    fieldTakesDrops(*cv, cid, b);
 }
 
 void cbChip(void *ctx, swr_cookie c, swr_str id, swr_rect r, swr_str label, swr_str icon, int32_t selected) {
@@ -740,6 +771,8 @@ void cbNavRow(void *ctx, swr_cookie c, swr_str id, swr_rect r, swr_str title, sw
 }
 
 // ---- content controls (control_ex; ui/kit/media.hpp) ----
+
+constexpr size_t kMaxDragText = 1u << 20;
 
 sk_sp<SkImage> imageOf(void *ctx, swr_cookie image) {
     if (!image) return nullptr;
@@ -1020,6 +1053,21 @@ int32_t cbControlEx(void *ctx, const swr_control_call *call) {
         kit::label(ui, msg, {tx, box.y, std::max(0.f, box.right() - 16.f - tx), box.h}, font, fg);
         return 0;
     }
+    case SWR_CONTROL_DRAG_TEXT: {
+        if (!hasId || k.body.len > kMaxDragText) return -1;
+        note(*cv, cid, Surface::Control::DragText).text = str(k.body);
+        AtBase at(*cv);
+        ui.hit(kid, b, 0, kit::kDrag | kit::kNoHover);
+        return 0;
+    }
+    case SWR_CONTROL_DROP_TEXT: {
+        if (!hasId) return -1;
+        note(*cv, cid, Surface::Control::DropText);
+        AtBase at(*cv);
+        ui.hit(kid, b, 0, kit::kDrop);
+        out(cv->surface->dropId == cid ? 1.f : 0.f);
+        return 0;
+    }
     default:
         return -1;
     }
@@ -1073,7 +1121,7 @@ void cbTextArea(void *ctx, swr_cookie c, swr_str id, swr_rect r, swr_str text, s
     AtBase at(*cv);
     // The wheel first, then presses and drags (the caret, the selection) over the same box.
     cv->ui->hit(sf.prefix() + cid + "/wheel", b, 0, kit::kWheel);
-    cv->ui->hit(sf.prefix() + cid, b, 0, kit::kDrag | kit::kNoHover);
+    cv->ui->hit(sf.prefix() + cid, b, 0, kit::kDrag | kit::kNoHover | kit::kDrop);
     a.draw(*cv->ui, b, s);
 }
 
@@ -1227,18 +1275,18 @@ bool buildPath(const swr_path_cmd *cmds, size_t n, SkPath &out) {
 }
 
 // A pen as an SkPaint; false for nonsense.
-bool penPaint(const swr_pen *pen, SkPaint &sp) {
+bool penPaint(const swr_pen *pen, SkPaint &sp, const std::function<swr_color(swr_color)> &tn) {
     if (!pen) return false;
     sp.setAntiAlias(pen->antialias != 0);
     sp.setBlendMode(blendOf(pen->blend));
     if (pen->kind == 0) {
-        sp.setColor(sk(pen->color));
+        sp.setColor(sk(tn(pen->color)));
     } else {
         if (!pen->stops || pen->n_stops == 0 || pen->n_stops > 64) return false;
         std::vector<SkColor4f> cols;
         std::vector<float> pos;
         for (size_t i = 0; i < pen->n_stops; ++i) {
-            cols.push_back(SkColor4f::FromColor(sk(pen->stops[i].color)));
+            cols.push_back(SkColor4f::FromColor(sk(tn(pen->stops[i].color))));
             pos.push_back(std::clamp(pen->stops[i].offset, 0.f, 1.f));
         }
         if (cols.size() == 1) cols.push_back(cols[0]), pos.push_back(1.f);
@@ -1269,7 +1317,7 @@ bool penPaint(const swr_pen *pen, SkPaint &sp) {
     return true;
 }
 
-sk_sp<SkImageFilter> effectsOf(const swr_effect *fx, size_t n) {
+sk_sp<SkImageFilter> effectsOf(const swr_effect *fx, size_t n, const std::function<swr_color(swr_color)> &tn) {
     sk_sp<SkImageFilter> f;
     for (size_t i = 0; i < n && i < 16; ++i) {
         const swr_effect &e = fx[i];
@@ -1281,7 +1329,7 @@ sk_sp<SkImageFilter> effectsOf(const swr_effect *fx, size_t n) {
         case 1:
             if (sane(e.a) && sane(e.b) && sane(e.c) && e.c >= 0) {
                 const float s = std::min(e.c, 512.f);
-                f = SkImageFilters::DropShadow(e.a, e.b, s, s, SkColor4f::FromColor(sk(e.color)), nullptr, f);
+                f = SkImageFilters::DropShadow(e.a, e.b, s, s, SkColor4f::FromColor(sk(tn(e.color))), nullptr, f);
             }
             break;
         case 2:
@@ -1346,6 +1394,7 @@ bool fontOfCall(void *ctx, Canvas *cv, const swr_font *f, SkFont &out, ui::Gpu *
 int32_t cbDrawEx(void *ctx, const swr_draw_call *k, swr_out *out, swr_out *err) {
     if (!k) return fail(err, "no call");
     Owner &inst = I(ctx);
+    const auto tn = [&](swr_color col) { return tone(ctx, k->canvas, col); };
     switch (k->op) {
     case SWR_DRAW_ROTATE: {
         Canvas *cv = C(ctx, k->canvas);
@@ -1364,7 +1413,7 @@ int32_t cbDrawEx(void *ctx, const swr_draw_call *k, swr_out *out, swr_out *err) 
         SkPaint p;
         p.setAlphaf(std::clamp(std::isfinite(k->a) ? k->a : 1.f, 0.f, 1.f));
         p.setBlendMode(blendOf(k->mode));
-        if (k->effects && k->n_effects) p.setImageFilter(effectsOf(k->effects, k->n_effects));
+        if (k->effects && k->n_effects) p.setImageFilter(effectsOf(k->effects, k->n_effects, tn));
         SkRect bounds;
         const bool hasBounds = k->has_r1 && sane(k->r1);
         if (hasBounds) bounds = skr(k->r1);
@@ -1376,7 +1425,7 @@ int32_t cbDrawEx(void *ctx, const swr_draw_call *k, swr_out *out, swr_out *err) 
         Canvas *cv = C(ctx, k->canvas);
         SkPath path;
         SkPaint p;
-        if (cv && buildPath(k->cmds, k->n_cmds, path) && penPaint(k->pen, p)) cv->c->drawPath(path, p);
+        if (cv && buildPath(k->cmds, k->n_cmds, path) && penPaint(k->pen, p, tn)) cv->c->drawPath(path, p);
         return 0;
     }
     case SWR_DRAW_IMAGE: {
@@ -1399,7 +1448,7 @@ int32_t cbDrawEx(void *ctx, const swr_draw_call *k, swr_out *out, swr_out *err) 
         SkFont font;
         ui::Gpu *gpu = nullptr;
         SkPaint p;
-        if (!fontOfCall(ctx, cv, k->font, font, gpu) || !penPaint(k->pen, p)) return 0;
+        if (!fontOfCall(ctx, cv, k->font, font, gpu) || !penPaint(k->pen, p, tn)) return 0;
         const ui::Gpu::ShapedText t = gpu->shapeText(str(k->text), font);
         if (t.blob) cv->c->drawTextBlob(t.blob, k->r1.x, k->r1.y, p);
         return 0;
@@ -1668,8 +1717,15 @@ int32_t cbDrawEx(void *ctx, const swr_draw_call *k, swr_out *out, swr_out *err) 
             const float tileH = std::min(kTileH, std::max(1.f, totalH - tileTopY));
             const int pxW = std::max(1, int(std::ceil(active.viewport.w * devScale)));
             const int pxH = std::max(1, int(std::ceil(tileH * devScale)));
-            const SkRect dst = SkRect::MakeXYWH(active.viewport.x, active.viewport.y + tileTopY - sy,
-                                                float(pxW) / devScale, float(pxH) / devScale);
+            // On the device grid as a whole (viewport + scroll): tiles are rasterized at phase 0.
+            SkPoint at{active.viewport.x, active.viewport.y + tileTopY - sy};
+            {
+                const SkMatrix m = cv->c->getTotalMatrix();
+                if (m.getScaleX() > 0 && m.getScaleY() > 0 && m.getSkewX() == 0 && m.getSkewY() == 0)
+                    at = {(std::round(m.getTranslateX() + at.fX * m.getScaleX()) - m.getTranslateX()) / m.getScaleX(),
+                          (std::round(m.getTranslateY() + at.fY * m.getScaleY()) - m.getTranslateY()) / m.getScaleY()};
+            }
+            const SkRect dst = SkRect::MakeXYWH(at.fX, at.fY, float(pxW) / devScale, float(pxH) / devScale);
 
             auto it = cache.tiles.find(t);
             if (it != cache.tiles.end() && it->second.hash == cache.hash && it->second.image &&
@@ -1801,6 +1857,29 @@ void imeCommit(Surface &s, const std::string &text, uint32_t before, uint32_t af
     if (s.wake) s.wake();
 }
 
+const uint32_t *referencePalette(bool dark) {
+    // Material's baseline schemes: background, surface, surface-variant, on-surface,
+    // on-surface-variant, primary, on-primary, accent, outline, error. Each colour distinct.
+    static const uint32_t kDark[10] = {0xff1c1b1f, 0xff2b2930, 0xff49454f, 0xffe6e1e5, 0xffcac4d0,
+                                       0xffd0bcff, 0xff381e72, 0xffccc2dc, 0xff938f99, 0xfff2b8b5};
+    static const uint32_t kLight[10] = {0xfffffbfe, 0xfff3edf7, 0xffe7e0ec, 0xff1c1b1f, 0xff49454f,
+                                        0xff6750a4, 0xffffffff, 0xff7d5260, 0xff79747e, 0xffb3261e};
+    return dark ? kDark : kLight;
+}
+
+uint32_t unblind(const ui::Theme &theme, uint32_t c) {
+    const uint32_t *ref = referencePalette(theme.dark);
+    for (int i = 0; i < 10; ++i)
+        if ((ref[i] & 0xffffff) == (c & 0xffffff)) {
+            uint32_t real[10];
+            realPalette(theme, real);
+            // The real colour's own alpha times the plugin's.
+            const uint32_t a = ((real[i] >> 24) * (c >> 24) + 127) / 255;
+            return a << 24 | (real[i] & 0xffffff);
+        }
+    return c;
+}
+
 void fillCallbacks(swr_host &h) {
     h.theme_palette = cbPalette;
     h.theme_metrics = cbMetrics;
@@ -1919,7 +1998,144 @@ void areaEdited(Surface &s, const std::string &id) {
     tell(s, id, v);
 }
 
+// The press (s.textPress) has moved far enough: the host starts the drag. `what`: what is dragged,
+// in the control's box.
+void beginTextDrag(Surface &s, const kit::Event &e, kit::Box what) {
+    if (!s.ui || !s.ui->dragging(e.id) || s.textPress.text.empty()) return;
+    const SkPoint p = s.ui->pointer();
+    if (what.w <= 0 || what.h <= 0) what = {0, 0, e.w, e.h};
+    const float hotX = std::clamp(s.textPress.x - what.x, 0.f, what.w), hotY = std::clamp(s.textPress.y - what.y, 0.f, what.h);
+    Surface::TextDrag d = std::move(s.textPress);
+    s.textPress = {};
+    if (!s.owner->startTextDrag(s, d.text, what.moved(p.fX - e.x, p.fY - e.y), hotX, hotY)) return;
+    s.textDrag = std::move(d);
+    s.ui->cancelPress();
+}
+
+// What was dropped, as an editor takes it: valid UTF-8 (a bad byte goes), "\n" line ends, no other
+// control characters but tabs. `line`: one line (line ends become spaces).
+std::string droppedText(const std::string &t, bool line) {
+    std::string out;
+    out.reserve(t.size());
+    for (size_t i = 0; i < t.size();) {
+        const unsigned char c = static_cast<unsigned char>(t[i]);
+        if (c < 0x80) {
+            ++i;
+            if (c == '\r') {
+                if (i < t.size() && t[i] == '\n') continue;
+                out += line ? ' ' : '\n';
+            } else if (c == '\n') out += line ? ' ' : '\n';
+            else if (c == '\t' || (c >= 0x20 && c != 0x7f)) out += char(c);
+            continue;
+        }
+        const size_t n = c >= 0xf0 && c < 0xf5 ? 4 : c >= 0xe0 && c < 0xf0 ? 3 : c >= 0xc2 && c < 0xe0 ? 2 : 0;
+        bool ok = n && i + n <= t.size();
+        uint32_t cp = n ? c & (0xffu >> (n + 1)) : 0;
+        for (size_t k = 1; ok && k < n; ++k) {
+            const unsigned char d = static_cast<unsigned char>(t[i + k]);
+            ok = (d & 0xc0) == 0x80;
+            cp = (cp << 6) | (d & 0x3f);
+        }
+        // Overlong forms, surrogates and past the last code point aren't UTF-8.
+        ok = ok && !(n == 3 && (cp < 0x800 || (cp >= 0xd800 && cp < 0xe000))) && !(n == 4 && (cp < 0x10000 || cp > 0x10ffff));
+        if (!ok) {
+            ++i;
+            continue;
+        }
+        out.append(t, i, n);
+        i += n;
+    }
+    return out;
+}
+
+// The control that takes a drop at the ui's pointer ("" none); `at`: its region, the pointer in it.
+std::string dropTarget(Surface &s, kit::Event &at) {
+    if (!s.ui || !s.obj || !s.owner || !s.owner->alive()) return {};
+    at = s.ui->underEvent(kit::kDrop);
+    const std::string prefix = s.prefix();
+    if (at.id.compare(0, prefix.size(), prefix) != 0) return {};
+    std::string id = at.id.substr(prefix.size());
+    if (s.controls.count(id)) return id;
+    const size_t slash = id.rfind('/');  // a field's "/drop"
+    if (slash == std::string::npos) return {};
+    id.resize(slash);
+    return s.controls.count(id) ? id : std::string();
+}
+
 }  // namespace
+
+bool surfaceDragOver(Surface &s) {
+    kit::Event at;
+    const std::string id = dropTarget(s, at);
+    if (id != s.dropId) {
+        surfaceDragLeave(s);
+        s.dropId = id;
+        if (s.wake) s.wake();
+    }
+    if (id.empty()) return false;
+    if (s.controls[id].kind == Surface::Control::Area) {
+        kit::TextArea &a = s.areas[id];
+        if (const size_t pos = a.positionAt(*s.ui, at.x, at.y); pos != a.dropCaretAt()) {
+            a.dropCaret(pos);
+            if (s.wake) s.wake();
+        }
+    }
+    return true;
+}
+
+void surfaceDragLeave(Surface &s) {
+    if (s.dropId.empty()) return;
+    if (auto a = s.areas.find(s.dropId); a != s.areas.end()) a->second.dropCaret(std::string::npos);
+    s.dropId.clear();
+    if (s.wake) s.wake();
+}
+
+bool surfaceDrop(Surface &s, const std::string &raw) {
+    kit::Event at;
+    const std::string id = dropTarget(s, at);
+    surfaceDragLeave(s);
+    if (id.empty()) return false;
+    const Surface::Control::Kind kind = s.controls[id].kind;
+    const uint64_t now = s.owner->nowMs();
+    const std::string text = droppedText(raw, kind == Surface::Control::Field || kind == Surface::Control::SearchField);
+    if (text.empty()) return false;
+    if (kind == Surface::Control::Area) {
+        kit::TextArea &a = s.areas[id];
+        const size_t pos = a.positionAt(*s.ui, at.x, at.y), from = s.textDrag.from, to = s.textDrag.to;
+        setFocus(s, id);
+        if (s.textDrag.id == id && to <= a.text().size() && a.text().compare(from, to - from, s.textDrag.text) == 0) {
+            // Its own selection, within it: moved (on itself: nothing to do).
+            if (pos >= from && pos <= to) return true;
+            std::string t = a.text();
+            t.erase(from, to - from);
+            const size_t into = pos > to ? pos - (to - from) : pos;
+            t.insert(into, s.textDrag.text);
+            a.assign(t, into, into + s.textDrag.text.size(), now);
+        } else {
+            a.setCursor(pos);
+            a.insert(text, now);
+            a.select(pos, pos + text.size());  // what came in, selected
+        }
+        areaEdited(s, id);
+    } else if (kind == Surface::Control::DropText) {
+        swr_control_value v{};
+        v.kind = SWR_CONTROL_EDITED;
+        v.text = S(text);
+        tell(s, id, v);
+    } else {
+        setFocus(s, id);
+        kit::LineEdit &e = s.edits[id];
+        e.insert(text, now);
+        swr_control_value v{};
+        v.kind = SWR_CONTROL_EDITED;
+        v.text = S(e.text);
+        tell(s, id, v);
+    }
+    if (s.wake) s.wake();
+    return true;
+}
+
+void surfaceDragEnded(Surface &s) { s.textDrag = {}; }
 
 bool surfaceEvent(Surface &s, const kit::Event &e) {
     const std::string prefix = s.prefix();
@@ -1994,6 +2210,15 @@ bool surfaceEvent(Surface &s, const kit::Event &e) {
         v.kind = SWR_CONTROL_CHANGED;
         v.changed = float(kit::ratingAt(e.x, e.w));
         break;
+    case Surface::Control::DragText:
+        if (e.kind == kit::Event::Press) s.textPress = {id, ctl.text, e.x, e.y, 0, 0};
+        else if (e.kind == kit::Event::Drag && s.textPress.id == id) beginTextDrag(s, e, {0, 0, e.w, e.h});
+        if (e.kind != kit::Event::Release) return true;
+        s.textPress = {};
+        if (e.x < 0 || e.y < 0 || e.x >= e.w || e.y >= e.h) return true;
+        v.kind = SWR_CONTROL_CLICKED;  // let go where it was pressed: a click
+        break;
+    case Surface::Control::DropText: return true;
     case Surface::Control::Segmented:
         if (e.kind != kit::Event::Click || sub.empty()) return true;
         v.kind = SWR_CONTROL_EDITED;
@@ -2020,9 +2245,18 @@ bool surfaceEvent(Surface &s, const kit::Event &e) {
         kit::TextArea &a = s.areas[id];
         if (e.kind == kit::Event::Press && e.button != kit::Ui::kRightButton) {
             setFocus(s, id);
-            a.press(*s.ui, e.x, e.y, false, clickCount(s, id, e.x, e.y, o.nowMs()));
+            s.textPress = {};
+            const int clicks = clickCount(s, id, e.x, e.y, o.nowMs());
+            // On the selection: a drag of it once the pointer moves, a click (the caret) if it doesn't.
+            if (clicks == 1 && a.inSelection(a.positionAt(*s.ui, e.x, e.y)))
+                s.textPress = {id, a.selected(), e.x, e.y, a.selectionStart(), a.selectionEnd()};
+            else a.press(*s.ui, e.x, e.y, false, clicks);
         } else if (e.kind == kit::Event::Drag) {
-            a.drag(*s.ui, e.x, e.y);
+            if (s.textPress.id == id) beginTextDrag(s, e, a.selectionBounds(*s.ui));
+            else a.drag(*s.ui, e.x, e.y);
+        } else if (e.kind == kit::Event::Release && s.textPress.id == id) {
+            s.textPress = {};
+            a.press(*s.ui, e.x, e.y, false, 1);
         }
         if (s.wake) s.wake();
         return true;

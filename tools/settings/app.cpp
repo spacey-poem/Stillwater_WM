@@ -314,6 +314,7 @@ int App::run() {
             if (page_->id == "ime" && ime_.refresh()) dirty_ = true;
             if (page_->id == "keys") refreshShortcuts(), refreshPointerPrefs();
             if (page_->id == "capture") refreshCapture();  // shares start and stop
+            if (page_->id == "permissions") refreshPermissions();  // new answers come in
             pkgRefresh(false);  // plugins turned on or off, installed, their status and settings files
             if (page_->id == "language" || page_->id == "ime") langRefresh();
     if (page_->id == "desktop") trayStore_.load();
@@ -443,6 +444,7 @@ void App::paint() {
     const auto now = monoMs();
     auto *c = frameDamage_.begin(wl_.width, wl_.height, wl_.scale);
     ui_.begin(c, egl_.gpu(), theme_, now, radiusLg, wl_.width, wl_.height);
+    ui_.setPixelScale(float(wl_.scale));  // the frame records in logical px; snaps aim at device px
     const bool shadeShown = sidebarOpen_ || sidebarHover_ || focus_ == 1;
     contentLeft_ = ui_.ease("sidebar/content", sidebarOpen_ ? kSidebarFull : kSidebarRail, "emphasized", true);
     sidebarW_ = ui_.ease("sidebar/width", shadeShown ? kSidebarFull : kSidebarRail, "emphasized", true);
@@ -580,6 +582,7 @@ void App::navigate(const std::string &target, bool record) {
     if (page_->id == "notifications" && notifyStore_.reloadIfChanged()) dirty_ = true;
     if (page_->id == "assign_workspaces") refreshWorkspaceAssignments();
     if (page_->id == "capture") refreshCapture(), captureNote_.clear();
+    if (page_->id == "permissions") refreshPermissions();
     desktopPageShown(page_->id == "desktop");
     passwordSsid_.clear(); password_.clear(monoMs());
     netCfgPath_.clear(); netCfgDevicePath_.clear(); netCfgError_.clear(); netForgetConfirm_.clear(); netFieldKey_.clear();
@@ -965,6 +968,7 @@ void App::event(const Event &e) {
     } else if (pointerEvent(e)) {
     } else if (keysEvent(e)) {
     } else if (captureEvent(e)) {
+    } else if (permissionsEvent(e)) {
     } else if (timerEvent(e)) {
     } else if (timeEvent(e)) {
     } else if (pkgEvent(e)) {

@@ -84,6 +84,10 @@ void Interface::onFdReady(ms_handle watch, uint32_t) {
         menuBusReady();
         return;
     }
+    if (watch && watch == atspiWatch_) {
+        atspiBusReady();
+        return;
+    }
     if (watch && watch == sniWatch_) {
         sniBusReady();
         return;

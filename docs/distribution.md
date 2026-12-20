@@ -21,7 +21,7 @@ scripts/dist/container.sh shell             # look around inside, same mounts
   and libjpeg-turbo, their symbols hidden) and FFmpeg (`ffmpeg-build.sh`) once into the
   `stillwater-el9-deps` volume, copies the working tree (uncommitted changes too), stages with
   `install.sh` (`STILLWATER_CARGO_PROFILE`, `STILLWATER_FFMPEG_DIR`) and `system/install.sh` (the
-  portable root services: userswitch, storage, netmon, scaphandre), splits, checks, packs.
+  portable root services: userswitch, storage, netmon, scaphandre, wasm-compiler), splits, checks, packs.
 - The checkout is mounted read-only: the container never touches this tree's `build/` or `target/`.
 
 ## The tarball and its install
@@ -110,7 +110,7 @@ Programs and the settings plugins find Skia through `$ORIGIN` (`bin/` → `../li
 (`MYSHELL_PLUGIN_SKIA_RPATH`). It also compiles in `MYSHELL_PROTOCOLS_DIR` and `MYSHELL_WASM_LIB`,
 so the tree is built for one prefix (`/usr` for packages). `STILLWATER_PREFIX` (CMake) gives the
 plugin and the system daemons `STILLWATER_BINDIR`; several `/usr/local/...` literals in the code
-(trusted_so.cpp, desktop_widget_registry.cpp, files-neo's plugin dirs, ime_store.cpp) still assume
+(files-neo's plugin dirs, ime_store.cpp) still assume
 `/usr/local` and need the same define.
 
 ## Libraries the release does not take from the system

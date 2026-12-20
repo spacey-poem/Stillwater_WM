@@ -86,11 +86,13 @@ if(Skia_FOUND)
         ui/notify_ui.cpp
         ui/polkit_ui.cpp
         ui/screencast.cpp
+        ui/scroll_capture.cpp
         ui/screenshot.cpp
         ui/screenshot_menu.cpp
         ui/session_end.cpp
         ui/shot_render.cpp
         ui/sidebar.cpp
+        ui/frame_style.cpp
         ui/start_panel.cpp
         ui/switcher_ui.cpp
         ui/thumbnail.cpp

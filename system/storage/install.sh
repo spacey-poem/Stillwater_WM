@@ -15,11 +15,14 @@
 set -euo pipefail
 here=$(dirname "$(readlink -f "$0")")
 . "$here/../lib.sh"
-sw_build stillwater-storaged stillwater-storage pam_stillwater_storage storage_keystore_test
+sw_build stillwater-storaged stillwater-storage-pass stillwater-storage pam_stillwater_storage storage_keystore_test
 if [[ $EUID -ne 0 ]]; then "$SYSTEM_BUILD/storage_keystore_test"; fi
 sw_root "$@"
 
 sw_put 755 "$SYSTEM_BUILD/stillwater-storaged" "$LIBEXECDIR/stillwater/stillwater-storaged"
+# Set-group-ID once it is in place (activate_storage in setup.sh): nothing staged carries the bit.
+sw_put 755 "$SYSTEM_BUILD/stillwater-storage-pass" "$LIBEXECDIR/stillwater/stillwater-storage-pass"
+sw_put 644 "$here/stillwater-storage.sysusers" "$SYSUSERSDIR/stillwater-storage.conf"
 sw_put 755 "$SYSTEM_BUILD/stillwater-storage" "$BINDIR/stillwater-storage"
 # Named by its full path in the PAM files: no file in the distribution's PAM folder.
 sw_put 755 "$SYSTEM_BUILD/pam_stillwater_storage.so" "$PAM_MODULE"

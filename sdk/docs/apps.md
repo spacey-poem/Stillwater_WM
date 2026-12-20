@@ -66,7 +66,8 @@ Two ways to put a build in place:
   `~/.local/share/stillwater/plugins/<id>/` (`cp -r out/<id> ~/.local/share/stillwater/plugins/`).
   A package there wins over any installed image of the same id. The first time, turn it on in
   Settings > Plugins (it starts off and asks for its permissions there). After that, rebuild,
-  copy, and start the app again: each start loads the `app.wasm` that is there.
+  copy, and start the app again: each start loads the `app.wasm` that is there. With a signing key
+  (6), `build-app.sh` signs this folder too. Copy all of it: changed after signing, it doesn't run.
 - **The image, as people get it.** `stillwater-app --install out/<Name>.swapp` (shows "Reinstall"
   when the version is the same) or `stillwater-pkg install out/<Name>.swapp`. To test the update
   that people will see, raise `version` and open the new image in Files (6).
@@ -189,13 +190,22 @@ compared number by number (`1.10.0` is newer than `1.9.0`).
 | Opened in Files | What happens |
 |---|---|
 | Not installed | The installer: what it asks for, then Install |
-| A higher version than installed | Replaced at once, no question ("Updated “My App” 1.1.0") |
+| A higher version, signed by you as the installed one is | Replaced at once, no question ("Updated “My App” 1.1.0") |
+| A higher or lower version, the installed one not signed | The installer, with a warning: nothing says it comes from the same author |
+| Signed by someone else, or not signed when the installed one is | Refused |
 | The installed version | **Nothing is replaced**, even if the code changed: "“My App” 1.0.0 is installed already" (and the app starts) |
 | A lower version | Asks first: "The installed version is newer" |
 
 **Raise `version` for every build you give anyone.** `build-app.sh` warns when you build the
 installed version. During development, `stillwater-app --install` ("Reinstall") or
 `stillwater-pkg install` replaces an image of the same version.
+
+**Sign what you give out.** Run `stillwater-pkg keygen` once: it makes your signing key
+(`~/.config/stillwater/signing.key`). From then on `stillwater-pkg pack`, and so `build-app.sh`, signs
+each image. The first signed image a person installs ties the id to your key: your updates go in
+without a question, and nobody else can ship one, or open your app's storage. Keep a private copy of
+the key: without it you can't update the app, and whoever has it can. `stillwater-pkg info Name.swapp`
+shows the signature.
 
 An update keeps everything that belongs to the id: the permissions granted, the folders picked,
 the Files entries switched on or off and the app's own storage. A host added to `net` in an update
@@ -242,6 +252,14 @@ on-surface, on-surface-variant, primary, on-primary, accent, outline, error) and
 `theme::current-metrics()`, so your app follows light and dark and the person's accent; you get
 `setting-changed` when the theme changes.
 
+The palette you are given is a fixed reference palette, not the person's: their colours (from their
+wallpaper and choices) could tell one person from another, so no app is told them. Use the palette's
+colours as they are, changing only their alpha: on your window the system draws each one as the
+person's own colour (keeping your alpha), so your app still looks like the rest of the desktop. A
+colour you mix from them (a lighter primary, a blend) isn't one of them, and stays the reference's.
+Inside a `raster` the reference colours are kept: what you read back is what you drew.
+`window-radius` is a fixed 18. `is-dark` is the person's.
+
 **Input.** `pointer` gets enter, motion, leave, press, release and scroll, in window coordinates;
 return true when you used it. `key` gets XKB keysyms with modifiers and the text produced, and
 key releases too (`pressed: false`), so you can tell what is held (Space to pan, Shift).
@@ -257,6 +275,21 @@ a tooltip (shown after half a second; the first line is the title, the rest wrap
 **Typing.** `controls::text_field` and `text_area` are the system's editors: selection, undo, input
 methods (preedit, candidates), cut, copy and paste. `controls::focus(id)` gives one the keyboard.
 Keys a field doesn't use go on to your `key`.
+
+**Dragging text.** Fields and text areas take text dropped on them, and a text area's selection can be
+dragged out, with nothing to do on your side. For your own drawing there are two regions (draw what
+they look like yourself):
+
+```rust
+// Drag this row out, into any app. A plain click on it still arrives as Clicked.
+controls::drag_text(c, "quote:7", row, &quote);
+// Take drops here: true while a drag is over it, so you can light it up.
+if controls::drop_text(c, "inbox", zone) { /* draw a highlight */ }
+// in control(): ("inbox", ControlValue::Edited(text)) is what was dropped
+```
+
+Drops are copies of plain text (UTF-8; files arrive as their paths, one a line), up to 4 MiB; what you
+drag out, up to 1 MiB. Your app learns nothing about a drag until it is dropped on it.
 
 **Content controls.** For apps that show a catalogue (films, music, photos, books), `controls` also
 draws the larger pieces, in the system's look and motion, so you lay them out and the system paints,

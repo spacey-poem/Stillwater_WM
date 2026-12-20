@@ -6,7 +6,7 @@
 //     account's address (its mount point, state folder and PIN keep the names they had);
 //   - in any other folder, on a network drive (what it's made for: the index stays on this
 //     computer, uploads are followed) or a disk: ~/.config/myshell/vault/locations.json, added by
-//     "Make a vault here" / "Open vault" (a folder's right-click menu, or Settings > Vault).
+//     "Make a vault here" (Settings > Vault) or "Open vault" (a folder's right-click menu, or Settings > Vault).
 // Each unlocked vault is a myshell-vault process with its tray icon; its
 // ~/.local/share/myshell/vault/state/<key>/status.json gives the upload progress shown here.
 #pragma once

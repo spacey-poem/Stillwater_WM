@@ -225,6 +225,22 @@ private:
     void capturePage(float x, float &y, float w);
     void refreshCapture();
     bool captureEvent(const kit::Event &e);
+    // pages/permissions.cpp: App permissions (xdg-desktop-portal's permission store).
+    struct PermissionsState {
+        struct Entry {
+            std::string table, id, app, name;
+            std::vector<std::string> values;
+            bool operator==(const Entry &) const = default;
+        };
+        enum class Answer { Yes, No, Other };
+        static Answer answer(const Entry &e);
+        std::vector<Entry> entries;
+        std::string error;
+        bool operator==(const PermissionsState &) const = default;
+    };
+    void permissionsPage(float x, float &y, float w);
+    void refreshPermissions();
+    bool permissionsEvent(const kit::Event &e);
     // pages/screen_time.cpp: Apps & accounts > Screen time.
     void screenTime(float x, float &y, float w);
     bool screenTimeEvent(const kit::Event &e);
@@ -370,6 +386,7 @@ private:
     std::string timerSchedId_;  // editing this schedule (repeat mode)
     // Calendars page state
     CaptureState capture_;
+    PermissionsState permissions_;
     kit::LineEdit captureEdit_;
     kit::Box captureBox_;
     std::string captureNote_;
@@ -417,8 +434,14 @@ private:
     // in force (EVENT:BAR_STYLE: a built-in's id while none is).
     struct BarStyleChoice {
         std::string id, title, description;
+        std::string package, packageName;  // the plugin it comes from
+        bool sealed = false;               // can't see the person's apps or theme (docs/plugins.md "Sealed bars")
+        int thickness = 0, min = 16, max = 160;
     };
     std::vector<BarStyleChoice> barStylesInstalled_;
+    int barStyleHeight_ = 0;  // the plugin style in force's height (EVENT:BAR_STYLE_HEIGHT; 0: none)
+    bool pluginBarInUse() const { return barStyle_.rfind("ext-", 0) == 0; }
+    void desktopPluginBars(float x, float &y, float w);
     std::string barStyle_;
     int osdKey_ = 60, osdLeft_ = -1, screenW_ = 1920;
     bool osdPreviewWanted_ = true, osdPreviewOn_ = false;
@@ -463,6 +486,7 @@ private:
     int arrangeX_ = 0, arrangeY_ = 0;
     bool arrangeMoved_ = false;
     void displayArrangement(float x, float &y, float w);
+    void displayWindowsRow(const MonitorInfo &m, float x, float &y, float w);  // how many windows it tiles
     void commitArrangement();
     MonitorInfo *activeMonitor();
     const MonitorInfo *activeMonitor() const;

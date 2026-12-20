@@ -13,6 +13,7 @@ world shell {
     import draw;
     import controls;
     import bar-widget-host;
+    import bar-layout;
 
     export plugin;
     export wm-events;
@@ -71,4 +72,23 @@ world ime {
 
     export plugin;
     export ime-engine;
+}
+
+/// files.wasm: run by stillwater-files-neo for external Files providers.
+world files-plugin {
+    import host;
+    import storage;
+    import settings;
+    import notify;
+    import theme;
+    import surface;
+    import draw;
+    import controls;
+    import http;
+    import clipboard;
+    import files-host;
+
+    export plugin;
+    export files-provider;
+    export settings-page;
 }

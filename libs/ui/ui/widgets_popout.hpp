@@ -2,7 +2,8 @@
 // with full visual and functional parity.
 //
 // Per-app widgets:
-//   clipboard  clipboardHistory — copied text, images & files; click to copy again, drop to copy
+//   clipboard  clipboardHistory — copied text, images & files; click to copy again, drop to copy,
+//              drag one out to drop it in an app
 //   shelf      desktopShelf — files pinned to the desktop; thumbnails, filetype badges, comments
 //   files      appFiles — downloads, documents, pictures, screenshots and recordings of this app
 //
@@ -28,6 +29,7 @@
 
 #include <functional>
 #include <map>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -119,6 +121,7 @@ private:
     void saveClipboard();
     int insertClip(ClipEntry entry);
     void copyClip(const ClipEntry &c);
+    std::vector<Host::DndItem> clipItems(const ClipEntry &c) const;
     void loadRemoteClipboard();
     void loadShelfFromDisk();
     void loadFiles();
@@ -217,10 +220,12 @@ private:
         bool active = false;
         bool isShelf = false;
         size_t index = 0;
+        std::optional<ClipEntry> clip;  // a clipboard row: the entry as it was pressed
         double startX = 0, startY = 0;
         kit::Box box{};
         bool dragging = false;
     } rowPress_;
+    bool clipDrag_ = false;  // one of the clipboard's rows is being dragged
     std::string lastClickKey_;
     uint64_t lastClickMs_ = 0;
     std::vector<std::pair<std::string, kit::Box>> rowBoxes_;

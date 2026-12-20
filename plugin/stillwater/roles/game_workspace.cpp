@@ -50,7 +50,7 @@ void Interface::gameEvict(const Window &game) {
     for (uint64_t id : out) {
         const Window &o = world.windows.at(id);
         const bool tiled = tiledWorkspaceOf(id) != kNoWorkspace;
-        if (to == kNoWorkspace || (tiled && static_cast<int>(tiles_[to].count()) >= settings_.maxWindowsPerWorkspace)) {
+        if (to == kNoWorkspace || (tiled && static_cast<int>(tiles_[to].count()) >= mainLimit())) {
             uint32_t ins = firstFixed();
             if (!insertWorkspace(ins)) return;
             to = ins;
@@ -58,7 +58,7 @@ void Interface::gameEvict(const Window &game) {
         if (const uint32_t was = tiledWorkspaceOf(id); was != kNoWorkspace) {
             tiles_[was].remove(id);
             layoutWorkspace(was);
-            tiles_[to].addWindow(id);
+            tileTree(to).addWindow(id);
         }
         host.moveToWorkspace(id, to);
         host.info("game workspace: window " + std::to_string(id) + " (" + o.appId + ") out for window " +
@@ -78,7 +78,7 @@ void Interface::gameMoveIn(const Window &w, bool follow) {
             tiles_[cur].remove(w.id);
             layoutWorkspace(cur);
         }
-        tiles_[at].addWindow(w.id);
+        tileTree(at).addWindow(w.id);
     }
     host.moveToWorkspace(w.id, at);
     if (tiles(w)) layoutWorkspace(at, w.id);
@@ -111,14 +111,16 @@ bool Interface::gameModeKey(uint32_t sym, uint32_t mods, bool &taken) {
 
 void Interface::showHome() {
     fixedHeld_ = 0;
+    // Go to the last used app's non-numbered workspace on the strip, or home (0) if none.
+    const uint32_t target = lastUsedStripWorkspace();
     if (ownsOverview_ && ov_.open && drag_.phase == Drag::Idle) {
-        ov_.camera = 0.f;
+        ov_.camera = static_cast<float>(target);
         host.camera(ov_.camera, kViewZoom);
         pointerToMain();
         return;
     }
-    host.activateWorkspace(0);
-    enterStrip(0);
+    host.activateWorkspace(target);
+    enterStrip(target);
     scheduleCleanup();
 }
 

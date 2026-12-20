@@ -1,0 +1,9 @@
+{
+  "id": "dev.stillwater.hostile",
+  "name": "Hostile (tests)",
+  "version": "1.0.0",
+  "description": "Tries to leave the Files plugin sandbox: scripts/probe/files_hostile.sh",
+  "sdk": "^1.0",
+  "parts": { "files": "files.wasm" },
+  "permissions": ["mounts"]
+}

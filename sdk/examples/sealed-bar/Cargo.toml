@@ -1,0 +1,20 @@
+# A sample third-party bar (docs/plugins.md "Sealed bars"), in Rust: the look of a sealed bottom bar,
+# and a "spy" command that tries what a third party can learn of the person (the probe's test
+# target: scripts/probe/plugin_sealed_bar.sh).
+[package]
+name = "tidebar-plugin"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+wit-bindgen = "0.64"
+
+[profile.release]
+opt-level = "s"
+panic = "abort"
+
+[workspace]

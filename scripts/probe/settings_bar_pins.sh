@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Settings > Desktop > Bar shortcuts and a plugin's details page pin its shortcut to the bar,
-# headless: the scratchpad package seeded as a system package (enabled the first time it is seen),
+# headless: the scratchpad package seeded as a preinstalled package (enabled the first time it is seen),
 # the default pins (Settings, Clipboard). Settings opens on the section; its Scratchpad switch pins
 # it ([TopBar] quickPins, and the bar's key appears); the plugin's details page shows the same
 # switch on and unpins it; disabled, the plugin's row leaves the section.
@@ -13,13 +13,17 @@ root="$(cd "$(dirname "$0")/../.." && pwd)"
 plugin="${1:-$root/build/ext/plugin/stillwater/libstillwater-interface.so}"
 settings="$root/build/tools/settings/stillwater-settings"
 app="$root/build/tools/app-host/stillwater-app"
+for f in "$plugin" "$app"; do
+    [ ! -f "$f" ] || grep -q STILLWATER_PREINSTALLED_PLUGINS "$f" ||
+        { echo "$f ignores STILLWATER_PREINSTALLED_PLUGINS: cmake -S . -B build -DMYSHELL_DEV_OVERRIDES=ON, then build" >&2; exit 1; }
+done
 pkg="$root/build/plugin-pkg/dev.stillwater.scratchpad"
 [ -x "$settings" ] || { echo "no $settings (ninja -C build stillwater-settings)" >&2; exit 1; }
 [ -f "$pkg/app.wasm" ] || { echo "no $pkg (packages/scratchpad/build.sh)" >&2; exit 1; }
 seed="$(mktemp -d)"
 trap 'rm -rf "$seed"' EXIT
-mkdir -p "$seed/system"
-cp -r "$pkg" "$seed/system/"
+mkdir -p "$seed/preinstalled"
+cp -r "$pkg" "$seed/preinstalled/"
 
 cat >"$seed/drive.sh" <<EOS
 #!/bin/bash
@@ -32,7 +36,7 @@ click() { m pointer \$1 \$2; sleep 0.3; m pointer \$1 \$2 press; sleep 0.1; m po
 settings() { "$settings" --page "\$1" >>\$run/settings.log 2>&1 & sp=\$!; sleep 4; }
 done_settings() { kill \$sp 2>/dev/null; wait \$sp 2>/dev/null; sleep 1; }
 conf="\${XDG_CONFIG_HOME:-\$HOME/.config}/MyShell/TelemetryService.conf"
-pins() { echo "quickPins: \$(grep '^quickPins=' "\$conf" 2>/dev/null | tail -1)"; echo "scratch-key '\$(m plugin skiabar scratch-key)'"; }
+pins() { echo "quickPins: \$(grep '^quickPins=' "\$conf" 2>/dev/null | tail -1)"; echo "scratch-key '\$(m plugin skiabar shortcut-key ext:dev.stillwater.scratchpad/scratchpad)'"; }
 sleep 18
 {
 echo "--- the defaults: not pinned"
@@ -73,6 +77,6 @@ done_settings
 EOS
 chmod +x "$seed/drive.sh"
 
-STILLWATER_SYSTEM_PLUGINS="$seed/system" STILLWATER_APP_BIN="$app" MYSHELL_CORE_HEADLESS_SHOTS=/tmp/msc-bar-pins/shots \
+STILLWATER_PREINSTALLED_PLUGINS="$seed/preinstalled" STILLWATER_APP_BIN="$app" MYSHELL_CORE_HEADLESS_SHOTS=/tmp/msc-bar-pins/shots \
     "$root/scripts/headless-shell.sh" -t 80 -s true -p "$plugin" -n bar-pins -C "$seed" -- "mkdir -p /tmp/msc-bar-pins/shots; bash $seed/drive.sh" || true
 echo "answers: /tmp/msc-bar-pins/answers.txt"

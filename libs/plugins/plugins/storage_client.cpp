@@ -6,6 +6,7 @@
 #include <dirent.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
@@ -34,7 +35,46 @@ void cleanse(std::string &s) {
     s.clear();
 }
 
+std::string pass, publisher;
+
+// The lines after the verb's: who asks, for whom.
+std::string credentials() { return pass + "\n" + publisher + "\n"; }
+
 }  // namespace
+
+void setPublisher(std::string key) { publisher = std::move(key); }
+
+void becomeTrusted(const char *role, int argc, char **argv) {
+    constexpr const char *kFd = "STILLWATER_STORAGE_PASS_FD";
+    if (const char *v = std::getenv(kFd)) {
+        const int fd = std::atoi(v);
+        ::unsetenv(kFd);  // not for what this program starts
+        if (fd <= 2) return;
+        char buf[256];
+        const ssize_t n = ::read(fd, buf, sizeof buf);
+        ::close(fd);
+        if (n > 0) pass.assign(buf, size_t(n));
+        ::prctl(PR_SET_DUMPABLE, 0);  // as it is already, from a file nobody may read
+        return;
+    }
+    // <prefix>/bin/<this> -> <prefix>/libexec/stillwater/stillwater-storage-pass
+    char exe[4096];
+    const ssize_t n = ::readlink("/proc/self/exe", exe, sizeof exe - 1);
+    if (n <= 0) return;
+    std::string prefix(exe, size_t(n));
+    for (int i = 0; i < 2; ++i) {
+        const size_t slash = prefix.rfind('/');
+        if (slash == std::string::npos) return;
+        if (i == 1 && prefix.substr(slash) != "/bin") return;
+        prefix.resize(slash);
+    }
+    const std::string helper = prefix + "/libexec/stillwater/stillwater-storage-pass";
+    if (::access(helper.c_str(), X_OK) != 0) return;
+    std::vector<char *> args{const_cast<char *>(helper.c_str()), const_cast<char *>(role)};
+    for (int i = 1; i < argc; ++i) args.push_back(argv[i]);
+    args.push_back(nullptr);
+    ::execv(helper.c_str(), args.data());  // failed: on without storage
+}
 
 std::string socketPath() {
     const char *s = std::getenv("STILLWATER_STORAGED_SOCKET");
@@ -103,7 +143,7 @@ int openApp(const std::string &appId, std::string &why) {
         return fd;
     }
     int fd = -1;
-    const std::string reply = request("OPEN " + appId + "\n", &fd);
+    const std::string reply = request("OPEN " + appId + "\n" + credentials(), &fd);
     if (reply.empty()) why = "encrypted storage isn't set up (system/storage/install.sh)";
     else if (fd < 0) why = reply.rfind("ERR ", 0) == 0 ? reply.substr(4) : "no folder came back";
     return fd;
@@ -120,7 +160,7 @@ std::vector<std::string> listApps(std::string &why) {
         }
         return out;
     }
-    const std::string reply = request("LIST\n");
+    const std::string reply = request("LIST\n" + credentials());
     if (reply.empty()) {
         why = "encrypted storage isn't set up";
         return out;

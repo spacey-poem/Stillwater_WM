@@ -9,7 +9,7 @@
 //
 // Event ids:
 //   pkg/sw/<id>  pkg/row/<id>  pkg/consent/ok/<id>  pkg/consent/cancel  pkg/back
-//   pkg/perm/<id>/<perm>  pkg/open/<page id>  pkg/style/<style id>  pkg/clear/<id>  pkg/remove/<id>
+//   pkg/perm/<id>/<perm>  pkg/open/<page id>  pkg/style/<style id>  pkg/clear/<id>  pkg/remove/<id>  pkg/unupdate/<id>
 //   pkgset/<id>/<key>/{sw | seg/<v> | radio/<v> | slider | dec | inc | text}  pkgreset/<id>
 //
 // The content scrolls with the rest of the page (content.cpp), whose offset is kit::pixelOffset:
@@ -17,6 +17,7 @@
 #include "app.hpp"
 
 #include "plugins/image.hpp"
+#include "plugins/signature.hpp"
 #include "pointer_prefs.hpp"
 #include "services/launcher.hpp"
 #include "util/i18n.hpp"
@@ -49,6 +50,14 @@ std::string barStyleIdFor(const std::string &pkg, const std::string &style) { re
 std::string glyphOf(const std::string &icon, const char *fallback = "extension") {
     return icon.empty() || icon.rfind("assets/", 0) == 0 ? fallback : icon;
 }
+// A bar shortcut's or button's icon, as the bar draws it: its glyph, or its picture in the package.
+std::string barGlyphOf(const plugins::Package &p, const std::string &icon) {
+    if (icon.rfind("assets/", 0) == 0) {
+        std::string f = plugins::iconFile(p.dir, icon);
+        return f.empty() ? "widgets" : f;
+    }
+    return glyphOf(icon, "widgets");
+}
 // The asset's SVG for the sidebar ("" when it isn't one, or is unsafe: the same rules as .so pages).
 std::string svgOf(const plugins::Package &p, const std::string &icon) {
     if (icon.rfind("assets/", 0) != 0 || icon.find("..") != std::string::npos) return {};
@@ -76,7 +85,7 @@ std::string permLine(uint32_t bit, const plugins::Manifest &m) {
 }
 std::vector<uint32_t> permBits(uint32_t perms) {
     std::vector<uint32_t> out;
-    for (uint32_t b = 1; b && b <= plugins::PermMedia; b <<= 1)
+    for (uint32_t b = 1; b && b <= plugins::PermLast; b <<= 1)
         if (perms & b) out.push_back(b);
     return out;
 }
@@ -232,6 +241,7 @@ void App::pkgSetEnabled(const std::string &id, bool on, uint32_t perms) {
         if (pk)
             for (const auto &a : pk->manifest.fileActions) acts.push_back(a.id);
         pkgEnabled_.setFileActions(id, std::move(acts));
+        if (pk && !pk->image.empty() && !pk->publisher.empty()) pkgEnabled_.setPublisher(id, pk->publisher);
     } else {
         pkgEnabled_.disable(id);
     }
@@ -312,7 +322,7 @@ void App::pkgList(float x, float &y, float w) {
         std::string icon = "extension";
         if (bad) icon = "warning";
         else if (!m.settingsPages.empty()) icon = glyphOf(m.settingsPages.front().icon);
-        else if (!m.barWidgets.empty()) icon = glyphOf(m.barWidgets.front().icon);
+        else if (!m.barWidgets.empty()) icon = barGlyphOf(p, m.barWidgets.front().icon);
         else if (!m.desktopWidgets.empty()) icon = glyphOf(m.desktopWidgets.front().icon);
         else if (!m.languages.empty()) icon = "translate";
         const Box slot = listRow(ui_, "pkg/row/" + m.id, {x + 4, y + 4, w - 8, rowH - 8}, {
@@ -379,14 +389,14 @@ void App::pkgDetailPage(float x, float &y, float w) {
     // Header: icon, name, version, author, what it is, its state, the switch.
     std::string icon = "extension";
     if (!m.settingsPages.empty()) icon = glyphOf(m.settingsPages.front().icon);
-    else if (!m.barWidgets.empty()) icon = glyphOf(m.barWidgets.front().icon);
+    else if (!m.barWidgets.empty()) icon = barGlyphOf(p, m.barWidgets.front().icon);
     else if (!m.desktopWidgets.empty()) icon = glyphOf(m.desktopWidgets.front().icon);
     else if (!m.languages.empty()) icon = "translate";
     rect(ui_, {x + 4, y, 56, 56}, 16, P.secondaryContainer);
     glyph(ui_, icon, x + 32, y + 28, 30, P.colorOnSecondaryContainer);
     const float tx = x + 76, tw = w - 76 - kSwitchW - 8;
     label(ui_, m.name.empty() ? m.id : m.name, {tx, y, tw, 30}, type::titleLarge, P.colorOnSurface);
-    label(ui_, "v" + m.version + (m.author.empty() ? "" : " · " + m.author) + " · " + (p.system ? "System plugin" : !p.image.empty() ? fs::path(p.image).filename().string() : "Your plugin") + " · " + pkgStateText(p),
+    label(ui_, "v" + m.version + (m.author.empty() ? "" : " · " + m.author) + " · " + (p.system ? "System plugin" : p.preinstalled ? (p.image.empty() ? std::string("Preinstalled") : "Preinstalled, updated from v" + p.shippedVersion) : !p.image.empty() ? fs::path(p.image).filename().string() : "Your plugin") + " · " + pkgStateText(p),
           {tx, y + 32, tw, 20}, type::bodySmall, P.colorOnSurfaceVariant);
     if (p.error.empty())
         toggleSwitch(ui_, "pkg/sw/" + m.id, x + w - kSwitchW - 4, y + 14, on || pkgConsent_ == m.id, !readOnly_, true);
@@ -394,6 +404,23 @@ void App::pkgDetailPage(float x, float &y, float w) {
     if (!m.description.empty()) {
         const auto ls = wrap(ui_, m.description, type::bodyMedium, w - 8, 4);
         y = lines(ui_, ls, x + 4, y + 16, 20, type::bodyMedium, P.colorOnSurface) + 8;
+    }
+    if (p.error.empty() && !p.system) {
+        label(ui_, p.publisher.empty() && p.preinstalled ? std::string("Not signed: only a system update changes it") : p.publisher.empty() ? std::string("Not signed") : "Signed by its author (" + plugins::signature::fingerprint(p.publisher) + ")", {x + 4, y, w - 8, 20},
+              type::bodySmall, P.colorOnSurfaceVariant);
+        y += 24;
+        if (plugins::offlineBar(p)) {  // docs/plugins.md "Offline bars"
+            label(ui_, "Offline bar: it sees your apps and window titles to lay them out, and has no way to send anything anywhere",
+                  {x + 4, y, w - 8, 20}, type::bodySmall, P.colorOnSurfaceVariant);
+            y += 24;
+        }
+        bool shares = false;
+        for (const auto &bw : m.barWidgets) shares |= bw.shareWithBars;
+        if (shares) {  // docs/plugins.md "Bar widgets in an offline bar"
+            label(ui_, "Shares its bar widget's readings with offline bars (they can't pass them on)", {x + 4, y, w - 8, 20},
+                  type::bodySmall, P.colorOnSurfaceVariant);
+            y += 24;
+        }
     }
     y += 16;
     if (!p.error.empty()) {
@@ -485,6 +512,7 @@ void App::pkgDetailPage(float x, float &y, float w) {
     // What it adds: each contribution, with a way to use it where there is one.
     struct Add { std::string id, icon, title, sub, trailing, pill, pillId, pinId; };
     std::vector<Add> adds;
+    if (!m.filesPart.empty()) adds.push_back({"files", "folder", "Places in Files", "Runs inside Files", "", "", ""});
     for (const auto &d : m.settingsPages) {
         const auto pid = pageIdFor(m.id, d.id);
         const bool drawn = d.from != "schema";
@@ -499,10 +527,10 @@ void App::pkgDetailPage(float x, float &y, float w) {
     }
     for (const auto &d : m.barWidgets) {
         if (d.slot == "shortcut")  // a shortcut: in the control centre, and on the bar when pinned
-            adds.push_back({"bar/" + d.id, glyphOf(d.icon, "widgets"), d.title,
+            adds.push_back({"bar/" + d.id, barGlyphOf(p, d.icon), d.title,
                             on ? "Shortcut in the control centre · on the bar when pinned" : "Shortcut", "", "", "", "ext:" + m.id + "/" + d.id});
         else
-            adds.push_back({"bar/" + d.id, glyphOf(d.icon, "widgets"), d.title, "Bar button", "", "", ""});
+            adds.push_back({"bar/" + d.id, barGlyphOf(p, d.icon), d.title, "Bar button", "", "", ""});
     }
     for (const auto &d : m.desktopWidgets)
         adds.push_back({"desk/" + d.id, glyphOf(d.icon, "dashboard"), d.title,
@@ -624,8 +652,16 @@ void App::pkgDetailPage(float x, float &y, float w) {
         y += 16;
     }
 
-    // Remove: only the person's own packages (system ones come with the system).
-    if (!p.system) {
+    // A preinstalled one: never removed; its updates can be (back to the shipped version).
+    if (p.preinstalled && !p.image.empty()) {
+        const bool asking = pkgConfirm_ == "unupdate/" + m.id;
+        const PillSpec pill{.text = asking ? "Back to v" + p.shippedVersion + "?" : std::string("Uninstall updates"), .icon = "history",
+                            .variant = asking ? PillVariant::Filled : PillVariant::Outlined, .compact = false};
+        pillButton(ui_, "pkg/unupdate/" + m.id, x + 4, y, pill);
+        y += 56;
+    }
+    // Remove: only the person's own packages (system and preinstalled ones come with the system).
+    if (!p.system && !p.preinstalled) {
         const bool asking = pkgConfirm_ == "remove/" + m.id;
         const PillSpec pill{.text = asking ? "Remove it and its data?" : "Remove plugin", .icon = "delete",
                             .variant = asking ? PillVariant::Filled : PillVariant::Outlined, .destructive = true, .compact = false};
@@ -787,12 +823,12 @@ void App::barShortcuts(float x, float &y, float w) {
         if (!p.error.empty() || !pkgEnabled_.enabled(p.manifest.id)) continue;
         for (const auto &d : p.manifest.barWidgets)
             if (d.slot == "shortcut")
-                rows.push_back({"ext:" + p.manifest.id + "/" + d.id, glyphOf(d.icon, "widgets"), d.title,
+                rows.push_back({"ext:" + p.manifest.id + "/" + d.id, barGlyphOf(p, d.icon), d.title,
                                 (p.manifest.name.empty() ? p.manifest.id : p.manifest.name) + " · plugin"});
     }
     auto pinned = [&](const std::string &id) {
         for (const auto &s : barPins_)
-            if (s == id || (id == L::kScratchpadShortcut && s == "scratchpad")) return true;
+            if (L::sameAction(s, id)) return true;
         return false;
     };
     section("shortcuts", "Bar shortcuts", x, y, w);
@@ -914,9 +950,37 @@ bool App::pkgEvent(const Event &e) {
         dirty_ = true;
         return true;
     }
+    if (e.under("pkg/unupdate/", &tail)) {
+        const auto *p = pkgFind(tail);
+        if (!p || !p->preinstalled || p->image.empty()) return true;
+        if (pkgConfirm_ != "unupdate/" + tail) {
+            pkgConfirm_ = "unupdate/" + tail;
+            dirty_ = true;
+            return true;
+        }
+        pkgConfirm_.clear();
+        if (readOnly_) {
+            notify({Notice::Info, "Read-only mode: nothing was changed."});
+            return true;
+        }
+        // Every image of that id goes (an older update would take its place otherwise); its grants,
+        // settings and data stay: they are the shipped one's too.
+        std::error_code ec;
+        bool ok = true;
+        for (const std::string &folder : plugins::image::folders())
+            for (const auto &f : fs::directory_iterator(folder, ec))
+                if (plugins::image::kindOf(f.path().string()) != plugins::image::Kind::None && plugins::image::idOf(f.path().string()) == tail) {
+                    std::error_code e2;
+                    fs::remove(f.path(), e2);
+                    ok = ok && !e2;
+                }
+        notify({ok ? Notice::Success : Notice::Error, ok ? "Back to the preinstalled version" : std::string("Could not remove every update")});
+        pkgRefresh(true);
+        return true;
+    }
     if (e.under("pkg/remove/", &tail)) {
         const auto *p = pkgFind(tail);
-        if (!p || p->system) return true;
+        if (!p || p->system || p->preinstalled) return true;
         if (pkgConfirm_ != "remove/" + tail) {
             pkgConfirm_ = "remove/" + tail;
             dirty_ = true;
@@ -928,9 +992,10 @@ bool App::pkgEvent(const Event &e) {
             return true;
         }
         const std::string name = p->manifest.name, dir = p->dir;
-        if (pkgEnabled_.enabled(tail)) {
-            pkgEnabled_.load();
+        pkgEnabled_.load();
+        if (pkgEnabled_.enabled(tail) || !pkgEnabled_.publisher(tail).empty()) {
             pkgEnabled_.disable(tail);
+            pkgEnabled_.forgetPublisher(tail);  // removed with its data: the name is free again
             pkgEnabled_.save();
         }
         std::error_code ec;

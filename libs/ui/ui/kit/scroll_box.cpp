@@ -85,7 +85,7 @@ void ScrollBox::draw(Ui &ui, const std::string &id, Box view, float contentH, ui
     prevScroll_ = sy;
 
     SkCanvas *c = ui.canvas();
-    const SkMatrix &m = c->getTotalMatrix();
+    const SkMatrix m = deviceMatrix(ui);
     const float devScale = std::max(0.5f, float(std::hypot(m.getScaleX(), m.getSkewY())));
 
     const float totalH = std::max(1.f, contentH);
@@ -103,7 +103,8 @@ void ScrollBox::draw(Ui &ui, const std::string &id, Box view, float contentH, ui
         const float tileH = std::min(kTileH, std::max(1.f, totalH - tileTopY));
         const int pxW = std::max(1, int(std::ceil(view.w * devScale)));
         const int pxH = std::max(1, int(std::ceil(tileH * devScale)));
-        const SkRect dst = SkRect::MakeXYWH(view.x, view.y + tileTopY - sy, float(pxW) / devScale, float(pxH) / devScale);
+        const SkPoint at = devicePoint(ui, view.x, view.y + tileTopY - sy);
+        const SkRect dst = SkRect::MakeXYWH(at.fX, at.fY, float(pxW) / devScale, float(pxH) / devScale);
 
         auto it = tiles_.find(t);
         if (it == tiles_.end() || it->second.hash != contentHash || !it->second.image ||

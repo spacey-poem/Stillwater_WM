@@ -287,6 +287,7 @@ SettingsPlugin *PluginRegistry::findByPageId(const std::string &pageId) const {
 void PluginRegistry::loadTrustedPlugins(SettingsHost &host) {
     std::unordered_set<std::string> seen;
 
+#ifdef MYSHELL_DEV_OVERRIDES
     if (::getauxval(AT_SECURE) == 0 && ::getuid() == ::geteuid()) {
         if (const char *env = std::getenv("STILLWATER_SETTINGS_PLUGINS"); env && *env) {
             std::string s(env);
@@ -305,17 +306,15 @@ void PluginRegistry::loadTrustedPlugins(SettingsHost &host) {
             }
         }
     }
+#endif
 
     if (auto exe = selfExePath(); !exe.empty()) {
         scanTrustedDir(*this, host, exe.parent_path() / "plugins", seen, records_);
         scanTrustedDir(*this, host, exe.parent_path().parent_path() / "lib" / "stillwater" / "settings-plugins", seen, records_);
     }
 
-    if (const char *xdgData = std::getenv("XDG_DATA_HOME"); xdgData && *xdgData) {
-        scanTrustedDir(*this, host, std::filesystem::path(xdgData) / "stillwater" / "settings-plugins", seen, records_);
-    } else if (const char *home = std::getenv("HOME"); home && *home) {
-        scanTrustedDir(*this, host, std::filesystem::path(home) / ".local" / "share" / "stillwater" / "settings-plugins", seen, records_);
-    }
+    // Nothing from the home folder: a .so there would run as Settings whoever wrote it. Others' plugins
+    // are WebAssembly packages (docs/plugins.md).
     scanTrustedDir(*this, host, "/usr/local/lib/stillwater/settings-plugins", seen, records_);
     scanTrustedDir(*this, host, "/usr/lib/stillwater/settings-plugins", seen, records_);
 }

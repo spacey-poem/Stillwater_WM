@@ -15,11 +15,11 @@ in both.
 A plugin is a **feature package written by someone else**: it adds to the system, it never
 replaces it. One package can contribute any of:
 
-| Contribution | Runs in | Today (native, being replaced for third parties) |
+| Contribution | Runs in | Native `.so` loader |
 |---|---|---|
-| Bar widget (a bar button + its popout) | interface layer | `stillwater_bar_widget_create` |
-| Bar style (a whole bar) | interface layer | `stillwater_bar_style_create` |
-| Desktop widget | interface layer | `stillwater_desktop_widget_create` |
+| Bar widget (a bar button + its popout) | interface layer | none (removed) |
+| Bar style (a whole bar) | interface layer | none (removed) |
+| Desktop widget | interface layer | none (removed) |
 | Commands + default key bindings | interface layer | none |
 | Window rules | interface layer | none (internal `WindowRule`) |
 | Window-management logic (react to windows, move/focus/float them) | interface layer | none |
@@ -45,8 +45,13 @@ stays first-party, native, and internal. Plugins sit on top of it and see only t
   instead hand over RGBA pixels (`image-from-rgba`).
 - **A whole bar can be a plugin** (`bar-style`). The host caches each paint as a picture and calls the
   plugin again only when its state changes, it asks to repaint, or it is animating.
-- **Native `.so` loading stays for first-party code only** (the built-in styles, widgets, Vault, Files' own `.so` plugins).
-  The third-party native loaders are dropped once their WASM equivalents exist.
+- **The compositor loads no plugin `.so`.** The native bar widget, bar style and desktop widget loaders are gone:
+  a file in the person's home became code in the compositor's process, past every capture and consent check.
+  Files loads none either. Settings loads its own extra pages (Cooling, Power), from beside its executable and the
+  root-owned `lib/stillwater/settings-plugins` folders; nothing from the home folder.
+- **No environment variable adds a load path in an installed build.** `STILLWATER_WASM_LIB`, `STILLWATER_SYSTEM_PLUGINS`
+  and `STILLWATER_SETTINGS_PLUGINS` are read only when configured with
+  `-DMYSHELL_DEV_OVERRIDES=ON` (`cmake/DevOverrides.cmake`); install.sh always turns it off.
 
 ## What authors can expect
 
@@ -135,7 +140,8 @@ system-wide folders above (`libs/plugins/plugins/image.*`):
   its list the same way.
 - **Installing** puts the file in its folder, nothing more:
   - Files: opening an image elsewhere asks to install it (it moves there); a newer version of an
-    installed package updates it at once, an older one asks. Opening an installed one starts its
+    installed package, signed by the same publisher, updates it at once, an older one asks (who may
+    replace what: "Signed packages" below). Opening an installed one starts its
     first app when it is on, else opens its page in Settings. Its menu: Install for me, Open,
     Uninstall… (to the trash).
   - `stillwater-pkg install X.swapp [--move]` (copies, or moves); an image of the same id in either
@@ -145,7 +151,7 @@ system-wide folders above (`libs/plugins/plugins/image.*`):
   `version` (compared part by part, `1.10.0` > `1.9.0`) says whether it is an update. Raise it for
   every build you hand out. An image of the installed version is the same package to Files: it says
   "“Name” 1.0.0 is installed already" (and starts the app) and replaces nothing, even when the wasm
-  inside changed. A higher one replaces the installed image at once, with no question: the
+  inside changed. A higher one signed by the same publisher replaces the installed image at once, with no question: the
   permissions granted, the folder grants, the Files entries turned off or on and the app's own
   storage are kept (they belong to the id). A lower one asks first ("The installed version is
   newer"). To put a rebuilt image of the same version in place while developing, use
@@ -154,6 +160,64 @@ system-wide folders above (`libs/plugins/plugins/image.*`):
 - **Making one:** `stillwater-pkg pack <package folder> Name.swapp`; `stillwater-pkg info` shows what is
   in one (and whether it is aligned); `stillwater-pkg list` shows every package and where it comes
   from. `sdk/examples/app-frames/build.sh` makes `Frames.swapp`.
+
+### Signed packages
+
+A package's id only says what it calls itself. Its signature says that two packages come from the same
+hands, so an update can be trusted with what the installed one was allowed (`libs/plugins/plugins/signature.*`).
+
+- **Making a key:** `stillwater-pkg keygen`, once. It is an Ed25519 key in `~/.config/stillwater/signing.key`
+  (0600). Keep a private copy: without it you can't update what you signed, and whoever has it can.
+- **Signing:** `stillwater-pkg pack` signs whenever there is a key (`--unsigned`: not);
+  `stillwater-pkg sign DIR` signs a package folder in place. `stillwater-pkg info` checks a signature.
+- **What is signed:** the member `SIGNATURE` at the package's root has the public key, the signature,
+  and every other file's name, size and SHA-256. A file changed, added, removed or renamed breaks it,
+  and a package whose signature is broken neither installs nor runs. A hand-made ZIP of the same files
+  is as good.
+- **The first one is trusted on your word**, as with SSH: the installer says whether it is signed, you
+  decide, and the id belongs to that key from then on (plugins.json `"publishers"`). There is no
+  registry of publishers, so the key doesn't say who someone is.
+
+| The installed one | The new image | What happens |
+|---|---|---|
+| signed | signed by the same key | replaces it (Files: at once, if newer) |
+| signed | signed by another key, or not signed | refused, everywhere; put in the folder by hand, it doesn't run |
+| not signed | any | the installer asks, with a warning: nothing says it is the same author's |
+| came with the system | any | refused: the system's packages keep their names |
+
+Turning a plugin off or trashing its image keeps the name its publisher's; Settings > Plugins >
+Remove frees it, with its data. App storage has its own record, kept by root (docs/storage.md "Whose package a
+space is"): an app's encrypted space opens only for code signed by the key that first opened it. The
+person's own folders (`~/.local/share/stillwater/plugins/<id>`) run whoever signed them, for
+development, but a signed app's storage stays shut to an unsigned one.
+
+### Preinstalled packages
+
+Android's split: what is part of the system and what merely comes with it.
+
+- **System** (`$PREFIX/share/stillwater/plugins`): parts of the OS. Trusted: the real theme, the rich bar
+  API, unsealed bars. Never replaced by an image (`image::claim` refuses the id), never removed.
+- **Preinstalled** (`$PREFIX/share/stillwater/preinstalled`; `Package::preinstalled`): apps that come with
+  the system, the scratchpad and Tidebar. Shipped root-owned, on by default when the manifest says
+  `enabledByDefault` (`adoptDefaults`), never removed (only turned off), but they **run as a third party's**:
+  theme blinded, a bar sealed (`!pkg.system` everywhere trust is decided).
+- **Updates over a preinstalled one**: an image in ~/Plugins or ~/Applications of that id is used in its
+  place only when it is signed by the key that signed the shipped folder and is newer (`addImages`; else it is
+  ignored and the shipped one runs). The installer asks `claim()`, which says the same: another key, unsigned
+  or not newer is refused; a shipped copy that isn't signed takes no updates at all. Settings shows
+  "Preinstalled" / "Preinstalled, updated from vX" and, for an update, **Uninstall updates** (`pkg/unupdate/<id>`:
+  every image of that id goes; grants, settings and data stay). Storage: a preinstalled app's space is its
+  signer's (`checkedCode`), so its updates open the same one; unsigned, "system" as before.
+- install.sh's `put_preinstalled` ships a folder, signed first with the project's key: `.secrets/signing.key`
+  (gitignored; mode 600, or `stillwater-pkg` refuses it), or `STILLWATER_SIGNING_KEY=FILE` (also read by
+  `stillwater-pkg pack|sign`). With no key it ships unsigned and says so. Updates must be signed by that key,
+  and the app's storage is that key's.
+- An installed folder with no manifest (left empty by an install that moved a package) is passed over, and
+  install-tree.sh removes folders it empties. The interface layer rescans when any package folder appears or
+  goes (`imagesStamp`), so a copy of an id that takes precedence replaces the running one at once.
+- Order of discovery: the person's folder, `STILLWATER_SYSTEM_PLUGINS` / `STILLWATER_PREINSTALLED_PLUGINS`
+  (dev builds), images, the installed system folders, the installed preinstalled folders.
+- Tests: `plugin_package_test` (testPreinstalled), `scripts/probe/plugin_preinstalled.sh`.
 
 ### manifest.json
 
@@ -236,7 +300,7 @@ also be only an app, with no shell.wasm):
 - `contributes.palette` (needs `parts.shell`): the package's group in the command palette, its title
   and the abbreviation that scopes the palette to it. See "Command palette".
 - `enabledByDefault` (system packages only, those under `/usr/local/share` or `/usr/share` or
-  `$STILLWATER_SYSTEM_PLUGINS`): enabled with its permissions granted the first time it is seen
+  `$STILLWATER_SYSTEM_PLUGINS` in a developer build): enabled with its permissions granted the first time it is seen
   (`EnabledList::adoptDefaults`; plugins.json keeps a `seen` list, so disabling it sticks).
 - `barWidgets[].opens`: the button starts the app, raises it, or (focused) asks it to close. It is
   drawn from the manifest (`icon`, `title`): no shell.wasm, no popout.
@@ -244,8 +308,15 @@ also be only an app, with no shell.wasm):
   opener only): a shortcut, id `ext:<package>/<widget>`, with the manifest's icon and title. It is a
   tile in the control centre's Shortcuts (right-click pins it to the bar's quick row, as the built-in
   ones) while the plugin is enabled; disabled, its tile and its pinned icon go, the pin kept for
-  when it comes back (`Host::shortcuts`, `Interface::shownBarActions`, `quickIcon`). The old built-in
-  pin `scratchpad` reads as the scratchpad plugin's shortcut. Settings pins it too: Desktop > Bar
+  when it comes back (`Host::shortcuts`, `Interface::shownBarActions`, `quickIcon`). The interface
+  layer names no package: any shortcut grows its app out of its pinned button, else the control
+  square (`extShortcutKeys_`, `extShortcutKey`). Old ids of built-ins that became plugins' shortcuts
+  (the pin `scratchpad`) are one table, `svc::launcher::currentAction`.
+- `barWidgets[].icon`: a Material Symbols name, or `assets/<path>` for a picture in the package (SVG,
+  PNG, JPEG, WebP; a face's `asset:<path>` too). `plugins::iconFile` takes it only as a regular file
+  inside the package's own `assets/`, symlinks resolved, at most 1 MiB, else `extension`; the bar,
+  the control centre and Settings draw the checked path with `kit::glyph` (a name starting `/` is a
+  picture, drawn in its own colours). Probe: `scripts/probe/plugin_shortcut_icon.sh`. Settings pins it too: Desktop > Bar
   shortcuts lists the shell's shortcuts and every enabled plugin's with a switch each, and the
   plugin's details page has the same switch on its shortcut (`svc::launcher::setBarAction`, the
   `[TopBar] quickPins` list both sides read; the built-in list is `svc::launcher::builtinShortcuts`).
@@ -258,7 +329,7 @@ also be only an app, with no shell.wasm):
 - `events` lists which `wm-events` the host calls. With none listed, the plugin is never woken for
   window changes.
 - `permissions` (1.0): `wm.read`, `wm.manage`, `wm.rules`, `notify`, `launch`, `files` (with
-  `folders`, "Access" below). Only the granted
+  `folders`, "Access" below), `net`, `media`, `mounts` (files parts: "Files providers" below). Only the granted
   imports are linked to real functions. The rest return `not-allowed` (calls that return a `result`) or empty values (reads).
   Default keys for commands are only suggestions: a clash with a built-in or the user's own binding
   leaves the command unbound and says so in Settings.
@@ -298,6 +369,16 @@ declares.
   `text()` in `packages/music/app/src/ui.rs` takes a baseline and an anchor instead.) Icons are kit
   glyph names, `app:<app-id>`, or an `assets/` SVG.
 - `glass(rect, radii)` and `shadow(rect, radii, elevation)` use the compositor's own blur and shadows.
+- **The theme is blinded** for every package that isn't the system's (`Owner::blinded()`, true unless
+  `Package::system`): `theme.current-palette()` answers a fixed reference palette (Material's dark or
+  light baseline, by `is-dark`; `draw::referencePalette`) and `window-radius` 18. On the paint canvas
+  (the host's picture, which no plugin can read) a colour whose RGB is one of the reference ten is
+  drawn as the person's colour with the plugin's alpha (`draw::unblind`, applied by `tone()` in every
+  colour-taking call: rects, ovals, lines, paths, text, icon tints, pens and their gradient stops,
+  drop shadows, clears). Rasters keep the reference colours, so a snapshot shows only what the
+  plugin chose. Icons (`app:`, assets) are drawn only on the paint canvas, never into a raster.
+  Still readable: `is-dark`, the UI font's metrics through `measure-text`, and which fonts are
+  installed (a raster's text runs).
 - `controls.nav-row(canvas, id, rect, title, icon, selected)`: a side pane's row, drawn as the
   frame's own pages are. It uses the theme's radius (the window radius, never more than a third of
   the height, never a pill). A selection fills from the click point and empties the same way
@@ -315,7 +396,8 @@ declares.
 
 ### Bar styles
 
-A plugin bar is a `bar-style.bar` resource. The host wraps it in a `ui::BarView` adapter
+A plugin bar is a `bar-style.bar` resource. What follows is the full contract, for system packages;
+a third party's bar is sealed ("Sealed bars" below). The host wraps it in a `ui::BarView` adapter
 (`WasmBarView`), so the rest of the interface layer treats it like a built-in style: same
 `SET_BAR_STYLE`, same popout frames (the host draws them from the manifest's `frame`), same target keys
 (`start`, `clock`, `status:<key>`, `media`, `quick:<n>`, `cell:<window>`) for `hovered` and
@@ -355,6 +437,166 @@ As built (phase 4, `plugin/stillwater/ext/ext_bar.{hpp,cpp}`):
   rebuilt as its family's built-in (top bar, bottom bar, side bar or islands), and the choice is kept.
   When the plugin runs again, its bar comes back. A style chosen while its plugin is away also stays
   the choice.
+
+### Sealed bars
+
+A third party's bar can't learn whose desktop it is on. Every bar style from a package that isn't
+the system's is **sealed**; a system package's is when its manifest says `"sealed"`.
+
+- **What the plugin does:** paints the bar's look (a band, shapes, decorations) in `paint`, from the
+  blinded palette. Its `bar-state` carries the size, scale, `edge` (bottom), `overview`, `fullscreen`
+  and the **system's telemetry**, which isn't secret: `status` holds the system's items only (`audio`,
+  `wifi`, `bluetooth`, `battery`, `tailscale`, `privacy`, `health`), each with the host's glyph name as
+  `icon` and its values as `label`, words of `name=value` (`battery`: `level=0-6 plugged= charging=
+  profile=` (the glyph's steps, never the percent); `audio`: `volume= muted= output= bluetooth=`; `wifi`: `link=wired|wifi|none|off strength=
+  connecting= internet=yes|none|portal`; `bluetooth`: `powered= connected=`; `tailscale`: `running=`;
+  `privacy`: `on=1` (not which device); `health`: `failed=`; `ui::BarStatus::telemetry`, filled in
+  topbar_glue.cpp). Never tray items (they name the person's apps), plugins' buttons, groups, windows,
+  pins, shortcuts, media, the clock or what is open. It gets no pointer events; `hovered` and
+  `target-rect` are never asked.
+- **What the host does** (`WasmBarView`, `sealed_`; `layoutSealed`, `recordSealed`): lays out and draws,
+  over the plugin's picture and in the person's theme, left to right: start | the apps (every pin in
+  its place, as its windows when running, then the other windows, minimized ones dimmed) | status
+  icons, shortcuts (the scratchpad's among them), the clock | notifications (`sc:notifications`). Its
+  targets are the host's usual keys (`start`, `win:`, `min:`, `pin:`, `status:`, `sc:`, `clock`), so
+  clicks, menus, popouts, the minimize tiles and a shortcut's open-from-its-button all work as on a
+  built-in bar. Apps that don't fit are left off (the start panel has them).
+- **Where:** a bottom bar, 43–64 px (`kSealedMin/Max`; the built-in bottom bar is 42 at most); a
+  manifest's other edge is ignored, with a line in the plugin's log.
+- **Hints** (`barStyles[].sealed`, all optional): `iconSize` 16–48, `spacing` 0–16, `radius` 0–32 (a
+  cell's hover and open fill), `padding` 0–32 (the bar's ends), `indicator` `dot` | `line` | `none`.
+  They shape the host's layout; nothing goes back to the plugin.
+- **Icon pack** (`sealed.statusIcons`): the host's glyph name → a picture in the package's `assets/`
+  (`"wifi_2_bar": "assets/w2.svg"`, or `{"light": ..., "dark": ...}`; names `[a-z0-9_]`, 256 at most;
+  `iconFile`'s rules: inside assets/, no links out, 1 MiB). The host draws the picture in its own cell
+  (`packIcon` in ext_bar.cpp) for the **status icons and the notifications bell only**: shortcuts, the
+  start button and the apps keep the host's icons. A name the pack lacks, or a picture that can't be
+  read, is the host's glyph. Tidebar maps the bell and the Wi-Fi strengths.
+- **Settings** (Desktop > "Bar styles from plugins", `desktopPluginBars` in tools/settings/pages/desktop.cpp):
+  a card under Layout listing every plugin's style, turned-off plugins' too (Turn on: the Plugins
+  page's consent). Use / In use; the one in use has a Height slider (its min-max: 43-64 sealed) and
+  Back to built-in. While one is in use the Layout card above is dimmed and its clicks ignored. A
+  row opens the plugin's page. The height is `SET_BAR_STYLE_HEIGHT <px>` (`msg plugin barstyle height
+  <px>`), saved as `height=` beside `style=` in shell_layout.conf, reset when another style is chosen;
+  GET_BAR_STYLES also answers `EVENT:BAR_STYLE_HEIGHT`, and its JSON gives a plugin style's
+  `sealed`, `thickness`, `min`, `max`, `package`, `packageName`. Probe: `scripts/probe/settings_plugin_bars.sh`.
+- Sample: `sdk/examples/sealed-bar` (Tidebar, `dev.example.tidebar`); its `spy` command reports what
+  it can learn. Probe: `scripts/probe/plugin_sealed_bar.sh`.
+
+#### Laid-out bars
+
+A sealed bar may lay out the host's content itself (`"sealed": {"layout": true}`; WIT `bar-layout` in
+sdk/wit/bar.wit, an import, so components built before it still load). It keeps the edge it asks for (a
+side bar too), 43-64 px thick.
+
+- **What it gets** (`slots(bar)`): one slot per thing the host would draw: `start`, each `app`, each
+  `status`, each `shortcut`, the `clock`, `notifications`; in that order. A slot is a handle (stable while
+  it lasts; a window keeps its handle when minimized; unrelated to any id outside this bar), its kind, an
+  app's workspace `group` (0, 1, ... in the strip's order; minimized and not-running pins: the last) and
+  flags `pinned`, `running`, `focused`, `minimized`, a status slot's key. Never which app, window title,
+  shortcut or tray item (`app-id` and `title` are ""), unless the bar is offline (below). Every app is
+  listed, even those that don't fit (the plugin decides).
+- **What it says** (`place(bar, flow, placements)`): a rect per handle (in the bar's logical px; kept on
+  the bar), an icon size, an opacity, and whether it scrolls. A slot not placed isn't shown. `flow`: the
+  axis (horizontal or vertical) and, with `scroll`, the area the scrolling slots are clipped to; the wheel
+  over that area moves them along the axis (the host keeps the offset, `scroll-offset(bar)`, and sends an
+  `update` so the plugin can follow it in its own drawing). Before the first `place` the host's own
+  bottom layout stands.
+- **When**: `update` comes whenever the slots change (the bar-state's flattened diff includes them), and
+  then the plugin calls `slots` and `place`. It may `place` again at any time (an animation, the pointer).
+- **The pointer**: a laid-out bar whose package doesn't ask for the network is told enter, motion and
+  leave over the bar (for hover effects, magnification); never the buttons or the wheel. One that asks for
+  the network isn't told.
+- **The host** still draws each slot's content (app icons, status glyphs or the style's icon pack, the
+  clock), its hover and open fills (`radius` hint), and runs clicks, menus, popouts (anchored at the placed
+  rect) and the minimize tiles. Hit-testing is the last-placed slot on top.
+- C side: `swr_host.bar_layout(ctx, surface, op, in, out)` (`SWR_BAR_LAYOUT_SLOTS/PLACE/SCROLL`, packed
+  formats in swr.h), `cbBarLayout` in ext_host.cpp → `WasmBarView::layoutOp` (ext_bar.cpp; `applyPlacements`,
+  `boxOf`, `sendTiles`).
+- Sample: `sdk/examples/layout-bar` (Driftdock, `dev.example.driftdock`: a left dock, groups divided,
+  icons swelling under the pointer, the apps scrolling; its `slots` command reports what it got). Probe:
+  `scripts/probe/plugin_layout_bar.sh`.
+
+#### Offline bars
+
+A laid-out bar that can't send anything anywhere may see what it lays out. `plugins::offlineBar(pkg)`
+(libs/plugins/plugins/package.cpp) decides, from the manifest only: not a system package; a shell part and no
+other (no app, files, IME or settings part: each of those has exits of its own); a style with `"layout": true`;
+no permission but `wm-read`. Such a package is an **offline bar** (`Instance::offline`; `msg plugin pkg list`
+says "running (offline)"; Settings' details page says so):
+
+- **It gets**: each app slot's `app-id` and its window's `title` (≤512 bytes; a pin with no window: ""), the real
+  theme (not the reference palette: `Instance::blinded()`), and wm reads if it asks for `wm-read`. Still sealed:
+  the host draws the content and runs every click.
+- **It can't**: its permissions are masked to `wm-read` before the runtime is given them (`cfg.permissions`), so
+  the runtime refuses network, files, mounts, media, launches, notifications and OSDs, window changes and rules;
+  open-url (which needs no permission elsewhere) is refused by the interface layer (`cbOpenUrl`). What is left is
+  its own storage, settings and log lines, which stay on the machine.
+- **Its storage is no back channel**: a package with the `files` permission and a grant of the home folder would
+  otherwise read `~/.local/share/stillwater/plugin-data/<offline bar>/` (and `~/.ssh`, `~/.config`). Granted folders
+  refuse every path through a hidden name and don't list hidden names (`hiddenRel` in tools/app-host/folders.cpp;
+  "hidden files and folders are not shared"), and a hidden folder can't be granted. The app's own storage (`app`) is
+  not affected. So two packages of one publisher, an offline bar and a networked one, share nothing either: no
+  publisher rule is needed.
+- **Left**: timing. It can't make a request, but it chooses what to draw, and the person sees it; nothing else
+  reads its pixels (a capture tool is listed by the person). A later widget tier (bar widgets in their own
+  process, publishing snapshots to the bar, never asked by it) keeps this shape: data flows into the offline bar only.
+- Test: `scripts/probe/plugin_layout_bar.sh` (Driftdock asks for nothing: its `slots` report shows `[app id|title]`,
+  its `exits` command tries open-url, notify, launch and the overview: all refused), `scripts/probe/plugin_folders.sh`
+  (hidden names).
+
+#### Bar widgets in an offline bar
+
+A bar widget (any package's, network and storage of its own included) may hand readings to offline bars, one
+way. The widget's manifest entry says `"shareWithBars": true`; it calls `bar-widget-host.publish(widget, pairs)`
+(sdk/wit/widgets.wit; at most 32 pairs, keys 1-32 bytes, values up to 256; each call replaces the last). Without
+the flag the host drops it (logged once). Settings' details page says the package shares.
+
+- **The bar** reads the snapshot in that widget's status slot (`slot.widget` = `<package>/<widget>`, `slot.data`),
+  and gets an `update` when it changes. Only an offline bar: any other bar sees the slot's status key as `widget`,
+  not which plugin's (no profile of what's installed) and no data.
+- **Nothing goes back to the widget**: publish returns nothing; the widget isn't told whether a bar is in use, which,
+  or when it reads. No bar can call a widget.
+- **The size is the host's**: a placement only moves a widget's slot (centred in the rect given, the host's status
+  cell for the bar's thickness, its icon 60% of that), so a bar can't signal to it through its size. The widget never
+  learns its slot's position anyway: the host draws its face (`get-face`) and runs its clicks: a click opens the
+  widget's popout, anchored at the slot.
+- **Left**: a bar could place the widget's slot under the pointer so that a person's click opens its popout: a bit
+  per click the person makes, at the person's pace, which they see.
+- C side: `swr_host.bar_widget_publish` (packed as swr.h says), `cbBarWidgetPublish` (ext_host.cpp) into
+  `Instance::published` → `BarButton::published` → `ui::BarStatus::published` (topbar_glue.cpp) → the sealed status
+  cell (`Cell::widget`, `data`, `fixW`/`fixH` in ext_bar.cpp; packed after the title in SLOTS).
+- Sample: `sdk/examples/bar-feed` (Tidegauge, `dev.example.tidegauge`: the network permission, a reading a second;
+  `status` reports what it published and its popouts). Test: `scripts/probe/plugin_bar_widgets.sh` (with Driftdock:
+  the snapshot moving on, the host's size, the click to the popout, the flag off, a non-offline bar).
+
+#### Frames: the launcher and widget outlines
+
+A sealed bar style may also paint the look of the launcher and of widgets' outlines: `"sealed": {"frames":
+["launcher", "popout", "card"]}`. The host keeps drawing everything inside them (the launcher's apps, search and
+tabs; a widget's content; the card chrome), so a frame learns nothing a bar doesn't.
+
+- **How**: the bar's own `paint` export paints them too. During a paint, `bar-layout.painting(bar)` says what for
+  (`bar`, `launcher`, `popout`, `card`); `canvas.extent` is that frame's size, `surface.extent` stays the bar's.
+  Components that never ask paint only the bar (and a style that lists no frames is never asked).
+- **When**: only together with the bar's own picture (each time the host re-records it: an `update`, an
+  `invalidate`), never when a launcher or widget opens; so the style can't time anyone's use of them.
+- **Sizes**: the launcher at its own size (400 x 444, `ui::kLauncherFrameW/H`); popouts and cards once at a
+  canonical 240 x 240, rasterized at 2x and drawn nine-sliced (64 px corners kept), so a frame's size says nothing
+  about which widget opened.
+- **Where**: `ui/frame_style.*` (libs/ui): `setFramePainter`, `drawStyledFrame`. The style in force (a sealed
+  `WasmBarView` that lists frames) is the painter (`recordFrames`, `drawFrame` in ext_bar.cpp); `StartPanel::draw`
+  draws it instead of its own body, plugins' popouts (`ext_popout.cpp`) instead of their card fill, the desktop's
+  cards (`desktop.cpp`, not while being moved) instead of their fill and outline.
+- Sample: Driftdock lists all three (its lane and rim; `frames` reports how often each was painted). Test:
+  `scripts/probe/plugin_bar_widgets.sh` (the counts move only with the bar's repaints, all three alike; screenshots of
+  the launcher and the Tidegauge popout in Driftdock's frames). Not probed: a desktop card's frame.
+
+Installing one: the system installer (`stillwater-app --install`, what Files runs on a .swplugin or .swapp) lists
+each bar style in its review ("A bar style: <title>") and, for a package with no app, ends on **Use this bar**: it
+sends `SET_BAR_STYLE ext-<pkg>-<style>` on myshell-wm.sock. The package isn't running yet at that moment, so the
+interface layer keeps an unknown `ext-` style asked for that way for 30 s and puts it in force when the style joins
+the registry (`pendingBarStyle_`, `barStylesFromPlugins`). Test: `scripts/probe/plugin_install_bar.sh`.
 
 ## The runtime
 
@@ -401,11 +643,36 @@ wasmtime lives.
     process, so a long call stalls only its own windows. Shell parts keep their deadline. wasmtime's large
     per-instance reservations are address space only, not RAM.
   - Three traps disabling a plugin until its file changes is the host's policy (phase 3).
-- **Compile cache:** in the folder given to `swr_set_cache_dir`, which hosts set to
-  `~/.cache/stillwater/wasm/`, created 0700. The key covers the plugin's bytes and the engine's
-  version and settings. Measured with the test plugin: 300 to 470 ms cold, about 2 ms cached.
+- **Compiled code is never read from anywhere your account can write** ("Compiled plugins" below). The last 16
+  plugins compiled stay in the process's memory, so a hot reload costs about 1 ms.
 - **A trap kills only that instance:** the host logs it, shows it in Settings > Plugins, and drops the plugin's
   contributions (an empty widget slot; a plugin bar falls back to the top bar).
+
+
+### Compiled plugins
+
+A compiled plugin (`.cwasm`) is native code: whoever can write one runs code in the process that loads it. A cache in
+the home folder would let any program of yours into the compositor, or into stillwater-app past the storage daemon's
+program check (docs/storage.md). Permissions can't help (those programs are the same account), nor can a signature made
+by a key that account can read. An app's own storage is no place for one either: the app can write there.
+
+- **Apps: the compile service** (`system/wasm-compiler`, root's setup: `system/install.sh wasm-compiler`). systemd starts
+  one process per request on `/run/stillwater-wasm.sock`, as the account `stillwater-wasm`. It takes wasm, never compiled
+  code, and writes `/var/cache/stillwater-wasm/<SHA-256 of the engine and the wasm>.cwasm`, so it doesn't matter who
+  asks. The compiling is done by a child under a seccomp list; the parent works out the name, so wasm that took over the
+  compiler could only spoil its own entry. Limits: 32 MiB of wasm, 60 s, 512 MiB for the folder.
+- **Reading** (`swr_set_compiled_dir`, stillwater-app only): the folder and the file must belong to one account that
+  isn't this one, writable by it alone. A missing, damaged or foreign entry means compiling in memory, as without the
+  service.
+- **When:** the interface layer runs `stillwater-app --precompile` at the start and when a plugin is enabled or updated.
+  An app that found nothing compiled asks for the next time.
+- **Shell parts** (bar, popouts, palette groups) don't use the folder: the compositor loads no native code from a
+  cache. They compile in memory at the session's start, and on a background thread (`swr_precompile`) when a plugin is
+  enabled or updated later. `pkg enable` over the IPC waits for it.
+
+Measured on a Ryzen 7 4800H: compiling takes 17-28 ms for a shell part, 89 ms for Music, 295 ms for Image Edit; loading
+them compiled ahead takes 1.8 ms (Music) and 3.4 ms (Image Edit). `system/wasm-compiler/test.sh` (no root: a user
+namespace) checks the service, the ownership rules and the compiling child's confinement.
 
 ### Building and testing the runtime
 
@@ -423,7 +690,7 @@ copies instead. The harness (`tests/harness.c`) checks:
 - permissions;
 - storage confinement and quota;
 - asset confinement;
-- the cache;
+- a second load compiles nothing; compiled code in a folder this account owns is ignored;
 - the deadline (an endless loop traps at about 270 ms);
 - a crash;
 - the memory cap (a 512 MiB allocation);
@@ -434,14 +701,14 @@ copies instead. The harness (`tests/harness.c`) checks:
 
 - Each host watches the package folders. A `.wasm` or `manifest.json` that changed and then held still
   for one poll is reloaded: `plugin.stash()`, a new instance, `plugin.init(stash)`, and its surfaces are recreated.
-- An interface-layer reload stashes every plugin and reloads them the same way. Compilation is cached, so this is fast.
+- An interface-layer reload stashes every plugin and reloads them the same way. What was compiled stays in the runtime library, so this is fast.
 - `myshell-core msg plugin pkg list | enable <id> | disable <id> | reload <id> | info <id> | log <id> | rules | popout [close] | run <id>/<cmd> [args]`.
 
 ## Host side, per process
 
 - **Interface layer** (`plugin/stillwater/ext/`, C++; built in phase 3). The runtime library is
   `dlopen`ed (`ext/swr_dl.cpp`, generated forwarders over `swr.h`: keep it in step when `swr.h` grows).
-  It is looked up in this order: `$STILLWATER_WASM_LIB` (not when setuid), then the CMake cache variable
+  It is looked up in this order: `$STILLWATER_WASM_LIB` (developer builds only, not when setuid), then the CMake cache variable
   `MYSHELL_WASM_LIB` (default `target/release/libstillwater_wasm.so`), then `libstillwater_wasm.so`.
   When it is missing, plugins are off and say why (`msg plugin pkg`). Without Skia, `ext_stub.cpp` loads nothing.
   - `libs/plugins/` (`sw::plugins`): the manifest reader, package discovery, the enabled list and the
@@ -450,7 +717,6 @@ copies instead. The harness (`tests/harness.c`) checks:
     - The enabled list is `<config>/stillwater/plugins.json`, as `{"enabled": {"<id>": {"permissions": [...]}}}`.
       A plugin's effective permissions are what its manifest asks for ∩ what was granted.
     - Settings are `<config>/stillwater/plugins/<id>.json`. Data is `<data>/stillwater/plugin-data/<id>`.
-      The compile cache is `<cache>/stillwater/wasm`.
   - `ext/ext_host.cpp`: loading; the callbacks that don't draw; wm-events; rules; commands; `msg plugin pkg`.
     - The enabled list and the settings files are polled once a second. An edit made elsewhere is a
       `setting-changed`; a change of grants reloads the plugin.
@@ -519,7 +785,7 @@ copies instead. The harness (`tests/harness.c`) checks:
   and boxes don't, so a scroll offset between pixels makes text step against its cards. Translate
   scrolled content by `kit::pixelOffset(ui, scroll)` (libs/ui/ui/kit/paint.hpp) and let the scroll
   rest on a pixel. Settings' content, sidebar and notice tray do; files-neo did first.
-- **files-neo:** the files-provider world, in a later phase.
+- **files-neo:** files parts ("Files providers" below).
 
 ## Access: folders, network, playback (design)
 
@@ -663,14 +929,31 @@ player, a feed reader, a photo viewer) that do real work while staying sandboxed
 4. A small player app package that uses all three, as the test and the example.
 5. Later: files providers in the picker (below), a consent prompt per permission at first use.
 
-## Files providers (later)
+## Files providers
 
-A provider adds a place to the folder picker ("Access", above): an app granted a folder there gets
-the same `files` folder as for a local one, with the host routing its calls to the provider.
-Cloud providers need the network and a sign-in flow. They come after the first release: a `files` world
-with `wasi:http` outgoing requests limited to the hosts listed in the manifest (`"net": ["www.googleapis.com"]`),
-sign-in through `host.open-url` plus a callback route served by the host, and the provider interface
-mapped from `files::FilesPlugin`.
+A package with `"parts": {"files": "files.wasm"}` (`world files-plugin`, `sdk/wit/files-provider.wit`) runs inside
+Files (`tools/files-neo/plugins/wasm_plugin.*`): places in the sidebar, an address's crumbs, menu entries, buttons on an
+item's page, pages in Files' settings. Files reads the enabled list when it starts. Compiled in memory, as shell parts are.
+
+**The `mounts` permission** ("Connect cloud storage") gives it accounts shown as folders: a sign-in through the browser
+(a listener on 127.0.0.1 that answers one `GET /callback?...`) and a FUSE mount made by a helper program of ours, only
+`myshell-drive` so far. Without it those calls are refused (in the runtime, and again in the host).
+
+Nothing the plugin says is trusted (`plugins/cloud_mounts.*`):
+- **Accounts** are `gdrive-` and plain characters, mount points one plain name under
+  `$XDG_RUNTIME_DIR/myshell-drive`: both become file names. The saved sign-in's `token_uri` must be Google's, as the
+  helper sends the account's credentials there.
+- **Whose account it is** is the host's record (`plugin-data/<id>/mounts`, out of the plugin's reach), written by
+  `mount-helper-start`. Another package's accounts can't be seen, read, unmounted or forgotten. A plugin calls
+  `mount-helper-start` for every account when the service starts; one already mounted is left alone.
+- **`read-mounted-file`** opens beneath such a mount only (`openat2`, `RESOLVE_BENEATH`). The plugin's `named-roots`
+  are names for the address bar and allow nothing.
+
+Secrets (a sign-in's `state`, its PKCE verifier) come from `host.random-bytes`, never from the clock.
+
+Tests: `cloud_mounts_test`; `scripts/probe/files_hostile.sh` runs a package that tries each way out
+(`scripts/probe/files-hostile`), with the permission and without. Google Drive itself is a private package. Not there yet:
+providers in the apps' folder picker ("Access", above).
 
 ## Apps: a plugin in its own process
 
@@ -698,16 +981,16 @@ a slow or busy app stalls only itself, and the interface layer's thread never wa
   morphs from the control centre's button. None in the overview or fullscreen, nor for an app with no
   bar button: those open and close as any window.
   `roles/window_motion.cpp` (`appMorph*`); `msg plugin pip` says `opening` while the box grows.
-- **Resizing:** a resizable window (`resizable`, the default) has a 6 px band along each side
-  (16 px at the corners) where `stillwater-app` shows the resize cursor and a press calls
-  `xdg_toplevel.resize`; the app never sees the pointer there. On the PiP layer the interface layer
+- **Resizing:** a resizable window (`resizable`, the default) has a grip in its bottom-right corner,
+  16 px square and not drawn (`kGrip`; the edges don't resize: `kAllowWindowEdgeResize`), where
+  `stillwater-app` shows the resize cursor and a press calls `xdg_toplevel.resize`; the app never
+  sees the pointer there. On the PiP layer the interface layer
   resizes it, any shape, each dragged edge on its own, from `minWidth`/`minHeight` to the screen; a
   floating one the core resizes. With place `"last"` the size is remembered with the place.
 - **The bar button** (`barWidgets[].opens`): the interface layer draws it and, on a click, starts
   `stillwater-app` (no window of that app id), focuses it (a window, not focused), or closes it
   (focused: `xdg_toplevel.close`, which the app answers through `close-requested`).
-- **Typing:** `controls.text-area` is the host's editor (kit::TextArea: wrap, selection, undo, lists,
-  drag and drop) and `controls.text-field` a line edit. Both take an input method through
+- **Typing:** `controls.text-area` is the host's editor (kit::TextArea: wrap, selection, undo, lists) and `controls.text-field` a line edit. Both take an input method through
   text-input-v3 in `stillwater-app` (preedit drawn inline and underlined, commit, delete-surrounding,
   surrounding text and the caret's box for the candidate window; `draw::imePreedit/imeCommit/textState`).
   `controls.focus(id)` gives a field or area the keyboard; `controls.select(id, start, end)` selects
@@ -716,6 +999,16 @@ a slow or busy app stalls only itself, and the interface layer's thread never wa
   to the plugin's `key`; Escape lets go of the keyboard and then goes to the plugin too, so one
   Escape can close a window. Cut, copy and paste happen in the host: the app sees the text in its own
   field, never the clipboard. It scrolls on the pixel grid (`kit::pixelOffset`).
+- **Drag and drop of text** (popouts and app windows; copies only): fields, search fields and text
+  areas take dropped text (files come as their paths), a text area's selection drags out, and moves
+  when dropped in the same area. `controls.drag-text(c, id, r, text)` makes a region that can be
+  dragged out (a plain press and release there is `clicked`); `controls.drop-text(c, id, r)` one that
+  takes drops: true while a drag is over it, the text arrives as `edited(text)`. Draw what they look
+  like yourself. A plugin hears of a drag only when something is dropped. The drawing library finds
+  the target (`draw::surfaceDragOver/Drop/Leave`); the host carries it: `ext/ext_popout.cpp` over the
+  core's drags, `tools/app-host/dnd.cpp` over wl_data_device. A drag held over a bar button opens its
+  popout. Desktop cards, Settings pages and plugin bars have none. Both calls need a host with them
+  (control ops 20 and 21). Test: `scripts/probe/drag_drop.sh`.
 - **Lifetime:** the process ends when its last window closes or it calls `quit`. One process per app:
   a second start hands its args to the running one (`activate` again) over
   `$XDG_RUNTIME_DIR/stillwater/app-<package id>.sock`.
@@ -917,8 +1210,8 @@ system's own groups first; a plugin's group joins after.
 ## The scratchpad (packages/scratchpad)
 
 The bar's scratchpad, a plugin since it replaced the built-in one (`libs/ui/ui/scratchpad.*` is
-gone; no online sync). A system package, enabled by default; install.sh builds it
-(`packages/scratchpad/build.sh`) and installs it to `$PREFIX/share/stillwater/plugins/`.
+gone; no online sync). A preinstalled package ("Preinstalled packages"), enabled by default; install.sh builds it
+(`packages/scratchpad/build.sh`) and installs it to `$PREFIX/share/stillwater/preinstalled/`.
 
 - **app.wasm** (Rust; a C++ version comes with the SDK redo): pages with a header (find, new,
   previous, "n / N", next, delete with a confirm band, close), a find row, and the text area. Saved
@@ -931,8 +1224,9 @@ gone; no online sync). A system package, enabled by default; install.sh builds i
   key `page/<id>` = the text. The interface layer carries the old `scratchpad.json` over once, when
   there is no index yet (`Interface::scratchpadMigrate`, at start and on an account switch).
 - Its bar icon and control-centre tile are the plugin's shortcut (slot `"shortcut"`): there only
-  while the plugin is enabled. SHELL_SCRATCH and `msg plugin skiabar scratch` toggle the app too
-  (`Interface::scratchpadOpen`).
+  while the plugin is enabled, as any package's. The old shell's SHELL_SCRATCH toggles it (through
+  the old id's alias); `msg plugin skiabar shortcut <id> [key]` and `shortcut-key <id>` run and
+  locate any plugin's shortcut.
 - Headless test: `scripts/probe/plugin_scratchpad.sh`.
 
 ## The music player (packages/music)
@@ -1000,7 +1294,7 @@ Same manifest, with `"parts": { "client": "bin/..." }`.
 ## Phases
 
 1. **Scope and ABI** (done): this document and `sdk/wit/`.
-2. **Runtime** (done): `crates/plugin-runtime`, the `swr_*` C API, limits, the compile cache, a C test harness.
+2. **Runtime** (done): `crates/plugin-runtime`, the `swr_*` C API, limits, a C test harness.
    Extended for apps (done): the `standalone` world, `text-area`, `begin-move`, manifest `parts.app`,
    `apps`, `barWidgets[].opens`.
    Done for apps: the shared draw/controls library (`libs/plugins/plugins/draw.*`, used by the

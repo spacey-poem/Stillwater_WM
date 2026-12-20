@@ -745,7 +745,7 @@ std::vector<MenuItem> VaultPlugin::contextMenuItems(const std::vector<std::strin
             items.push_back({"vault/menu/pin", pins_.count(loc->key) ? "Change PIN" : "Set a PIN", "password", "", false, false});
         return items;
     }
-    // One folder (selected, or the one shown): open the vault in it, or make one there
+    // One folder (selected, or the one shown): open the vault in it
     std::string target;
     if (paths.size() == 1) target = paths[0];
     else if (paths.empty()) target = currentDir;
@@ -761,7 +761,6 @@ std::vector<MenuItem> VaultPlugin::contextMenuItems(const std::vector<std::strin
             return items;
         }
     if (hasVaultAt(target)) items.push_back({"vault/menu/open", "Open vault", "lock_open", "", false, false});
-    else items.push_back({"vault/menu/make", "Make a vault here", "enhanced_encryption", "", false, false});
     return items;
 }
 
@@ -788,14 +787,6 @@ bool VaultPlugin::executeAction(const std::string &actionId, const std::vector<s
     if (actionId == "vault/menu/open") {
         const VaultLocation loc = addFolderLocation(target);
         openUnlock(loc.key);
-        return true;
-    }
-    if (actionId == "vault/menu/make") {
-        VaultLocation loc;
-        loc.source = newVaultFolderIn(target);
-        loc.label = baseName(loc.source);
-        loc.remote = fsguard::remote(target);
-        openCreate(loc);
         return true;
     }
     if (actionId == "vault/act/pin" || actionId == "vault/menu/pin") {
@@ -1469,7 +1460,7 @@ void VaultPlugin::renderSettingsPage(kit::Ui &ui, const std::string &pageId, kit
                {.text = typedVault ? "Open vault" : "Make a vault here", .variant = PillVariant::Tonal, .compact = true,
                 .zoomHover = true, .enabled = !typed.empty() && typed[0] == '/'});
     y += 40.f;
-    label(ui, pathError_.empty() ? "Or right-click a folder in Files: Make a vault here, or Open vault." : pathError_,
+    label(ui, pathError_.empty() ? "Or right-click a vault folder in Files: Open vault." : pathError_,
           {x, y, contentW, 18.f}, type::bodySmall, pathError_.empty() ? fade(P.colorOnSurfaceVariant, 0.8f) : P.errorColor);
     y += 30.f;
 

@@ -126,8 +126,15 @@ put() {  # PATH: from the tree to $root, by rename, when it differs
     else
         local mode
         mode=$(stat -c %a "$src")
-        [[ -f $dst && ! -L $dst && $(stat -c %a "$dst") == "$mode" ]] && cmp -s "$src" "$dst" && return 0
-        install -m "$mode" "$src" "$dir/.$(basename "$dst").new"
+        # A set-ID program here got its group and bit from stillwater-system-setup: the new one
+        # gets them too, also when the services aren't set up again (no --system).
+        local now="" group=""
+        if [[ -f $dst && ! -L $dst ]]; then
+            now=$(stat -c %a "$dst")
+            if ((${#now} == 4)) && [[ ${now: -3} == "$mode" ]]; then mode=$now group=$(stat -c %g "$dst"); fi
+        fi
+        [[ -n $now && $now == "$mode" ]] && cmp -s "$src" "$dst" && return 0
+        install ${group:+-g "$group"} -m "$mode" "$src" "$dir/.$(basename "$dst").new"
     fi
     mv -f "$dir/.$(basename "$dst").new" "$dst"
     changed=$((changed + 1))
@@ -146,6 +153,9 @@ for m in "$tmdir"/*; do
     while IFS= read -r f; do
         [[ -n $f && -z ${want[$f]:-} && ( -e $root$f || -L $root$f ) ]] || continue
         rm -f "$root$f" && echo "  removed $f (no longer installed)"
+        # Its folders too, once empty (an empty package folder would still name a package).
+        d=$(dirname "$root$f")
+        while [[ $d == "$root$prefix"/* ]] && rmdir "$d" 2>/dev/null; do d=$(dirname "$d"); done
     done <"$old"
 done
 

@@ -1,6 +1,7 @@
 // A bar widget's popout (ext_popout.hpp): the tray menu's card (ui/tray_menu.cpp) with the
 // plugin's popout surface inside.
 #include "ext/ext_popout.hpp"
+#include "ui/frame_style.hpp"
 
 #include "ui/bar_theme.hpp"
 #include "ui/kit/controls.hpp"
@@ -21,10 +22,11 @@ constexpr float kGap = 6.f;
 constexpr uint32_t kEscape = 0xff1b;
 }  // namespace
 
-Popout::Popout(const stillwater::Host &host, ui::Gpu &gpu, Instance &inst, const plugins::BarWidgetDecl &d)
-    : host_(host), gpu_(gpu), inst_(&inst), decl_(d), key_("ext:" + inst.id() + "/" + d.id), sheet_(host) {}
+Popout::Popout(const stillwater::Host &host, ui::Gpu &gpu, ui::Dnd *dnd, Instance &inst, const plugins::BarWidgetDecl &d)
+    : host_(host), gpu_(gpu), dnd_(dnd), inst_(&inst), decl_(d), key_("ext:" + inst.id() + "/" + d.id), sheet_(host) {}
 
 Popout::~Popout() {
+    if (dnd_) dnd_->forget(this);
     if (closeTimer_) host_.timerCancel(closeTimer_);
     dropSurface();
     destroyNode();
@@ -32,6 +34,7 @@ Popout::~Popout() {
 
 void Popout::destroyNode() {
     if (!canvas_) return;
+    if (dnd_) dnd_->target(canvas_, nullptr);
     gpu_.forget(canvas_);
     host_.nodeDestroy(canvas_);
     canvas_ = 0;
@@ -104,6 +107,7 @@ void Popout::open(const ui::PopoutFrame &cfg, const ui::hero::Launch &l) {
     }
     open_ = true;
     closing_ = false;
+    if (dnd_) dnd_->target(canvas_, this);
     host_.nodeSet(canvas_, ui::frame::cardNode(cfg_, r, material_));
     host_.canvasSize(canvas_, int32_t(std::round(w_ * float(cfg_.scale))), int32_t(std::round(h_ * float(cfg_.scale))), false);
     host_.canvasDamage(canvas_);
@@ -117,6 +121,7 @@ void Popout::close() {
     ui_.pointerLeave();
     dropSurface();
     if (!canvas_) return;
+    if (dnd_) dnd_->target(canvas_, nullptr);
     host_.nodeSet(canvas_, Node().catchPointer(false).instant());
     if (sheet_.live()) sheet_.close();
     else host_.nodeSet(canvas_, Node().opacity(0.f).curve(MS_CURVE_WINDOW_FADE));
@@ -148,7 +153,55 @@ void Popout::pointer(double x, double y) {
     px_ = x, py_ = y;
     if (!open_) return;
     ui_.pointerMove(x - x_, y - y_);
+    if (surface_)
+        if (const kit::Event e = ui_.drag()) surfaceEvent(*surface_, e);  // a selection, a slider, a text drag
     if (ui_.takeDirty()) damage();
+}
+
+// ---- text drags ----
+
+uint32_t Popout::dndOver(double x, double y, const std::vector<std::string_view> &mimes, uint32_t actions, bool, uint32_t &mime) {
+    const int i = ui::Dnd::pickText(mimes);
+    if (!open_ || !surface_ || i < 0 || !(actions & MS_DND_COPY)) {
+        dndLeave();
+        return 0;
+    }
+    ui_.pointerMove(x, y);
+    if (!plugins::draw::surfaceDragOver(*surface_)) return 0;
+    mime = uint32_t(i);
+    return MS_DND_COPY;
+}
+
+void Popout::dndLeave() {
+    if (surface_) plugins::draw::surfaceDragLeave(*surface_);
+}
+
+void Popout::dndDrop(double x, double y, std::string_view mime, std::string_view data, uint32_t, bool) {
+    if (!open_ || !surface_) return;
+    ui_.pointerMove(x, y);  // where it was dropped: the data may have taken a while to come
+    plugins::draw::surfaceDrop(*surface_, ui::Dnd::textOf(mime, data));
+    ui_.pointerMove(px_ - x_, py_ - y_);
+    damage();
+}
+
+void Popout::dndEnd(bool, uint32_t) {
+    if (surface_) plugins::draw::surfaceDragEnded(*surface_);
+}
+
+bool Popout::startTextDrag(const Surface &s, const std::string &text, const kit::Box &box, float hotX, float hotY) {
+    if (!dnd_ || !open_ || &s != surface_) return false;
+    // The part of it that is on the canvas follows the pointer, as drawn.
+    const float x0 = std::max(0.f, box.x), y0 = std::max(0.f, box.y), x1 = std::min(w_, box.right()), y1 = std::min(h_, box.bottom());
+    ui::Dnd::Icon ic;
+    if (x1 > x0 && y1 > y0) {
+        const float k = float(cfg_.scale);
+        ic.canvas = canvas_;
+        ic.crop = {int32_t(std::round(x0 * k)), int32_t(std::round(y0 * k)), int32_t(std::round((x1 - x0) * k)), int32_t(std::round((y1 - y0) * k))};
+        ic.w = x1 - x0, ic.h = y1 - y0;
+        ic.hotX = std::clamp(box.x + hotX - x0, 0.f, ic.w), ic.hotY = std::clamp(box.y + hotY - y0, 0.f, ic.h);
+        ic.radius = 6.f;
+    }
+    return dnd_->startText(this, text, MS_DND_COPY, ic, px_, py_);
 }
 
 bool Popout::button(uint32_t button, bool pressed) {
@@ -215,7 +268,8 @@ void Popout::paint(const ms_canvas_target &t) {
     c->scale(s, s);
     ui_.begin(c, gpu_, cfg_.theme, host_.timeMs(), cfg_.radius, w_, h_);
     const kit::Palette &P = ui_.pal();
-    kit::fill(ui_, {0, 0, w_, h_}, cfg_.radius, ui::alpha(P.windowCard, cfg_.theme.glass ? 0.55f : 0.96f));
+    if (!ui::drawStyledFrame(c, ui::FrameKind::Popout, SkRect::MakeWH(w_, h_)))  // a bar style's outline (ui/frame_style.hpp)
+        kit::fill(ui_, {0, 0, w_, h_}, cfg_.radius, ui::alpha(P.windowCard, cfg_.theme.glass ? 0.55f : 0.96f));
     bool ok = false;
     if (surface_) ok = ext::paintSurface(*surface_, ui_, {0, 0, w_, h_});
     if (!ok) {

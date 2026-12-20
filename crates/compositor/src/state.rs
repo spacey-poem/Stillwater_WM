@@ -202,6 +202,8 @@ pub struct State {
     pub caps_down: Option<Option<u32>>,
     /// Input from a remote desktop session (ms_host.remote_input).
     pub remote: crate::remote_input::Remote,
+    /// Scroll capture's damage watches (window_probe.rs).
+    pub probe: crate::window_probe::WindowProbe,
     /// The latched mask last told to the plugin (MS_KEY_LATCHED).
     pub sticky_told: u32,
     /// The primary output's picture level for the plugin (luminance_watch).
@@ -429,6 +431,7 @@ impl State {
             game_keys: false,
             caps_down: None,
             remote: Default::default(),
+            probe: Default::default(),
             sticky_told: 0,
             luminance: crate::luminance::Luminance::default(),
             plugin_gesture_kind: None,
@@ -513,13 +516,13 @@ impl State {
         Ok(())
     }
 
-    /// SET_MONITOR_MAX_WINDOWS: an extra output's tile limit (the plugin reads it).
+    /// SET_MONITOR_MAX_WINDOWS: a monitor's tile limit, the main one's too (the plugin reads it; within what fits).
     pub fn set_monitor_max_windows(&mut self, name: &str, max_windows: u32) -> Result<(), String> {
         if !self.outputs.iter().any(|o| o.name() == name) {
             return Err(format!("unknown monitor: {name}"));
         }
         let mut persisted = crate::config::load_persisted_monitors();
-        persisted.entry(name.to_string()).or_default().max_windows = (max_windows > 0).then_some(max_windows.min(8));
+        persisted.entry(name.to_string()).or_default().max_windows = (max_windows > 0).then_some(max_windows.min(16));
         crate::config::save_persisted_monitors(&persisted);
         self.outputs_changed();
         Ok(())

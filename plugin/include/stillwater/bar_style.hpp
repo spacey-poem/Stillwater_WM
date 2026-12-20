@@ -1,5 +1,6 @@
 #pragma once
-// Bar styles: the shell's bar and the frame its popouts hang in, as plugins.
+// Bar styles: the shell's bar and the frame its popouts hang in (the interface layer's own
+// interface; third parties write a WASM `bar-style`, docs/plugins.md).
 //
 // A style is a bar (a ui::BarView: it lays itself out, paints its canvas, hit-tests and reports
 // where each popout opens) plus a spec saying where it sits and how the popouts are framed:
@@ -7,11 +8,8 @@
 // cards. The popouts' content is the same whatever the style; only the frame differs.
 //
 // The built-in styles (the top bar, the islands, the side bar, the bottom bar) are registered
-// in the interface layer itself. Installable ones are .so files exporting
-// stillwater_bar_style_create (STILLWATER_BAR_STYLE_PLUGIN below), loaded from
-// $XDG_DATA_HOME/stillwater/bar-styles/, /usr/local/lib/stillwater/bar-styles/ and
-// /usr/lib/stillwater/bar-styles/ (owned by you or root, not group/other writable), or from the
-// paths in $STILLWATER_BAR_STYLES. They are read when the interface layer (re)loads.
+// in the interface layer itself; WASM plugins' styles join them through ext/ext_bar.hpp. No .so
+// is loaded for a style.
 //
 // The bar's input is BarModel (ui/topbar.hpp): the workspaces and their windows, the status
 // icons, what's playing, the pins and the quick actions, already gathered by the host. A style
@@ -50,6 +48,11 @@ struct BarStyleSpec {
     // that edge: the compact strip on top, the dock's width on a side or the bottom).
     int thickness = 0;
     int position = 100;  // ordering in Settings
+    // The heights a person may choose for it (Settings' slider; a plugin's style only), and a
+    // plugin's: whether it is sealed (docs/plugins.md "Sealed bars") and whose it is.
+    int minThickness = 16, maxThickness = 160;
+    bool sealed = false;
+    std::string package, packageName;
 };
 
 // What a style is given to build its bar with.
@@ -57,6 +60,7 @@ struct BarStyleContext {
     const Host &host;                                     // the compositor (plugin.hpp)
     ui::Gpu &gpu;                                         // the shared Skia GPU context
     std::function<std::string(const std::string &)> iconPath;  // an app id / icon key -> file
+    int thickness = 0;  // the height the person chose for it (0: the spec's own)
 };
 
 class BarStylePlugin {
@@ -72,9 +76,3 @@ public:
 };
 
 }  // namespace stillwater::bar
-
-#define STILLWATER_BAR_STYLE_PLUGIN(ClassName)                        \
-    extern "C" __attribute__((visibility("default")))                 \
-    stillwater::bar::BarStylePlugin *stillwater_bar_style_create() {  \
-        return new ClassName();                                       \
-    }

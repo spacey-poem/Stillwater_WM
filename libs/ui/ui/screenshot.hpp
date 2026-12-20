@@ -57,6 +57,7 @@ struct ShotConfig {
 };
 
 // What it asks of the glue.
+//   stop      (busy) end the scroll capture now, keeping what it has
 //   save      write `image` (the crop with the annotations) under Pictures/Screenshots
 //   copy      `image` to the clipboard (close: then close, Enter's copy-and-close)
 //   copytext  `text` to the clipboard
@@ -79,6 +80,13 @@ public:
     bool isOpen() const { return open_; }
     // A capture: `image` premultiplied, `scale` its pixels per logical px.
     void open(sk_sp<SkImage> image, double scale);
+    // A scroll capture's picture as it grows: open with the tools off (only Stop and Close), the
+    // picture replaced as rows come (the view follows its end), `ready` turns the tools on.
+    void openBusy(sk_sp<SkImage> image, double scale, const std::string &status);
+    void setImage(sk_sp<SkImage> image);
+    void setStatus(const std::string &status);
+    void ready(const std::string &message);
+    bool busy() const { return open_ && busy_; }
     void close();
     void update(const ShotConfig &cfg);
 
@@ -111,6 +119,8 @@ private:
         kit::Box stage;   // where the image may go
         kit::Box image;   // the image as drawn
         float vs = 1;     // view px per image px
+        float maxScroll = 0;  // a picture taller than the stage scrolls
+        float maxScrollX = 0; // one wider than it, sideways
         kit::Box ocr;     // the text panel (w 0: hidden)
         kit::Box toolbar;
     };
@@ -149,6 +159,7 @@ private:
     void repeatStop();
     void draw();
     void drawStage(const Layout &l);
+    void drawPicture(const Layout &l);
     void drawToolbar(const Layout &l);
     void drawOcr(const Layout &l);
 
@@ -162,6 +173,11 @@ private:
     double px_ = -1e4, py_ = -1e4;  // the pointer on the screen
 
     sk_sp<SkImage> image_;
+    bool busy_ = false;
+    std::string status_;
+    float scroll_ = 0;     // a tall picture's view, from its top (view px)
+    float scrollX_ = 0;    // a wide one's, from its left
+    bool follow_ = true;   // busy: the view stays at the picture's end
     double imgScale_ = 1;
     int imgW_ = 0, imgH_ = 0;
     float cropX_ = 0, cropY_ = 0, cropW_ = 0, cropH_ = 0;

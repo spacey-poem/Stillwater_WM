@@ -180,27 +180,28 @@ void Interface::dragPointer() {
     dragTarget();
 }
 
+int Interface::iconWorkspaceAt(double x, double y) const {
+    if (homeIcon_.w > 0 && inside(homeIcon_, x, y)) return 0;
+    for (const auto &[id, r] : winIcons_) {
+        auto it = world.windows.find(id);
+        if (it == world.windows.end() || !inside(r, x, y)) continue;
+        const Window &w = it->second;
+        if (!w.mapped() || w.minimized() || pips_.count(id) || w.workspace == 0) continue;
+        return static_cast<int>(w.workspace);
+    }
+    return -1;
+}
+
 // Over a window's icon in the bar (or the home icon): held there, the view
 // switches to its workspace (the desktop's) for the drop. Not zoomed out
 // (the strip is there for that), and not to a workspace that's full.
 void Interface::dragIcons() {
     int hover = -1;
     if (!drag_.zoomed) {
-        if (homeIcon_.w > 0 && inside(homeIcon_, pointerX_, pointerY_)) {
-            hover = 0;
-        } else {
-            for (auto &[id, r] : winIcons_) {
-                auto it = world.windows.find(id);
-                if (it == world.windows.end() || !inside(r, pointerX_, pointerY_)) continue;
-                const Window &w = it->second;
-                if (!w.mapped() || w.minimized() || pips_.count(id) || w.workspace == 0) continue;
-                hover = static_cast<int>(w.workspace);
-                break;
-            }
-        }
+        hover = iconWorkspaceAt(pointerX_, pointerY_);
         // Room for one more: its own workspace always has room for it.
         const uint32_t ws = hover > 0 ? static_cast<uint32_t>(hover) : 0;
-        if (ws && ws != drag_.ws && tiles_.count(ws) && static_cast<int>(tiles_.at(ws).count()) >= settings_.maxWindowsPerWorkspace) hover = -1;
+        if (ws && ws != drag_.ws && tiles_.count(ws) && static_cast<int>(tiles_.at(ws).count()) >= mainLimit()) hover = -1;
     }
     if (hover == drag_.iconHover) return;
     drag_.iconHover = hover;
@@ -1026,7 +1027,7 @@ void Interface::dragTarget() {
         target = Drag::Desktop;
     } else if (onSpace && ws != 0) {
         // Not into a full workspace.
-        const bool full = tiles_.count(ws) && static_cast<int>(tiles_.at(ws).count()) >= settings_.maxWindowsPerWorkspace;
+        const bool full = tiles_.count(ws) && static_cast<int>(tiles_.at(ws).count()) >= mainLimit();
         if (!full && dragSlotAt(ws, lx, ly, place)) target = Drag::Workspace;
     }
     if (target != Drag::Workspace && target != Drag::Gap) ws = drag_.ws;

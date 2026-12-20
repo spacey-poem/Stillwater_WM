@@ -59,7 +59,7 @@ impl State {
     }
 
     pub fn swipe_begin(&mut self, fingers: u32) {
-        self.swipe = SwipeState { active: true, forward: fingers != 3, ..Default::default() };
+        self.swipe = SwipeState { active: true, forward: !(fingers == 3 || fingers == 4), ..Default::default() };
         if self.swipe.forward {
             let pointer = self.pointer.clone();
             let serial = SERIAL_COUNTER.next_serial();

@@ -51,7 +51,6 @@ std::string buildStamp() {
 
 struct SwrApi {
     void *dl = nullptr;
-    decltype(&swr_set_cache_dir) set_cache_dir = nullptr;
     decltype(&swr_plugin_load) plugin_load = nullptr;
     decltype(&swr_plugin_free) plugin_free = nullptr;
     decltype(&swr_plugin_init) plugin_init = nullptr;
@@ -72,7 +71,9 @@ struct SwrApi {
         auto open = [](const char *p) -> void * {
             return p && *p ? ::dlopen(p, RTLD_NOW | RTLD_LOCAL) : nullptr;
         };
+#ifdef MYSHELL_DEV_OVERRIDES
         if (::getuid() == ::geteuid()) dl = open(std::getenv("STILLWATER_WASM_LIB"));
+#endif
         if (!dl) dl = open(MYSHELL_WASM_LIB);
         if (!dl) dl = open("libstillwater_wasm.so");
         if (!dl) {
@@ -83,16 +84,12 @@ struct SwrApi {
             fn = reinterpret_cast<std::decay_t<decltype(fn)>>(::dlsym(dl, name));
             return fn != nullptr;
         };
-        ok = loadSym(set_cache_dir, "swr_set_cache_dir") && loadSym(plugin_load, "swr_plugin_load") &&
+        ok = loadSym(plugin_load, "swr_plugin_load") &&
              loadSym(plugin_free, "swr_plugin_free") && loadSym(plugin_init, "swr_plugin_init") &&
              loadSym(last_error, "swr_plugin_last_error") && loadSym(buf_free, "swr_buf_free") &&
              loadSym(out_value, "swr_out_value") && loadSym(ime_focus, "swr_ime_focus") &&
              loadSym(ime_reset, "swr_ime_reset") && loadSym(ime_key, "swr_ime_key") &&
              loadSym(ime_surrounding, "swr_ime_surrounding") && loadSym(ime_pick, "swr_ime_pick");
-        if (ok) {
-            const std::string cache = plugins::cacheDir();
-            if (!cache.empty()) set_cache_dir({cache.data(), cache.size()});
-        }
         return ok;
     }
 };

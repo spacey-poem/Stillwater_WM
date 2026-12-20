@@ -468,7 +468,7 @@ bool sendWmMonitorPrimary(const std::string &name) {
 bool sendWmMonitorMaxWindows(const std::string &name, int maxWindows) {
     if (name.empty()) return false;
     std::ostringstream msg;
-    msg << "SET_MONITOR_MAX_WINDOWS " << name << ' ' << std::clamp(maxWindows, 0, 4) << '\n';
+    msg << "SET_MONITOR_MAX_WINDOWS " << name << ' ' << std::clamp(maxWindows, 0, 16) << '\n';
     return sendMonitorLine(msg.str());
 }
 

@@ -15,6 +15,16 @@
 
 namespace stillwater::storage {
 
+// The first thing in main() of the two programs that may open app storage (role "app": stillwater-app,
+// "files": Files). An installed one becomes itself again through stillwater-storage-pass, which
+// brings the pass the daemon asks for (docs/storage.md "Who can reach a space"), with the same
+// arguments and pid; this returns in the second run, or at once for a program that isn't the
+// installed one, or without the storage service: then it runs on, without storage.
+void becomeTrusted(const char *role, int argc, char **argv);
+// Who signed the app this process runs (plugins/signature.hpp's key, "" nobody): sent with each openApp,
+// and kept by the daemon as the only one that may open that app's space from then on.
+void setPublisher(std::string key);
+
 // The daemon's socket (STILLWATER_STORAGED_SOCKET overrides it, for tests).
 std::string socketPath();
 

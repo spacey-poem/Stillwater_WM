@@ -55,6 +55,77 @@ interface bar-model {
     }
 }
 
+/// A sealed bar that lays out the host's content itself (manifest `"sealed": {"layout": true}`).
+/// The plugin never learns what is in a slot (which app, its title, which shortcut): only its kind
+/// and a handle, stable while the slot lasts and unrelated to any id outside this bar. It places each
+/// slot; the host draws what is in it (the app's icon, the status glyph or the style's icon pack, the
+/// clock), its hover and open fills, and runs its clicks, menus and popouts. Call `slots` when
+/// `update` comes (the host sends one whenever the slots change), then `place`.
+interface bar-layout {
+    use types.{rect};
+    use surface.{surface};
+
+    enum slot-kind { start, app, status, shortcut, clock, notifications }
+
+    record slot {
+        handle: u32,
+        kind: slot-kind,
+        /// Apps: their workspace's group, 0, 1, ... in the strip's order (minimized and not-running
+        /// pins: the last group). Others: 0.
+        group: u32,
+        pinned: bool,
+        running: bool,
+        focused: bool,
+        minimized: bool,
+        /// Status: its key ("battery", "wifi", ...: bar-state's status); else "".
+        status: string,
+        /// Apps, for an offline bar only (docs/plugins.md "Offline bars"): its app id and its window's
+        /// title ("" for a pin with no window). Every other bar gets "".
+        app-id: string,
+        title: string,
+        /// Status slots of a plugin's bar widget, for an offline bar only: the widget ("<package>/<widget>")
+        /// and its latest `bar-widget-host.publish` snapshot (empty unless it shares with bars).
+        /// Its size is the host's: a placement only moves it (centred in the rect given).
+        widget: string,
+        data: list<tuple<string, string>>,
+    }
+
+    enum axis { horizontal, vertical }
+
+    record flow {
+        /// The bar's main direction: horizontal along a top or bottom bar, vertical along a side one.
+        axis: axis,
+        /// The app slots placed with `scrolls` move with the wheel along `axis` when they don't fit:
+        /// the host keeps the offset (`scroll-offset`) and clips them to `scroll-area`.
+        scroll: bool,
+        scroll-area: rect,
+    }
+
+    record placement {
+        handle: u32,
+        /// In the bar's logical px; a slot not placed isn't shown.
+        rect: rect,
+        /// The icon's side (0: the host's, from the rect).
+        icon-size: f32,
+        /// 0-1: the host draws the slot's content this faded (a hidden slot: 0).
+        opacity: f32,
+        scrolls: bool,
+    }
+
+    slots: func(bar: borrow<surface>) -> list<slot>;
+    place: func(bar: borrow<surface>, flow: flow, placements: list<placement>);
+    /// How far the scrolling slots are moved now (logical px, along the flow's axis).
+    scroll-offset: func(bar: borrow<surface>) -> f32;
+
+    /// What `bar.paint` is painting now (docs/plugins.md "Frames: the launcher and widget outlines"):
+    /// the bar itself, or one of the frames the style's manifest lists (`"frames"`; any sealed bar,
+    /// laid out or not). A frame is painted on a canvas of its own size (`canvas.extent`): the
+    /// launcher's own, a popout's or a card's at one canonical size the host nine-slices. The host asks
+    /// for frames whenever it asks for the bar, never when a launcher or widget opens.
+    enum frame-kind { bar, launcher, popout, card }
+    painting: func(bar: borrow<surface>) -> frame-kind;
+}
+
 /// A whole bar. The style's spec (edge, frame, thickness, ...) is in the manifest.
 interface bar-style {
     use types.{rect};

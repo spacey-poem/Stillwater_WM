@@ -12,6 +12,10 @@ interface host {
     /// Wall-clock time: seconds since the epoch and the local zone's offset from UTC in seconds.
     wall-clock: func() -> tuple<s64, s32>;
 
+    /// `len` random bytes (1024 at most) from the system's secure generator: for secrets, such as a
+    /// sign-in's state and PKCE verifier. Never make those from the clock.
+    random-bytes: func(len: u32) -> list<u8>;
+
     /// One-shot or repeating; the exported `plugin.timer` is called with the id. Timers die with
     /// the instance (a reload starts none: re-arm them in `plugin.init`).
     timer-start: func(ms: u32, repeat: bool) -> u32;

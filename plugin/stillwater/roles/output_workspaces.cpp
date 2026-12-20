@@ -81,14 +81,31 @@ uint32_t Interface::extraOutputOf(const Window &w) const {
     return w.output && world.extraOutput(w.output) ? w.output : 0;
 }
 
+uint32_t Interface::stripWorkspaceOf(const Window &w, bool current) const {
+    if (!w.mapped() || w.minimized() || pips_.count(w.id) || extraOutputOf(w) != 0) return kNoWorkspace;
+    const uint32_t tiled = tiledWorkspaceOf(w.id);
+    if (tiled != kNoWorkspace) return tiled;
+    return w.floating() && current ? w.workspace : kNoWorkspace;
+}
+
+uint32_t Interface::lastUsedStripWorkspace() const {
+    const bool current = wsCount() == world.workspaces.count;
+    auto isDynamic = [this](uint32_t ws) { return ws != kNoWorkspace && ws != 0 && fixedOf(ws) == 0; };
+    for (uint64_t id : focusOrder_)
+        if (auto it = world.windows.find(id); it != world.windows.end())
+            if (const uint32_t ws = stripWorkspaceOf(it->second, current); isDynamic(ws)) return ws;
+    for (auto &[id, w] : world.windows)
+        if (const uint32_t ws = stripWorkspaceOf(w, current); isDynamic(ws)) return ws;
+    return 0;
+}
+
 uint64_t Interface::lastUsedOn(uint32_t output, uint32_t ws, uint64_t but) const {
     // The world's workspace numbers lag an insert just made; a floating window's is all there is.
     const bool current = wsCount() == world.workspaces.count;
     auto there = [&](const Window &w) {
-        if (w.id == but || !w.mapped() || w.minimized() || pips_.count(w.id) || extraOutputOf(w) != output) return false;
-        if (output) return true;
-        const uint32_t tiled = tiledWorkspaceOf(w.id);
-        return tiled != kNoWorkspace ? tiled == ws : w.floating() && current && w.workspace == ws;
+        if (w.id == but) return false;
+        if (output) return w.mapped() && !w.minimized() && !pips_.count(w.id) && extraOutputOf(w) == output;
+        return stripWorkspaceOf(w, current) == ws;
     };
     for (uint64_t id : focusOrder_)
         if (auto it = world.windows.find(id); it != world.windows.end() && there(it->second)) return id;
@@ -159,7 +176,7 @@ void Interface::outputToWorkspace(uint64_t id, uint32_t at) {
     releaseFromOutput(id, at);
     host.moveToWorkspace(id, at);
     if (tiles(w)) {
-        tiles_[at].addWindow(id);
+        tileTree(at).addWindow(id);
         layoutWorkspace(at, id);
     } else {
         host.item(w.surface, Item().reset(MS_ITEM_RECT | MS_ITEM_CONFIGURE));  // where the core floats it
@@ -251,7 +268,7 @@ bool Interface::moveToMonitor(int dx, int dy) {
     // The main one: the workspace in view if it has room, else a new one after it.
     uint32_t at = world.workspaces.active;
     const bool alone = f->fullscreen() || f->maximized();
-    if (at == 0 || fixedOf(at) == kGameFixed || (tiles(*f) && (alone ? !tiles_[at].empty() : static_cast<int>(tiles_[at].count()) >= settings_.maxWindowsPerWorkspace))) {
+    if (at == 0 || fixedOf(at) == kGameFixed || (tiles(*f) && (alone ? !tiles_[at].empty() : static_cast<int>(tiles_[at].count()) >= mainLimit()))) {
         ++at;
         if (!insertWorkspace(at)) return false;
     }
@@ -326,7 +343,7 @@ void Interface::settleNumbered() {
             }
             const uint32_t was = tiledWorkspaceOf(wid);
             if (was != kNoWorkspace) tiles_[was].remove(wid);
-            tiles_[over].addWindow(wid);
+            tileTree(over).addWindow(wid);
             host.moveToWorkspace(wid, over);
         }
         if (over != kNoWorkspace) layoutWorkspace(over);

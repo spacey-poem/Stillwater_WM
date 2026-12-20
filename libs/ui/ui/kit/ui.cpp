@@ -295,7 +295,7 @@ const Ui::Hit *Ui::find(const std::string &id) const {
     return nullptr;
 }
 
-std::string Ui::topAt(float x, float y, uint32_t want) const {
+const Ui::Hit *Ui::topHit(float x, float y, uint32_t want) const {
     for (auto it = live_.rbegin(); it != live_.rend(); ++it) {
         const Hit &h = *it;
         if (!(h.flags & want)) continue;
@@ -307,9 +307,14 @@ std::string Ui::topAt(float x, float y, uint32_t want) const {
             const float qy = std::max({h.box.y + r - y, 0.f, y - (h.box.bottom() - r)});
             if (qx > 0 && qy > 0 && qx * qx + qy * qy > r * r) continue;
         }
-        return h.id;
+        return &h;
     }
-    return {};
+    return nullptr;
+}
+
+std::string Ui::topAt(float x, float y, uint32_t want) const {
+    const Hit *h = topHit(x, y, want);
+    return h ? h->id : std::string();
 }
 
 void Ui::rehover() {
@@ -432,6 +437,17 @@ bool Ui::lastClickIn(Box b, SkPoint *out) const {
 }
 
 std::string Ui::under(uint32_t flags) const { return pointerIn_ ? topAt(px_, py_, flags) : std::string(); }
+
+Event Ui::underEvent(uint32_t flags) const {
+    const Hit *h = pointerIn_ ? topHit(px_, py_, flags) : nullptr;
+    return h ? eventFor(Event::None, *h, 0) : Event{};
+}
+
+void Ui::cancelPress() {
+    active_.clear();
+    holdPending_ = holdFired_ = dragMoved_ = false;
+    dirty_ = true;
+}
 
 void Ui::reset() {
     hot_.clear();

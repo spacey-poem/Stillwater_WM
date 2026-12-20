@@ -80,6 +80,7 @@ struct Transfers::Control {
     uint64_t id = 0;
     bool move = false, extract = false;
     std::vector<std::string> sources;
+    std::unordered_map<std::string, Transfers::ItemOptions> itemOptions;
     std::string dest;
     std::function<void()> wake;
 
@@ -276,12 +277,25 @@ private:
                 markSkipped(src);
                 return Outcome::Skipped;
             }
-            if (c_->move && fs::path(src).parent_path() == fs::path(c_->dest)) {  // already there
+            Transfers::ItemOptions opt;
+            if (auto it = c_->itemOptions.find(src); it != c_->itemOptions.end()) opt = it->second;
+            const std::string chosenName = opt.targetName.empty() ? nameOf(src) : opt.targetName;
+            if (c_->move && fs::path(src).parent_path() == fs::path(c_->dest) && chosenName == nameOf(src)) {  // already there
                 std::lock_guard l(c_->m);
                 c_->handled.insert(src);
                 return Outcome::Ok;
             }
-            target = join(c_->dest, ops::freeName(c_->dest, nameOf(src), !S_ISDIR(st.st_mode)));
+            if (opt.replace) {
+                target = join(c_->dest, chosenName);
+                if (target != src) {
+                    std::error_code ec;
+                    fs::remove_all(target, ec);
+                } else {
+                    target = join(c_->dest, ops::freeName(c_->dest, chosenName, !S_ISDIR(st.st_mode)));
+                }
+            } else {
+                target = join(c_->dest, ops::freeName(c_->dest, chosenName, !S_ISDIR(st.st_mode)));
+            }
             if (c_->move) {
                 beat(src, target);
                 if (::rename(src.c_str(), target.c_str()) == 0) {
@@ -511,12 +525,14 @@ Transfers::~Transfers() {
     }
 }
 
-uint64_t Transfers::start(bool move, std::vector<std::string> sources, std::string dest, bool extract) {
+uint64_t Transfers::start(bool move, std::vector<std::string> sources, std::string dest, bool extract,
+                          std::unordered_map<std::string, ItemOptions> itemOptions) {
     auto c = std::make_shared<Control>();
     c->id = nextId_++;
     c->move = move;
     c->extract = extract;
     for (auto &s : sources) s = fs::path(s).lexically_normal().string();
+    for (auto &[k, v] : itemOptions) c->itemOptions[fs::path(k).lexically_normal().string()] = std::move(v);
     c->sources = std::move(sources);
     c->dest = fs::path(dest).lexically_normal().string();
     c->wake = wake_;

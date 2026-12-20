@@ -1,0 +1,18 @@
+{
+  "id": "dev.example.tidegauge",
+  "name": "Tidegauge",
+  "version": "0.1.0",
+  "sdk": "^1.0",
+  "author": "Example",
+  "description": "A bar widget with network access that shares its readings with offline bars. It never learns which bar is in use or whether one reads it.",
+  "parts": { "shell": "shell.wasm" },
+  "permissions": ["net"],
+  "net": ["api.example.com"],
+  "contributes": {
+    "barWidgets": [
+      { "id": "gauge", "title": "Tidegauge", "icon": "waves", "shareWithBars": true,
+        "popout": { "width": 280, "height": 160 } }
+    ],
+    "commands": [ { "id": "status", "title": "What has it published? (tests)" } ]
+  }
+}

@@ -27,26 +27,6 @@ std::string capsSummary(uint32_t caps) {
     return out;
 }
 
-std::vector<std::string> discoverSoPlugins(const char *subdir) {
-    std::vector<std::string> out;
-    std::vector<std::filesystem::path> dirs;
-    if (const char *xdg = std::getenv("XDG_DATA_HOME"); xdg && *xdg) {
-        dirs.push_back(std::filesystem::path(xdg) / "stillwater" / subdir);
-    } else if (const char *home = std::getenv("HOME"); home && *home) {
-        dirs.push_back(std::filesystem::path(home) / ".local" / "share" / "stillwater" / subdir);
-    }
-    dirs.push_back(std::filesystem::path("/usr/local/lib/stillwater") / subdir);
-    dirs.push_back(std::filesystem::path("/usr/lib/stillwater") / subdir);
-    for (const auto &d : dirs) {
-        std::error_code ec;
-        if (!std::filesystem::is_directory(d, ec)) continue;
-        for (const auto &e : std::filesystem::directory_iterator(d, ec)) {
-            if (e.path().extension() == ".so") out.push_back(e.path().string());
-        }
-    }
-    return out;
-}
-
 } // namespace
 
 void App::pluginsPage(float x, float &y, float w) {
@@ -59,7 +39,7 @@ void App::pluginsPage(float x, float &y, float w) {
     if (recs.empty()) {
         card({x, y, w, 84.f});
         row("plugins/none", "No settings plugins loaded",
-            "Place signed/owned .so plugins in ~/.local/share/stillwater/settings-plugins or /usr/local/lib/stillwater/settings-plugins",
+            "Stillwater's own extra pages (Power, Cooling) aren't installed",
             "extension", x, y, w);
         y += 44.f;
     } else {
@@ -92,39 +72,10 @@ void App::pluginsPage(float x, float &y, float w) {
     }
 
     section("plugins/files", "Files manager plugins", x, y, w);
-    const auto filesSos = discoverSoPlugins("files-plugins");
-    const size_t totalFilesRows = 1 + filesSos.size();
-    card({x, y, w, float(totalFilesRows) * 56.f});
+    card({x, y, w, 56.f});
     row("plugins/files/vault", "Vault", "Built-in encrypted folder plugin (files-neo)", "lock", x, y, w, "Built-in");
-    for (size_t i = 0; i < filesSos.size(); ++i) {
-        fill(ui_, {x + 16, y, w - 32, 1}, 0, fade(P.outlineVariant, 0.35f));
-        const std::filesystem::path p(filesSos[i]);
-        row("plugins/files/ext/" + std::to_string(i), p.filename().string(), p.parent_path().string(), "extension", x, y, w, "External");
-    }
     y += 16.f;
 
-    auto drawSoGroup = [&](const std::string &secId, const std::string &secTitle,
-                           const char *subdir, const char *emptySub, const char *icon) {
-        section(secId, secTitle, x, y, w);
-        const auto sos = discoverSoPlugins(subdir);
-        if (sos.empty()) {
-            card({x, y, w, 64.f});
-            row(secId + "/none", "No plugins installed", emptySub, icon, x, y, w);
-            y += 24.f;
-        } else {
-            card({x, y, w, float(sos.size()) * 56.f});
-            for (size_t i = 0; i < sos.size(); ++i) {
-                if (i > 0) fill(ui_, {x + 16, y, w - 32, 1}, 0, fade(P.outlineVariant, 0.35f));
-                const std::filesystem::path p(sos[i]);
-                row(secId + "/ext/" + std::to_string(i), p.filename().string(), p.parent_path().string(), icon, x, y, w, "External");
-            }
-            y += 16.f;
-        }
-    };
-    drawSoGroup("plugins/bar", "Bar widgets", "bar-widgets",
-                "Install .so widgets into ~/.local/share/stillwater/bar-widgets", "widgets");
-    drawSoGroup("plugins/desktop", "Desktop widgets", "desktop-widgets",
-                "Install .so widgets into ~/.local/share/stillwater/desktop-widgets", "desktop_windows");
 }
 
 bool App::pluginsEvent(const Event &e) {

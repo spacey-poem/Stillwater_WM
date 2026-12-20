@@ -284,15 +284,24 @@ App::App(bool debug, StartOptions opts)
     dnd_.motion = [this](double x, double y) -> uint32_t {
         px_ = x; py_ = y;
         if (mediaViewer_.isOpen() || settingsOpen_) { dropTarget_ = {}; return 0; }
+        const bool effectiveOpen = sidebarOpen_ && !sidebarAutoCollapsed();
+        const bool hover = !effectiveOpen && x >= 0 && x < sidebarW_ && y >= kTitlebarH && y < wl_.height;
+        if (hover != sidebarHover_) { sidebarHover_ = hover; dirty_ = true; }
         const auto t = dropTargetAt(float(x), float(y));
         if (t.kind != dropTarget_.kind || t.path != dropTarget_.path) { dropTarget_ = t; dirty_ = true; }
         return dropAction(t);
     };
-    dnd_.leave = [this] { dropOver_ = false; dropTarget_ = {}; dirty_ = true; };
+    dnd_.leave = [this] {
+        dropOver_ = false;
+        dropTarget_ = {};
+        if (sidebarHover_) sidebarHover_ = false;
+        dirty_ = true;
+    };
     dnd_.drop = [this](double, double, std::vector<std::string> paths, uint32_t action) {
         const auto t = dropTarget_;
         dropOver_ = false;
         dropTarget_ = {};
+        if (sidebarHover_) sidebarHover_ = false;
         dirty_ = true;
         performDrop(t, std::move(paths), action == wl::Dnd::kMove);
     };
@@ -1353,10 +1362,24 @@ App::DropTarget App::dropTargetAt(float x, float y) const {
     for (const auto &d : dragPaths_) {
         if (!itemOrFsIsDir(fsModel_.items(), d)) { allDirs = false; break; }
     }
+    auto isProtectedRoot = [&](const std::string &p) {
+        if (p.empty() || p == "/") return true;
+        for (const auto &pl : fsModel_.places()) {
+            if ((pl.section == "Cloud" || pl.section == "Vaults" || pl.section == "Protected" || pl.id == "computer") && pl.path == p)
+                return true;
+        }
+        for (const auto &nr : registry_.namedRoots()) {
+            if (nr.path == p) return true;
+        }
+        return false;
+    };
     if (x < sidebarW_ && y >= kTitlebarH) {
         if (const auto *pl = placeAt(x, y)) {
             if (pl->id == "trash") return {DropTarget::Trash, pl->path};
-            if (!pl->path.empty() && pl->path[0] == '/') return {DropTarget::Place, pl->path};
+            if (pl->id == "recent" || pl->id == "computer" || pl->section == "Cloud" || pl->section == "Vaults" || pl->section == "Protected")
+                return {};
+            if (!pl->path.empty() && pl->path[0] == '/' && pl->path != "/" && ::access(pl->path.c_str(), W_OK) == 0)
+                return {DropTarget::Place, pl->path};
             return {};
         }
         if (allDirs && shortcutsZone_.w > 0.f && shortcutsZone_.contains(x, y)) return {DropTarget::Bookmark, ""};
@@ -1370,10 +1393,13 @@ App::DropTarget App::dropTargetAt(float x, float y) const {
     const int i = itemAt(x, y);
     const auto &items = fsModel_.items();
     if (i >= 0 && size_t(i) < items.size() && items[size_t(i)].isDir && !items[size_t(i)].path.empty() &&
-        items[size_t(i)].path[0] == '/' && !inDrag(items[size_t(i)].path)) {
+        items[size_t(i)].path[0] == '/' && !isProtectedRoot(items[size_t(i)].path) && !inDrag(items[size_t(i)].path)) {
         return {DropTarget::Folder, items[size_t(i)].path};
     }
-    if (!currentPath_.empty() && currentPath_[0] == '/' && !fsModel_.isRecent()) return {DropTarget::View, currentPath_};
+    if (!currentPath_.empty() && currentPath_[0] == '/' && !fsModel_.isRecent() && !inTrashView() &&
+        !isProtectedRoot(currentPath_) && ::access(currentPath_.c_str(), W_OK) == 0) {
+        return {DropTarget::View, currentPath_};
+    }
     if (fsModel_.isStack() && !dragOut_) return {DropTarget::Stack, currentPath_};  // into the stack shown
     return {};
 }
@@ -1477,12 +1503,105 @@ void App::performDrop(const DropTarget &t, std::vector<std::string> paths, bool 
     startTransfer(std::move(paths), t.path, move);
 }
 
-// Copies or moves `paths` into `dest` (transfers.hpp); a card shows the job
+bool App::canPasteHere() const {
+    if (!canPaste()) return false;
+    if (fsModel_.isRecent() || inTrashView() || fsModel_.isStack() || inArchive()) return false;
+    if (currentPath_.empty() || currentPath_[0] != '/') return false;
+    return ::access(currentPath_.c_str(), W_OK) == 0;
+}
+
+// Copies or moves `paths` into `dest` (transfers.hpp); checks for name conflicts first
 void App::startTransfer(std::vector<std::string> paths, std::string dest, bool move) {
     if (paths.empty() || dest.empty()) return;
-    if (move) transfers_.move(std::move(paths), std::move(dest));
-    else transfers_.copy(std::move(paths), std::move(dest));
+    conflictDlg_ = {};
+    conflictDlg_.dest = std::move(dest);
+    conflictDlg_.move = move;
+    conflictDlg_.sources = std::move(paths);
+    conflictDlg_.index = 0;
+    advanceConflicts();
+}
+
+void App::advanceConflicts() {
+    namespace fs = std::filesystem;
+    const std::string destNorm = fs::path(conflictDlg_.dest).lexically_normal().string();
+    while (conflictDlg_.index < conflictDlg_.sources.size()) {
+        const std::string &src = conflictDlg_.sources[conflictDlg_.index];
+        const std::string srcNorm = fs::path(src).lexically_normal().string();
+        const std::string parentNorm = fs::path(srcNorm).parent_path().string();
+        // Same-folder move is a no-op; same-folder copy is an intentional duplicate ("name (2).ext")
+        if (parentNorm != destNorm) {
+            const std::string name = fs::path(srcNorm).filename().string();
+            const std::string target = (destNorm == "/" ? "" : destNorm) + "/" + name;
+            std::error_code ec;
+            if (fs::symlink_status(target, ec).type() != fs::file_type::not_found) {
+                const bool isDir = fs::is_directory(srcNorm, ec);
+                conflictDlg_.open = true;
+                conflictDlg_.error.clear();
+                conflictDlg_.edit.set(ops::freeName(destNorm, name, !isDir), monoMs());
+                conflictDlg_.edit.all = true;
+                focus(10);
+                dirty_ = true;
+                return;
+            }
+        }
+        ++conflictDlg_.index;
+    }
+
+    std::vector<std::string> remaining;
+    remaining.reserve(conflictDlg_.sources.size());
+    for (const auto &s : conflictDlg_.sources) {
+        if (!conflictDlg_.skipped.count(s)) remaining.push_back(s);
+    }
+    const bool move = conflictDlg_.move;
+    std::string dest = std::move(conflictDlg_.dest);
+    auto options = std::move(conflictDlg_.options);
+    conflictDlg_ = {};
+    focus(0);
+    if (!remaining.empty()) {
+        if (move) transfers_.move(std::move(remaining), std::move(dest), std::move(options));
+        else transfers_.copy(std::move(remaining), std::move(dest), false, std::move(options));
+    }
     dirty_ = true;
+}
+
+void App::resolveConflictReplace() {
+    if (!conflictDlg_.open || conflictDlg_.index >= conflictDlg_.sources.size()) return;
+    const std::string &src = conflictDlg_.sources[conflictDlg_.index];
+    conflictDlg_.options[src].replace = true;
+    ++conflictDlg_.index;
+    advanceConflicts();
+}
+
+void App::resolveConflictKeepBoth() {
+    if (!conflictDlg_.open || conflictDlg_.index >= conflictDlg_.sources.size()) return;
+    const std::string &src = conflictDlg_.sources[conflictDlg_.index];
+    std::error_code ec;
+    const bool isDir = std::filesystem::is_directory(src, ec);
+    const std::string name = std::filesystem::path(src).filename().string();
+    conflictDlg_.options[src].targetName = ops::freeName(conflictDlg_.dest, name, !isDir);
+    ++conflictDlg_.index;
+    advanceConflicts();
+}
+
+void App::resolveConflictRename() {
+    if (!conflictDlg_.open || conflictDlg_.index >= conflictDlg_.sources.size()) return;
+    const std::string err = ops::checkName(conflictDlg_.dest, conflictDlg_.edit.text);
+    if (!err.empty()) {
+        conflictDlg_.error = err;
+        dirty_ = true;
+        return;
+    }
+    const std::string &src = conflictDlg_.sources[conflictDlg_.index];
+    conflictDlg_.options[src].targetName = conflictDlg_.edit.text;
+    ++conflictDlg_.index;
+    advanceConflicts();
+}
+
+void App::resolveConflictSkip() {
+    if (!conflictDlg_.open || conflictDlg_.index >= conflictDlg_.sources.size()) return;
+    conflictDlg_.skipped.insert(conflictDlg_.sources[conflictDlg_.index]);
+    ++conflictDlg_.index;
+    advanceConflicts();
 }
 
 void App::collectTransfers() {
@@ -1940,7 +2059,12 @@ void App::dropOverlay() {
     switch (dropTarget_.kind) {
     case DropTarget::Folder: {
         auto it = tileRects_.find(dropTarget_.path);
-        if (it != tileRects_.end()) ring(it->second, 12.f);
+        if (it != tileRects_.end()) {
+            const float panelX = float(wl_.width) - folderPanelW();
+            const float statusY = float(wl_.height) - statusBarH();
+            kit::Ui::Scope clip(ui_, {contentLeft_, kTitlebarH, std::max(0.f, panelX - contentLeft_), std::max(0.f, statusY - kTitlebarH)});
+            ring(it->second, 12.f);
+        }
         break;
     }
     case DropTarget::Place:
@@ -2359,13 +2483,14 @@ const PlaceItem *App::placeAt(double x, double y) const {
     const float sw = sidebarW_;
     const float itemW = sw - 16.f;
     const float groupH = 30.f;
-    float curY = kTitlebarH + 12.f;
+    if (y >= float(wl_.height) - 46.f - 6.f) return nullptr;  // below the list (Settings)
+    float curY = kTitlebarH + 12.f - sidebarScroll_;
     std::string currentSec;
 
     for (const auto &pl : fsModel_.places()) {
         if (pl.section != currentSec) {
             currentSec = pl.section;
-            if (curY > kTitlebarH + 16.f) {
+            if (curY + sidebarScroll_ > kTitlebarH + 16.f) {
                 curY += 16.f;
             }
             curY += groupH;
@@ -2401,6 +2526,7 @@ kit::LineEdit &App::editFor(int f) {
     if (f == 7) return page_.docUi.find;
     if (f == 8) return page_.docUi.props[std::clamp(page_.docUi.propFocus, 0, 11)];
     if (f == 9) return page_.docUi.tagIn;
+    if (f == 10) return conflictDlg_.edit;
     return filterEdit_;
 }
 
@@ -2623,6 +2749,7 @@ void App::paint() {
     }
     SkCanvas *recCanvas = frameDamage_.begin(wl_.width, wl_.height, wl_.scale);
     ui_.begin(recCanvas, egl_.gpu(), theme_, now, cornerRadius_, wl_.width, wl_.height);
+    ui_.setPixelScale(float(wl_.scale));  // the frame records in logical px; snaps aim at device px
     // The snapshot frames don't record the folder view: keep the tile rectangles the hero flies from.
     if (!(mediaViewer_.isOpen() && viewerSnap_)) heroRects_.clear();
     tileRectsPrev_ = std::move(tileRects_);
@@ -2666,6 +2793,7 @@ void App::paint() {
         if (sidebarW_ > 0.5f) sidebar();
         t3 = traceNow();
         titlebar();
+        if (dropTarget_.kind != DropTarget::None) dropOverlay();
         if (traceOn() && traceNow() - tP0 > 30.0)
             std::fprintf(stderr, "[files-trace]   folderView %.0f, panel %.0f, sidebar %.0f, titlebar %.0f\n",
                          t1 - tP0, t2 - t1, t3 - t2, traceNow() - t3);
@@ -2692,6 +2820,7 @@ void App::paint() {
     toasts();
     if (errDialogOpen_) errorDialog();
     if (nameDlg_.open) nameDialog();
+    if (conflictDlg_.open) conflictDialog();
     if (confirm_.open) confirmDialog();
     if (extractDlg_.open) extractDialog();
     if (pwDlg_.open) passwordDialog();
@@ -2886,7 +3015,7 @@ void App::onButton(uint32_t b, bool down, uint32_t serial) {
         }
     }
 
-    if (b == 0x111 && page_.open && !errDialogOpen_ && !confirm_.open && !nameDlg_.open && !pwDlg_.open && !extractDlg_.open) {
+    if (b == 0x111 && page_.open && !errDialogOpen_ && !confirm_.open && !nameDlg_.open && !conflictDlg_.open && !pwDlg_.open && !extractDlg_.open) {
         if (down) closePage();  // a right click on the page puts it away
         return;
     }
@@ -2994,6 +3123,14 @@ void App::onButton(uint32_t b, bool down, uint32_t serial) {
         if (e.is("namedlg/cancel") || e.is("namedlg/scrim")) { nameDlg_.open = false; focus(0); dirty_ = true; }
         else if (e.is("namedlg/ok")) confirmName();
         else if (down && e.is("namedlg/field")) { focus(4); dirty_ = true; }
+        return;
+    }
+    if (conflictDlg_.open) {
+        if (e.is("conflictdlg/skip") || e.is("conflictdlg/scrim")) resolveConflictSkip();
+        else if (e.is("conflictdlg/replace")) resolveConflictReplace();
+        else if (e.is("conflictdlg/keepboth")) resolveConflictKeepBoth();
+        else if (e.is("conflictdlg/rename")) resolveConflictRename();
+        else if (down && e.is("conflictdlg/field")) { focus(10); dirty_ = true; }
         return;
     }
     if (openWithDialogOpen_) {
@@ -3741,6 +3878,9 @@ void App::onButton(uint32_t b, bool down, uint32_t serial) {
         else if (e.is("status/stacks")) {
             openStacksMenu(stackBtnBox_.right(), stackBtnBox_.y, false);
         }
+        else if (e.is("status/paste")) {
+            pasteClipboard();
+        }
         else if (e.is("stackbar/switch")) {
             openStacksMenu(stackBarTitleBox_.x, stackBarTitleBox_.bottom(), true);
         }
@@ -4340,6 +4480,12 @@ void App::key(uint32_t sym, uint32_t mods, const std::string &utf8) {
         if (sym == XKB_KEY_Escape) { nameDlg_.open = false; focus(0); dirty_ = true; return; }
         if (sym == XKB_KEY_Return || sym == XKB_KEY_KP_Enter) { confirmName(); return; }
         if (nameDlg_.edit.key(sym, mods, monoMs())) { nameDlg_.error.clear(); dirty_ = true; }
+        return;
+    }
+    if (conflictDlg_.open) {
+        if (sym == XKB_KEY_Escape) { resolveConflictSkip(); return; }
+        if (sym == XKB_KEY_Return || sym == XKB_KEY_KP_Enter) { resolveConflictRename(); return; }
+        if (conflictDlg_.edit.key(sym, mods, monoMs())) { conflictDlg_.error.clear(); dirty_ = true; }
         return;
     }
     if (openWithDialogOpen_) {
@@ -4949,6 +5095,8 @@ void App::scroll(double dx, double dy, int v120x, int v120y, uint32_t source, bo
         settingsScroll_ = std::clamp(settingsScroll_ + float(dy), 0.f, settingsMaxScroll_);
     } else if (contextMenuOpen_) {
         menuScroll_ = std::clamp(menuScroll_ + float(dy), 0.f, menuMaxScroll_);
+    } else if (px_ >= 0 && px_ < sidebarW_ && py_ >= kTitlebarH && sidebarMaxScroll_ > 0.f && !(input_.mods() & MS_MOD_CTRL)) {
+        sidebarScroll_ = std::clamp(sidebarScroll_ + float(dy), 0.f, sidebarMaxScroll_);
     } else if (px_ >= float(wl_.width) - panelW_) {
         if (paneTab_ == "tree") {
             treeScroll_ = std::clamp(treeScroll_ + float(dy), 0.f, treeMaxScroll_);

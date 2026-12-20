@@ -1,5 +1,6 @@
 #include "ui/kit/paint.hpp"
 #include "ui/kit/glyphs.hpp"
+#include "ui/kit/icon.hpp"
 
 #include "ui/draw_util.hpp"
 #include "ui/skia_gpu.hpp"
@@ -11,6 +12,7 @@
 #include "include/core/SkRRect.h"
 #include "include/core/SkTextBlob.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 
@@ -28,9 +30,18 @@ SkFont skFont(Ui &ui, Font f) {
     font.setEdging(SkFont::Edging::kAntiAlias);
     return font;
 }
+}  // namespace
+
+SkMatrix deviceMatrix(Ui &ui) {
+    SkMatrix m = ui.canvas()->getTotalMatrix();
+    if (ui.pixelScale() != 1.f) m.postScale(ui.pixelScale(), ui.pixelScale());
+    return m;
+}
+
+namespace {
 // A logical y on the device pixel grid (the canvas carries the output scale).
 float snapY(Ui &ui, float y) {
-    const SkMatrix m = ui.canvas()->getTotalMatrix();
+    const SkMatrix m = deviceMatrix(ui);
     const float s = m.getScaleY(), ty = m.getTranslateY();
     if (ui.smoothText() || s <= 0 || m.getSkewX() != 0 || m.getSkewY() != 0) return y;
     return (std::round(ty + y * s) - ty) / s;
@@ -45,10 +56,19 @@ SkPaint paintOf(Rgba c) {
 
 float pixelOffset(Ui &ui, float v) {
     if (!ui.canvas()) return v;
-    const SkMatrix m = ui.canvas()->getTotalMatrix();
+    const SkMatrix m = deviceMatrix(ui);
     const float s = m.getScaleY();
     if (s <= 0 || m.getSkewX() != 0 || m.getSkewY() != 0) return v;
     return std::round(v * s) / s;
+}
+
+SkPoint devicePoint(Ui &ui, float x, float y) {
+    if (!ui.canvas()) return {x, y};
+    const SkMatrix m = deviceMatrix(ui);
+    const float sx = m.getScaleX(), sy = m.getScaleY();
+    if (sx <= 0 || sy <= 0 || m.getSkewX() != 0 || m.getSkewY() != 0) return {x, y};
+    const float tx = m.getTranslateX(), ty = m.getTranslateY();
+    return {(std::round(tx + x * sx) - tx) / sx, (std::round(ty + y * sy) - ty) / sy};
 }
 
 std::string clockSpan(double seconds) {
@@ -116,6 +136,26 @@ float lines(Ui &ui, const std::vector<std::string> &ls, float x, float firstBase
 
 void glyph(Ui &ui, const std::string &name, float cx, float cy, float size, Rgba color, float fill, int weight, float rotation, float scale) {
     if (name.empty() || color.a <= 0.002f || scale <= 0.001f) return;
+    if (name.front() == '/') {
+        // A picture instead of a glyph (a plugin package's own icon, resolved to a file by its
+        // host): drawn in its own colours, fitted to the glyph's box, only the alpha taken.
+        const float sz = size * scale;
+        const float dev = std::max(1.f, std::abs(deviceMatrix(ui).getScaleX()));
+        const int px = std::clamp(int(std::ceil(sz * dev / 16.f)) * 16, 16, 256);  // a few sizes, cached
+        sk_sp<SkImage> img = iconImage(name, px);
+        if (!img || img->width() <= 0 || img->height() <= 0) return;
+        const float k = std::min(sz / float(img->width()), sz / float(img->height()));
+        const float w = float(img->width()) * k, h = float(img->height()) * k;
+        SkPaint p;
+        p.setAlphaf(std::clamp(color.a, 0.f, 1.f));
+        SkCanvas *c = ui.canvas();
+        c->save();
+        c->translate(cx, cy);
+        if (rotation != 0) c->rotate(rotation);
+        c->drawImageRect(img, SkRect::MakeXYWH(-w / 2, -h / 2, w, h), SkSamplingOptions(SkFilterMode::kLinear, SkMipmapMode::kLinear), &p);
+        c->restore();
+        return;
+    }
     if (name == "playing_eq" || name == "equalizer_anim") {
         const float sz = size * scale;
         drawPlayingBars(ui, Box{cx - sz * 0.5f, cy - sz * 0.5f, sz, sz}, color, true);

@@ -84,6 +84,32 @@ std::string lower(std::string s) {
     return s;
 }
 
+bool isBookmarkableChromeTitle(std::string_view title) {
+    std::string t(title);
+    for (const std::string_view suffix : {" - Google Chrome", " - Chromium", " - Brave"}) {
+        if (const size_t pos = t.rfind(suffix); pos != std::string::npos) {
+            t.resize(pos);
+            break;
+        }
+    }
+    while (!t.empty() && std::isspace(static_cast<unsigned char>(t.back()))) t.pop_back();
+    if (t.empty()) return false;
+    const std::string lt = lower(t);
+    for (const std::string_view skip : {"settings", "extensions", "history", "downloads", "bookmarks", "new tab", "untitled"}) {
+        if (lt == skip || lt.rfind(std::string(skip) + " - ", 0) == 0) return false;
+    }
+    return true;
+}
+
+bool hasAtspiBookmarkAction(const svc::AtspiTree &tree) {
+    if (!tree.available) return false;
+    for (const svc::AtspiItem &it : tree.items) {
+        const std::string ln = lower(it.name);
+        if (ln.rfind("bookmark this tab", 0) == 0 || ln.rfind("edit bookmark", 0) == 0) return true;
+    }
+    return false;
+}
+
 }  // namespace
 
 void Interface::paletteNativeInit() {
@@ -183,8 +209,12 @@ void Interface::paletteNativeOpened() {
     paletteNativeRefresh("");
     extPaletteSchedule();  // the plugins' groups, once this answer is out
     paletteOpenedAt_ = host.timeMs();
-    paletteMenuPrimed_.clear();
+    const svc::AppAutomationMode mode = focusedAutomationMode();
+    if (mode != svc::AppAutomationMode::DbusMenuPreload) paletteMenuPrimed_.clear();
     paletteMenuPrime(menuTree_.menus);
+#ifdef MYSHELL_HAVE_SDBUS
+    if (mode == svc::AppAutomationMode::AtspiScoped && atspiBus_) atspiBus_->refresh();
+#endif
 }
 
 void Interface::paletteMenuPrime(const std::vector<svc::MenuItem> &items) {
@@ -230,6 +260,10 @@ std::string Interface::paletteNativeMsg() {
             items = list == "-" ? 0 : size_t(std::count(list.begin(), list.end(), ';') + 1);
         }
         o += n.pid + " (" + n.group + "): " + std::to_string(items) + " items" + (n.last.empty() ? ", not pushed yet" : "") + '\n';
+    }
+    if (const Window *f = world.focused()) {
+        o += "This App (" + f->appId + "): mode=" + svc::appAutomationModeName(focusedAutomationMode()) +
+             ", primed=" + std::to_string(paletteMenuPrimed_.size()) + '\n';
     }
     return o + extPaletteMsg();
 }
@@ -304,6 +338,14 @@ void Interface::paletteAppsActivate(const std::string &action) {
 
 // ── This App ── (as the shell's: the app-name branch with the window items, then its menus)
 
+svc::AppAutomationMode Interface::focusedAutomationMode() {
+    if (appAutomation_.iniPath().empty())
+        appAutomation_.setIniPath(stillwater::account::configHome() + "/MyShell/TelemetryService.conf");
+    appAutomation_.refreshIfNeeded();
+    const Window *f = world.focused();
+    return f ? appAutomation_.modeFor(f->appId) : svc::AppAutomationMode::DbusMenu;
+}
+
 svc::NativeRows Interface::paletteAppMenuRows() {
     svc::NativeRows r;
     const Window *f = world.focused();
@@ -332,7 +374,30 @@ svc::NativeRows Interface::paletteAppMenuRows() {
     win.push_back({"win:quit", "Quit " + name, "", "symbol:power_settings_new", "win:quit"});
     r.items.push_back({"app", name, "Window", app && !app->iconName.empty() ? app->iconName : "symbol:apps", ""});
 
-    if (menuTree_.available) {
+    const svc::AppAutomationMode mode = focusedAutomationMode();
+    if (mode == svc::AppAutomationMode::Off) {
+        r.items.push_back({"nomenu", "Automation off", "Menus disabled for " + name, "symbol:block", ""});
+    } else if (mode == svc::AppAutomationMode::AtspiScoped) {
+        if (menuTree_.available) {
+            for (svc::NativeEntry &e : menuRows(menuTree_.menus, r.children)) r.items.push_back(std::move(e));
+        }
+        if (atspiTree_.available && !atspiTree_.items.empty()) {
+            for (size_t i = 0; i < atspiTree_.items.size(); ++i) {
+                const svc::AtspiItem &it = atspiTree_.items[i];
+                const std::string desc = it.shortcut.empty() ? it.role : it.role + " · " + it.shortcut;
+                r.items.push_back({"a:" + std::to_string(i), it.name, desc, "symbol:bolt", "atspi:" + std::to_string(i)});
+            }
+        } else if (!menuTree_.available) {
+            if (atspiTree_.available) {
+                r.items.push_back({"nomenu", "No UI actions", "No accessible actions found for " + name, "symbol:accessibility_new", ""});
+            } else {
+                r.items.push_back({"nomenu", "AT-SPI unavailable", name + " does not expose an accessibility tree", "symbol:accessibility_new", ""});
+            }
+        }
+        if (svc::BrowserTabs::isBrowser(f->appId) && !hasAtspiBookmarkAction(atspiTree_) && isBookmarkableChromeTitle(f->title)) {
+            r.items.push_back({"act:bookmark", "Bookmark This Tab", "Ctrl+D", "symbol:bookmark_add", "shortcut:ctrl+d"});
+        }
+    } else if (menuTree_.available) {
         for (svc::NativeEntry &e : menuRows(menuTree_.menus, r.children)) r.items.push_back(std::move(e));
     } else {
         r.items.push_back({"nomenu", "No menus", name + " doesn't share its menus", "symbol:menu", ""});
@@ -345,6 +410,25 @@ void Interface::paletteAppMenuActivate(const std::string &action) {
 #ifdef MYSHELL_HAVE_SDBUS
         if (menuBus_) menuBus_->activate(std::atoi(action.c_str() + 5));
 #endif
+        return;
+    }
+    if (action.rfind("atspi:", 0) == 0) {
+#ifdef MYSHELL_HAVE_SDBUS
+        const size_t idx = std::strtoull(action.c_str() + 6, nullptr, 10);
+        if (atspiBus_ && idx < atspiTree_.items.size()) {
+            const svc::AtspiItem &it = atspiTree_.items[idx];
+            atspiBus_->activate(it.bus, it.path, it.actionIndex);
+        }
+#endif
+        return;
+    }
+    if (action.rfind("shortcut:", 0) == 0) {
+        const Window *f = world.focused();
+        if (!f) return;
+        if (action == "shortcut:ctrl+d") {
+            pendingShortcut_ = {f->id, 0x0064u, true};  // XK_d
+            paletteShortcutTimer_ = host.timerStart(30, false);
+        }
         return;
     }
     const Window *f = world.focused();
@@ -363,6 +447,20 @@ void Interface::paletteAppMenuActivate(const std::string &action) {
             if (w.mapped() && w.appId == appId) ids.push_back(id);
         for (uint64_t id : ids) closeWindow(id);
     }
+}
+
+bool Interface::paletteShortcutTimer(ms_handle t) {
+    if (!t || t != paletteShortcutTimer_) return false;
+    paletteShortcutTimer_ = 0;
+    const Window *f = world.focused();
+    if (!f || f->id != pendingShortcut_.windowId || pendingShortcut_.keysym == 0) return true;
+    constexpr uint32_t kControlL = 0xffe3u;
+    if (pendingShortcut_.ctrl) host.remoteInput(MS_REMOTE_KEYSYM, kControlL, true);
+    host.remoteInput(MS_REMOTE_KEYSYM, pendingShortcut_.keysym, true);
+    host.remoteInput(MS_REMOTE_KEYSYM, pendingShortcut_.keysym, false);
+    if (pendingShortcut_.ctrl) host.remoteInput(MS_REMOTE_KEYSYM, kControlL, false);
+    pendingShortcut_ = {};
+    return true;
 }
 
 // ── Recent ── (CommandPaletteManager::recordRecent: newest first, one per row, at most 5; the

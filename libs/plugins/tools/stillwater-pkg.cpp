@@ -1,6 +1,10 @@
 // stillwater-pkg: package images (plugins/image.hpp, docs/plugins.md "Package images").
 //
 //   stillwater-pkg pack DIR OUT.swapp|OUT.swplugin|OUT.swlang   a package folder into an image (stored, aligned)
+//                                                                  signed with this person's key when there is one (--unsigned: not)
+//   stillwater-pkg keygen                                          makes that key: once, and keep a copy of it
+//   stillwater-pkg key                                             its public half
+//   stillwater-pkg sign DIR                                        signs a package folder in place
 //   stillwater-pkg info IMAGE                                      what it is and what is in it
 //   stillwater-pkg install IMAGE [--move]                          into ~/Applications, ~/Plugins or ~/Languages
 //   stillwater-pkg list                                            every package the session sees, and where from
@@ -12,6 +16,7 @@
 #include "plugins/image.hpp"
 #include "plugins/lang_config.hpp"
 #include "plugins/package.hpp"
+#include "plugins/signature.hpp"
 #include "util/i18n.hpp"
 #include "util/json.hpp"
 
@@ -20,6 +25,7 @@
 #include <filesystem>
 #include <map>
 #include <string>
+#include <sys/stat.h>
 
 using namespace stillwater::plugins;
 namespace i18n = stillwater::i18n;
@@ -30,7 +36,8 @@ namespace {
 
 int usage() {
     std::fprintf(stderr,
-                 "usage: stillwater-pkg pack DIR OUT.swapp|OUT.swplugin|OUT.swlang\n"
+                 "usage: stillwater-pkg pack [--unsigned] DIR OUT.swapp|OUT.swplugin|OUT.swlang\n"
+                 "       stillwater-pkg keygen | key | sign DIR\n"
                  "       stillwater-pkg info IMAGE\n"
                  "       stillwater-pkg install IMAGE [--move]\n"
                  "       stillwater-pkg list\n"
@@ -42,6 +49,32 @@ int usage() {
 int fail(const std::string &why) {
     std::fprintf(stderr, "stillwater-pkg: %s\n", why.c_str());
     return 1;
+}
+
+// This person's signing key: false when there is a file but it can't be used.
+// STILLWATER_SIGNING_KEY names another key file (install.sh: the project's .secrets/signing.key).
+bool signingKey(std::string &secret) {
+    std::string why;
+    const char *other = std::getenv("STILLWATER_SIGNING_KEY");
+    const std::string path = other && *other ? std::string(other) : signature::keyPath();
+    if (other && *other && !fs::exists(path)) return fail("no key at " + path), false;
+    secret = signature::readKey(path, why);
+    return why.empty() ? true : (fail(why), false);
+}
+
+int keygen() {
+    const std::string path = signature::keyPath();
+    std::error_code ec;
+    if (path.empty()) return fail("no home folder");
+    if (fs::exists(fs::symlink_status(path, ec))) return fail("there is a key already: " + path + "\nPackages signed with it can only be updated with it.");
+    std::string secret, key, err;
+    if (!signature::generate(secret, key, err)) return fail(err);
+    if (!writeFileAtomic(path, "stillwater-signing-key 1\n" + secret + "\n")) return fail("can't write " + path);
+    std::printf("%s\nYour publisher key: %s\n\n"
+                "stillwater-pkg pack signs with it from now on. Keep a copy of the file somewhere safe and private:\n"
+                "without it you can't update what you signed, and whoever has it can.\n",
+                path.c_str(), key.c_str());
+    return 0;
 }
 
 const char *kindLabel(image::Kind k) {
@@ -63,9 +96,10 @@ int info(const std::string &path) {
     std::printf("%s %s (%s)\n", m.name.c_str(), m.version.c_str(), m.id.c_str());
     std::printf("kind: %s, kept in %s\n", kindLabel(image::kindOf(path)),
                 image::folderFor(image::kindOf(path)).c_str());
-    std::printf("parts:%s%s%s%s\n", m.appPart.empty() ? "" : (" app=" + m.appPart).c_str(), m.shellPart.empty() ? "" : (" shell=" + m.shellPart).c_str(),
+    std::printf("parts:%s%s%s%s%s\n", m.appPart.empty() ? "" : (" app=" + m.appPart).c_str(), m.shellPart.empty() ? "" : (" shell=" + m.shellPart).c_str(),
                 m.settingsPart.empty() ? "" : (" settings-ui=" + m.settingsPart).c_str(),
-                m.imePart.empty() ? "" : (" ime=" + m.imePart).c_str());
+                m.imePart.empty() ? "" : (" ime=" + m.imePart).c_str(),
+                m.filesPart.empty() ? "" : (" files=" + m.filesPart).c_str());
     if (!m.languages.empty()) {
         std::printf("languages:\n");
         for (const auto &l : m.languages) {
@@ -81,6 +115,10 @@ int info(const std::string &path) {
     }
     std::printf("permissions:");
     for (const std::string &p : permNames(m.permissions)) std::printf(" %s", p.c_str());
+    std::string key;
+    if (!image::signer(path, idx, key, err)) std::printf("\nsignature: BROKEN: %s", err.c_str());
+    else if (key.empty()) std::printf("\nsignature: none");
+    else std::printf("\nsignature: good, by %s", key.c_str());
     std::printf("\nfiles:\n");
     for (const image::Entry &e : idx.entries)
         std::printf("  %-40s %10llu bytes at %llu%s\n", e.name.c_str(), (unsigned long long)e.size, (unsigned long long)e.offset,
@@ -334,14 +372,34 @@ int main(int argc, char **argv) {
     if (argc < 2) return usage();
     const std::string verb = argv[1];
     std::string err;
-    if (verb == "pack" && argc == 4) {
-        if (!image::pack(argv[2], argv[3], err)) return fail(err);
-        std::printf("%s\n", argv[3]);
+    const bool unsign = verb == "pack" && argc == 5 && !std::strcmp(argv[2], "--unsigned");
+    if (verb == "pack" && (argc == 4 || unsign)) {
+        const char *dir = argv[argc - 2], *out = argv[argc - 1];
+        std::string secret;
+        if (!unsign && !signingKey(secret)) return 1;
+        if (!image::pack(dir, out, err, secret)) return fail(err);
+        std::printf("%s\n", out);
+        if (secret.empty()) std::fprintf(stderr, "stillwater-pkg: not signed%s\n", unsign ? "" : " (stillwater-pkg keygen makes a key)");
+        return 0;
+    }
+    if (verb == "keygen" && argc == 2) return keygen();
+    if ((verb == "key" && argc == 2) || (verb == "sign" && argc == 3)) {
+        std::string secret;
+        if (!signingKey(secret)) return 1;
+        if (secret.empty()) return fail("no signing key: stillwater-pkg keygen");
+        if (verb == "sign" && !image::signFolder(argv[2], secret, err)) return fail(err);
+        std::printf("%s\n", signature::publicOf(secret).c_str());
         return 0;
     }
     if (verb == "info" && argc == 3) return info(argv[2]);
     if (verb == "install" && (argc == 3 || (argc == 4 && !std::strcmp(argv[3], "--move")))) {
-        std::string replaced;
+        std::string replaced, why, text, key;
+        image::Index idx;
+        Manifest m;
+        // Asked for by name on a command line: done, but not without a word.
+        if (image::readIndex(argv[2], idx, err) && image::readMember(argv[2], idx, "manifest.json", text, 256 * 1024, err) && parseManifest(text, m, err) &&
+            image::signer(argv[2], idx, key, err) && image::claim(m, key, why) == image::Claim::Unconfirmed)
+            std::fprintf(stderr, "stillwater-pkg: note: %s\n", why.c_str());
         const std::string at = image::install(argv[2], argc == 4, err, &replaced);
         if (at.empty()) return fail(err);
         std::printf("%s%s\n", at.c_str(), replaced.empty() || replaced == at ? "" : (" (replaced " + replaced + ")").c_str());

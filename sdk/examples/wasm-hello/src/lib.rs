@@ -91,6 +91,10 @@ fn on_control(id: &str, v: &ControlValue) {
             log(&format!("accent {on}"));
         }
         ("note", ControlValue::Edited(t)) => S.with(|s| s.borrow_mut().note = t.clone()),
+        ("zone", ControlValue::Edited(t)) => {
+            log(&format!("dropped: {t}"));
+            S.with(|s| s.borrow_mut().note = t.clone());
+        }
         ("note", ControlValue::Submitted(t)) => log(&format!("note submitted: {t}")),
         _ => {}
     }
@@ -196,6 +200,12 @@ impl bar_widget::GuestPopout for Popout {
         let e = c.extent();
         let note = S.with(|s| s.borrow().note.clone());
         controls::text_field(c, "pop:note", r(16.0, e.h - 100.0, e.w - 32.0, 40.0), &note, "A note");
+        // Drag the greeting out of the popout; drop text on the line of counts to make it the note.
+        controls::drag_text(c, "pop:greeting", r(16.0, 12.0, e.w - 32.0, 36.0), &format!("{}!", greeting()));
+        let zone = r(12.0, 52.0, e.w - 24.0, 26.0);
+        if controls::drop_text(c, "pop:zone", zone) {
+            c.rect(zone, round(8.0), Paint { color: theme::current_palette().accent, stroke_width: 2.0 });
+        }
     }
     fn pointer(&self, _e: PointerEvent) -> bool {
         false

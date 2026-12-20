@@ -154,7 +154,7 @@ void Interface::tilingWindow(uint32_t what, const Window &w) {
             tiles_[was].remove(w.id);
             layoutWorkspace(was);
         }
-        tiles_[w.workspace].addWindow(w.id);
+        tileTree(w.workspace).addWindow(w.id);
     }
     if (!w.appId.empty() && !wsAssignedChecked_.count(w.id)) {
         wsAssignedChecked_.insert(w.id);
@@ -168,13 +168,13 @@ void Interface::tilingWindow(uint32_t what, const Window &w) {
                 const uint32_t cur = tiledWorkspaceOf(w.id);
                 const uint32_t at = ensureFixed(rule->workspace);
                 if (at != kNoWorkspace && at != cur &&
-                    static_cast<int>(tiles_[at].count()) < settings_.maxWindowsPerWorkspace) {
+                    static_cast<int>(tiles_[at].count()) < mainLimit()) {
                     const bool wasActive = cur == world.workspaces.active;
                     if (cur != kNoWorkspace) {
                         tiles_[cur].remove(w.id);
                         layoutWorkspace(cur);
                     }
-                    tiles_[at].addWindow(w.id);
+                    tileTree(at).addWindow(w.id);
                     host.moveToWorkspace(w.id, at);
                     layoutWorkspace(at, w.id);
                     if (wasActive) host.activateWorkspace(at);
@@ -222,7 +222,7 @@ bool Interface::maximizeChanged(const Window &w) {
     // Back into its very tile (the original's restoreWindowToWorkspace):
     // that workspace still there, untouched since, with room, and this
     // one holding nothing else. Else it stays, tiled alone.
-    if (p.ws == ws || tiles_[ws].count() != 1 || !restoreExact(w.id, p, settings_.maxWindowsPerWorkspace)) return false;
+    if (p.ws == ws || tiles_[ws].count() != 1 || !restoreExact(w.id, p, mainLimit())) return false;
     tiles_[ws].remove(w.id);
     layoutWorkspace(ws);
     host.moveToWorkspace(w.id, p.ws);
@@ -255,15 +255,15 @@ void Interface::placeRestored(const Window &w) {
             // A game back on the game workspace is the newest: the others there go out.
             if (p.fixed == kGameFixed) gameEvict(w);
             const uint32_t at = ensureFixed(p.fixed);
-            if (at != kNoWorkspace && static_cast<int>(tiles_[at].count()) < settings_.maxWindowsPerWorkspace) {
-                tiles_[at].addWindow(w.id);
+            if (at != kNoWorkspace && static_cast<int>(tiles_[at].count()) < mainLimit()) {
+                tileTree(at).addWindow(w.id);
                 target = at;
             }
-        } else if (p.together && p.ws >= 1 && p.ws < count && static_cast<int>(tiles_[p.ws].count()) < settings_.maxWindowsPerWorkspace) {
-            tiles_[p.ws].addWindow(w.id);
+        } else if (p.together && p.ws >= 1 && p.ws < count && static_cast<int>(tiles_[p.ws].count()) < mainLimit()) {
+            tileTree(p.ws).addWindow(w.id);
             target = p.ws;
         } else if (p.alone && !p.gone && p.ws >= 1 && p.ws < count && tiles_[p.ws].empty()) {
-            tiles_[p.ws].addWindow(w.id);
+            tileTree(p.ws).addWindow(w.id);
             target = p.ws;  // its workspace, kept (it stayed on screen)
         } else if (uint32_t at = p.ws; p.gone && p.ws >= 1 && p.ws <= count && insertWorkspace(at)) {
             // Its workspace gone: a new one in its place (before the fixed
@@ -275,7 +275,7 @@ void Interface::placeRestored(const Window &w) {
                     o.gone = false;
                     o.together = true;
                 }
-            tiles_[at].addWindow(w.id);
+            tileTree(at).addWindow(w.id);
             target = at;
         }
     }
@@ -284,7 +284,7 @@ void Interface::placeRestored(const Window &w) {
         // a reserved one it isn't assigned to), else a fresh one right after
         // it (past a fixed one: at the dynamic ones' end).
         const uint32_t active = world.workspaces.active;
-        const int limit = settings_.spawnLimit;
+        const int limit = std::min(settings_.spawnLimit, mainLimit());
         uint32_t at = active + 1;
         if (active >= 1 && active < count && static_cast<int>(tiles_[active].count()) < limit &&
             !reservedAgainst(active, assignedFixedOf(w)))
@@ -292,7 +292,7 @@ void Interface::placeRestored(const Window &w) {
         else if (insertWorkspace(at)) target = at;
         else if (count > 1) target = 1;
         else return;
-        tiles_[target].addWindow(w.id);
+        tileTree(target).addWindow(w.id);
     }
     if (target != w.workspace) host.moveToWorkspace(w.id, target);
     layoutWorkspace(target, w.id);
@@ -334,7 +334,7 @@ void Interface::placeNewWindow(const Window &w) {
         wsAssignedChecked_.insert(w.id);
         gameEvict(w);
         if (const uint32_t at = ensureFixed(kGameFixed); at != kNoWorkspace) {
-            tiles_[at].addWindow(w.id);
+            tileTree(at).addWindow(w.id);
             host.moveToWorkspace(w.id, at);  // always: inserts before it moved its index along
             host.info("game workspace: new window " + std::to_string(w.id) + " (" + w.appId + "), " + gamePlaceReason(w));
             if (!quiet) {
@@ -362,7 +362,7 @@ void Interface::placeNewWindow(const Window &w) {
         // Its first window floats (an installer's or a splash's dialog): where that is.
         if (auto f = world.windows.find(launch.with); ws == kNoWorkspace && f != world.windows.end() && f->second.floating() && !f->second.output)
             ws = f->second.workspace;
-        if (ws != kNoWorkspace && ws >= 1 && ws < count && static_cast<int>(tiles_[ws].count()) < settings_.maxWindowsPerWorkspace)
+        if (ws != kNoWorkspace && ws >= 1 && ws < count && static_cast<int>(tiles_[ws].count()) < mainLimit())
             target = ws, quiet = true, joined = true;
     }
     bool forceMove = false;
@@ -371,7 +371,7 @@ void Interface::placeNewWindow(const Window &w) {
         const uint32_t at = ensureFixed(assignedFixed);
         if (at != kNoWorkspace) {
             target = at;
-            joined = static_cast<int>(tiles_[at].count()) < settings_.maxWindowsPerWorkspace;
+            joined = static_cast<int>(tiles_[at].count()) < mainLimit();
             forceMove = !wasShown;
         }
     }
@@ -398,7 +398,7 @@ void Interface::placeNewWindow(const Window &w) {
         if (firstOnlyBlockedWs && fixedOf(ws) == firstOnlyBlockedWs) return true;
         if (reservedAgainst(ws, assignedFixed)) return true;
         const int n = static_cast<int>(tiles_[ws].count());
-        return placement == Placement::New || n >= (placement == Placement::Here ? settings_.maxWindowsPerWorkspace : settings_.spawnLimit);
+        return placement == Placement::New || n >= (placement == Placement::Here ? mainLimit() : std::min(settings_.spawnLimit, mainLimit()));
     };
     bool inserted = false;
     // The active workspace's index once any insert is in (one before it moves it along).
@@ -411,7 +411,7 @@ void Interface::placeNewWindow(const Window &w) {
             if (at <= activeNow) ++activeNow;
         } else if (target == 0 && count > 1) target = 1;
     }
-    tiles_[target].addWindow(w.id);
+    tileTree(target).addWindow(w.id);
     // After an insert at or before the window's workspace (a full fixed one:
     // the fresh one goes before it) the core has moved it along with its
     // workspace, which the world here doesn't show yet: always sent.
@@ -665,7 +665,7 @@ void Interface::insertWorkspaceWithWindow(uint32_t at, uint64_t id) {
         tiles_[was].remove(id);
         layoutWorkspace(was);
     }
-    tiles_[at].addWindow(id);
+    tileTree(at).addWindow(id);
     host.moveToWorkspace(id, at);
     layoutWorkspace(at, id);
     host.activateWorkspace(at);

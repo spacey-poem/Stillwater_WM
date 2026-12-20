@@ -62,6 +62,7 @@ void App::content() {
         else if (page_->id == "options") options(x, y, w);
         else if (page_->id == "calendars") calendars(x, y, w);
         else if (page_->id == "capture") capturePage(x, y, w);
+        else if (page_->id == "permissions") permissionsPage(x, y, w);
         else if (page_->id == "screen_time") screenTime(x, y, w);
         else if (page_->id == "disk_cleanup") diskCleanup(x, y, w);
         else if (page_->id == "assign_workspaces") assignWorkspaces(x, y, w);

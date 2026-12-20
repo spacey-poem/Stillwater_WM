@@ -9,10 +9,11 @@ Files), while other apps can't.
 | `stillwater-storaged` | `system/storage/storaged.cpp`, root, socket-activated | Keeps each person's storage key while they are signed in, and makes, opens, trims and closes the images |
 | `pam_stillwater_storage.so` | `system/storage/pam_stillwater_storage.cpp` | Sends your password to the daemon when a session opens, and tells it when the session closes or the password changes |
 | the key store | `system/storage/keystore.{hpp,cpp}` (libcrypto 3 or 4 and libargon2, opened at run time) | Wraps the storage key with Argon2id and AES-256-GCM, and derives each image's key from it |
+| `stillwater-storage-pass` | `system/storage/storage_pass.cpp`, setgid `stillwater-storage` | Starts stillwater-app or Files with the pass the daemon asks for |
 | the client | `libs/plugins/plugins/storage_client.{hpp,cpp}` | Lets stillwater-app, Files and `stillwater-storage` ask the daemon |
 | apps | folder id `"app"` in `files.wit` | The app's own storage. It is granted without asking and needs no `files` permission |
 | Files | `tools/files-neo/app_storage.cpp` | Shows a "Protected" section: "Private" (Files' own space) and one entry per app |
-| `stillwater-storage` | `system/storage/storage_cli.cpp` | `status`, `unlock`, `lock`, `rekey` and `list` from a terminal |
+| `stillwater-storage` | `system/storage/storage_cli.cpp` | `status`, `unlock`, `lock`, `rekey` and `forget-publisher` from a terminal |
 
 ## Why LUKS2 images
 
@@ -82,19 +83,52 @@ What this protects:
   in the daemon's namespace.
 - **Apps from each other.** A wasm app only ever reaches its own `"app"`. The host gives it no other
   space and no path.
-- **Your own other programs, mostly.** `OPEN` and `LIST` answer only `stillwater-app` and
-  `stillwater-files-neo` from `/usr/local/bin` or `/usr/bin` (more with `client /path` lines in
-  `/etc/stillwater/storage.conf`). The program must be run without `LD_PRELOAD`. Once a program
-  holds a folder it makes itself non-dumpable, so other processes of yours can't follow
-  `/proc/<pid>/fd` or ptrace it. `STILLWATER_APP_DUMPABLE=1` keeps gdb working.
+- **Your own other programs.** Only `stillwater-app` and Files get a folder, and a program can't pass
+  for one of them (below). `system/storage/tests/identity.sh` tries every way round it that is known.
+- **Another app under the same name.** A signed app's space stays with its publisher (below).
 
-What it doesn't protect yet:
-- A program running as you that is determined to get in. It could start `stillwater-app` with
-  another app's id, or exploit one of the two trusted programs. Closing that gap takes per-app
-  identities (a uid or a user namespace per app, Landlock), which come with apps becoming their own
-  kind ("Apps as applications" below).
-- The program check reads `/proc/<pid>/exe` when the request arrives, so a race on pid reuse is
-  possible (SO_PEERPIDFD would close it).
+### How the daemon knows who asks
+
+It used to look at `/proc/<pid>/exe` and refuse `LD_PRELOAD`. That proved little: a program could
+connect, then become `stillwater-app` while its parent used the connection, or have the loader bring
+its code into the real one (`LD_AUDIT`, or `LD_PRELOAD` wiped from the environment). Now a program
+shows a **pass**:
+
+1. `stillwater-app` and Files, when they start, exec `$PREFIX/libexec/stillwater/stillwater-storage-pass`
+   (`system/storage/storage_pass.cpp`). It is set-group-ID `stillwater-storage`, a group with no
+   members, so only a connection it makes carries that group (SO_PEERCRED). The kernel ignores the bit
+   for a traced process, and the loader ignores `LD_*` for such a program.
+2. The daemon answers `PASS app|files` on such a connection only: an HMAC of the process (uid, pid,
+   start time) and the role, under a secret of this boot (`/run/stillwater-storage/pass-key`). It is
+   worth nothing to another process, and still good after the daemon restarts.
+3. The pass program gives the group up, drops the environment variables that make a library load
+   someone's code (the loader's, graphics and sound drivers' and modules' folders), and becomes the
+   installed program at its fixed path, with the same pid and arguments.
+4. That program's file has mode **711**: nobody but root can read it, so the kernel lets no other
+   program of yours look into it from its first instruction on (no ptrace, no `/proc/<pid>/fd`, `mem`
+   or `environ`). If the file can be read, no pass is asked for. To debug, use the build tree's
+   programs with `STILLWATER_STORAGE_DIR`.
+
+Without the service, or run from a build tree, both programs run as before, without storage.
+
+### Whose package a space is
+
+`stillwater-app` sends the key of the package's signature (docs/plugins.md "Signed packages") with
+`OPEN`, after checking the manifest and code against it; the checked code runs from sealed memory, not
+from the unpacked copy in `~/.cache`. The daemon keeps the first key a space is opened with
+(`<state>/<uid>/<app id>.publisher`, root's). From then on a package of that id signed by someone else,
+or not signed, gets "this space belongs to another publisher's app of that name". The system's own
+packages (root's files) count as signed by "system". To let another have it:
+`sudo stillwater-storage forget-publisher <app id>`.
+
+What it doesn't protect from:
+- **An unsigned app's space** is open to any package of the same id a program of yours puts in place.
+  Sign your apps.
+- **A program that works the real ones from outside:** it can start Files or an app on a Wayland
+  display of its own and press its buttons. Nothing in the two programs tells one display from another.
+- **Your own configuration files** that a library reads to load modules (PipeWire's, for one), the
+  programs on your `PATH` that Files starts on a file, and bugs in the two programs.
+- **root.**
 
 ## The protocol
 
@@ -111,9 +145,11 @@ descriptor.
 | `REKEY\n<old>\n<new>` | you, or PAM's chauthtok | Re-wraps the key for a new password |
 | `LOCK` | you | Closes everything and forgets the key |
 | `STATUS` | you | `OK unset\|locked\|unlocked <images open>` |
-| `OPEN <app id>` | the system's programs | `OK` plus the folder's descriptor |
-| `CLOSE <app id>` | the system's programs | Unmounts that image |
-| `LIST` | the system's programs | `OK <app id> ...` |
+| `PASS app\|files` | `stillwater-storage-pass` (by its group) | `OK <pass>`, for the asking process |
+| `OPEN <app id>\n<pass>\n<key>` | a process with a pass | `OK` plus the folder's descriptor. `<key>`: who signed the app, "" nobody (role `app` only) |
+| `CLOSE <app id>\n<pass>` | a process with a pass | Unmounts that image |
+| `LIST\n<pass>` | a process with a pass | `OK <app id> ...` |
+| `FORGET-PUBLISHER <uid> <app id>` | root | The next signed package of that id may have the space |
 
 ## For apps (`files.wit`)
 
@@ -140,10 +176,14 @@ the key store opens libcrypto (`libcrypto.so.4` or `.so.3`: AES-GCM, HMAC) and l
 
 ```
 system/storage/test.sh               # as you; asks sudo. The daemon on its own folders: every step above
+system/storage/tests/identity.sh     # podman, no root: who may open a space, and who tries to
 system/storage/install.sh            # the daemon, socket, CLI and PAM module ($PREFIX/lib/stillwater/pam/)
 system/storage/install.sh --pam      # also unlock at sign-in (stillwater-system-setup pam on)
 stillwater-system-setup pam on|off|status
 ```
+
+Run `./install.sh` (the two programs) first, then this. A running daemon isn't restarted (that would lock
+everyone's storage): the new one runs from the next boot. Restart open Files windows and apps then.
 
 `pam on` changes no other package's file:
 - **Fedora, RHEL** (authselect): a custom profile, `custom/stillwater`, made from the current one with
@@ -169,7 +209,8 @@ For tests and development, `STILLWATER_STORAGE_DIR=/some/dir` makes the client u
 `stillwater-app --install IMAGE [--move]` is the system's installer (`tools/app-host/installer.cpp`).
 It is a window the host draws; none of the package's code runs. In order:
 
-1. **The review.** The package's name, version, author and description; each permission it asks for,
+1. **The review.** The package's name, version, author and description; whether it is signed, and a
+   warning when nothing says that an update comes from the author of the installed one; each permission it asks for,
    in words (`plugins::permTitle`/`permDetail`, shared with Settings); the folders it will ask you to
    pick; the websites it may reach; and its own encrypted storage.
 2. **Install.** The image is copied, or moved with `--move` (what Files does from Downloads), into
@@ -178,7 +219,6 @@ It is a window the host draws; none of the package's code runs. In order:
 3. **Open.** Starts its first app.
 
 Files opens a `.swapp` or `.swplugin` that isn't installed this way. Still to come:
-- a signature on the image and the publisher's identity on the review;
 - permissions asked for after installation, shown as a difference on update;
 - uninstall removing its storage, after asking;
 - apps as their own kind, not plugin packages with an app part.

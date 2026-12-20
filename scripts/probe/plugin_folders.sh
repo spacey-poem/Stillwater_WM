@@ -4,7 +4,7 @@
 # and write, suggest DOCUMENTS). Each start with "files <op> <folder> [path] [more]" is handed to the
 # running app, which logs the answer (app.log). It checks: nothing before a grant; the picker
 # (screenshot) granting ~/Music with Enter; listing, reading; paths that try to leave the folder
-# ("..", absolute, a symlink out) refused; writing a read-only folder refused; the read-write folder's
+# ("..", absolute, a symlink out, a hidden name) refused, hidden names unlisted; writing a read-only folder refused; the read-write folder's
 # write, read, mkdir, rename, remove; Escape cancels and keeps the grant; a grant taken back in
 # plugins.json (as Settings' Remove does) is told to the app and stops working; Settings' Folders
 # section (screenshot). Answers in /tmp/msc-plugin-folders/.
@@ -61,6 +61,7 @@ mkdir -p "\$HOME/Music/Albums" "\$HOME/Notes" "\$cfg/stillwater" "\$HOME/.local/
 printf 'ID3 not really' >"\$HOME/Music/song.mp3"
 printf 'secret' >"\$HOME/secret.txt"
 ln -sfn "\$HOME/secret.txt" "\$HOME/Music/out"
+mkdir -p "\$HOME/Music/.config"; printf 'token' >"\$HOME/Music/.config/key"; printf 'h' >"\$HOME/Music/.hidden"
 printf 'XDG_MUSIC_DIR="\$HOME/Music"\nXDG_DOCUMENTS_DIR="\$HOME/Notes"\n' >"\$cfg/user-dirs.dirs"
 cp -r "$pkg" "\$HOME/.local/share/stillwater/plugins/"
 printf '{"enabled": {"dev.stillwater.apptest": {"permissions": ["files"]}}}\n' >"\$cfg/stillwater/plugins.json"
@@ -86,6 +87,11 @@ f stat music Albums; said stat
 f read music ../secret.txt; said read
 f read music /etc/passwd; said read
 f read music out; said read
+echo "--- hidden names: not listed, not read (an offline bar's storage, ~/.ssh)"
+f list music ""; said list
+f read music .hidden; said read
+f read music .config/key; said read
+f read music Albums/../.hidden; said read
 echo "--- writing into the read-only folder"
 f write music new.txt hi; said write
 ls "\$HOME/Music"

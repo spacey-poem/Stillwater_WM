@@ -20,6 +20,7 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace files {
@@ -49,14 +50,23 @@ public:
         std::vector<std::string> created;  // where the top-level items ended up
     };
 
+    struct ItemOptions {
+        std::string targetName;  // empty = keep source filename
+        bool replace = false;    // true = remove existing target before copying/moving
+    };
+
     explicit Transfers(std::function<void()> wake);  // wake: any thread, wakes the window's loop
     ~Transfers();
     Transfers(const Transfers &) = delete;
 
-    uint64_t copy(std::vector<std::string> sources, std::string dest, bool extract = false) {
-        return start(false, std::move(sources), std::move(dest), extract);
+    uint64_t copy(std::vector<std::string> sources, std::string dest, bool extract = false,
+                  std::unordered_map<std::string, ItemOptions> itemOptions = {}) {
+        return start(false, std::move(sources), std::move(dest), extract, std::move(itemOptions));
     }
-    uint64_t move(std::vector<std::string> sources, std::string dest) { return start(true, std::move(sources), std::move(dest)); }
+    uint64_t move(std::vector<std::string> sources, std::string dest,
+                  std::unordered_map<std::string, ItemOptions> itemOptions = {}) {
+        return start(true, std::move(sources), std::move(dest), false, std::move(itemOptions));
+    }
     void cancel(uint64_t id);
     // The job's question answered with one of its prompt's choices.
     void answer(uint64_t id, const std::string &choice);
@@ -71,7 +81,8 @@ public:
     struct Control;  // shared with the workers (transfers.cpp)
 
 private:
-    uint64_t start(bool move, std::vector<std::string> sources, std::string dest, bool extract = false);
+    uint64_t start(bool move, std::vector<std::string> sources, std::string dest, bool extract = false,
+                   std::unordered_map<std::string, ItemOptions> itemOptions = {});
     std::function<void()> wake_;
     std::vector<std::shared_ptr<Control>> jobs_;
     uint64_t nextId_ = 1;

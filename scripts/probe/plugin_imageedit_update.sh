@@ -4,7 +4,9 @@
 #   ImageEdit-<new>.swapp opened from Downloads in Files: replaced at once ("Updated"), the grant,
 #   the on state and the storage kept, the running app left alone, the next start on the new one;
 #   the same version opened again: "is installed already", nothing replaced;
-#   the old 1.0.0 opened: Files asks first ("The installed version is newer").
+#   the old 1.0.0 opened: Files asks first ("The installed version is newer");
+#   a newer one signed by someone else, then one not signed: refused, nothing replaced.
+# The images are signed here with a throwaway key (docs/plugins.md "Signed packages").
 # The new image is the built one (its manifest's version must be above 1.0.0); 1.0.0 is made here
 # from its package folder. Answers and screenshots in /tmp/msc-plugin-imageedit-update/.
 #   scripts/probe/plugin_imageedit_update.sh [PLUGIN.so] [ImageEdit.swapp]
@@ -33,7 +35,22 @@ print("new version:", m["version"])
 m["version"] = "1.0.0"
 json.dump(m, open(p, "w"), indent=2)
 EOF
-"$pkgtool" pack "$seed/v1" "$seed/ImageEdit-1.0.0.swapp" >/dev/null
+XDG_CONFIG_HOME="$seed/author" "$pkgtool" keygen >/dev/null
+XDG_CONFIG_HOME="$seed/stranger" "$pkgtool" keygen >/dev/null
+mkdir -p "$seed/v2" "$seed/v9"
+python3 - "$image" "$seed/v2" "$seed/v9" <<'EOF'
+import json, sys, zipfile
+for d in sys.argv[2:]:
+    with zipfile.ZipFile(sys.argv[1]) as z: z.extractall(d)
+p = sys.argv[3] + "/manifest.json"
+m = json.load(open(p)); m["version"] = "9.0.0"; json.dump(m, open(p, "w"), indent=2)
+EOF
+XDG_CONFIG_HOME="$seed/author" "$pkgtool" pack "$seed/v1" "$seed/ImageEdit-1.0.0.swapp" >/dev/null
+XDG_CONFIG_HOME="$seed/author" "$pkgtool" pack "$seed/v2" "$seed/new.swapp" >/dev/null
+XDG_CONFIG_HOME="$seed/stranger" "$pkgtool" pack "$seed/v9" "$seed/stranger.swapp" >/dev/null
+"$pkgtool" pack --unsigned "$seed/v9" "$seed/unsigned.swapp" 2>/dev/null >&2
+"$pkgtool" pack --unsigned "$seed/v1" "$seed/v1-unsigned.swapp" 2>/dev/null >&2
+image="$seed/new.swapp"
 new="$(python3 -c 'import json,zipfile,sys; print(json.loads(zipfile.ZipFile(sys.argv[1]).read("manifest.json"))["version"])' "$image")"
 
 mkdir -p "$seed/bin" && ln -s "$app" "$seed/bin/stillwater-app" && ln -s "$files" "$seed/bin/stillwater-files-neo" && ln -s "$pkgtool" "$seed/bin/stillwater-pkg"
@@ -66,7 +83,9 @@ open_in_files() {
     stillwater-files-neo --select "\$HOME/Downloads/\$1" >>\$run/files.log 2>&1 &
     fpid=\$!
     sleep 6
-    click 120 31   # the header: the keyboard to Files, the selection kept
+    read -r fx fy fw fh < <(win stillwater-files-neo)
+    [ "\$fx" = none ] && { echo "  NO FILES WINDOW"; return; }
+    click \$((fx + fw * 47 / 100)) \$((fy + 26))   # its header: the keyboard to Files, the selection kept
     key 28         # Enter
     sleep 2
 }
@@ -81,6 +100,7 @@ echo "--- 1.0.0 through the installer"
 cp "$seed/ImageEdit-1.0.0.swapp" "\$HOME/Downloads/ImageEdit.swapp"
 stillwater-app --install "\$HOME/Downloads/ImageEdit.swapp" --move >>\$run/app.log 2>&1 &
 sleep 4
+touch \$run/shots/shot; sleep 1.5; mv \$run/shots/*.png "\$run/00-installer.png"
 read -r ix iy iw ih < <(win myshell-dialog:stillwater-installer)
 [ "\$ix" != none ] && click \$((ix + iw - 60)) \$((iy + ih - 38))   # Install
 sleep 2
@@ -130,20 +150,50 @@ key 1   # Escape: keep $new
 sleep 1
 state
 close_files
+for who in stranger unsigned; do
+    echo "--- 9.0.0, \$who"
+    cp "$seed/\$who.swapp" "\$HOME/Downloads/ImageEdit-9-\$who.swapp"
+    open_in_files "ImageEdit-9-\$who.swapp"
+    touch \$run/shots/shot; sleep 1.5; mv \$run/shots/*.png "\$run/05-\$who.png"
+    key 1
+    state
+    close_files
+    stillwater-pkg install "\$HOME/Downloads/ImageEdit-9-\$who.swapp" 2>&1 | sed 's/^/  /'
+done
 echo "--- the next start runs $new"
 kill \$apid 2>/dev/null; sleep 2
+# Any program of the person's can write to the unpacked copy: the signed code must run all the same.
+for v in "\${XDG_CACHE_HOME:-\$HOME/.cache}/stillwater/packages/"dev.stillwater.imageedit-*/app.wasm; do echo garbage >"\$v"; done
 stillwater-app dev.stillwater.imageedit imageedit >>\$run/app.log 2>&1 &
 sleep 5
-echo "  window: \$(win sw.dev.stillwater.imageedit)"
+echo "  window, its unpacked copy damaged: \$(win sw.dev.stillwater.imageedit)"
 echo "  views: \$(ls "\${XDG_CACHE_HOME:-\$HOME/.cache}/stillwater/packages" | grep imageedit | tr '\n' ' ')"
+} >>\$run/answers.txt 2>&1
+shot 04-new-running
+{
+echo "--- one nobody can vouch for: installed unsigned, then a newer one opened"
+pkill -P \$\$ stillwater-app 2>/dev/null
+stillwater-pkg list >/dev/null
+python3 - "\$cfg/stillwater/plugins.json" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1])); d.pop("publishers", None); json.dump(d, open(sys.argv[1], "w"))
+PY
+rm -f "\$HOME/Applications/"*.swapp; cp "$seed/v1-unsigned.swapp" "\$HOME/Applications/Image Edit.swapp"
+sleep 2
+open_in_files "ImageEdit-9-unsigned.swapp"
+sleep 3
+echo "  the installer asks: \$(win myshell-dialog:stillwater-installer)"
+state
+} >>\$run/answers.txt 2>&1
+shot 06-unconfirmed
+{
 echo "--- warnings"
 grep -a -i -E "warn|error|panic|trap" \$run/app.log | grep -v "took [0-9]* ms" | tail -10
 } >>\$run/answers.txt 2>&1
-shot 04-new-running
 EOS
 chmod +x "$seed/drive.sh"
 
 rm -rf /tmp/msc-plugin-imageedit-update
 STILLWATER_APP_BIN="$app" MYSHELL_CORE_HEADLESS_SHOTS=/tmp/msc-plugin-imageedit-update/shots \
-    "$root/scripts/headless-shell.sh" -t 150 -s true -p "$plugin" -n plugin-imageedit-update -C "$seed/cfg" -- "mkdir -p /tmp/msc-plugin-imageedit-update/shots; bash $seed/drive.sh" || true
+    "$root/scripts/headless-shell.sh" -t 225 -s true -p "$plugin" -n plugin-imageedit-update -C "$seed/cfg" -- "mkdir -p /tmp/msc-plugin-imageedit-update/shots; bash $seed/drive.sh" || true
 echo "answers: /tmp/msc-plugin-imageedit-update/answers.txt"

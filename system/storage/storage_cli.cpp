@@ -3,14 +3,16 @@
 //   stillwater-storage unlock                    asks your password (after a sign-in without one)
 //   stillwater-storage lock                      closes every image, forgets the key until you unlock
 //   stillwater-storage rekey                     old then new password (when passwd's PAM stack doesn't)
-//   stillwater-storage list                      the apps that have storage (the system's programs only)
+//   sudo stillwater-storage forget-publisher <app>   another publisher's app of that id may have the space
 // Tests (system/storage/test.sh), with STILLWATER_STORAGED_SOCKET:
+//   stillwater-storage list
 //   stillwater-storage open <app> [write <name> <text> | read <name> | owner]
 //   stillwater-storage session-open <uid> | session-close <uid>   (root; the password on stdin)
 // Passwords come from stdin, one per line (the terminal's echo off when it is one).
 #include "plugins/storage_client.hpp"
 
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
 #include <iostream>
@@ -52,7 +54,8 @@ int answer(const std::string &reply) {
 }
 
 int usage() {
-    std::cerr << "usage: stillwater-storage status|unlock|lock|rekey|list\n"
+    std::cerr << "usage: stillwater-storage status|unlock|lock|rekey\n"
+                 "       sudo stillwater-storage forget-publisher <app>\n"
                  "       stillwater-storage open <app> [write <name> <text> | read <name> | owner]\n"
                  "       stillwater-storage session-open <uid> | session-close <uid>\n";
     return 2;
@@ -80,6 +83,10 @@ int main(int argc, char **argv) {
         std::string req = (verb == "session-open" ? "SESSION-OPEN " : "SESSION-CLOSE ") + std::string(argv[2]) + "\n";
         if (verb == "session-open") req += readSecret("Password: ");
         return answer(sto::request(req));
+    }
+    if (verb == "forget-publisher" && argc == 3) {
+        const char *who = std::getenv("SUDO_UID");
+        return answer(sto::request("FORGET-PUBLISHER " + std::string(who ? who : "0") + " " + argv[2] + "\n"));
     }
     if (verb == "open" && argc >= 3) {
         std::string why;

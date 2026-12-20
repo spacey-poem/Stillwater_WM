@@ -118,6 +118,7 @@ void Interface::onUnload() {
     displayFrameUnload();
     decorationsUnload();
     splitUnload();
+    scrollCapStop();
     brightnessStop();  // its thread goes with this version (before ab_: it reaches it)
     ab_.reset();  // its shrouds go; the backlight stays where it is
     if (drag_.phase != Drag::Idle) dragFinish();
@@ -130,6 +131,7 @@ void Interface::onUnload() {
     desktopStop();  // before the GPU state goes (skiaBarUnload)
     extUnload(o);   // after the desktop (it held the plugins' cards); their stashes ride in ours
     skiaBarUnload(o);
+    barDropSync();  // the bar is gone: so is its drop target
     castUnload(o);
     videoUnload(o);
     paletteUnload(o);
@@ -513,6 +515,7 @@ void Interface::onWorkspaces(const ms_workspaces &ws) {
     skiaBarSync();
 }
 void Interface::onOutput(const ms_output &o) {
+    enforceLimits();  // the usable area moved: what fits may have changed (roles/capacity.cpp)
     layoutAll();  // the usable area moved (the dock, a reserved edge)
     overviewParams();  // the zoom pivots on the tiled area
     overviewChrome();
@@ -538,9 +541,11 @@ void Interface::onLayer(uint32_t what, const LayerSurface &l) {
 
 void Interface::onTimer(ms_handle t) {
     if (extTimer(t)) return statTimer("extTimer");
+    if (paletteShortcutTimer(t)) return statTimer("paletteShortcutTimer");
     if (usageTimer(t)) return statTimer("usageTimer");
     if (lockHoldTimer(t)) return statTimer("lockHoldTimer");
     if (shotTimer(t)) return statTimer("shotTimer");
+    if (scrollCapTimer(t)) return statTimer("scrollCapTimer");
     if (notifyTimerFired(t)) return statTimer("notifyTimerFired");
     if (videoTimer(t)) return statTimer("videoTimer");
     if (polkitTimer(t)) return statTimer("polkitTimer");
@@ -600,6 +605,7 @@ void Interface::onTimer(ms_handle t) {
     if (shareTimer(t)) return statTimer("shareTimer");
     if (remoteTimer(t)) return statTimer("remoteTimer");
     if (dragTimer(t)) return statTimer("dragTimer");
+    if (barDropTimer(t)) return statTimer("barDropTimer");
     if (eventTimer(t)) return statTimer("eventTimer");
     if (t == pruneTimer_) {
         pruneTimer_ = 0;
@@ -647,6 +653,8 @@ void Interface::onButton(uint32_t button, bool pressed) {
     if (pressed) {
         superTap_ = false;  // a click with Super held isn't a tap
         if (!desktopOwnsPointer()) desktopDismissModal();
+    } else {
+        barDropEnd();  // a drag ends with its button
     }
     if (overlayButton(button, pressed)) return;  // the critical overlay is modal
     if (shotButton(button, pressed)) return;  // the screenshot editor (modal) or its menu
@@ -670,6 +678,7 @@ void Interface::onPointer(double x, double y) {
     notifyPointer(x, y);
     videoPointer(x, y);
     skiaBarPointer(x, y);
+    barDropPointer();
     desktopPointer(x, y);
     if (drag_.phase != Drag::Idle) dragPointer();
     outPreviewPointer();  // a monitor's preview (or symbol) pointed at in the overview
@@ -831,6 +840,7 @@ void Interface::onDndDrop(ms_handle node, double x, double y, std::string_view m
     if (dnd_) dnd_->drop(node, x, y, mime, data, action, own);
 }
 void Interface::onDndEnd(bool dropped, uint32_t action) {
+    barDropEnd();
     if (dnd_) dnd_->end(dropped, action);
 }
 
@@ -983,6 +993,7 @@ std::string Interface::onCommand(std::string_view cmd) {
     if (cmd == "overlay" || cmd.rfind("overlay ", 0) == 0) return overlayMsg(cmd.size() > 8 ? cmd.substr(8) : std::string_view{});
     if (cmd == "polkit" || cmd.rfind("polkit ", 0) == 0) return polkitMsg(cmd.size() > 7 ? cmd.substr(7) : std::string_view{});
     if (cmd == "notify" || cmd.rfind("notify ", 0) == 0) return notifyMsg(cmd.size() > 7 ? cmd.substr(7) : std::string_view{});
+    if (cmd == "scrollcap" || cmd.rfind("scrollcap ", 0) == 0) return scrollCapMsg(cmd.size() > 10 ? cmd.substr(10) : std::string_view{});
     if (cmd == "shot" || cmd.rfind("shot ", 0) == 0) return shotMsg(cmd.size() > 5 ? cmd.substr(5) : std::string_view{});
     if (cmd == "pkg" || cmd.rfind("pkg ", 0) == 0) return extMsg(cmd.size() > 4 ? cmd.substr(4) : std::string_view{});
     if (cmd == "barstyle" || cmd.rfind("barstyle ", 0) == 0) return barStyleMsg(cmd.size() > 9 ? cmd.substr(9) : std::string_view{});
@@ -1159,7 +1170,18 @@ std::string Interface::onCommand(std::string_view cmd) {
         return outStatus() + outPreviewStatus();
     }
     if (cmd == "tiles") {
+        // The limit and grid first (roles/capacity.cpp), the extra monitors' trees after.
         std::ostringstream o;
+        const DwindleGrid g = gridIn(tileArea());
+        const ms_rect a = tileArea();
+        o << "limit " << mainLimit() << " grid " << g.primary << 'x' << g.secondary << " area " << a.w << 'x' << a.h << '\n';
+        for (auto &out : world.outputs) {
+            if (out.primary) continue;
+            const DwindleGrid og = gridIn(outTileArea(out));
+            o << "output " << out.name << " limit " << outLimit(out) << " grid " << og.primary << 'x' << og.secondary << ':';
+            if (auto t = outTiles_.find(out.id); t != outTiles_.end()) t->second.save(o);
+            o << '\n';
+        }
         for (auto &[ws, t] : tiles_) {
             if (t.empty()) continue;
             o << "workspace " << ws << ':';
@@ -1170,7 +1192,7 @@ std::string Interface::onCommand(std::string_view cmd) {
     }
     if (cmd == "splits") {
         // The split resize handles shown (roles/split_handles.cpp): kind index hit-x y w h, and which is lit.
-        static const char *kinds[] = {"root", "segment", "child", "center"};
+        static const char *kinds[] = {"root", "segment", "child", "center", "node"};
         std::ostringstream o;
         o << "ws " << split_.ws << " dragging " << split_.dragging << " lit " << split_.shown << " cursor " << split_.cursor << '\n';
         for (auto &h : split_.list)
@@ -1205,7 +1227,7 @@ std::string Interface::onCommand(std::string_view cmd) {
     if (cmd == "settings") {
         std::ostringstream o;
         o << "dock_width " << settings_.dockWidth << "\nshell_layout " << settings_.shellLayout << " compact " << settings_.shellCompact
-          << "\nmax_windows " << settings_.maxWindowsPerWorkspace << " spawn_limit " << settings_.spawnLimit << "\nui_dark " << settings_.uiDark
+          << "\nmax_windows " << mainLimit() << " spawn_limit " << settings_.spawnLimit << "\nui_dark " << settings_.uiDark
           << "\n";
         o << "window_radius " << look_.windowRadius << " heights " << heights_.window << '/' << heights_.popout << (look_.heightsSet ? "" : " (core's)")
           << "\nblur radius " << look_.blur.radius << " passes " << look_.blur.passes << " windows " << look_.blurWindows << " popouts "

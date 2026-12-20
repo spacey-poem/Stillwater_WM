@@ -70,12 +70,7 @@ std::vector<Group> &mutableGroups() {
             {"vpn", "VPN", "vpn tailscale tailnet wireguard openvpn dns"},
             {"data", "Data usage", "network data usage bandwidth download upload traffic internet wifi metered per app bytes megabytes gigabytes speed rate netmon suspend wait transfer data usage"}}},
         {"bluetooth", "Bluetooth", "bluetooth", "Paired and nearby devices", true, {
-            {"bluetooth", "Bluetooth", "bluetooth pair pairing unpair forget connect disconnect headphones headset earbuds speaker mouse keyboard controller device nearby discover pin passkey bluetooth"}}},
-        {"location", "Location", "location_on", "Positioning and system map provider", true, {
-            {"location", "Location services", "location geolocation coarse fine gps gnss position coordinates latitude longitude accuracy"},
-            {"coarse", "Coarse positioning", "coarse wifi network ip geoclue approximate location"},
-            {"fine", "Fine positioning", "fine gps gnss satellite radio nmea receiver"},
-            {"map_provider", "Map service", "map provider openstreetmap carto opentopomap tiles preview"}}}}},
+            {"bluetooth", "Bluetooth", "bluetooth pair pairing unpair forget connect disconnect headphones headset earbuds speaker mouse keyboard controller device nearby discover pin passkey bluetooth"}}}}},
     {"input", "Input", "keyboard", {
         {"pointer", "Mouse & touchpad", "mouse", "Speed, acceleration and scrolling", true, {
             {"pointer", "Mouse", "mouse pointer cursor speed sensitivity acceleration accel scroll wheel natural reverse direction mouse"},
@@ -92,17 +87,25 @@ std::vector<Group> &mutableGroups() {
             {"keys", "Shortcuts", "keyboard shortcuts hotkeys key bindings keybinds combination super modifier media keys volume mute play pause next previous lock screen power suspend screenshot launcher overview command run keyboard"},
             {"remap", "Key remapping", "remap remapping swap key function keys f keys top row multimedia media key volume play pause brightness acts as keyboard"},
             {"builtin", "Built-in shortcuts", "built-in default shortcuts super tab launcher app grid close restart reload keyboard"}}}}},
-    {"accounts", "Apps & accounts", "apps", {
+    {"privacy", "Privacy & security", "security", {
+        {"permissions", "App permissions", "shield_person", "Camera, microphone, location and what apps were allowed", true, {
+            {"permissions", "App permissions", "app permissions privacy camera webcam blocked unblock allow deny microphone mic location background notifications screenshot wallpaper gamemode realtime remembered screen share remote desktop portal flatpak snapshot forget reset"}}},
+        {"capture", "Screen capture", "screen_share", "Screen sharing and programs that may capture", true, {
+            {"capture", "Screen sharing", "screen capture share sharing screencast video call zoom meet teams browser tab window monitor picker portal privacy stop sharing"},
+            {"capture_tools", "Programs that capture any time", "capture record recording screenshot obs grim wf-recorder tool allow trusted program screen capture"}}},
+        {"location", "Location", "location_on", "Positioning and system map provider", true, {
+            {"location", "Location services", "location geolocation coarse fine gps gnss position coordinates latitude longitude accuracy"},
+            {"coarse", "Coarse positioning", "coarse wifi network ip geoclue approximate location"},
+            {"fine", "Fine positioning", "fine gps gnss satellite radio nmea receiver"},
+            {"map_provider", "Map service", "map provider openstreetmap carto opentopomap tiles preview"}}},
         {"lock", "Lock screen", "lock", "PIN, fingerprint, automatic sign-in", true, {
             {"lock", "Lock screen", "lock screen pin code unlock password security sign in passcode digits lock screen"},
-            {"fingerprint", "Fingerprint", "fingerprint finger reader sensor fprintd biometric enroll enrol add remove touch swipe unlock fingerprint sudo pam polkit permission prompt password trouble help not allowed busy recognised recognized"}}},
+            {"fingerprint", "Fingerprint", "fingerprint finger reader sensor fprintd biometric enroll enrol add remove touch swipe unlock fingerprint sudo pam polkit permission prompt password trouble help not allowed busy recognised recognized"}}}}},
+    {"accounts", "Apps & accounts", "apps", {
         {"startup", "Startup apps", "rocket_launch", "Apps that start at login", true, {{"startup", "Startup apps", "startup autostart login boot launch preload prelaunch chrome background session startup apps"}}},
         {"options", "Files", "folder", "Selection method", false, {{"options", "Files", "options files selection select click regular toggle multiple items files-neo"}}},
         {"player", "Video player", "smart_display", "Power saving and picture quality", true, {
             {"player", "Video player", "video player mpv movie film youtube music watchlist playback power saving saver quality preset automatic frame rate fps limit 30 scaling scaler bilinear lanczos spline dither dithering fbo format deband tone mapping hdr hardware decoding vaapi software threads buffer cache opengl gpu heat hot battery apply video player"}}},
-        {"capture", "Screen capture", "screen_share", "Screen sharing and programs that may capture", true, {
-            {"capture", "Screen sharing", "screen capture share sharing screencast video call zoom meet teams browser tab window monitor picker portal privacy stop sharing"},
-            {"capture_tools", "Programs that capture any time", "capture record recording screenshot obs grim wf-recorder tool allow trusted program screen capture"}}},
         {"screen_time", "Screen time", "hourglass_top", "How long each app had the screen", true, {
             {"screen_time", "Screen time", "screen time usage app activity hours daily weekly chart"},
             {"screen_time_apps", "Apps", "app apps per-app screen time runtime opens"},

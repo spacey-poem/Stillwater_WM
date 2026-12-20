@@ -2,11 +2,10 @@
 
 #include "ui/sidebar.hpp"
 #include "ui/topbar.hpp"
-#include "widgets/trusted_so.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <cstdio>
-#include <dlfcn.h>
 
 namespace stillwater::bar {
 namespace {
@@ -44,6 +43,11 @@ const char *edgeName(StyleEdge e) {
     return "top";
 }
 
+bool isSafeId(const std::string &s) {
+    if (s.empty() || s.size() > 64) return false;
+    return std::all_of(s.begin(), s.end(), [](unsigned char c) { return std::isalnum(c) || c == '_' || c == '-'; });
+}
+
 std::string jsonStr(const std::string &s) {
     std::string o = "\"";
     for (unsigned char ch : s) {
@@ -72,12 +76,6 @@ BarStyleRegistry::BarStyleRegistry() {
         true, {});
 }
 
-BarStyleRegistry::~BarStyleRegistry() {
-    entries_.clear();
-    owned_.clear();  // the plugins' destructors run from their own .so
-    for (void *h : handles_) ::dlclose(h);
-}
-
 bool BarStyleRegistry::add(std::unique_ptr<BarStylePlugin> p, bool builtin, const std::string &path) {
     if (!p || !addEntry(p.get(), builtin, path, false)) return false;
     owned_.push_back(std::move(p));
@@ -96,7 +94,7 @@ bool BarStyleRegistry::addEntry(BarStylePlugin *p, bool builtin, const std::stri
         return false;
     }
     BarStyleSpec s = p->spec();
-    if (!trusted::isSafeId(s.id)) {
+    if (!isSafeId(s.id)) {
         std::fprintf(stderr, "stillwater-style: skipping %s (invalid id)\n", path.c_str());
         return false;
     }
@@ -112,36 +110,6 @@ bool BarStyleRegistry::addEntry(BarStylePlugin *p, bool builtin, const std::stri
     return true;
 }
 
-void BarStyleRegistry::loadTrusted() {
-    if (loaded_) return;
-    loaded_ = true;
-    using CreateFn = BarStylePlugin *(*)();
-    trusted::forEachTrustedSo("STILLWATER_BAR_STYLES", "bar-styles", "stillwater-style", [this](const std::string &path) {
-        void *h = ::dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
-        if (!h) {
-            std::fprintf(stderr, "stillwater-style: failed to load %s: %s\n", path.c_str(), ::dlerror());
-            return;
-        }
-        auto create = reinterpret_cast<CreateFn>(::dlsym(h, "stillwater_bar_style_create"));
-        if (!create) {
-            std::fprintf(stderr, "stillwater-style: %s has no stillwater_bar_style_create\n", path.c_str());
-            ::dlclose(h);
-            return;
-        }
-        std::unique_ptr<BarStylePlugin> p;
-        try {
-            p.reset(create());
-        } catch (...) {
-            std::fprintf(stderr, "stillwater-style: %s threw from its create\n", path.c_str());
-        }
-        if (!add(std::move(p), false, path)) {
-            ::dlclose(h);
-            return;
-        }
-        handles_.push_back(h);
-    });
-}
-
 const BarStyleRegistry::Entry *BarStyleRegistry::find(const std::string &id) const {
     for (const Entry &e : entries_)
         if (e.spec.id == id) return &e;
@@ -155,7 +123,12 @@ std::string BarStyleRegistry::json() const {
         o += "{\"id\":" + jsonStr(e.spec.id) + ",\"title\":" + jsonStr(e.spec.title) + ",\"description\":" + jsonStr(e.spec.description) +
              ",\"edge\":\"" + edgeName(e.spec.edge) + "\",\"mirrorable\":" + (e.spec.mirrorable ? "true" : "false") + ",\"frame\":\"" +
              (e.spec.frame == PopoutFrame::Island ? "island" : "fused") + "\",\"builtin\":" + (e.builtin ? "true" : "false") +
-             (e.external ? ",\"plugin\":true" : "") + "}";
+             (e.external ? ",\"plugin\":true,\"sealed\":" + std::string(e.spec.sealed ? "true" : "false") +
+                               ",\"thickness\":" + std::to_string(e.spec.thickness) + ",\"min\":" + std::to_string(e.spec.minThickness) +
+                               ",\"max\":" + std::to_string(e.spec.maxThickness) + ",\"package\":" + jsonStr(e.spec.package) +
+                               ",\"packageName\":" + jsonStr(e.spec.packageName)
+                         : "") +
+             "}";
     }
     return o + "]";
 }

@@ -1,6 +1,7 @@
 #include "plugins/image.hpp"
 
 #include "plugins/package.hpp"
+#include "plugins/signature.hpp"
 #include "util/account.hpp"
 
 #include <algorithm>
@@ -11,7 +12,11 @@
 #include <cstring>
 #include <ctime>
 #include <fcntl.h>
+#include "util/appimage.hpp"
+
 #include <filesystem>
+#include <map>
+#include <mutex>
 #include <set>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -338,20 +343,11 @@ void prune(const std::vector<std::string> &keep, int64_t minAgeSec) {
 
 // ---- packing ----
 
-bool pack(const std::string &dir, const std::string &out, std::string &err) {
-    const Kind kind = kindOf(out);
-    if (kind == Kind::None) return err = "the image's name must end in .swapp, .swplugin or .swlang", false;
-    std::string text;
-    Manifest m;
-    if (!readFile(dir + "/manifest.json", text, 256 * 1024)) return err = "no readable manifest.json in " + dir, false;
-    if (!parseManifest(text, m, err)) return false;
-    if (kind == Kind::App && m.appPart.empty()) return err = "an application package (.swapp) needs an app part", false;
-    if (kind == Kind::Lang && m.languages.empty()) return err = "a language package (.swlang) needs contributes.languages", false;
-    for (const std::string *part : {&m.shellPart, &m.settingsPart, &m.appPart, &m.imePart})
-        if (!part->empty() && !fs::is_regular_file(dir + "/" + *part)) return err = "the manifest's part " + *part + " isn't in " + dir, false;
+namespace {
 
-    // Every regular file below dir (dot files and dot folders left out), manifest.json first.
-    std::vector<std::string> files;
+// Every regular file below dir (dot files and dot folders left out, and a signature: it is made anew),
+// manifest.json first.
+bool packageFiles(const std::string &dir, std::vector<std::string> &files, std::string &err) {
     std::error_code ec;
     for (auto it = fs::recursive_directory_iterator(dir, ec); !ec && it != fs::recursive_directory_iterator(); it.increment(ec)) {
         const std::string name = it->path().filename().string();
@@ -363,12 +359,107 @@ bool pack(const std::string &dir, const std::string &out, std::string &err) {
         if (!it->is_regular_file()) continue;
         std::string rel = fs::relative(it->path(), dir, ec).string();
         if (!safeName(rel)) return err = "a file name that can't go in a package: " + rel, false;
-        if (rel != "manifest.json") files.push_back(std::move(rel));
+        if (rel != "manifest.json" && rel != signature::kMember) files.push_back(std::move(rel));
     }
     if (ec) return err = "can't read " + dir, false;
     std::sort(files.begin(), files.end());
     files.insert(files.begin(), "manifest.json");
-    if (files.size() > kMaxEntries) return err = "more than 4096 files", false;
+    if (files.size() >= kMaxEntries) return err = "more than 4096 files", false;
+    return true;
+}
+
+// The files are the ones signed: each there, the same size and bytes, and no other.
+template <class Read>
+bool sameFiles(const signature::Signed &s, size_t count, const Read &read, std::string &err) {
+    if (s.files.size() != count) return err = "its files aren't the ones that were signed", false;
+    std::string data;
+    for (const signature::File &f : s.files)
+        if (!read(f, data) || data.size() != f.size || signature::sha256Hex(data.data(), data.size()) != f.sha256)
+            return err = f.name + " isn't what was signed", false;
+    return true;
+}
+
+}  // namespace
+
+bool signer(const std::string &path, const Index &idx, std::string &key, std::string &err) {
+    key.clear();
+    if (!idx.find(signature::kMember)) return true;
+    struct stat st{};
+    if (::stat(path.c_str(), &st) != 0) return err = "can't open it", false;
+    struct Result {
+        std::string key, err;
+    };
+    static std::mutex lock;
+    static std::map<std::string, Result> known;  // by the file as it is now
+    std::string id = path;
+    for (const uint64_t v : {uint64_t(st.st_dev), uint64_t(st.st_ino), uint64_t(st.st_size), uint64_t(st.st_mtim.tv_sec), uint64_t(st.st_mtim.tv_nsec),
+                             uint64_t(st.st_ctim.tv_sec), uint64_t(st.st_ctim.tv_nsec)})
+        id += '/' + std::to_string(v);
+    const std::lock_guard<std::mutex> l(lock);
+    auto it = known.find(id);
+    if (it == known.end()) {
+        Result r;
+        std::string text;
+        signature::Signed s;
+        if (readMember(path, idx, signature::kMember, text, signature::kMaxText, r.err) && signature::parse(text, s, r.err) &&
+            sameFiles(s, idx.entries.size() - 1, [&](const signature::File &f, std::string &d) { return readMember(path, idx, f.name, d, size_t(kMaxImage), r.err); },
+                      r.err))
+            r.key = s.key;
+        if (known.size() > 256) known.clear();
+        it = known.emplace(id, std::move(r)).first;
+    }
+    key = it->second.key;
+    if (key.empty()) err = it->second.err;
+    return !key.empty();
+}
+
+bool folderSigner(const std::string &dir, std::string &key, std::string &err) {
+    key.clear();
+    std::string text;
+    std::error_code ec;
+    if (!fs::exists(dir + "/" + signature::kMember, ec)) return true;
+    signature::Signed s;
+    std::vector<std::string> files;
+    if (!readFile(dir + "/" + signature::kMember, text, signature::kMaxText)) return err = "its signature can't be read", false;
+    if (!signature::parse(text, s, err) || !packageFiles(dir, files, err)) return false;
+    const std::set<std::string> have(files.begin(), files.end());
+    if (!sameFiles(s, files.size(), [&](const signature::File &f, std::string &d) { return have.count(f.name) && readFile(dir + "/" + f.name, d, size_t(kMaxImage)); }, err))
+        return false;
+    key = s.key;
+    return true;
+}
+
+bool signFolder(const std::string &dir, const std::string &secret, std::string &err) {
+    std::vector<std::string> files;
+    if (!packageFiles(dir, files, err)) return false;
+    std::vector<signature::File> list;
+    for (const std::string &rel : files) {
+        std::string data;
+        if (!readFile(dir + "/" + rel, data, size_t(kMaxImage))) return err = "can't read " + rel, false;
+        list.push_back({rel, data.size(), signature::sha256Hex(data.data(), data.size())});
+    }
+    const std::string text = signature::make(secret, std::move(list), err);
+    if (text.empty()) return false;
+    const std::string to = dir + "/" + signature::kMember, tmp = dir + "/." + signature::kMember + ".new";
+    Fd o(::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644));
+    if (o.fd < 0 || !writeAll(o.fd, text.data(), text.size()) || ::rename(tmp.c_str(), to.c_str()) != 0) return err = "can't write " + to, false;
+    return true;
+}
+
+bool pack(const std::string &dir, const std::string &out, std::string &err, const std::string &secret) {
+    const Kind kind = kindOf(out);
+    if (kind == Kind::None) return err = "the image's name must end in .swapp, .swplugin or .swlang", false;
+    std::string text;
+    Manifest m;
+    if (!readFile(dir + "/manifest.json", text, 256 * 1024)) return err = "no readable manifest.json in " + dir, false;
+    if (!parseManifest(text, m, err)) return false;
+    if (kind == Kind::App && m.appPart.empty()) return err = "an application package (.swapp) needs an app part", false;
+    if (kind == Kind::Lang && m.languages.empty()) return err = "a language package (.swlang) needs contributes.languages", false;
+    for (const std::string *part : {&m.shellPart, &m.settingsPart, &m.appPart, &m.imePart, &m.filesPart})
+        if (!part->empty() && !fs::is_regular_file(dir + "/" + *part)) return err = "the manifest's part " + *part + " isn't in " + dir, false;
+
+    std::vector<std::string> files;
+    if (!packageFiles(dir, files, err)) return false;
 
     const std::string tmp = out + ".tmp";
     Fd o(::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644));
@@ -376,9 +467,17 @@ bool pack(const std::string &dir, const std::string &out, std::string &err) {
     std::string central;
     uint64_t pos = 0;
     constexpr uint16_t kTime = 0, kDate = (0 << 9) | (1 << 5) | 1;  // 1980-01-01: the same bytes every time
+    std::vector<signature::File> list;
+    if (!secret.empty()) files.push_back(signature::kMember);  // last: it lists the others as they went in
     for (const std::string &rel : files) {
         std::string data;
-        if (!readFile(dir + "/" + rel, data, size_t(kMaxImage))) return ::unlink(tmp.c_str()), err = "can't read " + rel, false;
+        if (&rel == &files.back() && !secret.empty()) {
+            data = signature::make(secret, std::move(list), err);
+            if (data.empty()) return ::unlink(tmp.c_str()), false;
+        } else {
+            if (!readFile(dir + "/" + rel, data, size_t(kMaxImage))) return ::unlink(tmp.c_str()), err = "can't read " + rel, false;
+            if (!secret.empty()) list.push_back({rel, data.size(), signature::sha256Hex(data.data(), data.size())});
+        }
         if (pos + data.size() > 0xffff0000ull) return ::unlink(tmp.c_str()), err = "larger than a package image may be", false;
         const uint32_t crc = crcUpdate(0, data.data(), data.size());
         // The local header, padded with an extra field so the bytes start on a 4 KiB boundary.
@@ -411,8 +510,6 @@ bool pack(const std::string &dir, const std::string &out, std::string &err) {
 
 // ---- installing ----
 
-namespace {
-
 // The package id an image says it is ("" if it can't be read).
 std::string idOf(const std::string &path) {
     Index idx;
@@ -421,6 +518,8 @@ std::string idOf(const std::string &path) {
     if (!readIndex(path, idx, err) || !readMember(path, idx, "manifest.json", text, 256 * 1024, err) || !parseManifest(text, m, err)) return {};
     return m.id;
 }
+
+namespace {
 
 // A file name from the package's name: no slashes or control characters, not hidden.
 std::string fileNameFor(const Manifest &m, Kind k) {
@@ -435,6 +534,41 @@ std::string fileNameFor(const Manifest &m, Kind k) {
 
 }  // namespace
 
+Claim claim(const Manifest &m, const std::string &key, std::string &why) {
+    why.clear();
+    std::error_code ec;
+    for (const std::string &r : systemRoots())
+        if (fs::exists(r + "/" + m.id + "/manifest.json", ec))
+            return why = "“" + m.id + "” is the name of a package that came with the system", Claim::Refused;
+    // Preinstalled: an update signed by whoever signed the shipped copy, nothing else.
+    std::string shippedKey, shippedVersion;
+    if (!preinstalledDir(m.id, &shippedKey, &shippedVersion).empty()) {
+        if (shippedKey.empty())
+            return why = "“" + m.id + "” came preinstalled unsigned: only a system update replaces it", Claim::Refused;
+        if (key != shippedKey)
+            return why = "“" + m.id + "” came preinstalled: only an update signed by its author replaces it", Claim::Refused;
+        if (appimage::compareVersions(m.version, shippedVersion) <= 0)
+            return why = "The preinstalled " + m.id + " is " + shippedVersion + " already: an update has to be newer", Claim::Refused;
+        return Claim::New;
+    }
+    EnabledList list;
+    list.load();
+    const std::string own = list.publisher(m.id);
+    if (!own.empty()) {
+        if (own == key) return Claim::New;
+        return why = key.empty() ? "The one you have is signed by its author, and this isn’t signed: it may come from someone else"
+                                 : "The one you have is signed by another author: this comes from someone else",
+               Claim::Refused;
+    }
+    bool have = list.enabled(m.id);  // its grants are there, whatever became of the file
+    for (const std::string &f : folders())
+        for (const auto &e : fs::directory_iterator(f, ec))
+            if (kindOf(e.path().string()) != Kind::None && e.is_regular_file(ec) && idOf(e.path().string()) == m.id) have = true;
+    if (!have) return Claim::New;
+    why = "The one you have isn’t signed, so nothing says whether this comes from the same author";
+    return Claim::Unconfirmed;
+}
+
 std::string install(const std::string &src, bool move, std::string &err, std::string *replaced) {
     const Kind kind = kindOf(src);
     if (kind == Kind::None) return err = "not a package image (.swapp, .swplugin or .swlang)", std::string();
@@ -446,8 +580,12 @@ std::string install(const std::string &src, bool move, std::string &err, std::st
     if (!parseManifest(text, m, err)) return {};
     if (kind == Kind::App && m.appPart.empty()) return err = "an application package (.swapp) needs an app part", std::string();
     if (kind == Kind::Lang && m.languages.empty()) return err = "a language package (.swlang) needs contributes.languages", std::string();
-    for (const std::string *part : {&m.shellPart, &m.settingsPart, &m.appPart, &m.imePart})
+    for (const std::string *part : {&m.shellPart, &m.settingsPart, &m.appPart, &m.imePart, &m.filesPart})
         if (!part->empty() && !idx.find(*part)) return err = "the manifest's part " + *part + " isn't in it", std::string();
+    std::string key;
+    if (!signer(src, idx, key, err)) return {};
+    if (claim(m, key, err) == Claim::Refused) return {};
+    err.clear();
 
     const std::string folder = folderFor(kind);
     if (folder.empty()) return err = "no home folder", std::string();
@@ -476,6 +614,17 @@ std::string install(const std::string &src, bool move, std::string &err, std::st
     if (!placed) {
         fs::copy_file(src, tmp, fs::copy_options::overwrite_existing, ec);
         if (ec) return err = "can't copy it into " + folder, std::string();
+    }
+    if (!key.empty()) {  // first: an image in place whose key isn't known would be anyone's to update
+        EnabledList list;
+        list.load();
+        if (list.publisher(m.id) != key) {
+            list.setPublisher(m.id, key);
+            if (!list.save()) {
+                if (!placed || ::rename(tmp.c_str(), src.c_str()) != 0) ::unlink(tmp.c_str());
+                return err = "can't write " + enabledPath(), std::string();
+            }
+        }
     }
     if (::rename(tmp.c_str(), dest.c_str()) != 0) {
         ::unlink(tmp.c_str());

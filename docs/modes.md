@@ -1,6 +1,6 @@
 # Bar layouts and the strip: what changes per mode
 
-The interface layer has four built-in bar styles plus any installed ones
+The interface layer has four built-in bar styles plus any from plugins
 (`plugin/include/stillwater/bar_style.hpp`). Anything that moves along the
 workspace strip, or draws over it, should ask the questions below instead of
 testing a layout name. The overview (`roles/overview.cpp`) is written this way.

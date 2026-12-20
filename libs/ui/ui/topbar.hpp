@@ -106,6 +106,11 @@ struct BarStatus {
     std::string trayIcon;
     std::string trayThemePath;
     std::shared_ptr<const svc::SniPixmap> trayPixmap;
+    // System telemetry in words ("percent=72 plugged=1 ..."): what a sealed bar is told about this
+    // item (docs/plugins.md "Sealed bars"). Empty for tray items and anything not the system's.
+    std::string telemetry;
+    // A plugin's bar widget that shares with bars: its last snapshot (only offline bars are told it).
+    std::vector<std::pair<std::string, std::string>> published = {};
     bool operator==(const BarStatus &) const = default;
 };
 // What's playing (the middle segment's media button; MPRIS's active player).

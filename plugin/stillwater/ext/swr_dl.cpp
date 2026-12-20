@@ -4,7 +4,7 @@
 // in step when swr.h grows). The library is linked -z nodelete, so it stays mapped when this
 // version of the interface layer goes; the next version's dlopen finds it loaded.
 //
-// Where: $STILLWATER_WASM_LIB (unless setuid), else the path the build recorded
+// Where: $STILLWATER_WASM_LIB (developer builds only, MYSHELL_DEV_OVERRIDES; unless setuid), else the path the build recorded
 // (MYSHELL_WASM_LIB: install.sh's $PREFIX/lib/stillwater/libstillwater_wasm.so, a dev build's
 // target/release), else the library search path.
 #include "ext/swr_dl.hpp"
@@ -35,7 +35,9 @@ void *handle() {
             return l;
         };
         void *l = nullptr;
+#ifdef MYSHELL_DEV_OVERRIDES
         if (::getuid() == ::geteuid()) l = open(std::getenv("STILLWATER_WASM_LIB"));
+#endif
         if (!l) l = open(MYSHELL_WASM_LIB);
         if (!l) l = open("libstillwater_wasm.so");
         if (!l) why() = tried;
@@ -152,12 +154,6 @@ void swr_out_media_status(swr_out *out, const swr_media_status *v) {
     fwd_(out, v);
 }
 
-void swr_set_cache_dir(swr_str dir) {
-    static const auto fwd_ = fn<decltype(&swr_set_cache_dir)>("swr_set_cache_dir");
-    if (!fwd_) return;
-    fwd_(dir);
-}
-
 swr_plugin * swr_plugin_load(const swr_plugin_config *cfg, const swr_host *host, void *ctx, swr_buf *err) {
     static const auto fwd_ = fn<decltype(&swr_plugin_load)>("swr_plugin_load");
     if (!fwd_) return nullptr;
@@ -168,6 +164,30 @@ void swr_plugin_free(swr_plugin *p) {
     static const auto fwd_ = fn<decltype(&swr_plugin_free)>("swr_plugin_free");
     if (!fwd_) return;
     fwd_(p);
+}
+
+void swr_set_compiled_dir(swr_str dir) {
+    static const auto fwd_ = fn<decltype(&swr_set_compiled_dir)>("swr_set_compiled_dir");
+    if (!fwd_) return;
+    fwd_(dir);
+}
+
+int32_t swr_has_compiled(swr_str wasm_path) {
+    static const auto fwd_ = fn<decltype(&swr_has_compiled)>("swr_has_compiled");
+    if (!fwd_) return 0;
+    return fwd_(wasm_path);
+}
+
+int32_t swr_precompile(swr_str wasm_path) {
+    static const auto fwd_ = fn<decltype(&swr_precompile)>("swr_precompile");
+    if (!fwd_) return 1;  // an older runtime: loading compiles
+    return fwd_(wasm_path);
+}
+
+int32_t swr_plugin_compiled(const swr_plugin *p) {
+    static const auto fwd_ = fn<decltype(&swr_plugin_compiled)>("swr_plugin_compiled");
+    if (!fwd_) return 0;
+    return fwd_(p);
 }
 
 int32_t swr_plugin_alive(const swr_plugin *p) {
@@ -407,5 +427,97 @@ swr_status swr_ime_pick(swr_plugin *p, uint32_t index, swr_ime_outcome_fn cb, vo
     static const auto fwd_ = fn<decltype(&swr_ime_pick)>("swr_ime_pick");
     if (!fwd_) return SWR_DEAD;
     return fwd_(p, index, cb, ud);
+}
+
+swr_status swr_files_id(swr_plugin *p, swr_buf *out) {
+    static const auto fwd_ = fn<decltype(&swr_files_id)>("swr_files_id");
+    if (!fwd_) return SWR_DEAD;
+    return fwd_(p, out);
+}
+
+swr_status swr_files_display_name(swr_plugin *p, swr_buf *out) {
+    static const auto fwd_ = fn<decltype(&swr_files_display_name)>("swr_files_display_name");
+    if (!fwd_) return SWR_DEAD;
+    return fwd_(p, out);
+}
+
+swr_status swr_files_sidebar_section(swr_plugin *p, swr_buf *out) {
+    static const auto fwd_ = fn<decltype(&swr_files_sidebar_section)>("swr_files_sidebar_section");
+    if (!fwd_) return SWR_DEAD;
+    return fwd_(p, out);
+}
+
+swr_status swr_files_sidebar_places(swr_plugin *p, void (*cb)(void *ud, const swr_files_place *items, size_t n), void *ud) {
+    static const auto fwd_ = fn<decltype(&swr_files_sidebar_places)>("swr_files_sidebar_places");
+    if (!fwd_) return SWR_DEAD;
+    return fwd_(p, cb, ud);
+}
+
+swr_status swr_files_named_roots(swr_plugin *p, void (*cb)(void *ud, const swr_files_named_root *items, size_t n), void *ud) {
+    static const auto fwd_ = fn<decltype(&swr_files_named_roots)>("swr_files_named_roots");
+    if (!fwd_) return SWR_DEAD;
+    return fwd_(p, cb, ud);
+}
+
+swr_status swr_files_can_handle(swr_plugin *p, swr_str path, int32_t *out) {
+    static const auto fwd_ = fn<decltype(&swr_files_can_handle)>("swr_files_can_handle");
+    if (!fwd_) return SWR_DEAD;
+    return fwd_(p, path, out);
+}
+
+swr_status swr_files_crumbs(swr_plugin *p, swr_str path, void (*cb)(void *ud, const swr_files_crumb *items, size_t n), void *ud) {
+    static const auto fwd_ = fn<decltype(&swr_files_crumbs)>("swr_files_crumbs");
+    if (!fwd_) return SWR_DEAD;
+    return fwd_(p, path, cb, ud);
+}
+
+swr_status swr_files_load(swr_plugin *p, swr_str path, int32_t show_hidden, int32_t *handled,
+                          void (*cb)(void *ud, const swr_files_item *items, size_t n), void *ud) {
+    static const auto fwd_ = fn<decltype(&swr_files_load)>("swr_files_load");
+    if (!fwd_) return SWR_DEAD;
+    return fwd_(p, path, show_hidden, handled, cb, ud);
+}
+
+swr_status swr_files_refresh(swr_plugin *p, int32_t *out) {
+    static const auto fwd_ = fn<decltype(&swr_files_refresh)>("swr_files_refresh");
+    if (!fwd_) return SWR_DEAD;
+    return fwd_(p, out);
+}
+
+swr_status swr_files_panel_extras(swr_plugin *p, swr_str path, void (*cb)(void *ud, const swr_files_panel_extra *items, size_t n), void *ud) {
+    static const auto fwd_ = fn<decltype(&swr_files_panel_extras)>("swr_files_panel_extras");
+    if (!fwd_) return SWR_DEAD;
+    return fwd_(p, path, cb, ud);
+}
+
+swr_status swr_files_context_menu_items(swr_plugin *p, const swr_str *paths, size_t n_paths, swr_str current_dir,
+                                        void (*cb)(void *ud, const swr_files_menu_item *items, size_t n), void *ud) {
+    static const auto fwd_ = fn<decltype(&swr_files_context_menu_items)>("swr_files_context_menu_items");
+    if (!fwd_) return SWR_DEAD;
+    return fwd_(p, paths, n_paths, current_dir, cb, ud);
+}
+
+swr_status swr_files_execute_action(swr_plugin *p, swr_str action_id, const swr_str *paths, size_t n_paths, swr_str current_dir, int32_t *handled) {
+    static const auto fwd_ = fn<decltype(&swr_files_execute_action)>("swr_files_execute_action");
+    if (!fwd_) return SWR_DEAD;
+    return fwd_(p, action_id, paths, n_paths, current_dir, handled);
+}
+
+swr_status swr_files_tick(swr_plugin *p) {
+    static const auto fwd_ = fn<decltype(&swr_files_tick)>("swr_files_tick");
+    if (!fwd_) return SWR_DEAD;
+    return fwd_(p);
+}
+
+swr_status swr_files_on_service_start(swr_plugin *p) {
+    static const auto fwd_ = fn<decltype(&swr_files_on_service_start)>("swr_files_on_service_start");
+    if (!fwd_) return SWR_DEAD;
+    return fwd_(p);
+}
+
+swr_status swr_files_settings_pages(swr_plugin *p, void (*cb)(void *ud, const swr_files_settings_page *items, size_t n), void *ud) {
+    static const auto fwd_ = fn<decltype(&swr_files_settings_pages)>("swr_files_settings_pages");
+    if (!fwd_) return SWR_DEAD;
+    return fwd_(p, cb, ud);
 }
 }  // extern "C"

@@ -69,6 +69,20 @@ int beneath(int root, const std::string &rel, int flags, mode_t mode = 0) {
 // A path the plugin gave: relative, no NUL. "" is the folder itself.
 bool validRel(const std::string &p) { return p.size() <= 4096 && (p.empty() || p[0] != '/') && p.find('\0') == std::string::npos; }
 
+// A path through a hidden name (".ssh", ".config", ".local/share/stillwater/plugin-data/...", "..").
+// A granted folder never reaches those: a person's grant of their home folder is their files, not
+// their keys, their settings or another plugin's storage (an offline bar's back channel: docs/plugins.md
+// "Offline bars"). The app's own storage ("app") may hold any name.
+bool hiddenRel(const std::string &p) {
+    size_t at = 0;
+    while (at < p.size()) {
+        const size_t end = std::min(p.find('/', at), p.size());
+        if (end > at && p[at] == '.') return true;
+        at = end + 1;
+    }
+    return false;
+}
+
 // "a/b/c" -> "a/b", "c"; "c" -> ".", "c". False when the last part isn't a name.
 bool splitLast(std::string p, std::string &parent, std::string &name) {
     while (p.size() > 1 && p.back() == '/') p.pop_back();
@@ -201,6 +215,7 @@ std::string Folders::grant(const std::string &folder, const std::string &path) {
     struct stat st;
     if (::stat(canon.c_str(), &st) != 0 || !S_ISDIR(st.st_mode)) return "not a folder";
     if (canon == "/") return "not the whole disk";
+    if (hiddenRel(canon.substr(1))) return "not a hidden folder";
     list_.load();  // fresh: Settings may have changed it
     if (!list_.enabled(m_.id)) return "the plugin isn't enabled";
     list_.setFolder(m_.id, folder, {canon, d->write});
@@ -432,6 +447,11 @@ int32_t Folders::call(const swr_files_call &c, swr_out *out, swr_out *err, std::
     default: break;
     }
     if (!validRel(path) || !validRel(path2)) return fail("not a path inside the folder");
+    const bool granted = id != kAppFolder && id.rfind("opened:", 0) != 0;
+    if (granted && (hiddenRel(path) || hiddenRel(path2))) {
+        auto up = [](const std::string &p) { return p == ".." || p.rfind("../", 0) == 0 || p.find("/../") != std::string::npos || (p.size() >= 3 && p.compare(p.size() - 3, 3, "/..") == 0); };
+        return fail(up(path) || up(path2) ? "outside the folder" : "hidden files and folders are not shared");
+    }
     const bool writes = c.op == SWR_FILES_WRITE || c.op == SWR_FILES_REMOVE || c.op == SWR_FILES_MKDIR || c.op == SWR_FILES_RENAME;
     std::string why;
     Fd root(openRoot(id, writes, why));
@@ -451,6 +471,7 @@ int32_t Folders::call(const swr_files_call &c, swr_out *out, swr_out *err, std::
         while (dirent *de = ::readdir(dir)) {
             const std::string name = de->d_name;
             if (name == "." || name == "..") continue;
+            if (granted && name[0] == '.') continue;  // hiddenRel: not listed either
             struct stat st;
             if (::fstatat(::dirfd(dir), de->d_name, &st, AT_SYMLINK_NOFOLLOW) != 0) continue;
             const swr_file_entry e = entryOf(name, st);

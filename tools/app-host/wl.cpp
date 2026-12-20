@@ -34,6 +34,8 @@ Display::Display() {
     d.field = static_cast<type *>(wl_registry_bind(r, name, &type##_interface, std::min({ver, uint32_t(cap), uint32_t(type##_interface.version)})))
             BIND(compositor, wl_compositor, 6);
             else BIND(seat, wl_seat, 9);
+            else BIND(shm, wl_shm, 1);
+            else BIND(data, wl_data_device_manager, 3);
             else BIND(wm, xdg_wm_base, 6);
             else BIND(viewporter, wp_viewporter, 1);
             else BIND(scales, wp_fractional_scale_manager_v1, 1);
@@ -136,6 +138,7 @@ Display::Display() {
         };
         zwp_text_input_v3_add_listener(text_, &listener, this);
     }
+    dnd = std::make_unique<TextDnd>(*this);
     wl_display_roundtrip(display);
 }
 
@@ -362,6 +365,7 @@ void Display::cursor(uint32_t shape) {
 }
 
 Display::~Display() {
+    dnd.reset();
     gpu_.reset();
     if (egl != EGL_NO_DISPLAY) {
         eglMakeCurrent(egl, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
@@ -385,6 +389,8 @@ Display::~Display() {
     if (scales) wp_fractional_scale_manager_v1_destroy(scales);
     if (viewporter) wp_viewporter_destroy(viewporter);
     if (wm) xdg_wm_base_destroy(wm);
+    if (data) wl_data_device_manager_destroy(data);
+    if (shm) wl_shm_destroy(shm);
     if (seat) wl_seat_destroy(seat);
     if (compositor) wl_compositor_destroy(compositor);
     if (registry_) wl_registry_destroy(registry_);
@@ -607,6 +613,7 @@ Window::~Window() {
         d_.cancelRepeat();
     }
     if (d_.textWin_ == this) d_.textWin_ = nullptr;
+    if (d_.dnd) d_.dnd->forget(this);
     d_.gpu().forget(key_);
     eglMakeCurrent(d_.egl, EGL_NO_SURFACE, EGL_NO_SURFACE, d_.context);
     if (es_ != EGL_NO_SURFACE) eglDestroySurface(d_.egl, es_);

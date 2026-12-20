@@ -16,7 +16,6 @@
 #include "interface.hpp"
 #include "util/account.hpp"
 #include "util/fsguard.hpp"
-#include "widgets/desktop_widget_registry.hpp"
 
 #include <cmath>
 #include <cstdio>
@@ -116,13 +115,11 @@ std::string freeName(const std::string &dir, const std::string &name) {
     return "";
 }
 
-// Per-session host interface for dynamically loaded desktop widget plugins.
+// What the desktop gives its widgets (the plugins' cards).
 struct DesktopWidgetHostImpl final : stillwater::desktop::DesktopWidgetHost {
     int wakeFd = -1;
     float opacity = 1.f;
-    std::string storage;
 
-    std::string storageDir() const override { return storage; }
     stillwater::svc::LocationFix location() const override { return {}; }
     float widgetOpacity() const override { return opacity; }
     void wake() override {
@@ -159,11 +156,7 @@ void Interface::desktopStart() {
     if (desktopWidgetWakeFd_ >= 0 && !desktopWidgetWakeWatch_) desktopWidgetWakeWatch_ = host.fdWatch(desktopWidgetWakeFd_);
     auto *wh = new DesktopWidgetHostImpl();
     wh->wakeFd = desktopWidgetWakeFd_;
-    wh->storage = stillwater::desktop::DesktopWidgetRegistry::ensureStorageDir("default");
-    auto *reg = new stillwater::desktop::DesktopWidgetRegistry();
-    reg->loadTrustedWidgets(*wh);
     desktopWidgetHost_ = wh;
-    desktopWidgetReg_ = reg;
     desktopWidgetsSync();
     desktopFiles_ = new svc::DesktopFiles();
     if (desktopFiles_->fd() >= 0) desktopWatch_ = host.fdWatch(desktopFiles_->fd());
@@ -173,23 +166,14 @@ void Interface::desktopStart() {
     agentDesktopApply();  // another account's snapshot, when its agent has sent one
 }
 
-// The desktop's widgets: the trusted .so ones, then the plugins' (ext/), whose wake is the desktop's.
+// The desktop's widgets: the plugins' (ext/), whose wake is the desktop's.
 void Interface::desktopWidgetsSync() {
     if (!desktop_) return;
     auto *wh = static_cast<DesktopWidgetHostImpl *>(desktopWidgetHost_);
-    std::vector<stillwater::desktop::DesktopWidgetPlugin *> plugins = desktopTrustedWidgets();
-    for (auto *p : extDesktopWidgets()) {
+    std::vector<stillwater::desktop::DesktopWidgetPlugin *> plugins = extDesktopWidgets();
+    for (auto *p : plugins)
         if (wh) p->init(*wh);
-        plugins.push_back(p);
-    }
     desktop_->setWidgetPlugins(std::move(plugins));
-}
-
-std::vector<stillwater::desktop::DesktopWidgetPlugin *> Interface::desktopTrustedWidgets() const {
-    std::vector<stillwater::desktop::DesktopWidgetPlugin *> out;
-    if (const auto *reg = static_cast<const stillwater::desktop::DesktopWidgetRegistry *>(desktopWidgetReg_))
-        for (const auto &w : reg->widgets()) out.push_back(w.get());
-    return out;
 }
 
 void Interface::desktopStop() {
@@ -203,8 +187,6 @@ void Interface::desktopStop() {
     desktopFiles_ = nullptr;
     delete desktop_;
     desktop_ = nullptr;
-    delete static_cast<stillwater::desktop::DesktopWidgetRegistry *>(desktopWidgetReg_);
-    desktopWidgetReg_ = nullptr;
     delete static_cast<DesktopWidgetHostImpl *>(desktopWidgetHost_);
     desktopWidgetHost_ = nullptr;
 }
@@ -516,7 +498,6 @@ namespace stillwater::iface {
 void Interface::desktopStart() {}
 void Interface::desktopStop() {}
 void Interface::desktopWidgetsSync() {}
-std::vector<stillwater::desktop::DesktopWidgetPlugin *> Interface::desktopTrustedWidgets() const { return {}; }
 void Interface::desktopSync() {}
 void Interface::desktopDismissModal() {}
 void Interface::desktopPointer(double, double) {}
@@ -531,24 +512,6 @@ void Interface::agentThumbsWanted(AgentAccount &) {}
 void Interface::agentThumbArrived(const std::string &, const std::string &, const std::string &) {}
 bool Interface::desktopFdReady(ms_handle) { return false; }
 std::string Interface::desktopMsg(std::string_view) { return "built without Skia: no desktop"; }
-// Per-session host interface for dynamically loaded desktop widget plugins.
-struct DesktopWidgetHostImpl final : stillwater::desktop::DesktopWidgetHost {
-    int wakeFd = -1;
-    float opacity = 1.f;
-    std::string storage;
-
-    std::string storageDir() const override { return storage; }
-    stillwater::svc::LocationFix location() const override { return {}; }
-    float widgetOpacity() const override { return opacity; }
-    void wake() override {
-        if (wakeFd >= 0) {
-            const uint64_t one = 1;
-            const ssize_t n = ::write(wakeFd, &one, sizeof(one));
-            (void)n;
-        }
-    }
-};
-
 }  // namespace stillwater::iface
 
 #endif

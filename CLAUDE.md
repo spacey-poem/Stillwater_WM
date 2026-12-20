@@ -37,7 +37,8 @@ installed from here:
 - `system/install.sh` (or `./install.sh --system`): the machine's root services, each in its
   own folder with its own `install.sh`: `userswitch` (myshell-userswitchd: sign-in, sessions,
   the greeter's power menu; its PAM file, units and the person-session script), `charge-limit`,
-  `fan`, `memory`, `tuned`, `netmon` (eBPF daemon), `scaphandre`, `storage`. Each script stages its
+  `fan`, `memory`, `tuned`, `netmon` (eBPF daemon), `scaphandre`, `storage`, `wasm-compiler` (compiles apps' WASM ahead of
+  time: docs/plugins.md "Compiled plugins"). Each script stages its
   files (`system/lib.sh`: `PREFIX`, `DESTDIR`, a manifest per service) and
   `system/setup.sh` (installed as `stillwater-system-setup`) turns them on: units in
   `$PREFIX/lib/systemd/system`, PAM through authselect / pam-auth-update, never another
@@ -106,12 +107,25 @@ blocked. Test the plugin here with small probes instead (see Testing).
   - a key binding (Mod+F5 reloads);
   - a stash;
   - `msg plugin` commands.
-- Bar styles: `plugin/include/stillwater/bar_style.hpp` (SDK header), `plugin/stillwater/styles/`
-  (registry: the four built-ins + trusted `.so` from `bar-styles/`), `glue/bar_style_glue.cpp`
+- Bar styles: `plugin/include/stillwater/bar_style.hpp` (internal), `plugin/stillwater/styles/`
+  (registry: the four built-ins; no `.so` is loaded for a style or a widget), `glue/bar_style_glue.cpp`
   (which style is in force; it keeps `settings_.shellLayout`/`sideStyle`/`barEdge` in step, so
-  `topBarLayout()` and friends treat an installed style as its family). Example + rules:
-  `sdk/examples/bar-style/`. Plugins' (WASM) styles join the registry as `ext-<pkg>-<style>`
+  `topBarLayout()` and friends treat an installed style as its family). Plugins' (WASM) styles join the registry as `ext-<pkg>-<style>`
   (`ext/ext_bar.*`, `barStylesFromPlugins` in glue/ext_glue.cpp: the fallback to the built-in).
+  A third party's style is sealed (docs/plugins.md "Sealed bars"): it paints only the look of a 43-64 px bottom
+  bar, the host lays out and draws start | apps | status, shortcuts, clock | notifications over it; it is told the
+  system's telemetry (status items' `name=value` labels) and may give an icon pack for the status icons and the bell
+  (`sealed.statusIcons`), never for shortcuts. With `"layout": true` it places the host's slots itself (WIT `bar-layout`:
+  opaque handles, kinds, groups, flags; any edge, axis, scrolling; `WasmBarView::layoutOp`, docs/plugins.md "Laid-out bars"). A laid-out bar with no exits (only a shell part, no permission but wm-read: `plugins::offlineBar`) is
+  offline: told app ids, titles and the real theme, its permissions masked, open-url refused (docs/plugins.md "Offline bars");
+  granted plugin folders refuse hidden names (`hiddenRel`, tools/app-host/folders.cpp). Bar widgets with `"shareWithBars": true`
+  publish one-way snapshots (`bar-widget-host.publish`) into offline bars' widget slots, whose size the host fixes
+  (docs/plugins.md "Bar widgets in an offline bar"; sample sdk/examples/bar-feed). A sealed style may paint the launcher's
+  backdrop and widget outlines (`sealed.frames`; `bar-layout.painting`; libs/ui `ui/frame_style.*`: recorded with the bar,
+  never on opening; popouts/cards nine-sliced from one canonical size; docs/plugins.md "Frames: the launcher and widget outlines"). Every other non-system package's theme is blinded (a reference palette; `draw::unblind` on the paint canvas only).
+- Environment variables that add plugin load paths (`STILLWATER_SYSTEM_PLUGINS`, `STILLWATER_PREINSTALLED_PLUGINS`, `STILLWATER_WASM_LIB`,
+  `STILLWATER_SETTINGS_PLUGINS`) work only in a build configured with
+  `-DMYSHELL_DEV_OVERRIDES=ON` (`cmake/DevOverrides.cmake`): the probes' `build/` needs it, install.sh forces it off.
 - The first start: `data/stillwater-first-run` (run by stillwater-session and myshell-user-session.sh) gives an account
   with no TelemetryService.conf the look in `data/defaults/` (theme, glass, lens, shadows, bloom, the bar's pins and
   layout) and the system's 12/24 h clock; an account that has the file is left alone. The compiled defaults
@@ -208,6 +222,39 @@ blocked. Test the plugin here with small probes instead (see Testing).
   process is known by argv[0] only: enough for grant-only, never free. Synthetic input over the core's IPC
   (`msg realkey/testkey/pointer/swipe`) works only off hardware or with `MYSHELL_CORE_TEST_INPUT=1`. No Screenshot
   portal (portals.conf). Zoom: `enableWaylandShare=true` in ~/.config/zoomus.conf. Test: `scripts/probe/screen_capture.sh`.
+- Scroll capture (down, sideways or both; the start of a vision layer for a local LLM's map of a UI): `msg plugin scrollcap
+  <id|focused|app:ID> <x> <y> [cap px] [here]` (window-local logical px; `status`, `cancel`) finds the scrolling area under
+  the point, steps through it and saves `$XDG_PICTURES_DIR/Screenshots/scroll-<time>.png` + a `.json` (mode down/sideways/2d,
+  area, steps, sticky bands, live regions). Glue: `glue/scroll_capture_glue.cpp` (timer-driven: a small sideways probe first
+  (8 px: a push past a page's side is a browser's back/forward), then the downward one; then to the start, left then up, a
+  measured step at a time (the first left step probe-sized), unless `here`; then down only: the Stitcher, as before; sideways:
+  `vision::Scan`'s serpentine (down a column, right, up the next; the last column is the one a step right came short in, so
+  nothing pushes past the right side) into a `vision::Mosaic` (body first-wins, each sticky band from the picture nearest its
+  edge); after: back where it was by what was measured, sideways then down, one gesture each. Deltas are whole 1/256 px
+  summing exactly; the gains are refined from every full-length step. Settles on
+  no damage in the area, else two alike pictures; a click or cancel saves nothing). Measuring: `libs/vision` (Qt-free:
+  row hashes in 4 column strips (every strip alike at ≥90% of rows first, else one may differ: a caret or
+  video; a strip's row counts as detail only if it differs from its neighbours; the area's outer 16 px, where an overlay
+  scrollbar shows, are left out), Sobel edges, flat-region snapping to the
+  area's border, `registerVertical`, `findContainer`, `Stitcher`). Core: `window_probe.rs`, ABI `window_damage`
+  (clients' damage per watched window: a hint only), `window_read` (pixels, offscreen too), `window_scroll` (finger
+  axis to the surface under a point, the pointer doesn't move; MS_SCROLL_HOLD keeps the focus for a stream). Each scroll is a
+  movement, not a flick: 8 shrinking deltas 16 ms apart, a 150 ms rest, then the focus goes back with **no axis_stop** (Chrome
+  flings on any stop). Clients scale axis px (Chrome x12): a 24 px probe scroll measures the gain, later scrolls divide by it.
+  `STILLWATER_SCROLLCAP_DEBUG=DIR` dumps the probe's (and a lost step's) pictures. Tests:
+  `vision_test` (testScan2D: a frozen column, a header that moves sideways), `scripts/probe/scroll_capture.sh`
+  (`build/probe/scroll_probe`, pixel-exact against its own dump; `PROBE_WIDE=W` scrolls sideways too, `PROBE_START=X,Y`).
+  UI: the screenshot menu's third row (a long press on the bar's screenshot button) opens `ui/scroll_capture.*`: a
+  picker over the screen (the window under the pointer outlined, Esc cancels), a click marks the point; the capture
+  starts on a 30 ms timer after the click (the core refuses window_scroll while a button event is handled; a refused
+  scroll is retried for 5 s). It goes straight into the screenshot editor (`ScreenshotEditor::openBusy`: tools, Save and
+  Copy off, only Stop and Cancel; the picture grows in it, a borrowed view of the stitcher's rows, which hold room for the
+  cap, or of the mosaic's body, given again after each picture as it moves when it grows; a tall picture scrolls in the
+  stage, a wide one sideways) and `ready()` turns the tools on: nothing is saved unless the person saves.
+  The editor covering the screen keeps the real pointer off the window (no hover in the pictures). Pop-ups that one
+  picture had (a link's status bubble, a tooltip) are mended from the next step's overlap (`Stitcher::repair`). The
+  `msg` path keeps its pill and auto-save (for the LLM map). The page is scrolled back where it was after. `msg plugin scrollcap ui [pick]`, `msg plugin shot` (busy, and where Stop is). Test:
+  `scripts/probe/scroll_capture_ui.sh` (menu, pick, busy editor, no auto-save, Esc, Stop, the restored position).
 - Remote control (the RemoteDesktop portal): `tools/remote-desktop` (`stillwater-remote-desktop`, sd-bus, D-Bus activated,
   `org.freedesktop.impl.portal.desktop.stillwater`) → `REMOTE_ASK/INPUT/END` on myshell-wm.sock → `glue/remote_desktop_glue.cpp`
   → ABI `remote_input` → `crates/compositor/src/remote_input.rs` (queued, then the normal input path). Each session asks on a
@@ -216,6 +263,10 @@ blocked. Test the plugin here with small probes instead (see Testing).
   (`remote_input_now`, `overlayRemoteHeld`), the lock, a VT switch or quit. Its screen part is xdpw's session with the usual
   share picker. `msg plugin remote`. Not there: ConnectToEIS (libei), touch, restore tokens, the clipboard.
   Test: `scripts/probe/remote_desktop.sh`.
+- App permissions (Settings > Privacy & security, with Screen capture, Location and Lock screen): `tools/settings/pages/permissions.cpp`
+  reads and edits xdg-desktop-portal's permission store over sd-bus (every table in ~/.local/share/flatpak/db; a switch for
+  yes/no and location's accuracy, Forget = DeletePermission). A stored "no" is why an app says "camera blocked"; unsandboxed
+  apps share app id "". Test: `scripts/probe/settings_permissions.sh` (seeds the headless session's own store).
 - Browser tabs (dock menu, palette "Chrome Tabs"): `libs/services/services/browser_tabs.*` on
   `myshell-browser-tabs.sock`; the extension, its native messaging host (`stillwater-chrome-tabs-bridge`)
   and the host manifest (installed in /etc/opt/chrome and /etc/chromium) are `tools/chrome-tabs/`.
@@ -223,9 +274,18 @@ blocked. Test the plugin here with small probes instead (see Testing).
   read of a selection), recorded by `plugin/stillwater/glue/clipboard_glue.cpp` (time-boxed, capped
   wl-paste on each `clipboard_owner`; our own copies go through `clipboardCopy(items, source)`),
   shown by the widgets popout's Clipboard tab. Test: `clipboard_history_test`.
+- Drag and drop: the core asks whoever's canvas is under a drag (`ui::Dnd`, `DropTarget`/`DragSource` in
+  libs/ui/ui/dnd.*; logical px). A text or file drag held 450 ms over the bar (`glue/drag_hover_glue.cpp`): a
+  window's icon or home goes to its workspace as a carried window does (`iconWorkspaceAt`), the clipboard's or
+  widgets button and a plugin's popout button open their popout. A refused drop sends no leave: the state ends
+  with the button's release. Clipboard rows drag out (`WidgetsPopout::clipItems`). WASM: docs/plugins.md "Drag and
+  drop of text". Test: `scripts/probe/drag_drop.sh`.
 - The scratchpad is a plugin package (`packages/scratchpad`, `dev.stillwater.scratchpad`: app.wasm in
-  `stillwater-app` on the PiP layer, shell.wasm for its palette group), enabled by default as a system
-  package; the built-in one is gone. Build `packages/scratchpad/build.sh`, test
+  `stillwater-app` on the PiP layer, shell.wasm for its palette group), enabled by default as a preinstalled
+  package; the built-in one is gone. Preinstalled packages (`$PREFIX/share/stillwater/preinstalled`, the scratchpad
+  and Tidebar; docs/plugins.md "Preinstalled packages"): shipped, never removed, but run as a third party's
+  (blinded, sealed); only an image signed by the shipped copy's key and newer goes over one ("Uninstall updates").
+  install.sh signs them with `.secrets/signing.key` (or `STILLWATER_SIGNING_KEY`). Build `packages/scratchpad/build.sh`, test
   `scripts/probe/plugin_scratchpad.sh`. Plugin palette groups, app `layer`/`place`, IME in apps:
   docs/plugins.md ("Command palette", "Apps").
 - The music player is a plugin package (`packages/music`, `dev.stillwater.music`, off by default): the
@@ -381,6 +441,10 @@ blocked. Test the plugin here with small probes instead (see Testing).
   File, Wine log parsing (DLL → winetricks verb). Read on the window's thread, again every 2 s if the log or prefix changed
   (`winPageFor`). Tests: `win_info_test`. Probe: `PAGE="Windows/Harbour Tide 2.1.msi"`, `Windows/acme-setup.exe`,
   `Windows/winemine.exe` (`FAKE_WINETRICKS=1`: a stand-in that only records the verb), `Windows/nvngx_update.exe`.
+- Files plugins: `tools/files-neo/plugins/wasm_plugin.*` runs packages' `files` parts (docs/plugins.md "Files providers"); no `.so`
+  is loaded, Settings' own two only from root-owned folders. What a plugin may name, mount and read is `cloud_mounts.*`
+  (the `mounts` permission; nothing the plugin says is trusted), the sign-in listener `oauth_listener.*`; secrets come from
+  `host.random-bytes`. Tests: `cloud_mounts_test`, `scripts/probe/files_hostile.sh`.
 - Vaults (Files' Vault, encrypted folders): `tools/vault/` is `myshell-vault`, a Qt-free port of the MyShell repo's
   (same v2 format, byte for byte: `format.*`, `cbor.*` as QCborValue writes it; libcrypto and libargon2 dlopen()ed in
   `crypto.*`, release-safe) serving a vault folder as FUSE. It follows its uploads (Google Drive: the private
@@ -421,6 +485,13 @@ blocked. Test the plugin here with small probes instead (see Testing).
   are LUKS2 files opened by root's `stillwater-storaged` (system/storage), unlocked at sign-in by
   `pam_stillwater_storage.so`, and handed over as descriptors (no path reaches them). Files shows them
   under "Protected". The installer is `stillwater-app --install IMAGE` (tools/app-host/installer.cpp).
+  Who may open one: only a process with a pass from the setgid `stillwater-storage-pass` (`storage_pass.cpp`), which
+  stillwater-app and Files exec at start (`storage::becomeTrusted`, first in main); both are installed mode 711 (not
+  readable, so not traceable): keep both. Test: `system/storage/tests/identity.sh` (podman).
+- Package signatures (docs/plugins.md "Signed packages"): `libs/plugins/plugins/signature.*` (Ed25519, member `SIGNATURE`),
+  `image::signer` (checked, cached), `image::claim` (who may replace what: every install path asks it), plugins.json
+  `publishers`; stillwater-app runs a signed app's checked bytes from a memfd (`checkedCode` in main.cpp) and the storage
+  daemon keeps each space's key. Tests: `plugin_package_test`, `scripts/probe/plugin_imageedit_update.sh`.
 - `crates/compositor/src/plugin/`: the Rust host.
   - `mod.rs`: load, reload, fallback, replay, world diffing, timers, key hook, commands.
   - `host.rs`: what each `ms_host` function does.
@@ -454,7 +525,17 @@ other Super+number or Super+` brings both back; new windows open there while it 
 (`monitorKey`, `outputBeside`; shortcuts.conf actions `focus_monitor_*`, `move_to_monitor_*`). The world mirror still has a window where it was in the hook that moves it
 (`lastUsedOn(..., but)`). Test: `scripts/probe/monitor_workspaces.sh`.
 Positions, the main choice and each monitor's tile limit are in `~/.config/stillwater/monitors.json`
-(`SET_MONITOR_POSITION/PRIMARY/MAX_WINDOWS`, the Settings' Arrangement card). Headless tests:
+(`SET_MONITOR_POSITION/PRIMARY/MAX_WINDOWS`, the Settings' Arrangement card). Tile capacity
+(`plugin/stillwater/roles/capacity.cpp`, `libs/util/util/tile_capacity.hpp`): each monitor tiles as many 640x480
+logical cells as its tile area holds (a tile may squeeze to 90%; at most 16), within the person's per-monitor choice
+(0 = Auto; the main monitor's caps every strip workspace, numbered ones too; the old global
+`maxWindowsPerWorkspace` is only the fallback before an output is known). Each Dwindle tree gets the grid
+(`setGrid`): new windows add columns first on a landscape monitor (rows first on a portrait one), then rows in
+the column with the fewest; splits so made keep their axis (stash `P`/`Q`), even splits are balanced by tiles
+per axis, trees deeper than two levels get one divider per split (`SplitHandle::Kind::Node`), drag floor
+400x300 logical. On a scale/mode/usable-area/choice change `enforceLimits()` sends the newest windows over the
+limit, each alone, to new workspaces at the dynamic end. `msg plugin tiles` prints limit, grid and area.
+Tests: `tile_capacity_test`, `scripts/probe/tile_capacity.sh`. Headless tests:
 `MYSHELL_CORE_HEADLESS_EXTRA=1280x800@1.25` adds `headless-2` to the main output's right;
 `MYSHELL_CORE_HEADLESS_SHOTS=DIR` + `touch DIR/shot` saves each output as `DIR/<name>.png`;
 `msg plugin outputs [move <id|focused> <output|0>]`.
@@ -539,11 +620,20 @@ myshell-core msg plugin pkg list|enable <id>|disable <id>|log <id>|run <id>/<cmd
 scripts/probe/plugin_pkg.sh                # build sdk/examples/wasm-hello into build/plugin-pkg/<id>/
 scripts/probe/plugin_ext.sh <interface .so> # headless: rules, commands, desktop card, bar popout, reload
 scripts/probe/plugin_bar.sh <interface .so> # headless: a plugin's bar style, its reload and its fallback
+scripts/probe/plugin_sealed_bar.sh [<interface .so>] # headless: a third party's sealed bar (sdk/examples/sealed-bar): host-drawn content, and what the plugin can see
+scripts/probe/plugin_layout_bar.sh [<interface .so>] # headless: a laid-out sealed bar (sdk/examples/layout-bar, Driftdock on the left): slots, placements, swell, scroll, clicks; offline: titles in, every exit refused
+scripts/probe/plugin_bar_widgets.sh [<interface .so>] # headless: Tidegauge's snapshots in offline Driftdock's widget slot: moving on, the host's size, click to popout, flag off, a non-offline bar; Driftdock's launcher and popout frames
+scripts/probe/plugin_install_bar.sh [<interface .so>] # headless: Tidebar.swplugin through the installer: the review names its bar, Install, Use this bar puts it in force
+scripts/probe/plugin_preinstalled.sh [<interface .so>] # headless: a preinstalled Tidebar: on, not in use; its author's update over it, a stranger's refused, Settings' Uninstall updates
+scripts/probe/settings_plugin_bars.sh [<interface .so>] # headless: Settings' "Bar styles from plugins" card: Use, the dimmed Layout, height, Back to built-in, Turn on
 scripts/probe/plugin_settings.sh <interface .so> # headless: Settings' Plugins page, consent, details, a schema page
 scripts/probe/plugin_app.sh <interface .so>  # headless: stillwater-app (a plugin app in its own process), its bar opener
 scripts/probe/plugin_scratchpad.sh <interface .so> # headless: the scratchpad package: default-enabled, PiP, morph, resize, find, palette, place, migration
 scripts/probe/settings_bar_pins.sh <interface .so> # headless: Settings > Desktop > Bar shortcuts and a plugin's details page pin its shortcut
+scripts/probe/plugin_shortcut_icon.sh [<interface .so>] # headless: a third party's bar shortcut with a picture icon (assets/), a refused symlink icon, the old "scratchpad" pin
+scripts/probe/drag_drop.sh [<interface .so>]     # headless: drags over the bar's icons and buttons, the clipboard's rows, a WASM popout, an app's text area (LAYOUT=topbar: the bar's part on the top bar)
 scripts/probe/plugin_folders.sh <interface .so>  # headless: folder grants: the host's picker, beneath-only file calls, read-only, revoke, Settings
+scripts/probe/files_hostile.sh [<interface .so>] # headless: a hostile Files plugin, with and without the mounts permission; .so files in the home folder
 scripts/probe/plugin_net.sh <interface .so>      # headless: http to listed hosts: approved list, redirects, caps, cancel, Settings
 scripts/probe/plugin_frames.sh <interface .so>   # headless: app window frames (four glass pieces, pages, fold, maximize, kept state) and plugin apps in the app list (zmyshell_apps_v1)
 scripts/probe/plugin_images.sh <interface .so>   # headless: package images (.swapp in ~/Applications): stillwater-pkg pack/install, live replace and removal, broken images
@@ -551,7 +641,7 @@ scripts/probe/plugin_music.sh <interface .so>    # headless: the music package o
 scripts/probe/video_mpris.sh [<interface .so>]       # headless: the system video player as MPRIS: an owner's stream, metadata, controls, Seeked, Stop, mprisName, no-owner play
 scripts/probe/plugin_install.sh <interface .so>  # headless: the installer (stillwater-app --install) on Music.swapp, the app's own storage ("app"), music's side panes
 scripts/probe/plugin_imageedit.sh <interface .so> [ImageEdit.swapp] # headless: Image Edit (../imageedit-app, built by its build.sh): installer, Files' "Edit 3 pictures", marquee, project, export, save beside
-scripts/probe/plugin_imageedit_update.sh <interface .so> [ImageEdit.swapp] # headless: an update from Files (1.0.0 -> the built version): replaced at once, grants and storage kept; same version "installed already"; older asks
+scripts/probe/plugin_imageedit_update.sh <interface .so> [ImageEdit.swapp] # headless: an update from Files (1.0.0 -> the built version): replaced at once, grants and storage kept; same version "installed already"; older asks; a stranger's or an unsigned one refused; a damaged unpacked copy
 scripts/probe/sticky_keys.sh [<interface .so>]  # headless: sticky modifiers, Shift double tap -> Caps Lock, the Caps key's roles, Super double tap
 scripts/probe/game_keys.sh [<interface .so>]    # headless: sticky keys off in games: Steam, Proton, GameMode, the list, shortcuts-inhibit, pointer lock
 scripts/probe/brightness.sh [<interface .so>]   # headless: panel + fake DDC/CI monitor: socket, drags, keys on the main monitor, OSD, Settings
@@ -561,7 +651,10 @@ scripts/probe/virtual_outputs.sh [<interface .so>] # headless: virtual outputs o
 scripts/probe/output_previews.sh [<interface .so>] # headless: the overview's monitor previews in both strip directions: hover, carry on/off/between, click, live, reload, unplug
 scripts/probe/monitor_workspaces.sh [<interface .so>] # headless: a numbered workspace on an extra monitor: focus and pointer, new windows, moves, rules, unplug, Settings
 scripts/probe/stand_in.sh [<interface .so>] # headless: no monitor: the stand-in output at start, on unplug, while locked
+scripts/probe/tile_capacity.sh [<interface .so>] # headless: per-monitor tile capacity: grid by scale, columns then rows, the chosen limit, overflow onto the strip
 scripts/probe/remote_desktop.sh [<interface .so>] # headless: the RemoteDesktop portal with the real xdg-desktop-portal, xdpw and PipeWire
+system/wasm-compiler/test.sh                     # no root: the compile service: who may write, bad requests, the confined compiler, load times
+system/storage/tests/identity.sh                 # no root (podman): who may open app storage: the pass, every known way round it, publishers
 system/storage/test.sh                           # as root (asks sudo): the encrypted app storage daemon end to end on its own folders
 build/libs/plugins/stillwater-pkg pack|info|install|list   # package images (docs/plugins.md "Package images")
 ./install.sh --stage build/stage && scripts/dist/split-debuginfo.sh build/stage && scripts/dist/check-libs.sh build/stage  # portable-build check (docs/distribution.md)

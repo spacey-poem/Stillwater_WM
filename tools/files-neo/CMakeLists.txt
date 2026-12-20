@@ -8,7 +8,7 @@ endif()
 
 find_package(PkgConfig REQUIRED)
 find_package(Threads REQUIRED)
-pkg_check_modules(DEPS REQUIRED IMPORTED_TARGET wayland-client wayland-egl egl glesv2 xkbcommon libsystemd zlib)
+pkg_check_modules(DEPS REQUIRED IMPORTED_TARGET wayland-client wayland-egl egl glesv2 xkbcommon libsystemd zlib libcurl)
 # Flatpak bundles are GVariants (packages.cpp)
 pkg_check_modules(GLIB_DEPS REQUIRED IMPORTED_TARGET glib-2.0)
 
@@ -103,7 +103,12 @@ add_executable(stillwater-files-neo
     media_viewer.cpp
     digest.cpp
     mpris_service.cpp
-    plugins/register.cpp)
+    plugins/register.cpp
+    plugins/wasm_plugin.cpp
+    plugins/cloud_mounts.cpp
+    plugins/oauth_listener.cpp
+    ../app-host/net.cpp
+    ../../plugin/stillwater/ext/swr_dl.cpp)
 
 option(FILES_PLUGIN_VAULT  "Build with Vault integration"        ON)
 
@@ -122,7 +127,10 @@ endif()
 
 target_include_directories(stillwater-files-neo PRIVATE
     ${GEN}
-    ${CMAKE_CURRENT_SOURCE_DIR})
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}/../app-host
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../crates/plugin-runtime/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../plugin/stillwater)
 
 execute_process(
     COMMAND git -C "${CMAKE_CURRENT_SOURCE_DIR}" describe --tags --always --dirty
@@ -136,10 +144,12 @@ endif()
 
 target_compile_definitions(stillwater-files-neo PRIVATE
     MYSHELL_HAVE_MPV
+    MYSHELL_WASM_LIB="${MYSHELL_WASM_LIB}"
     FILES_NEO_VERSION="${FILES_NEO_VERSION}")
 target_compile_options(stillwater-files-neo PRIVATE
     $<$<COMPILE_LANGUAGE:CXX>:-Wall;-Wextra;-Wno-unused-parameter;-Wno-missing-field-initializers;-fno-rtti>)
 target_link_libraries(stillwater-files-neo PRIVATE
+    sw::plugin_draw
     sw::plugins
     sw::ui_kit
     sw::ui_terminal
@@ -162,6 +172,12 @@ if(BUILD_TESTING)
     target_include_directories(digest_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
     target_link_libraries(digest_test PRIVATE PkgConfig::SECRET_DEPS)
     add_test(NAME files-digest COMMAND digest_test)
+
+    # what a Files plugin may name, read and sign in with: hostile ids, paths, tokens and clients
+    add_executable(cloud_mounts_test tests/cloud_mounts_test.cpp plugins/cloud_mounts.cpp plugins/oauth_listener.cpp)
+    target_include_directories(cloud_mounts_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    target_link_libraries(cloud_mounts_test PRIVATE sw::util Threads::Threads)
+    add_test(NAME files-cloud-mounts COMMAND cloud_mounts_test)
 
     # windows_apps.cpp on a made-up home: Windows programs, installers, prefixes, runners, a run
     add_executable(windows_apps_test tests/windows_apps_test.cpp windows_apps.cpp spawn.cpp)

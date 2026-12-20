@@ -73,8 +73,11 @@ struct BarShortcut {
     bool hold;  // holding the tile does something more (Settings: its last page; Screenshot: a window)
 };
 const std::vector<BarShortcut> &builtinShortcuts();
-// The scratchpad plugin's shortcut, which the old built-in pin "scratchpad" stands for.
-inline constexpr const char *kScratchpadShortcut = "ext:dev.stillwater.scratchpad/scratchpad";
+// A stored pin under the id it has now: the ids of built-in shortcuts that became plugins'
+// ("scratchpad" -> its package's "ext:..." shortcut), else itself. The only place they're named.
+std::string currentAction(const std::string &stored);
+// The stored pins that stand for `action` (itself and its old ids).
+bool sameAction(const std::string &stored, const std::string &action);
 // [DesktopDisplay] showWidgets.
 bool setShowWidgets(bool on);
 

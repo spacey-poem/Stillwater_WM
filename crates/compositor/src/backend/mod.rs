@@ -118,7 +118,7 @@ impl State {
             // Paced by the output it is shown on (an extra output's own, else the main one).
             let here = self.outputs.len() <= 1 || self.win_screen_output(w).as_ref() == Some(output);
             // Captured (image_capture.rs) off screen: paced by the main output.
-            let captured = !self.wm.on_screen(w, &visible) && self.primary_output() == Some(output) && self.screencopy.ext.captures_window(w.id);
+            let captured = !self.wm.on_screen(w, &visible) && self.primary_output() == Some(output) && (self.screencopy.ext.captures_window(w.id) || self.probe.watches(w.id));
             if ((here && self.wm.on_screen(w, &visible)) || captured) && wanted(w.toplevel().wl_surface()) {
                 w.window.send_frame(output, time, throttle, |_, _| Some(output.clone()));
                 w.window.take_presentation_feedback(&mut feedback, |_, _| Some(output.clone()), |_, _| {

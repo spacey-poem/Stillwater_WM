@@ -99,7 +99,7 @@ super $K5; check "  Super+5" "$(ptr)" "$c"
 if [ -x "$SETTINGS" ]; then
     super $K1; LD_LIBRARY_PATH=/usr/local/lib/stillwater/skia:${LD_LIBRARY_PATH:-} "$SETTINGS" --page 'display#arrangement' >"$T/settings.log" 2>&1 & sleep 7
     click 835 270; sleep 1; grim "$T/settings.png"
-    click 732 565; sleep 1; grim "$T/settings-set.png"; check "set in Settings" "$($SOCK 0.4 GET_WORKSPACE_MONITORS | grep -c "{\"second\":6}")" 1; $SOCK 0.4 "SET_WORKSPACE_MONITOR second 5" >/dev/null; sleep 0.6
+    click 732 609; sleep 1; grim "$T/settings-set.png"; check "set in Settings" "$($SOCK 0.4 GET_WORKSPACE_MONITORS | grep -c "{\"second\":6}")" 1; $SOCK 0.4 "SET_WORKSPACE_MONITOR second 5" >/dev/null; sleep 0.6
     super $K5
 fi
 $SOCK 0.4 "SET_WORKSPACE_MONITOR second 0" >/dev/null; sleep 0.6; "$M" msg pointer 1700 400 >/dev/null; super $K1; super $K5; check "no number: 5 is the strip's" "$(ptr) $(strip | sed 's/.*active //')" "$MID 5"

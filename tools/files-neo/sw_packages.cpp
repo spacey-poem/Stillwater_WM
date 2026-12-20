@@ -75,8 +75,26 @@ void App::openSwPackage(const std::string &path, bool opened) {
         return;
     }
     const int cmp = stillwater::appimage::compareVersions(m.version, installedVersion);
+    img::Index idx;
+    std::string key, why;
+    const bool whole = img::readIndex(path, idx, err) && img::signer(path, idx, key, err);
+    const img::Claim claim = whole ? img::claim(m, key, why) : img::Claim::Refused;
+    if (claim == img::Claim::Refused) {
+        // Someone else's, or changed since it was signed: the installer says why (and offers nothing).
+        if (!spawnDetached({"stillwater-app", "--install", path}))
+            showErrorDialog(label + " can’t be replaced", (whole ? why : err) + ".");
+        return;
+    }
+    if (cmp != 0 && claim == img::Claim::Unconfirmed) {
+        // Nothing says it comes from the same author, and it would get all that the installed one was
+        // allowed, and its data: the person looks at it first, as at a new one.
+        if (spawnDetached({"stillwater-app", "--install", path, "--move"})) return;
+        askConfirm("Replace " + label + " " + installedVersion + " with " + m.version + "?", why + ". It gets what " + label + " may do, and its data.", "Replace",
+                   [this, path] { installSwPackage(path); });
+        return;
+    }
     if (cmp > 0) {
-        installSwPackage(path);  // an update: at once, as an AppImage's
+        installSwPackage(path);  // an update by the same publisher: at once, as an AppImage's
     } else if (cmp == 0) {
         if (opened) startSwPackage(m.id);
         toastInfo(label + " " + m.version + " is installed already");

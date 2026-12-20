@@ -17,6 +17,14 @@
 //    half, so up to 4 windows. A 2x2's root divider splits into two
 //    segments past the snap distance, which turns the grid round
 //    (transpose()). Any window in or out resets the splits (resetSplits()).
+//  - The monitor's grid (DwindleGrid: how many 640x480 logical cells fit
+//    along each axis, roles/capacity.cpp) shapes new windows: the primary
+//    axis fills first (a new column beside the others on a landscape
+//    monitor), then the column with the fewest rows gains one. A split
+//    made that way keeps its axis whatever its depth (alongPrimary /
+//    alongSecondary). Even splits are balanced by the tiles along each
+//    axis, so three columns are thirds. Trees deeper than two levels get a
+//    divider handle per split (Kind::Node).
 
 #pragma once
 
@@ -33,6 +41,18 @@
 #include <vector>
 
 namespace stillwater::iface {
+
+// The cells a monitor holds: along the primary axis (columns on a
+// landscape monitor), along the other, and the narrowest a drag squeezes a
+// tile (logical px, x and y).
+struct DwindleGrid {
+    int primary = 2, secondary = 2;
+    int minW = 160, minH = 160;
+    bool operator==(const DwindleGrid &o) const {
+        return primary == o.primary && secondary == o.secondary && minW == o.minW && minH == o.minH;
+    }
+    bool operator!=(const DwindleGrid &o) const { return !(*this == o); }
+};
 
 // Where a window lands in a workspace, in orientation-neutral terms (the
 // original's DwindleSlot). "Primary" is the first split's axis.
@@ -57,6 +77,7 @@ struct SplitHandle {
         RootSegment,  // one side of a 2x2's root divider beyond the junctions: dragged past the snap, the line splits
         Child,        // the divider inside half `index`
         Center,       // where a 2x2's lines cross at one point: moves the cross both ways
+        Node,         // a deeper tree's split number `index` (preorder over splits)
     };
     Kind kind = Kind::Root;
     int index = 0;
@@ -75,7 +96,8 @@ struct SplitHandle {
 // says which side of it the window goes back on.
 struct DwindlePath {
     std::vector<bool> path;
-    bool alongPrimary = false;  // the removed parent split's
+    bool alongPrimary = false;    // the removed parent split's
+    bool alongSecondary = false;  // ditto
 };
 
 class Dwindle {
@@ -96,17 +118,30 @@ public:
             root_ = Node::leaf(id);
             return;
         }
-        std::unique_ptr<Node> *best = &root_;
-        int bestDepth = -1;
-        shallowest(root_, 0, best, bestDepth);
-        *best = Node::split(std::move(*best), Node::leaf(id));
+        if (!gridAdd(id)) {
+            std::unique_ptr<Node> *best = &root_;
+            int bestDepth = -1;
+            shallowest(root_, 0, best, bestDepth);
+            *best = Node::split(std::move(*best), Node::leaf(id));
+        }
+        rebalance();
     }
+
+    // The monitor's cells (roles/capacity.cpp keeps it current).
+    void setGrid(const DwindleGrid &g) { grid_ = g; }
+    const DwindleGrid &grid() const { return grid_; }
 
     // A drop into a slot. Adapts a slot that doesn't fit rather than
     // refusing: a whole half on a tree already split gets split, a half
     // already split hands over to the other one if that's a single tile.
     void insertAt(uint64_t id, DwindleSlot slot) {
         if (contains(id)) return;
+        // Past a 2x2, or deeper than one: the grid's next tile (slots only
+        // name a 2x2's pieces).
+        if (count() >= 4 || deep()) {
+            addWindow(id);
+            return;
+        }
         resetSplits();
         ++generation_;
         auto incoming = Node::leaf(id);
@@ -116,6 +151,7 @@ public:
         }
         if (root_->isLeaf()) {
             root_ = slot.firstHalf ? Node::split(std::move(incoming), std::move(root_)) : Node::split(std::move(root_), std::move(incoming));
+            rebalance();
             return;
         }
         std::unique_ptr<Node> *half = slot.firstHalf ? &root_->a : &root_->b;
@@ -124,6 +160,7 @@ public:
         auto s = slot.firstSub ? Node::split(std::move(incoming), std::move(*half)) : Node::split(std::move(*half), std::move(incoming));
         s->alongPrimary = slot.alongPrimary;
         *half = std::move(s);
+        rebalance();
     }
 
     // `at`, if given, receives where the window was (empty path: it was
@@ -135,7 +172,7 @@ public:
         ++generation_;
         if (at) {
             at->path.clear();
-            at->alongPrimary = false;
+            at->alongPrimary = at->alongSecondary = false;
             const Node *parent = nullptr, *n = root_.get();
             while (!n->isLeaf()) {
                 parent = n;
@@ -143,9 +180,10 @@ public:
                 at->path.push_back(right);
                 n = right ? n->b.get() : n->a.get();
             }
-            if (parent) at->alongPrimary = parent->alongPrimary;
+            if (parent) at->alongPrimary = parent->alongPrimary, at->alongSecondary = parent->alongSecondary;
         }
         root_ = Node::remove(std::move(root_), id);
+        rebalance();
     }
 
     // remove(id, &at) undone: the node at the path's parent position splits
@@ -163,7 +201,9 @@ public:
         ++generation_;
         auto s = at.path.back() ? Node::split(std::move(*n), Node::leaf(id)) : Node::split(Node::leaf(id), std::move(*n));
         s->alongPrimary = at.alongPrimary;
+        s->alongSecondary = at.alongSecondary;
         *n = std::move(s);
+        rebalance();
         return true;
     }
 
@@ -224,7 +264,8 @@ public:
     }
 
     // For the stash: "G gen" first, then "L id" for a tile, "S ratio <a> <b>"
-    // for a split, "P ratio <a> <b>" for one along the primary axis.
+    // for a split, "P ratio <a> <b>" for one along the primary axis, "Q
+    // ratio <a> <b>" for one along the secondary.
     void save(std::ostream &o) const {
         if (!root_) return;
         o << " G " << generation_;
@@ -257,6 +298,7 @@ public:
         save(ss);
         Dwindle d;
         d.load(ss);
+        d.grid_ = grid_;
         return d;
     }
 
@@ -268,18 +310,17 @@ public:
     }
 
     // Snap distance between two segments dragged close together, the
-    // stretch around a junction that counts as its middle, and the thinnest
-    // a drag squeezes a tile (the original's).
+    // stretch around a junction that counts as its middle (the original's;
+    // the thinnest a drag squeezes a tile is the grid's minW/minH).
     static constexpr int kSnapPx = 24;
     static constexpr int kJunctionReachPx = 36;
-    static constexpr int kMinTilePx = 160;
 
     // Even splits and the grid the usual way round again. A custom split
     // only means something for the windows it was made with: every change
     // of count resets (add, insert, remove, restore do it themselves).
     void resetSplits() {
         if (transposed_) transpose();
-        if (root_) root_->resetRatios();
+        rebalance();
     }
 
     // The draggable dividers laid out in `area` (as layout() gets it).
@@ -287,6 +328,11 @@ public:
         std::vector<SplitHandle> out;
         const Node *R = root_.get();
         if (!R || R->isLeaf()) return out;
+        if (deep()) {
+            int index = 0;
+            nodeHandles(R, area, gap, landscape, 0, index, out);
+            return out;
+        }
         const int g = gap;
         // u: the axis the root divides, v: the other one.
         const bool uIsX = landscape != transposed_;
@@ -382,6 +428,11 @@ public:
     SplitHandle::Kind dragHandle(SplitHandle::Kind kind, int index, ms_rect area, int gap, bool landscape, double x, double y) {
         Node *R = root_.get();
         if (!R || R->isLeaf()) return kind;
+        if (kind == SplitHandle::Kind::Node) {
+            int i = 0;
+            if (dragNode(R, area, gap, landscape, 0, index, i, x, y)) ++generation_;
+            return kind;
+        }
         const int g = gap;
         const bool uIsX = landscape != transposed_;
         const int U0 = uIsX ? area.x : area.y, Usz = uIsX ? area.w : area.h;
@@ -390,8 +441,9 @@ public:
         if (Usz <= g || Vsz <= g) return kind;
         ++generation_;
 
-        auto ratioAt = [&](double c, int o, int sz) {
-            const double lim = std::min(0.45, static_cast<double>(kMinTilePx) / (sz - g));
+        auto ratioAt = [&](double c, int o, int sz, bool alongU) {
+            const int least = alongU == uIsX ? grid_.minW : grid_.minH;
+            const double lim = std::min(0.45, static_cast<double>(least) / (sz - g));
             return static_cast<float>(std::clamp((c - o - g / 2.0) / (sz - g), lim, 1.0 - lim));
         };
         const float snapU = static_cast<float>(kSnapPx) / (Usz - g);
@@ -400,12 +452,12 @@ public:
 
         switch (kind) {
         case SplitHandle::Kind::Root:
-            R->ratio = ratioAt(cu, U0, Usz);
+            R->ratio = ratioAt(cu, U0, Usz, true);
             return kind;
 
         case SplitHandle::Kind::Center: {
-            R->ratio = ratioAt(cu, U0, Usz);
-            const float rv = ratioAt(cv, V0, Vsz);
+            R->ratio = ratioAt(cu, U0, Usz, true);
+            const float rv = ratioAt(cv, V0, Vsz, false);
             for (Node *ch : c)
                 if (ch) ch->ratio = rv;
             return kind;
@@ -418,11 +470,11 @@ public:
                 // Columns: along u, within this half alone.
                 const int ru = U0 + cut(Usz, g, R->ratio);
                 const int u0 = (index & 1) ? ru + g : U0, u1 = (index & 1) ? U0 + Usz : ru;
-                if (u1 - u0 > g) self->ratio = ratioAt(cu, u0, u1 - u0);
+                if (u1 - u0 > g) self->ratio = ratioAt(cu, u0, u1 - u0, true);
                 return kind;
             }
             if (other && other->alongPrimary) other = nullptr;
-            float rv = ratioAt(cv, V0, Vsz);
+            float rv = ratioAt(cv, V0, Vsz, false);
             // Close to its partner across the root line: snaps back into line.
             if (other && std::fabs(rv - other->ratio) < snapV) rv = other->ratio;
             self->ratio = rv;
@@ -430,7 +482,7 @@ public:
         }
 
         case SplitHandle::Kind::RootSegment: {
-            const float r = ratioAt(cu, U0, Usz);
+            const float r = ratioAt(cu, U0, Usz, true);
             // Within snap of where the line is: it stays one line.
             if (std::fabs(r - R->ratio) < snapU) return kind;
             if (!c[0] || !c[1]) {
@@ -451,6 +503,8 @@ public:
             if (!nc->isLeaf()) nc->ratio = r;
             return SplitHandle::Kind::Child;
         }
+        case SplitHandle::Kind::Node:
+            break;  // handled above
         }
         return kind;
     }
@@ -463,8 +517,42 @@ private:
     struct Node {
         uint64_t id = 0;  // a leaf's window; 0 for a split
         float ratio = 0.5f;
-        bool alongPrimary = false;
+        bool alongPrimary = false;    // made along the primary axis whatever its depth
+        bool alongSecondary = false;  // made along the secondary axis whatever its depth
         std::unique_ptr<Node> a, b;
+
+        // Splits along the primary axis at this depth.
+        bool primaryAt(int depth, bool transposed) const {
+            if (alongPrimary) return true;
+            if (alongSecondary) return false;
+            return (depth % 2 == 0) != transposed;
+        }
+        // Tiles side by side along an axis (primary: true): how many a
+        // line across that axis meets at most.
+        int span(int depth, bool transposed, bool primary) const {
+            if (isLeaf()) return 1;
+            const int sa = a->span(depth + 1, transposed, primary), sb = b->span(depth + 1, transposed, primary);
+            return primaryAt(depth, transposed) == primary ? sa + sb : std::max(sa, sb);
+        }
+        // Even splits: each piece by the tiles along its axis.
+        void balance(int depth, bool transposed) {
+            if (isLeaf()) return;
+            const bool p = primaryAt(depth, transposed);
+            const int sa = a->span(depth + 1, transposed, p), sb = b->span(depth + 1, transposed, p);
+            ratio = static_cast<float>(sa) / static_cast<float>(sa + sb);
+            a->balance(depth + 1, transposed);
+            b->balance(depth + 1, transposed);
+        }
+        // Moved from depth `from` to `to`: each split keeps the axis it had.
+        void reseat(int from, int to) {
+            if (isLeaf()) return;
+            const bool p = primaryAt(from, false);
+            const bool parity = to % 2 == 0;
+            alongPrimary = p && !parity;
+            alongSecondary = !p && parity;
+            a->reseat(from + 1, to + 1);
+            b->reseat(from + 1, to + 1);
+        }
 
         static std::unique_ptr<Node> leaf(uint64_t id) {
             auto n = std::make_unique<Node>();
@@ -505,7 +593,7 @@ private:
                 o << " L " << id;
                 return;
             }
-            o << (alongPrimary ? " P " : " S ") << ratio;
+            o << (alongPrimary ? " P " : alongSecondary ? " Q " : " S ") << ratio;
             a->save(o);
             b->save(o);
         }
@@ -514,8 +602,9 @@ private:
             if (!(in >> kind)) return nullptr;
             auto n = std::make_unique<Node>();
             if (kind == 'L') return (in >> n->id) && n->id ? std::move(n) : nullptr;
-            if ((kind != 'S' && kind != 'P') || !(in >> n->ratio)) return nullptr;
+            if ((kind != 'S' && kind != 'P' && kind != 'Q') || !(in >> n->ratio)) return nullptr;
             n->alongPrimary = kind == 'P';
+            n->alongSecondary = kind == 'Q';
             n->a = load(in);
             n->b = n->a ? load(in) : nullptr;
             return n->b ? std::move(n) : nullptr;
@@ -548,7 +637,7 @@ private:
             // Side by side when this split goes along the primary axis on a
             // landscape output, or along the secondary one on a portrait. A
             // turned 2x2 (transposed) splits the other way at each depth.
-            const bool primary = alongPrimary || ((depth % 2 == 0) != transposed);
+            const bool primary = primaryAt(depth, transposed);
             const bool sideBySide = primary == landscape;
             ms_rect ra = r, rb = r;
             if (sideBySide) {
@@ -564,6 +653,123 @@ private:
             b->layout(rb, gap, landscape, transposed, depth + 1, out);
         }
     };
+
+    void rebalance() {
+        if (root_) root_->balance(0, transposed_);
+    }
+
+    // A split two or more levels down: the 2x2 handles don't reach it.
+    bool deep() const {
+        const Node *R = root_.get();
+        if (!R || R->isLeaf()) return false;
+        for (const Node *h : {R->a.get(), R->b.get()})
+            if (!h->isLeaf() && (!h->a->isLeaf() || !h->b->isLeaf())) return true;
+        return false;
+    }
+
+    // The grid's next tile (addWindow): a column while there are fewer
+    // than the grid's, beside the last single-tile column (else the last);
+    // then a row in the column with the fewest, the later on a tie. False:
+    // the grid is full, the caller splits the shallowest tile.
+    bool gridAdd(uint64_t id) {
+        struct Col { std::unique_ptr<Node> *n; int depth; };
+        std::vector<Col> cols;
+        // Down through the primary-axis splits: what they divide are the columns.
+        auto walk = [&](auto &&self, std::unique_ptr<Node> &n, int depth) -> void {
+            if (!n->isLeaf() && n->primaryAt(depth, false)) {
+                self(self, n->a, depth + 1);
+                self(self, n->b, depth + 1);
+            } else {
+                cols.push_back({&n, depth});
+            }
+        };
+        walk(walk, root_, 0);
+        if (cols.empty()) return false;
+        auto wrap = [&](const Col &c, bool primary) {
+            (*c.n)->reseat(c.depth, c.depth + 1);
+            auto s = Node::split(std::move(*c.n), Node::leaf(id));
+            const bool parity = c.depth % 2 == 0;
+            s->alongPrimary = primary && !parity;
+            s->alongSecondary = !primary && parity;
+            *c.n = std::move(s);
+        };
+        if (static_cast<int>(cols.size()) < std::max(1, grid_.primary)) {
+            const Col *pick = &cols.back();
+            for (auto it = cols.rbegin(); it != cols.rend(); ++it)
+                if ((*it->n)->isLeaf()) {
+                    pick = &*it;
+                    break;
+                }
+            wrap(*pick, true);
+            return true;
+        }
+        const Col *pick = nullptr;
+        int fewest = 0;
+        for (const Col &c : cols) {
+            const int rows = (*c.n)->span(c.depth, false, false);
+            if (rows >= std::max(1, grid_.secondary)) continue;
+            if (!pick || rows <= fewest) pick = &c, fewest = rows;
+        }
+        if (!pick) return false;
+        wrap(*pick, false);
+        return true;
+    }
+
+    // Kind::Node handles: one per split, in the gap between its pieces.
+    static void nodeHandles(const Node *n, ms_rect r, int gap, bool landscape, int depth, int &index, std::vector<SplitHandle> &out) {
+        if (n->isLeaf()) return;
+        const bool sideBySide = n->primaryAt(depth, false) == landscape;
+        ms_rect ra = r, rb = r;
+        SplitHandle h;
+        h.kind = SplitHandle::Kind::Node;
+        h.index = index++;
+        h.movesX = sideBySide;
+        if (sideBySide) {
+            ra.w = cut(r.w, gap, n->ratio);
+            rb.x = r.x + ra.w + gap;
+            rb.w = r.w - ra.w - gap;
+            h.hit = {r.x + ra.w, r.y, gap, r.h};
+            const int len = std::min(48, r.h / 2);
+            h.pill = {r.x + ra.w + gap / 2 - 2, r.y + (r.h - len) / 2, 4, len};
+        } else {
+            ra.h = cut(r.h, gap, n->ratio);
+            rb.y = r.y + ra.h + gap;
+            rb.h = r.h - ra.h - gap;
+            h.hit = {r.x, r.y + ra.h, r.w, gap};
+            const int len = std::min(48, r.w / 2);
+            h.pill = {r.x + (r.w - len) / 2, r.y + ra.h + gap / 2 - 2, len, 4};
+        }
+        out.push_back(h);
+        nodeHandles(n->a.get(), ra, gap, landscape, depth + 1, index, out);
+        nodeHandles(n->b.get(), rb, gap, landscape, depth + 1, index, out);
+    }
+
+    // Kind::Node's drag: split `want` follows the pointer within its box.
+    bool dragNode(Node *n, ms_rect r, int gap, bool landscape, int depth, int want, int &index, double x, double y) {
+        if (n->isLeaf()) return false;
+        const bool sideBySide = n->primaryAt(depth, false) == landscape;
+        if (index++ == want) {
+            const int o = sideBySide ? r.x : r.y, sz = sideBySide ? r.w : r.h;
+            if (sz <= gap) return false;
+            const double c = sideBySide ? x : y;
+            const int least = sideBySide ? grid_.minW : grid_.minH;
+            const double lim = std::min(0.45, static_cast<double>(least) / (sz - gap));
+            n->ratio = static_cast<float>(std::clamp((c - o - gap / 2.0) / (sz - gap), lim, 1.0 - lim));
+            return true;
+        }
+        ms_rect ra = r, rb = r;
+        if (sideBySide) {
+            ra.w = cut(r.w, gap, n->ratio);
+            rb.x = r.x + ra.w + gap;
+            rb.w = r.w - ra.w - gap;
+        } else {
+            ra.h = cut(r.h, gap, n->ratio);
+            rb.y = r.y + ra.h + gap;
+            rb.h = r.h - ra.h - gap;
+        }
+        return dragNode(n->a.get(), ra, gap, landscape, depth + 1, want, index, x, y) ||
+               dragNode(n->b.get(), rb, gap, landscape, depth + 1, want, index, x, y);
+    }
 
     static void shallowest(std::unique_ptr<Node> &n, int depth, std::unique_ptr<Node> *&best, int &bestDepth) {
         if (!n->isLeaf()) {
@@ -611,7 +817,7 @@ private:
         Node *R = root_.get();
         if (!R || R->isLeaf() || R->a->isLeaf() || R->b->isLeaf()) return;
         Node *P = R->a.get(), *Q = R->b.get();
-        if (P->alongPrimary || Q->alongPrimary) return;
+        if (R->alongPrimary || R->alongSecondary || P->alongPrimary || Q->alongPrimary || P->alongSecondary || Q->alongSecondary) return;
         std::swap(P->b, Q->a);
         const float rootRatio = R->ratio;
         R->ratio = P->ratio;
@@ -624,6 +830,7 @@ private:
     // ever on a full 2x2; resetSplits() clears it).
     bool transposed_ = false;
     uint64_t generation_ = 0;
+    DwindleGrid grid_;
 };
 
 }  // namespace stillwater::iface

@@ -2,6 +2,7 @@
 # The machine's root services. Each folder's install.sh alone works too.
 #   userswitch    sign-in, sessions, the greeter's power menu (myshell-userswitchd)
 #   storage       the apps' encrypted storage (stillwater-storaged; storage --pam for sign-in)
+#   wasm-compiler apps' WebAssembly compiled ahead of time, by an account of its own
 #   netmon        per-app network counters (eBPF)
 #   scaphandre    per-app energy (if scaphandre is installed)
 #   ddc           external monitors' brightness over DDC/CI (i2c-dev, a uaccess udev rule)
@@ -13,8 +14,9 @@
 #
 #   system/install.sh                      all of them, turned on (stillwater-system-setup)
 #   system/install.sh userswitch storage   only the ones named
-#   DESTDIR=DIR system/install.sh          stage into DIR, nothing turned on: by default the five
-#                                          a release carries (userswitch storage netmon scaphandre ddc)
+#   DESTDIR=DIR system/install.sh          stage into DIR, nothing turned on: by default the six
+#                                          a release carries (userswitch storage wasm-compiler netmon
+#                                          scaphandre ddc)
 #   PREFIX=/usr ...                        another prefix (default /usr/local)
 #
 # Builds the C++ daemons first (build/system), as you; then asks for root.
@@ -22,7 +24,7 @@
 set -euo pipefail
 here=$(dirname "$(readlink -f "$0")")
 . "$here/lib.sh"
-portable=(userswitch storage netmon scaphandre ddc)
+portable=(userswitch storage wasm-compiler netmon scaphandre ddc)
 extras=(charge-limit fan memory tuned)
 want=("$@")
 if [[ $# -eq 0 ]]; then

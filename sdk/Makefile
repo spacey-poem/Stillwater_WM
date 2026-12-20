@@ -6,8 +6,6 @@
 #   make ui-kit               - Build the Stillwater UI Kit (sw::ui_kit, sw::theme, sw::util)
 #   make settings             - Build the Settings reference app (stillwater-settings)
 #   make files-neo            - Build stillwater-files-neo (with external .so plugin support)
-#   make files-plugin         - Build the sample files-neo plugin (.so)
-#   make install-files-plugin - Install the sample files-neo plugin to ~/.local/share/stillwater/files-plugins
 #   make package              - Package a standalone, distributable SDK tarball (dist/stillwater-sdk.tar.gz)
 #   make app-sdk              - Package the app SDK alone (dist/stillwater-app-sdk.tar.gz): WIT, docs/apps.md, examples; builds nothing
 #   make install              - Install SDK headers, libraries, protocols, and starter app into PREFIX
@@ -26,9 +24,9 @@ JOBS       ?= $(shell nproc 2>/dev/null || echo 4)
 
 SKIA_CMAKE := $(SKIA_DIR)/lib/cmake/Skia/SkiaConfig.cmake
 
-.PHONY: all skia configure libs ui-kit settings files-neo files-plugin install-files-plugin bar-widget install-bar-widget desktop-widget install-desktop-widget package app-sdk install test clean help
+.PHONY: all skia configure libs ui-kit settings files-neo package app-sdk install test clean help
 
-all: libs settings files-plugin bar-widget desktop-widget
+all: libs settings
 
 help:
 	@echo "Stillwater WM SDK targets:"
@@ -37,8 +35,6 @@ help:
 	@echo "  make ui-kit                Build sw::ui_kit, sw::theme, sw::util"
 	@echo "  make settings              Build stillwater-settings (starter UI Kit app)"
 	@echo "  make files-neo             Build stillwater-files-neo"
-	@echo "  make files-plugin          Build sample files-neo plugin (.so)"
-	@echo "  make install-files-plugin  Install sample plugin to ~/.local/share/stillwater/files-plugins"
 	@echo "  make package               Build standalone SDK directory & tarball ($(DIST_TAR))"
 	@echo "  make app-sdk               The app SDK alone: WIT, guide, examples ($(APP_DIST_TAR))"
 	@echo "  make install               Install full SDK to PREFIX=$(PREFIX)"
@@ -73,24 +69,6 @@ settings: configure
 files-neo: configure
 	cmake --build $(BUILD_DIR) --target stillwater-files-neo -j$(JOBS)
 
-files-plugin:
-	$(MAKE) -C $(CURDIR)/examples/files-plugin SKIA_DIR="$(SKIA_DIR)" BUILD_DIR="$(BUILD_DIR)/examples/files-plugin"
-
-install-files-plugin: files-plugin
-	$(MAKE) -C $(CURDIR)/examples/files-plugin SKIA_DIR="$(SKIA_DIR)" BUILD_DIR="$(BUILD_DIR)/examples/files-plugin" install
-
-bar-widget:
-	$(MAKE) -C $(CURDIR)/examples/bar-widget SKIA_DIR="$(SKIA_DIR)" BUILD_DIR="$(BUILD_DIR)/examples/bar-widget"
-
-install-bar-widget: bar-widget
-	$(MAKE) -C $(CURDIR)/examples/bar-widget SKIA_DIR="$(SKIA_DIR)" BUILD_DIR="$(BUILD_DIR)/examples/bar-widget" install
-
-desktop-widget:
-	$(MAKE) -C $(CURDIR)/examples/desktop-widget SKIA_DIR="$(SKIA_DIR)" BUILD_DIR="$(BUILD_DIR)/examples/desktop-widget"
-
-install-desktop-widget: desktop-widget
-	$(MAKE) -C $(CURDIR)/examples/desktop-widget SKIA_DIR="$(SKIA_DIR)" BUILD_DIR="$(BUILD_DIR)/examples/desktop-widget" install
-
 package: libs
 	@chmod +x "$(CURDIR)/scripts/stage-sdk.sh"
 	@"$(CURDIR)/scripts/stage-sdk.sh" --root "$(ROOT)" --build "$(BUILD_DIR)" --dest "$(DIST_DIR)" --mode package
@@ -103,7 +81,7 @@ app-sdk:
 	tar -C "$(BUILD_DIR)/dist" -czf "$(APP_DIST_TAR)" stillwater-app-sdk
 	@echo "Packaged the app SDK: $(APP_DIST_TAR)"
 
-install: libs settings files-plugin
+install: libs settings
 	@chmod +x "$(CURDIR)/scripts/stage-sdk.sh"
 	@"$(CURDIR)/scripts/stage-sdk.sh" --root "$(ROOT)" --build "$(BUILD_DIR)" --dest "$(PREFIX)" --mode install
 	@echo "Installed Stillwater SDK to $(PREFIX)"
@@ -113,4 +91,3 @@ test: configure
 
 clean:
 	rm -rf "$(BUILD_DIR)"
-	$(MAKE) -C $(CURDIR)/examples/files-plugin clean

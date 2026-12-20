@@ -98,6 +98,7 @@ int main(int argc, char **argv) {
     xdg_toplevel_add_listener(tl, &tl_l, NULL);
     const char *app = getenv("PROBE_APP_ID");
     xdg_toplevel_set_app_id(tl, app && *app ? app : "probe");
+    if (const char *title = getenv("PROBE_TITLE"); title && *title) xdg_toplevel_set_title(tl, title);
     if (menus) {
         struct org_kde_kwin_appmenu *m = org_kde_kwin_appmenu_manager_create(menus, s);
         // PROBE_MENU_SERVICE: a real dbusmenu's bus name (scripts/probe/menu_server.py prints it).

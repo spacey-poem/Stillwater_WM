@@ -12,7 +12,7 @@ std::string Host::unavailableReason() { return "this interface layer was built w
 void Host::start(std::string_view) {}
 std::string Host::unload() { return {}; }
 bool Host::timer(ms_handle) { return false; }
-void Host::poll() {}
+void Host::poll(bool) {}
 void Host::notifySettingChanged(std::string_view, std::string_view) {}
 void Host::windowEvent(uint32_t, const Window &) {}
 void Host::workspaceEvent(uint32_t) {}
@@ -32,6 +32,8 @@ std::string Host::barStyleOf(const ui::BarView *) { return {}; }
 bool Host::barClick(const std::string &, const ui::hero::Launch &) { return false; }
 bool Host::popoutHeld() const { return false; }
 bool Host::popoutOpen() const { return false; }
+bool Host::opensPopout(const std::string &) const { return false; }
+void Host::dragOpen(const std::string &, const ui::hero::Launch &) {}
 ms_rect Host::popoutBox() const { return {}; }
 void Host::popoutFrame(const ui::PopoutFrame &) {}
 void Host::popoutGlass(uint32_t) {}

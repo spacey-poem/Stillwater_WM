@@ -41,26 +41,45 @@ const BrightnessEntry *MonitorBrightness::find(const std::string &name) const {
     return nullptr;
 }
 
+void MonitorBrightness::merge(Job &q, const Job &j) {
+    if (j.forget) {
+        q = j;
+        return;
+    }
+    q.forget = false;
+    q.probe |= j.probe;
+    q.read |= j.read;
+    if (j.set >= 0) q.set = j.set;  // the latest wins
+    q.attempt = std::max(q.attempt, j.attempt);
+}
+
 void MonitorBrightness::queue(const std::string &name, const Job &j) {
     {
         std::lock_guard<std::mutex> lk(mu_);
-        Job &q = jobs_[name];
-        if (j.forget) {
-            q = j;
-        } else {
-            q.forget = false;
-            q.probe |= j.probe;
-            q.read |= j.read;
-            if (j.set >= 0) q.set = j.set;  // the latest wins
+        Job q = jobs_[name];
+        // A retry waiting: its level comes along; asked now, it's no retry any more (counting anew).
+        if (auto r = retries_.find(name); r != retries_.end()) {
+            if (!j.forget && r->second.job.set >= 0 && q.set < 0) q.set = r->second.job.set;
+            retries_.erase(r);
         }
+        merge(q, j);
+        if (!j.forget) q.attempt = j.attempt;
+        jobs_[name] = q;
     }
     cv_.notify_all();
+}
+
+bool MonitorBrightness::usable(const BrightnessEntry &e) const {
+    return e.state == BrightnessEntry::Ready || (e.state == BrightnessEntry::Probing && !e.internal && e.percent >= 0);
 }
 
 void MonitorBrightness::setOutputs(const std::vector<std::string> &names) {
     for (auto it = entries_.begin(); it != entries_.end();) {
         if (std::find(names.begin(), names.end(), it->name) == names.end()) {
-            if (!it->internal) queue(it->name, Job{.forget = true});
+            if (!it->internal) {
+                queue(it->name, Job{.forget = true});
+                if (it->percent >= 0) remembered_[it->name] = it->percent;  // back after a wake or a replug
+            }
             it = entries_.erase(it);
         } else {
             ++it;
@@ -77,6 +96,7 @@ void MonitorBrightness::setOutputs(const std::vector<std::string> &names) {
             if (e.percent < 0) e.note = "no backlight device";
         } else {
             e.state = BrightnessEntry::Probing;
+            if (auto r = remembered_.find(n); r != remembered_.end()) e.percent = r->second;
             queue(n, Job{.probe = true});
         }
         entries_.push_back(std::move(e));
@@ -89,7 +109,7 @@ void MonitorBrightness::setOutputs(const std::vector<std::string> &names) {
 
 bool MonitorBrightness::set(const std::string &name, int percent) {
     BrightnessEntry *e = find(name);
-    if (!e || e->state != BrightnessEntry::Ready) return false;
+    if (!e || !usable(*e)) return false;
     percent = std::clamp(percent, 1, 100);
     if (e->internal) {
         if (!env_.setInternal || !env_.setInternal(percent)) return false;
@@ -103,7 +123,7 @@ bool MonitorBrightness::set(const std::string &name, int percent) {
 
 int MonitorBrightness::percent(const std::string &name) const {
     const BrightnessEntry *e = find(name);
-    if (!e || e->state != BrightnessEntry::Ready) return -1;
+    if (!e || !usable(*e)) return -1;
     if (e->internal && env_.internalPercent) return env_.internalPercent();
     return e->percent;
 }
@@ -116,8 +136,9 @@ void MonitorBrightness::refresh() {
             e.note = e.percent >= 0 ? "" : "no backlight device";
         } else if (e.state == BrightnessEntry::Ready) {
             queue(e.name, Job{.read = true});
-        } else if (e.state == BrightnessEntry::Unsupported) {
-            e.state = BrightnessEntry::Probing;
+        } else {
+            // Unsupported, or between retries: probed now, its retries counted anew.
+            if (e.state == BrightnessEntry::Unsupported) e.state = BrightnessEntry::Probing;
             queue(e.name, Job{.probe = true});
         }
     }
@@ -139,12 +160,15 @@ bool MonitorBrightness::drain() {
         case Result::Probed:
             e->state = BrightnessEntry::Ready, e->percent = r.percent, e->note = r.note;
             break;
-        case Result::Failed:
-        case Result::SetFailed:
+        case Result::Failed:  // retries spent
             e->state = BrightnessEntry::Unsupported, e->note = r.note;
+            remembered_.erase(e->name);
+            break;
+        case Result::Retrying:  // probed again soon: a level it had stays usable; one never known is unsupported meanwhile
+            e->state = e->percent >= 0 ? BrightnessEntry::Probing : BrightnessEntry::Unsupported, e->note = r.note;
             break;
         case Result::Read:
-            e->percent = r.percent;
+            if (e->state == BrightnessEntry::Ready) e->percent = r.percent;
             break;
         }
         changed = true;
@@ -176,8 +200,24 @@ void MonitorBrightness::run() {
         Job job;
         {
             std::unique_lock<std::mutex> lk(mu_);
-            cv_.wait(lk, [&] { return stop_ || !jobs_.empty(); });
-            if (stop_) return;
+            for (;;) {
+                if (stop_) return;
+                // Retries that are due join the queue.
+                const auto now = std::chrono::steady_clock::now();
+                auto next = std::chrono::steady_clock::time_point::max();
+                for (auto r = retries_.begin(); r != retries_.end();) {
+                    if (r->second.at <= now) {
+                        merge(jobs_[r->first], r->second.job);
+                        r = retries_.erase(r);
+                    } else {
+                        next = std::min(next, r->second.at);
+                        ++r;
+                    }
+                }
+                if (!jobs_.empty()) break;
+                if (next == std::chrono::steady_clock::time_point::max()) cv_.wait(lk);
+                else cv_.wait_until(lk, next);
+            }
             auto it = jobs_.upper_bound(last);
             if (it == jobs_.end()) it = jobs_.begin();
             name = last = it->first;
@@ -186,8 +226,30 @@ void MonitorBrightness::run() {
         }
         if (job.forget) {
             open.erase(name);
+            std::lock_guard<std::mutex> lk(mu_);
+            retries_.erase(name);
             continue;
         }
+        // Not answering: probed again later (the level wanted kept), or given up.
+        auto retry = [&](std::string why) {
+            static constexpr int kDelays[] = {1, 2, 4, 8, 15, 30};
+            open.erase(name);
+            if (job.attempt >= int(std::size(kDelays))) {
+                post({name, Result::Failed, -1, std::move(why)});
+                return;
+            }
+            Job again{.probe = true, .set = job.set, .attempt = job.attempt + 1};
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                if (jobs_.count(name)) {  // asked again meanwhile: that goes first, this rides along
+                    if (again.set >= 0 && jobs_[name].set < 0) jobs_[name].set = again.set;
+                    jobs_[name].probe = true;
+                } else {
+                    retries_[name] = Retry{std::chrono::steady_clock::now() + std::chrono::seconds(kDelays[job.attempt]), again};
+                }
+            }
+            post({name, Result::Retrying, -1, std::move(why) + " (trying again)"});
+        };
         Open &o = open[name];
         if (job.probe || !o.bus) {
             o = Open{};
@@ -197,27 +259,29 @@ void MonitorBrightness::run() {
             uint16_t cur = 0, max = 0;
             if (path.empty() || !bus->open(path, &why) || !bus->getVcp(ddc::kVcpBrightness, cur, max, &why) || max == 0) {
                 if (why.empty()) why = "doesn't answer DDC/CI";
-                open.erase(name);
-                post({name, Result::Failed, -1, why});
+                retry(why);
                 continue;
             }
             o.bus = std::move(bus);
             o.max = max;
-            post({name, Result::Probed, toPercent(cur, max), path});
+            post({name, Result::Probed, job.set >= 0 ? std::clamp(job.set, 1, 100) : toPercent(cur, max), path});  // a level wanted is on its way
         }
         if (job.set >= 0) {
             const uint16_t value = uint16_t(std::max<long>(1, std::lround(job.set * double(o.max) / 100.0)));
             std::string why;
             if (!o.bus->setVcp(ddc::kVcpBrightness, value, &why)) {
-                open.erase(name);
-                post({name, Result::SetFailed, -1, why.empty() ? "the write failed" : why});
+                retry(why.empty() ? "the write failed" : why);
                 continue;
             }
         }
         if (job.read) {
             uint16_t cur = 0, max = 0;
             std::string why;
-            if (!o.bus->getVcp(ddc::kVcpBrightness, cur, max, &why) || max == 0) continue;  // keep what was shown
+            if (!o.bus->getVcp(ddc::kVcpBrightness, cur, max, &why) || max == 0) {
+                // Keep what was shown; the bus may be stale (a wake): open it again next time.
+                open.erase(name);
+                continue;
+            }
             o.max = max;
             bool superseded = false;
             {

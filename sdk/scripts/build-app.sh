@@ -81,6 +81,9 @@ if [ -z "$pack" ]; then
     exit 0
 fi
 "$pack" pack "$pkg" "$out/$name.$kind" >/dev/null
+# With a signing key (stillwater-pkg keygen) pack signed the image; the folder too, for development:
+# a signed app's storage opens only for code signed by the same key.
+"$pack" key >/dev/null 2>&1 && "$pack" sign "$pkg" >/dev/null
 echo "$out/$name.$kind"
 # An update is a higher "version": an image of the installed version is the same package to Files
 # ("is installed already") and replaces nothing.

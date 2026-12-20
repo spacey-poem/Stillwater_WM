@@ -14,12 +14,23 @@
 //              the popouts drop out of its inner edge (fused) or are cards beside it (island)
 //   failure    a trap, a disable or a reload takes the style out of the registry; the interface
 //              layer then builds its family's built-in bar until the plugin is back (ext_glue.cpp)
+//   sealed     every third party's style (and a system one that asks: "sealed" in the manifest):
+//              the plugin paints only the bar's look and is told only its size, scale, edge and the
+//              overview/fullscreen states; it gets no pointer, no targets. The host lays out and
+//              draws, over the plugin's picture and in the person's theme: start | the apps (pins,
+//              running, minimized) | status icons, shortcuts, clock | notifications. The manifest's
+//              hints (icon size, spacing, radius, padding, indicator) shape that layout. A bottom bar,
+//              43-64 px (the built-in bottom bar is 42 at most).
 #pragma once
 
+#include "ui/frame_style.hpp"
 #include "ext/ext_internal.hpp"
 #include "stillwater/bar_style.hpp"
 
 #include "include/core/SkPicture.h"
+#include "ui/app_icons.hpp"
+
+#include <memory>
 
 namespace stillwater::ext {
 
@@ -39,7 +50,7 @@ private:
     plugins::BarStyleDecl decl_;
 };
 
-class WasmBarView final : public ui::BarView {
+class WasmBarView final : public ui::BarView, public ui::FramePainter {
 public:
     WasmBarView(const bar::BarStyleContext &ctx, Instance &inst, const plugins::BarStyleDecl &d, const bar::BarStyleSpec &spec);
     ~WasmBarView() override;
@@ -60,10 +71,13 @@ public:
     void release() override { canvas_ = 0, material_ = 0; }
     void setGlass(const World &) override;
     bool targetRect(const std::string &key, ms_rect &out) const override;
+    float targetRadius(const std::string &key) const override;
     ui::PopoutAnchor anchor(const char *kind, float height) const override;
     bool settled(ms_handle node) override { return node && node == canvas_; }
 
     const std::string &styleId() const { return spec_.id; }
+    // bar-layout (swr_host.bar_layout): SLOTS, PLACE, SCROLL for this bar's surface. < 0 refused.
+    int32_t layoutOp(uint32_t op, const uint8_t *in, size_t len, swr_out *out);
 
 private:
     enum class Edge { Top, Bottom, Left, Right };
@@ -95,6 +109,14 @@ private:
     bool themed_ = false;
     kit::Ui ui_;
     sk_sp<SkPicture> picture_;
+    // Frames (ui/frame_style.hpp; manifest sealed.frames): recorded with the bar's own picture, never
+    // on demand. painting_ is what bar-layout.painting answers during a paint (0 the bar).
+    bool drawFrame(SkCanvas *c, ui::FrameKind kind, const SkRect &box) const override;
+    void recordFrames();
+    bool paintsFrames() const;
+    uint32_t painting_ = 0;
+    sk_sp<SkPicture> launcherFrame_;
+    sk_sp<SkImage> popoutFrame_, cardFrame_;  // canonical size, 2x, nine-sliced
     bool dirty_ = true;
     std::string sent_;       // the last bar-state sent, flattened (the diff)
     std::string clock_;      // the clock in the last state
@@ -102,6 +124,60 @@ private:
     std::string hovered_;
     bool inside_ = false;
     double px_ = -1e4, py_ = -1e4;
+
+    // ---- sealed: the host's own layout over the plugin's look ----
+    struct Cell {
+        enum Kind { Start, App, Status, Shortcut, Clock, Notify } kind = App;
+        std::string key;    // its target key: start, win:<id>, min:<id>, pin:<app>, status:<key>, sc:<id>, clock
+        std::string icon;   // an app id (App), a glyph or picture (the rest)
+        uint64_t window = 0;
+        bool focused = false, minimized = false, open = false, running = false;
+        ui::Rgba color{};   // a status icon's own
+        float x = 0, y = 0, w = 0, h = 0;  // in the bar (logical px)
+        // bar-layout: what the plugin is told (handle, group, pinned) and where it put the cell.
+        uint32_t handle = 0, group = 0;
+        bool pinned = false;
+        std::string status;      // a status cell's key
+        float defX = 0;          // the host's own place: the slots' order
+        bool shown = true, scrolls = false;
+        float iconSize = 0, opacity = 1;
+        // A plugin's bar widget ("<package>/<widget>") and its snapshot: an offline bar's to read.
+        // Its size is the host's (fixW x fixH): a placement only moves it.
+        std::string widget;
+        std::vector<std::pair<std::string, std::string>> data;
+        float fixW = 0, fixH = 0;
+    };
+    bool sealed_ = false;
+    std::vector<Cell> cells_;
+    float cellY_ = 0, cellH_ = 0;
+    std::unique_ptr<ui::AppIcons> icons_;
+    kit::Ui hostUi_;
+    sk_sp<SkPicture> hostPicture_;
+    bool hostDirty_ = true;
+    std::map<uint64_t, ms_rect> tilesSent_;
+    void layoutSealed();
+    void applyPlacements();
+    void sendTiles();
+    kit::Box boxOf(const Cell &c) const;  // where it is now (a scrolling one moved by scroll_)
+    bool layout() const { return sealed_ && decl_.hints.layout; }
+    // bar-layout state
+    struct Placement {
+        float x = 0, y = 0, w = 0, h = 0, icon = 0, opacity = 1;
+        bool scrolls = false;
+    };
+    std::map<std::string, uint32_t> handles_;  // a cell's identity -> its handle
+    uint32_t nextHandle_ = 1;
+    std::map<uint32_t, Placement> placements_;
+    bool placedOnce_ = false;
+    bool flowVertical_ = false, flowScroll_ = false;
+    kit::Box scrollArea_{};
+    float scroll_ = 0, scrollMax_ = 0;
+    bool pointerToPlugin_ = false;  // a laid-out bar that can't reach the network: told where the pointer is
+    std::string packIcon(const std::string &glyph) const;
+    void recordSealed(float w, float h);
+    const Cell *cellAt(float x, float y) const;
+    const Cell *cellFor(const std::string &key) const;
+    float cellRadius() const;
 };
 
 }  // namespace stillwater::ext

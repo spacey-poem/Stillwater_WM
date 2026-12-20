@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# A plugin's bar style, headless (docs/plugins.md, phase 4): installs the Hello example
+# A plugin's bar style, headless (docs/plugins.md, phase 4; Hello is a third party's, so sealed): installs the Hello example
 # (scripts/probe/plugin_pkg.sh), enables it, chooses its "Hello bar", hovers and clicks it, reloads
 # the interface layer (the bar's stash and canvas carry over), traps the plugin (the built-in
 # stands in), reloads the plugin (its bar comes back), and leaves the answers and screenshots in

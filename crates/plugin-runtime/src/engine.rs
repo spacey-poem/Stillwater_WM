@@ -1,15 +1,18 @@
-//! The process's one wasmtime engine, its deadline clock and the compiled-plugin cache.
+//! The process's one wasmtime engine, its deadline clock and the plugins it compiled.
 //!
 //! Deadlines use wasmtime's epochs: a counter a thread bumps every TICK; a store traps once the
 //! counter passes the deadline set before each call. The thread only runs while some call is in
 //! progress (`enter`/`leave`), so an idle session costs no wake-ups.
 
+use std::collections::BTreeMap;
+use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::thread::{self, Thread};
 use std::time::{Duration, Instant};
 
+use sha2::{Digest, Sha256};
 use wasmtime::component::Component;
 use wasmtime::{Config, Engine, OptLevel};
 
@@ -23,7 +26,6 @@ struct Shared {
 
 static SHARED: OnceLock<Shared> = OnceLock::new();
 static START: OnceLock<Instant> = OnceLock::new();
-static CACHE_DIR: Mutex<Option<PathBuf>> = Mutex::new(None);
 
 pub fn now_ms() -> u64 {
     START.get_or_init(Instant::now).elapsed().as_millis() as u64
@@ -82,41 +84,149 @@ pub fn ticks(ms: u32) -> u64 {
     (ms as u64 * 1000).div_ceil(TICK.as_micros() as u64).max(1)
 }
 
-pub fn set_cache_dir(dir: PathBuf) {
-    let mut c = CACHE_DIR.lock().unwrap_or_else(|e| e.into_inner());
-    if c.is_none() {
-        *c = Some(dir);
+/// Compiled components kept in memory, the last used at the end.
+const KEPT: usize = 16;
+static COMPILED: Mutex<Vec<(Key, Component)>> = Mutex::new(Vec::new());
+/// Where the compile service (system/wasm-compiler) leaves compiled plugins; None: not used.
+static COMPILED_DIR: Mutex<Option<PathBuf>> = Mutex::new(None);
+/// precompile()'s plugins: false while compiling, true once done (or failed: loading says why).
+static AHEAD: Mutex<BTreeMap<Key, bool>> = Mutex::new(BTreeMap::new());
+
+type Key = [u8; 32];
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// std's Hash fed into SHA-256: wasmtime gives its version, settings and CPU features only as a
+/// `Hash`.
+struct ShaHasher(Sha256);
+impl std::hash::Hasher for ShaHasher {
+    fn write(&mut self, bytes: &[u8]) {
+        self.0.update(bytes);
+    }
+    fn finish(&self) -> u64 {
+        0
     }
 }
 
-/// Compiles a component, or reads it from the cache. The cache key covers the bytes and the
-/// engine (wasmtime version and settings), so a stale entry is never used.
-pub fn load_component(bytes: &[u8]) -> anyhow::Result<Component> {
-    use std::hash::{Hash, Hasher};
+/// What a compiled plugin is named by: SHA-256 over the engine (version, settings, CPU) and the
+/// wasm. Both the service and the reader compute it from the wasm itself.
+pub fn key(bytes: &[u8]) -> anyhow::Result<Key> {
+    use std::hash::Hash;
+    let mut e = ShaHasher(Sha256::new());
+    engine()?.precompile_compatibility_hash().hash(&mut e);
+    let mut h = Sha256::new();
+    h.update(e.0.finalize());
+    h.update(bytes);
+    Ok(h.finalize().into())
+}
+
+pub fn key_name(key: &Key) -> String {
+    let mut s = String::with_capacity(70);
+    for b in key {
+        s.push_str(&format!("{b:02x}"));
+    }
+    s + ".cwasm"
+}
+
+pub fn set_compiled_dir(dir: PathBuf) {
+    *lock(&COMPILED_DIR) = Some(dir);
+}
+
+/// The service's file for `key`, if there is one this process may trust: compiled plugins are
+/// native code, so neither the file nor its folder may be writable by this account (or anyone but
+/// the one other account that owns both).
+fn compiled_file(key: &Key) -> Option<PathBuf> {
+    let dir = lock(&COMPILED_DIR).clone()?;
+    let me = unsafe { libc::geteuid() };
+    let d = std::fs::symlink_metadata(&dir).ok()?;
+    if !d.is_dir() || d.uid() == me || d.mode() & 0o022 != 0 {
+        return None;
+    }
+    let path = dir.join(key_name(key));
+    let f = std::fs::symlink_metadata(&path).ok()?;
+    (f.is_file() && f.uid() == d.uid() && f.mode() & 0o022 == 0).then_some(path)
+}
+
+pub fn has_compiled_file(bytes: &[u8]) -> bool {
+    key(bytes).is_ok_and(|k| compiled_file(&k).is_some())
+}
+
+/// Compiles for the service: the bytes compiled_file() leads to.
+pub fn compile(bytes: &[u8]) -> anyhow::Result<Vec<u8>> {
+    Ok(engine()?.precompile_component(bytes)?)
+}
+
+fn kept(key: &Key) -> Option<Component> {
+    let mut kept = lock(&COMPILED);
+    let i = kept.iter().position(|(k, _)| k == key)?;
+    let hit = kept.remove(i);
+    let c = hit.1.clone();
+    kept.push(hit);
+    Some(c)
+}
+
+fn keep(key: Key, c: &Component) {
+    let mut kept = lock(&COMPILED);
+    kept.retain(|(k, _)| *k != key);
+    if kept.len() >= KEPT {
+        kept.remove(0);
+    }
+    kept.push((key, c.clone()));
+}
+
+/// A component and whether it had to be compiled here. First what this process has already (a hot
+/// reload of the interface layer, a plugin turned off and on), then the compile service's folder
+/// when the host set one, else compiled here, in memory: nothing this account can write is ever
+/// read as compiled code.
+pub fn load_component(bytes: &[u8]) -> anyhow::Result<(Component, bool)> {
     let engine = engine()?;
-    let dir = CACHE_DIR.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    let Some(dir) = dir else {
-        return Ok(Component::new(engine, bytes)?);
-    };
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    bytes.hash(&mut h);
-    engine.precompile_compatibility_hash().hash(&mut h);
-    let path = dir.join(format!("{:016x}-{}.cwasm", h.finish(), bytes.len()));
-    if path.exists() {
-        // SAFETY: the file is our own output, in a 0700 folder of the user's cache; a file that
-        // doesn't match this engine is refused by deserialize, and we recompile.
+    let key = key(bytes)?;
+    if let Some(c) = kept(&key) {
+        return Ok((c, false));
+    }
+    if let Some(path) = compiled_file(&key) {
+        // SAFETY: written by the compile service from these very bytes, in a folder only its
+        // account can write (compiled_file); one that doesn't match this engine is refused here.
         if let Ok(c) = unsafe { Component::deserialize_file(engine, &path) } {
-            return Ok(c);
+            keep(key, &c);
+            return Ok((c, false));
         }
     }
     let c = Component::new(engine, bytes)?;
-    if crate::state::make_private_dir(&dir).is_ok() {
-        if let Ok(ser) = c.serialize() {
-            let tmp = path.with_extension("tmp");
-            if std::fs::write(&tmp, ser).is_ok() {
-                let _ = std::fs::rename(&tmp, &path);
-            }
-        }
+    keep(key, &c);
+    Ok((c, true))
+}
+
+/// Compiles on a thread of its own, for a host whose thread mustn't wait. true: go on and load
+/// (compiled, or it can't be: loading says why); false: ask again later.
+pub fn precompile(bytes: Vec<u8>) -> bool {
+    let Ok(key) = key(&bytes) else { return true };
+    if kept(&key).is_some() {
+        return true;
     }
-    Ok(c)
+    {
+        let mut ahead = lock(&AHEAD);
+        if let Some(done) = ahead.get(&key) {
+            return *done;
+        }
+        if ahead.len() >= 256 {
+            ahead.retain(|_, done| !*done);
+        }
+        ahead.insert(key, false);
+    }
+    let spawned = thread::Builder::new().name("swr-compile".into()).spawn(move || {
+        let _ = std::panic::catch_unwind(|| {
+            if let Ok(c) = engine().and_then(|e| Ok(Component::new(e, &bytes)?)) {
+                keep(key, &c);
+            }
+        });
+        lock(&AHEAD).insert(key, true);
+    });
+    if spawned.is_err() {
+        lock(&AHEAD).insert(key, true);
+        return true;
+    }
+    false
 }

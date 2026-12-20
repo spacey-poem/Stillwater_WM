@@ -1,5 +1,8 @@
 #pragma once
 
+// Desktop widgets as the desktop (ui/desktop.hpp) draws them: the interface layer's own interface,
+// which WASM plugins' cards implement (ext/ext_draw.cpp). No .so is loaded for a widget.
+
 #include "services/ui_service.hpp"
 #include "ui/kit/ui.hpp"
 
@@ -11,7 +14,7 @@ namespace stillwater::desktop {
 namespace kit = stillwater::ui::kit;
 
 struct DesktopWidgetSpec {
-    std::string id;          // Safe identifier ([a-z0-9_-]+), also used for scoped storage dir
+    std::string id;          // Safe identifier ([a-z0-9_-]+)
     std::string title;       // Display name in desktop context menu / settings
     std::string iconName;    // Kit glyph name
     int defaultCellsW = 3;   // Default width in desktop grid cells (96 px each)
@@ -20,13 +23,10 @@ struct DesktopWidgetSpec {
     int minCellsH = 2;
 };
 
-// Scoped host interface provided to desktop widget plugins.
+// What the desktop gives its widgets.
 class DesktopWidgetHost {
 public:
     virtual ~DesktopWidgetHost() = default;
-
-    // Private per-widget storage directory ($XDG_DATA_HOME/stillwater/widgets/<id>/, mode 0700).
-    virtual std::string storageDir() const = 0;
 
     // Best available location fix from Location services (GeoClue2 / Google Geolocation).
     virtual stillwater::svc::LocationFix location() const = 0;
@@ -59,9 +59,3 @@ protected:
 };
 
 } // namespace stillwater::desktop
-
-#define STILLWATER_DESKTOP_WIDGET_PLUGIN(ClassName)                                \
-    extern "C" __attribute__((visibility("default")))                              \
-    stillwater::desktop::DesktopWidgetPlugin *stillwater_desktop_widget_create() { \
-        return new ClassName();                                                    \
-    }

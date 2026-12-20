@@ -7,6 +7,7 @@
 #   stillwater-system-setup activate SERVICE [ARGS]   turn one on (systemd, PAM, polkit, udev):
 #       userswitch [PRIMARY [USER...]]   sign-in to other accounts; with names, writes who may switch
 #       storage [--pam]                  the apps' encrypted storage; --pam: unlock it at sign-in
+#       wasm-compiler                    apps' WebAssembly compiled ahead of time
 #       netmon | scaphandre              per-app network counters | per-app energy
 #       ddc                              external monitors' brightness (DDC/CI: i2c-dev, uaccess)
 #       charge-limit | fan               a Chromebook EC's charge band | fan curve (need ectool)
@@ -35,12 +36,12 @@ sw_paths() {  # PREFIX
         /usr | /usr/local)
             UNITDIR=$PREFIX/lib/systemd/system UDEVDIR=$PREFIX/lib/udev/rules.d
             TMPFILESDIR=$PREFIX/lib/tmpfiles.d SYSCTLDIR=$PREFIX/lib/sysctl.d
-            MODULESLOADDIR=$PREFIX/lib/modules-load.d
+            MODULESLOADDIR=$PREFIX/lib/modules-load.d SYSUSERSDIR=$PREFIX/lib/sysusers.d
             ZRAMDIR=$PREFIX/lib/systemd/zram-generator.conf.d ;;
         *)
             UNITDIR=/etc/systemd/system UDEVDIR=/etc/udev/rules.d
             TMPFILESDIR=/etc/tmpfiles.d SYSCTLDIR=/etc/sysctl.d
-            MODULESLOADDIR=/etc/modules-load.d
+            MODULESLOADDIR=/etc/modules-load.d SYSUSERSDIR=/etc/sysusers.d
             ZRAMDIR=/etc/systemd/zram-generator.conf.d ;;
     esac
     if [[ $PREFIX == /usr ]]; then DBUSDIR=/usr/share/dbus-1/system.d; else DBUSDIR=/etc/dbus-1/system.d; fi
@@ -338,16 +339,36 @@ activate_storage() {
     for d in /usr/lib64/security /usr/lib/security /lib/security /usr/lib/x86_64-linux-gnu/security /usr/lib/aarch64-linux-gnu/security; do
         moved "$d/pam_stillwater_storage.so" "$PAM_MODULE"
     done
+    # The program that vouches for stillwater-app and Files: its group is its identity, so nobody is
+    # in it, and only this puts the bit on (docs/storage.md "Who can reach a space").
+    systemd-sysusers "$SYSUSERSDIR/stillwater-storage.conf"
+    chown root:stillwater-storage "$LIBEXECDIR/stillwater/stillwater-storage-pass"
+    chmod 2755 "$LIBEXECDIR/stillwater/stillwater-storage-pass"
     relabel_service storage
     modprobe loop 2>/dev/null || true
     modprobe dm_crypt 2>/dev/null || true
     systemctl daemon-reload
     systemctl enable --now --quiet stillwater-storaged.socket
+    # Restarting it would lock everyone's storage until they sign in again.
+    if systemctl is-active --quiet stillwater-storaged.service; then
+        echo "  stillwater-storaged: the running one keeps going (the new one runs from the next boot, or:"
+        echo "    sudo systemctl restart stillwater-storaged.service && stillwater-storage unlock)"
+    fi
     if [[ ${1:-} == --pam || -n $was_on ]]; then pam_on; fi
     echo "  stillwater-storaged: on. App storage opens at sign-in with a password$( [[ $(pam_status) == on* ]] || echo ' once PAM is set up (stillwater-system-setup pam on)')."
 }
 
 # ---- netmon, scaphandre ---------------------------------------------------------------------
+
+# ---- wasm-compiler --------------------------------------------------------------------------------
+
+activate_wasm_compiler() {
+    relabel_service wasm-compiler
+    systemd-sysusers "$SYSUSERSDIR/stillwater-wasm.conf"
+    systemctl daemon-reload
+    systemctl enable --now --quiet stillwater-wasm-compiler.socket
+    echo "  stillwater-wasm-compiler: on, per request. Apps' compiled code: /var/cache/stillwater-wasm"
+}
 
 activate_netmon() {
     retire_etc_units 'netmon_daemon|stillwater-netmon' myshell-netmon.service stillwater-netmon.service
@@ -489,9 +510,11 @@ remove_service() {  # SERVICE
         memory) if [[ -e /etc/uresourced.conf.orig ]]; then mv -f /etc/uresourced.conf.orig /etc/uresourced.conf; fi ;;
         tuned) if [[ -e /etc/tuned/ppd.conf.orig ]]; then mv -f /etc/tuned/ppd.conf.orig /etc/tuned/ppd.conf; fi ;;
     esac
-    while IFS= read -r f; do [[ $f == "$UNITDIR"/* ]] && units+=("$(basename "$f")"); done <"$m"
+    # Not templates (name@.service): nothing to disable, and systemctl would refuse the lot.
+    while IFS= read -r f; do [[ $f == "$UNITDIR"/* && $f != *@.service ]] && units+=("$(basename "$f")"); done <"$m"
     if ((${#units[@]})); then systemctl disable --now --quiet "${units[@]}" 2>/dev/null || true; fi
     while IFS= read -r f; do [[ -n $f ]] && rm -f "$f"; done <"$m"
+    if [[ $svc == wasm-compiler ]]; then rm -rf /var/cache/stillwater-wasm; fi
     rm -f "$m"
     systemctl daemon-reload
     udevadm control --reload 2>/dev/null || true

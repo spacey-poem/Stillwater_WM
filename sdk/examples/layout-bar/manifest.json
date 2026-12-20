@@ -1,0 +1,19 @@
+{
+  "id": "dev.example.driftdock",
+  "name": "Driftdock",
+  "version": "0.1.0",
+  "sdk": "^1.0",
+  "author": "Example",
+  "description": "A dock on the left edge: icons swell under the pointer, the apps scroll. Lays out the system's content offline: it may see what the bar shows, and can send none of it anywhere.",
+  "parts": { "shell": "shell.wasm" },
+  "contributes": {
+    "barStyles": [
+      { "id": "dock", "title": "Driftdock", "description": "A 64 px dock on the left with magnification",
+        "edge": "left", "frame": "island", "thickness": 64, "horizontalWorkspaces": false,
+        "sealed": { "layout": true, "radius": 14, "indicator": "none", "frames": ["launcher", "popout", "card"] } }
+    ],
+    "commands": [ { "id": "slots", "title": "What slots does the bar get? (tests)" },
+                  { "id": "exits", "title": "Try every way out (tests)" },
+                  { "id": "frames", "title": "How often were frames painted? (tests)" } ]
+  }
+}

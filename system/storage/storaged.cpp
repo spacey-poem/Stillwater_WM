@@ -24,11 +24,23 @@
 //   REKEY\n<old>\n<new>              the password changed (root: REKEY <uid>; the PAM module's chauthtok)
 //   LOCK                             closes every image of the asker's, forgets the key
 //   STATUS                           OK unset|locked|unlocked <images open>
-//   OPEN <app id>                    the app's folder (made the first time), as a descriptor with "OK"
-//   CLOSE <app id>                   unmounts it
-//   LIST                             OK <app id> ... (every image the asker has)
-// OPEN and LIST are for the system's own programs (stillwater-app, files): the asker's executable
-// must be one of them and run without LD_PRELOAD (docs/storage.md: what that does and doesn't stop).
+//   PASS app|files                   a pass for the asking process (below)
+//   OPEN <app id>\n<pass>\n<key>     the app's folder (made the first time), as a descriptor with "OK"
+//   CLOSE <app id>\n<pass>           unmounts it
+//   LIST\n<pass>                     OK <app id> ... (every image the asker has)
+//   FORGET-PUBLISHER <uid> <app id>  root: the next signed package of that id may have the space
+//
+// OPEN, CLOSE and LIST are for the system's own two programs, stillwater-app and Files. A process is
+// one of them when it has a pass: PASS is answered only to a connection made with the
+// stillwater-storage group, which only the setgid stillwater-storage-pass has (storage_pass.cpp); it
+// then becomes the program. The pass is an HMAC of the process (uid, pid, start time) and its role
+// under a secret of this boot, so it is worth nothing to any other process, and outlives a restart
+// of this daemon. Looking at /proc/<pid>/exe instead proves little: a program can connect, hand the
+// connection on and then become stillwater-app, or have the loader bring its code in (LD_AUDIT).
+//
+// <key>: who signed the package that asks, as stillwater-app verified it ("" unsigned). The first key
+// an app's space is opened with stays its own (<state>/<uid>/<app id>.publisher): a package of the
+// same id signed by someone else, or by nobody, gets nothing. Files may open any.
 #include "keystore.hpp"
 
 #include <algorithm>
@@ -41,6 +53,7 @@
 #include <dirent.h>
 #include <fcntl.h>
 #include <fstream>
+#include <grp.h>
 #include <map>
 #include <poll.h>
 #include <pwd.h>
@@ -70,7 +83,7 @@ struct Config {
     uint64_t imageBytes = 8ull << 30;
     uint64_t keepFree = 2ull << 30;  // an image isn't made when the disk has less than this free
     bool anyClient = false;          // tests: OPEN and LIST from any program
-    std::vector<std::string> clients;
+    std::string passGroup = "stillwater-storage";
 } cfg;
 
 void logf(const char *fmt, ...) {
@@ -413,43 +426,93 @@ std::vector<std::string> imagesOf(uint32_t uid) {
 // ---- who asks ----
 
 struct Peer {
-    uint32_t uid = UINT32_MAX;
+    uint32_t uid = UINT32_MAX, gid = UINT32_MAX;
     pid_t pid = 0;
 };
 
-// The system's own programs may have the folders: by executable, run without LD_PRELOAD.
-bool trustedClient(const Peer &peer, std::string &why) {
-    if (cfg.anyClient) return true;
-    char exe[4096];
-    const std::string link = "/proc/" + std::to_string(peer.pid) + "/exe";
-    const ssize_t n = ::readlink(link.c_str(), exe, sizeof exe - 1);
-    if (n <= 0) {
-        why = "can't tell which program asks";
-        return false;
-    }
-    exe[n] = 0;
-    const std::string path = exe;
-    std::vector<std::string> allowed = cfg.clients;
-    for (const char *prefix : {STILLWATER_BINDIR "/", "/usr/local/bin/", "/usr/bin/"})
-        for (const char *name : {"stillwater-app", "stillwater-files-neo"}) allowed.push_back(std::string(prefix) + name);
-    if (std::find(allowed.begin(), allowed.end(), path) == allowed.end()) {
-        why = "only the system's apps may open app storage (not " + path + ")";
-        return false;
-    }
-    std::string env;
-    if (readAll("/proc/" + std::to_string(peer.pid) + "/environ", env, 1 << 20)) {
-        for (size_t at = 0; at < env.size();) {
-            const size_t e = env.find('\0', at);
-            const std::string kv = env.substr(at, e == std::string::npos ? std::string::npos : e - at);
-            if (kv.rfind("LD_PRELOAD=", 0) == 0 && kv.size() > 11) {
-                why = "a program run with LD_PRELOAD may not open app storage";
-                return false;
-            }
-            if (e == std::string::npos) break;
-            at = e + 1;
+enum class Role { None, App, Files };
+
+// The process's start time (clock ticks since boot, /proc/<pid>/stat field 22): with its pid, the
+// process itself. "" if it is gone. An exec keeps both.
+std::string startOf(pid_t pid) {
+    std::string st;
+    if (!readAll("/proc/" + std::to_string(pid) + "/stat", st)) return {};
+    const size_t e = st.rfind(')');  // the name before it may hold anything
+    if (e == std::string::npos) return {};
+    std::istringstream ss(st.substr(e + 1));
+    std::string f;
+    for (int i = 3; i <= 22; ++i)
+        if (!(ss >> f)) return {};
+    return f;
+}
+
+// This boot's secret, kept in the run folder (root only) so passes outlive a restart of the daemon.
+bool passSecret(st::Master &out) {
+    static st::Master secret{};
+    static bool have = false;
+    if (!have) {
+        if (!rootDir(cfg.run, false)) return false;
+        const std::string path = cfg.run + "/pass-key";
+        std::string f;
+        if (readAll(path, f) && f.size() == secret.size()) {
+            std::memcpy(secret.data(), f.data(), secret.size());
+        } else if (!st::randomMaster(secret) || !writeAtomic(path, std::string(reinterpret_cast<const char *>(secret.data()), secret.size()))) {
+            return false;
         }
+        st::wipe(f);
+        have = true;
     }
+    out = secret;
     return true;
+}
+
+std::string passFor(const Peer &peer, const std::string &role) {
+    st::Master secret;
+    const std::string start = startOf(peer.pid);
+    if (start.empty() || !passSecret(secret)) return {};
+    const std::string mac = st::imageKeyHex(secret, "/pass/" + role + "/" + std::to_string(peer.uid) + "/" + std::to_string(peer.pid) + "/" + start);
+    st::wipe(secret.data(), secret.size());
+    return mac.empty() ? "" : role + ":" + mac;
+}
+
+bool mayAskPass(const Peer &peer) {
+    const struct group *g = ::getgrnam(cfg.passGroup.c_str());
+    return g && g->gr_gid != 0 && peer.gid == g->gr_gid;
+}
+
+Role roleOf(const Peer &peer, const std::string &pass) {
+    if (cfg.anyClient) return pass == "app" ? Role::App : Role::Files;  // tests: the role by name
+    for (const char *role : {"app", "files"}) {
+        const std::string want = passFor(peer, role);
+        if (want.empty() || want.size() != pass.size()) continue;
+        unsigned char diff = 0;
+        for (size_t i = 0; i < want.size(); ++i) diff |= (unsigned char)(want[i] ^ pass[i]);
+        if (!diff) return *role == 'a' ? Role::App : Role::Files;
+    }
+    return Role::None;
+}
+
+// ---- whose package a space belongs to ----
+
+constexpr const char *kFilesId = "dev.stillwater.files";  // Files' own space: no package's
+
+std::string publisherPath(uint32_t uid, const std::string &id) { return userDir(uid) + "/" + id + ".publisher"; }
+
+bool validKey(const std::string &k) {
+    return k == "system" || (k.size() == 64 && std::all_of(k.begin(), k.end(), [](char c) { return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'); }));
+}
+
+// "" when an app signed with `key` ("" unsigned) may have the space.
+std::string publisherRefuses(uint32_t uid, const std::string &id, const std::string &key) {
+    if (id == kFilesId) return "that space is Files' own";
+    if (!key.empty() && !validKey(key)) return "bad publisher key";
+    const std::string path = publisherPath(uid, id);
+    std::string have;
+    struct stat sb;
+    if (::stat(path.c_str(), &sb) != 0) return errno == ENOENT ? "" : "can't read " + path;
+    if (readAll(path, have) && !key.empty() && have == key) return {};
+    return key.empty() ? "this space belongs to the signed app of that name; this one isn't signed (sudo stillwater-storage forget-publisher " + id + ")"
+                       : "this space belongs to another publisher's app of that name (sudo stillwater-storage forget-publisher " + id + ")";
 }
 
 bool sendReply(int fd, const std::string &line, int passFd = -1) {
@@ -476,7 +539,7 @@ void serve(int fd) {
     ucred cred{};
     socklen_t len = sizeof cred;
     if (::getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &cred, &len) != 0) return;
-    peer.uid = cred.uid, peer.pid = cred.pid;
+    peer.uid = cred.uid, peer.gid = cred.gid, peer.pid = cred.pid;
     timeval tv{5, 0};
     ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
     std::string req;
@@ -544,21 +607,46 @@ void serve(int fd) {
         const char *s = p.unlocked ? "unlocked" : readAll(keyPath(uid), file, 4096) ? "locked" : "unset";
         return sendReply(fd, std::string("OK ") + s + " " + std::to_string(p.open.size())), void();
     }
+    if (verb == "PASS") {
+        if (!mayAskPass(peer)) return sendReply(fd, "ERR not allowed"), void();
+        if (arg != "app" && arg != "files") return sendReply(fd, "ERR bad role"), void();
+        const std::string pass = passFor(peer, arg);
+        return sendReply(fd, pass.empty() ? "ERR can't make a pass" : "OK " + pass), void();
+    }
+    if (verb == "FORGET-PUBLISHER") {
+        if (!root) return sendReply(fd, "ERR not allowed"), void();
+        const size_t sp = arg.find(' ');
+        const std::string id = sp == std::string::npos ? "" : arg.substr(sp + 1);
+        char *end = nullptr;
+        const unsigned long who = std::strtoul(arg.c_str(), &end, 10);
+        if (!validAppId(id) || end != arg.c_str() + sp || who >= UINT32_MAX) return sendReply(fd, "ERR bad uid or app id"), void();
+        const bool gone = ::unlink(publisherPath(uint32_t(who), id).c_str()) == 0;
+        if (gone) logf("uid %lu: %s: publisher forgotten", who, id.c_str());
+        return sendReply(fd, gone ? "OK" : "ERR no publisher is kept for it"), void();
+    }
     if (verb == "OPEN" || verb == "LIST" || verb == "CLOSE") {
-        std::string why;
-        if (!trustedClient(peer, why)) return sendReply(fd, "ERR " + why), void();
+        const Role role = roleOf(peer, line(1));
+        if (role == Role::None) return sendReply(fd, "ERR only the system's own apps may open app storage (if this is one, start it again)"), void();
         if (verb == "LIST") {
             std::string out = "OK";
             for (const auto &id : imagesOf(uid)) out += " " + id;
             return sendReply(fd, out), void();
         }
         if (!validAppId(arg)) return sendReply(fd, "ERR bad app id"), void();
+        const std::string &key = line(2);
+        if (role == Role::App)
+            if (const std::string no = publisherRefuses(uid, arg, key); !no.empty()) return sendReply(fd, "ERR " + no), void();
         if (verb == "CLOSE") {
             closeImage(p, arg);
             return sendReply(fd, "OK"), void();
         }
+        std::string why;
         const int dir = openImage(p, arg, why);
         if (dir < 0) return sendReply(fd, "ERR " + why), void();
+        if (role == Role::App && !key.empty() && !writeAtomic(publisherPath(uid, arg), key)) {
+            ::close(dir);
+            return sendReply(fd, "ERR can't keep its publisher"), void();
+        }
         sendReply(fd, "OK", dir);
         ::close(dir);
         return;
@@ -607,8 +695,7 @@ void readConfig(const std::string &path) {
         std::istringstream ss(l);
         std::string k, v;
         ss >> k >> v;
-        if (k == "client" && !v.empty() && v[0] == '/') cfg.clients.push_back(v);
-        else if (k == "image-gib" && !v.empty()) cfg.imageBytes = std::max(1ul, std::strtoul(v.c_str(), nullptr, 10)) << 30;
+        if (k == "image-gib" && !v.empty()) cfg.imageBytes = std::max(1ul, std::strtoul(v.c_str(), nullptr, 10)) << 30;
     }
 }
 
@@ -623,9 +710,10 @@ int main(int argc, char **argv) {
         else if (a == "--run") cfg.run = next();
         else if (a == "--socket") cfg.socket = next();
         else if (a == "--image-mib") cfg.imageBytes = std::strtoull(next().c_str(), nullptr, 10) << 20;
+        else if (a == "--pass-group") cfg.passGroup = next();
         else if (a == "--any-client") cfg.anyClient = true;
         else {
-            std::fprintf(stderr, "usage: stillwater-storaged [--state DIR] [--run DIR] [--socket PATH] [--image-mib N] [--any-client]\n");
+            std::fprintf(stderr, "usage: stillwater-storaged [--state DIR] [--run DIR] [--socket PATH] [--image-mib N] [--pass-group NAME] [--any-client]\n");
             return 2;
         }
     }

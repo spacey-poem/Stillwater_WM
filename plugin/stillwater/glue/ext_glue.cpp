@@ -28,6 +28,7 @@
 #include <filesystem>
 #include <fstream>
 #include <sstream>
+#include <unistd.h>
 
 namespace stillwater::iface {
 
@@ -91,19 +92,24 @@ public:
         i_.spawnUser(cmd);
         return {};
     }
+    void precompileApps() override {
+        if (::access("/run/stillwater-wasm.sock", F_OK) != 0) return;
+        const char *bin = std::getenv("STILLWATER_APP_BIN");
+        i_.spawnUser("exec " + shq(bin && *bin ? bin : "stillwater-app") + " --precompile");
+    }
     bool barLaunch(const std::string &key, ui::hero::Launch &out) const override {
 #ifndef MYSHELL_HAVE_SKIA
         (void)key, (void)out;
         return false;
 #else
         if (!i_.skiaBar_) return false;
-        // Its status button, else the shortcut the system binds to it (a "shortcut" slot opener: the
-        // scratchpad's pinned quick action or the bar's square).
+        // Its status button, else, for a shortcut (slot "shortcut"), its pinned button or the
+        // control square, where its tile is.
         std::string at = "status:" + key;
         ms_rect r{};
         if (!i_.skiaBar_->targetRect(at, r)) {
-            if (key != "ext:" + std::string(kScratchpadPackage) + "/scratchpad") return false;
-            at = !i_.scratchKey_.empty() ? i_.scratchKey_ : "square";
+            if (i_.quickIcon(key).empty()) return false;  // no enabled plugin's shortcut
+            at = i_.extShortcutKey(key);
             if (!i_.skiaBar_->targetRect(at, r)) return false;
         }
         out.origin = r;
@@ -133,6 +139,7 @@ public:
     void barChanged() override { i_.skiaBarSync(); }
     void popoutsChanged() override { i_.skiaBarSync(); }
     const stillwater::Host &msHost() const override { return i_.host; }
+    ui::Dnd *dnd() override { return &i_.dnd(); }
 
 private:
     Interface &i_;
@@ -403,6 +410,13 @@ std::string Interface::extPaletteMsg() const {
 void Interface::barStylesFromPlugins() {
     if (!barStyles_) return;  // read when the registry is made
     barStyles_->setExternal(ext_ ? ext_->barStyles() : std::vector<bar::BarStylePlugin *>{}, "plugin");
+    if (!pendingBarStyle_.empty() && std::chrono::steady_clock::now() < pendingBarStyleUntil_ && barStyles_->find(pendingBarStyle_)) {
+        const std::string id = std::move(pendingBarStyle_);
+        pendingBarStyle_.clear();
+        host.info("bar style " + id + ": in force, as asked before its plugin came");
+        setBarStyle(id, "");
+        return;
+    }
     const std::string want = settings_.barStyle;
     const bool pluginBar = skiaBar_ && ext::Host::ownsBar(skiaBar_);
     if (!pluginBarStyle(want) && !pluginBar) return;

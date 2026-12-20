@@ -11,6 +11,7 @@
 #include <fstream>
 #include <regex>
 #include <set>
+#include <ctime>
 #include <sys/stat.h>
 
 namespace stillwater::svc {
@@ -278,10 +279,94 @@ Apps::~Apps() {
 }
 
 namespace {
-// The scan's catalog with the session's apps added (a .desktop of the same id wins), by name.
-std::shared_ptr<const AppCatalog> withSessionApps(const std::shared_ptr<const AppCatalog> &base) {
+// When each app was first seen: $XDG_STATE_HOME/stillwater/app-installs, "id<TAB>unix seconds" a
+// line. With no file yet, every app there is recorded at 0 (there before: never "new").
+std::string installsPath() { return stillwater::account::stateHome() + "/stillwater/app-installs"; }
+
+void recordInstalls(AppCatalog &cat) {
+    const std::string path = installsPath();
+    std::ifstream in(path);
+    const bool first = !in;
+    std::string line;
+    while (std::getline(in, line)) {
+        const size_t tab = line.find('\t');
+        if (tab != std::string::npos) cat.installed[line.substr(0, tab)] = std::atoll(line.c_str() + tab + 1);
+    }
+    const int64_t now = int64_t(std::time(nullptr));
+    std::string added;
+    for (const AppEntry &a : cat.apps)
+        if (cat.installed.emplace(a.id, first ? 0 : now).second) added += a.id + "\t" + std::to_string(cat.installed[a.id]) + "\n";
+    if (added.empty() || stillwater::account::stateHome().empty()) return;
+    std::error_code ec;
+    fs::create_directories(fs::path(path).parent_path(), ec);
+    std::ofstream(path, std::ios::app) << added;
+}
+
+constexpr int kSlots = 9, kNewMax = 3, kNewLaunches = 5;
+constexpr int64_t kNewSeconds = 48 * 3600;
+
+void arrangeShown(AppCatalog &cat) {
+    using Slot = AppCatalog::Slot;
+    const int64_t now = int64_t(std::time(nullptr));
+    cat.shown.assign(kSlots, std::string());
+    cat.shownKind.assign(kSlots, Slot::Empty);
+    cat.rearrangeAt = 0;
+    std::set<std::string> used;
+    std::vector<std::pair<std::string, Slot>> pinned, autos, fresh;
+    auto launches = [&](const std::string &id) {
+        auto it = cat.counts.find(id);
+        return it == cat.counts.end() ? 0 : it->second;
+    };
+    for (const std::string &id : cat.quick)
+        if (!id.empty() && cat.find(id) && used.insert(id).second) pinned.push_back({id, Slot::Pinned});
+    // Never filled in automatically: an app pinned to the dock, or one with a window open.
+    std::set<std::string> taken = used;
+    for (const std::string &id : cat.dock)
+        if (const AppEntry *a = cat.findLoose(id)) taken.insert(a->id);
+    for (const std::string &id : cat.running)
+        if (const AppEntry *a = cat.findLoose(id)) taken.insert(a->id);
+    for (const AppEntry &a : cat.apps)
+        if (cat.running.count(lowered(a.key()))) taken.insert(a.id);
+    // New installs: fewest launches first, then the most recently installed.
+    std::vector<const AppEntry *> news;
+    for (const AppEntry &a : cat.apps) {
+        auto it = cat.installed.find(a.id);
+        if (it == cat.installed.end() || it->second <= 0 || taken.count(a.id)) continue;
+        const int64_t ends = it->second + kNewSeconds;
+        if (ends <= now || launches(a.id) >= kNewLaunches) continue;
+        news.push_back(&a);
+        if (!cat.rearrangeAt || ends < cat.rearrangeAt) cat.rearrangeAt = ends;
+    }
+    std::stable_sort(news.begin(), news.end(), [&](const AppEntry *x, const AppEntry *y) {
+        const int a = launches(x->id), b = launches(y->id);
+        return a != b ? a < b : cat.installed[x->id] > cat.installed[y->id];
+    });
+    const int room = kSlots - int(pinned.size());
+    for (const AppEntry *a : news) {
+        if (int(fresh.size()) >= std::min(kNewMax, room)) break;
+        taken.insert(a->id);
+        fresh.push_back({a->id, Slot::New});
+    }
+    // The most launched of the rest.
+    std::vector<std::pair<int, const AppEntry *>> counted;
+    for (const AppEntry &a : cat.apps)
+        if (const int n = launches(a.id); n > 0 && !taken.count(a.id)) counted.push_back({n, &a});
+    std::stable_sort(counted.begin(), counted.end(), [](const auto &x, const auto &y) { return x.first > y.first; });
+    for (const auto &[n, a] : counted) {
+        if (int(autos.size()) >= room - int(fresh.size())) break;
+        autos.push_back({a->id, Slot::Auto});
+    }
+    size_t i = 0;
+    for (const auto *group : {&pinned, &autos, &fresh})
+        for (const auto &[id, kind] : *group)
+            if (i < size_t(kSlots)) cat.shown[i] = id, cat.shownKind[i++] = kind;
+}
+
+// The scan's catalog with the session's apps added (a .desktop of the same id wins), by name,
+// its installs recorded and its slots arranged.
+std::shared_ptr<const AppCatalog> withSessionApps(const std::shared_ptr<const AppCatalog> &base, const std::set<std::string> &running) {
+    if (!base) return base;
     const auto extra = iface::sessionApps();
-    if (!base || extra.empty()) return base;
     auto cat = std::make_shared<AppCatalog>(*base);
     for (const iface::SessionApp &s : extra) {
         AppEntry e;
@@ -300,17 +385,35 @@ std::shared_ptr<const AppCatalog> withSessionApps(const std::shared_ptr<const Ap
     });
     cat->byId.clear();
     for (size_t i = 0; i < cat->apps.size(); ++i) cat->byId[cat->apps[i].id] = int(i);
+    cat->running = running;
+    recordInstalls(*cat);
+    arrangeShown(*cat);
     return cat;
 }
 }  // namespace
 
 std::shared_ptr<const AppCatalog> Apps::get() const {
     std::lock_guard lock(mu_);
-    if (const uint64_t sv = iface::sessionAppsVersion(); sv != sessionVersion_ && base_) {
+    const uint64_t sv = iface::sessionAppsVersion();
+    const bool aged = catalog_ && catalog_->rearrangeAt && int64_t(std::time(nullptr)) >= catalog_->rearrangeAt;
+    if ((sv != sessionVersion_ || aged) && base_) {
         sessionVersion_ = sv;
-        catalog_ = withSessionApps(base_);
+        catalog_ = withSessionApps(base_, running_ids_);
+        if (aged) ++version_;
     }
     return catalog_;
+}
+
+void Apps::setRunning(const std::set<std::string> &appIds) {
+    std::set<std::string> lowerIds;
+    for (const std::string &id : appIds) lowerIds.insert(lowered(id));
+    std::lock_guard lock(mu_);
+    if (lowerIds == running_ids_) return;
+    running_ids_ = std::move(lowerIds);
+    if (!base_) return;
+    const auto before = catalog_;
+    catalog_ = withSessionApps(base_, running_ids_);
+    if (!before || before->shown != catalog_->shown) ++version_;
 }
 
 uint64_t Apps::version() const { return version_.load() + iface::sessionAppsVersion(); }
@@ -381,7 +484,7 @@ void Apps::scan() {
         std::lock_guard lock(mu_);
         base_ = cat;
         sessionVersion_ = iface::sessionAppsVersion();
-        catalog_ = withSessionApps(base_);
+        catalog_ = withSessionApps(base_, running_ids_);
     }
     ++version_;
     // An entry's Icon= or an icon file may have changed: the icon caches look again.

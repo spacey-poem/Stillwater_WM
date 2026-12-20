@@ -16,8 +16,8 @@
       { "id": "hello", "title": "Hello", "icon": "waving_hand", "popout": { "width": 320, "height": 220 } }
     ],
     "barStyles": [
-      { "id": "hello-bar", "title": "Hello bar", "description": "A slim top bar drawn by the Hello plugin",
-        "edge": "top", "frame": "island", "thickness": 32 }
+      { "id": "hello-bar", "title": "Hello bar", "description": "A bottom bar with the Hello plugin's look (sealed)",
+        "edge": "bottom", "frame": "fused", "thickness": 48, "sealed": true }
     ],
     "commands": [
       { "id": "float", "title": "Float the focused window", "keys": "Super+Alt+H" },

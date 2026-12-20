@@ -18,7 +18,6 @@ namespace stillwater::iface {
 bar::BarStyleRegistry &Interface::barStyles() const {
     if (!barStyles_) {
         barStyles_ = new bar::BarStyleRegistry();
-        barStyles_->loadTrusted();
         // The plugins' styles too (only the list: the bar follows in barStylesFromPlugins).
         if (ext_) barStyles_->setExternal(ext_->barStyles(), "plugin");
     }
@@ -65,7 +64,9 @@ void Interface::barStyleAdopt(const std::string &id) {
         break;
     }
     settings_.barStyle = e->builtin ? std::string() : s.id;
-    styleThickness_ = e->builtin ? 0 : s.thickness;
+    styleThickness_ = e->builtin ? 0
+                      : settings_.barStyleHeight > 0 ? std::clamp(settings_.barStyleHeight, s.minThickness, s.maxThickness)
+                                                     : s.thickness;
     styleRow_ = e->builtin ? -1 : s.horizontalWorkspaces ? 1 : 0;  // the strip's way (horizontal())
 }
 
@@ -73,6 +74,7 @@ bool Interface::setBarStyle(const std::string &id, const std::string &edge) {
     const bar::BarStyleRegistry::Entry *e = barStyles().find(id);
     if (!e) return false;
     const std::string was = barStyleId(), wasEdge = settings_.barEdge;
+    if (id != was) settings_.barStyleHeight = 0;  // another style: its own height until the person picks one
     barStyleAdopt(id);
     if (e->spec.mirrorable && (edge == "left" || edge == "right")) settings_.barEdge = edge;
     if (was == barStyleId() && wasEdge == settings_.barEdge) return true;
@@ -91,10 +93,33 @@ bool Interface::setBarStyle(const std::string &id, const std::string &edge) {
     return true;
 }
 
+// The person's height for the plugin style in force (Settings' slider): saved with it, the reserved
+// area and the bar made again. False when no plugin style is in force.
+bool Interface::setBarStyleHeight(int px) {
+    const bar::BarStyleRegistry::Entry *e = barStyles().find(settings_.barStyle);
+    if (!e || e->builtin) return false;
+    const int h = std::clamp(px, e->spec.minThickness, e->spec.maxThickness);
+    if (h != styleThickness_) {
+        settings_.barStyleHeight = h;
+        barStyleAdopt(e->spec.id);
+        saveShellLayout();
+        applyReservedArea();
+        if (skiaBar_) {
+            skiaBarStop();
+            skiaBarOn_ = true;
+            skiaBarStart();
+        }
+    }
+    broadcast("EVENT:BAR_STYLE_HEIGHT " + std::to_string(styleThickness_));
+    return true;
+}
+
 std::string Interface::barStyleMsg(std::string_view args) {
     std::istringstream in{std::string(args)};
     std::string id, edge;
     in >> id >> edge;
+    // barstyle height <px>: the plugin style in force at that height (as Settings' slider).
+    if (id == "height") return setBarStyleHeight(std::atoi(edge.c_str())) ? "height " + std::to_string(styleThickness_) + "\n" : "no plugin style in force\n";
     if (id.empty() || id == "list") {
         std::string out;
         const std::string cur = barStyleId();

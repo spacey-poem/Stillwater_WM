@@ -74,6 +74,10 @@ void ScreenshotEditor::open(sk_sp<SkImage> image, double scale) {
     imgW_ = image_->width(), imgH_ = image_->height();
     tool_ = Tool::Crop;
     cropX_ = 0, cropY_ = 0, cropW_ = float(imgW_), cropH_ = float(imgH_);
+    busy_ = false;
+    status_.clear();
+    scroll_ = scrollX_ = 0;
+    follow_ = true;
     annotations_.clear();
     pending_.reset();
     draft_.reset();
@@ -100,9 +104,40 @@ void ScreenshotEditor::open(sk_sp<SkImage> image, double scale) {
     damageAll();
 }
 
+void ScreenshotEditor::openBusy(sk_sp<SkImage> image, double scale, const std::string &status) {
+    open(std::move(image), scale);
+    if (!open_) return;
+    busy_ = true;
+    status_ = status;
+    damageAll();
+}
+
+void ScreenshotEditor::setImage(sk_sp<SkImage> image) {
+    if (!open_ || !image) return;
+    image_ = std::move(image);
+    imgW_ = image_->width(), imgH_ = image_->height();
+    cropX_ = 0, cropY_ = 0, cropW_ = float(imgW_), cropH_ = float(imgH_);
+    if (follow_) scroll_ = scrollX_ = 1e9f;  // clamped by the layout: the end
+    damageAll();
+}
+
+void ScreenshotEditor::setStatus(const std::string &status) {
+    status_ = status;
+    damageAll();
+}
+
+void ScreenshotEditor::ready(const std::string &message) {
+    if (!open_) return;
+    busy_ = false;
+    status_.clear();
+    if (!message.empty()) toast(message);
+    damageAll();
+}
+
 void ScreenshotEditor::close() {
     if (!open_) return;
     open_ = false;
+    busy_ = false;
     draft_.reset();
     draftOriginal_.reset();
     repeatStop();
@@ -145,7 +180,7 @@ bool ScreenshotEditor::timer(ms_handle t) {
         return true;
     }
     if (t == blinkTimer_) {
-        if (typing() || ocrFocused_) damageAll();
+        if (typing() || ocrFocused_ || busy_) damageAll();
         return true;
     }
     if (t == repeatTimer_) {
@@ -203,13 +238,13 @@ void ScreenshotEditor::addAnnotation(const shot::Annotation &a) {
 }
 
 void ScreenshotEditor::save() {
-    if (!open_) return;
+    if (!open_ || busy_) return;
     commitText();
     send({"save", shot::flatten(image_, cropRect(), annotations_, face())});
 }
 
 void ScreenshotEditor::copy(bool closeAfter) {
-    if (!open_) return;
+    if (!open_ || busy_) return;
     commitText();
     ShotAction a{"copy", shot::flatten(image_, cropRect(), annotations_, face())};
     a.close = closeAfter;
@@ -217,7 +252,7 @@ void ScreenshotEditor::copy(bool closeAfter) {
 }
 
 void ScreenshotEditor::runOcr() {
-    if (!open_ || ocrBusy_) return;
+    if (!open_ || ocrBusy_ || busy_) return;
     ocrOpen_ = true;
     ocrBusy_ = true;
     ocrError_.clear();
@@ -258,7 +293,14 @@ std::string ScreenshotEditor::describe() const {
     if (!open_) return "screenshot editor closed";
     const char *tools[] = {"crop", "pen", "highlighter", "rect", "arrow", "text"};
     const SkIRect r = cropRect();
-    return "screenshot editor open " + std::to_string(imgW_) + "x" + std::to_string(imgH_) + " scale " + std::to_string(imgScale_) + " tool " +
+    std::string busy;
+    if (busy_) {
+        // Where Stop is (screen px), for tests.
+        const Layout l = layout();
+        const float x = l.toolbar.right() - kBarPad - 2 * kBtn - 4, y = l.toolbar.y + l.toolbar.h / 2;
+        busy = "screenshot editor busy (" + status_ + ") stop " + std::to_string(cfg_.x + int(x + kBtn / 2)) + "," + std::to_string(cfg_.y + int(y)) + " ";
+    }
+    return (busy_ ? busy : std::string("screenshot editor open ")) + std::to_string(imgW_) + "x" + std::to_string(imgH_) + " scale " + std::to_string(imgScale_) + " tool " +
            tools[int(tool_)] + " crop " + std::to_string(r.x()) + "," + std::to_string(r.y()) + " " + std::to_string(r.width()) + "x" +
            std::to_string(r.height()) + " annotations " + std::to_string(annotations_.size()) +
            (!ocrOpen_ ? std::string() : ocrBusy_ ? " ocr: recognizing" : !ocrError_.empty() ? " ocr error: " + ocrError_ : " ocr: " + ocrText_.text());
@@ -331,9 +373,9 @@ void ScreenshotEditor::cancelText() {
 
 // ── Layout ──────────────────────────────────────────────────────────────────────
 
-static float toolbarWidth(bool textTool) {
-    // Tools (6, +2 for the text size), a divider, six swatches, a divider, four actions, a divider, close.
-    const int buttons = 6 + (textTool ? 2 : 0) + 4 + 1;
+static float toolbarWidth(bool textTool, bool busy) {
+    // Tools (6, +2 for the text size), a divider, six swatches, a divider, four actions, a divider, (busy: stop,) close.
+    const int buttons = 6 + (textTool ? 2 : 0) + 4 + 1 + (busy ? 1 : 0);
     const int items = buttons + 6 + 3;
     return float(buttons) * kBtn + 6 * kSwatch + 3 * 1 + float(items - 1) * 4 + 2 * kBarPad;
 }
@@ -346,12 +388,23 @@ ScreenshotEditor::Layout ScreenshotEditor::layout() const {
     l.toolbar.h = kBarH;
     l.toolbar.y = H - kBarBottom - kBarH;
     l.stage = {kStageMargin, kStageMargin, std::max(1.f, right - 2 * kStageMargin), std::max(1.f, l.toolbar.y - kStageGapAbove - kStageMargin)};
-    l.toolbar.w = toolbarWidth(tool_ == Tool::Text);
+    l.toolbar.w = toolbarWidth(tool_ == Tool::Text, busy_);
     l.toolbar.x = std::round(l.stage.cx() - l.toolbar.w / 2);
-    if (imgW_ > 0 && imgH_ > 0)
-        l.vs = std::min({l.stage.w / float(imgW_), l.stage.h / float(imgH_), float(1.0 / std::max(0.1, cfg_.scale))});
+    const float one = float(1.0 / std::max(0.1, cfg_.scale));  // never past 1:1 device px
+    if (imgW_ > 0 && imgH_ > 0) {
+        const float byWidth = std::min(l.stage.w / float(imgW_), one), byHeight = std::min(l.stage.h / float(imgH_), one);
+        l.vs = std::min(byWidth, byHeight);
+        // A tall picture (a scroll capture) fitted whole would be a sliver: as wide as fits, and it
+        // scrolls; a wide one (sideways) as tall as fits, and it scrolls sideways.
+        if (l.vs < byWidth * 0.5f) l.vs = byWidth;
+        else if (l.vs < byHeight * 0.5f) l.vs = byHeight;
+    }
     const float iw = float(imgW_) * l.vs, ih = float(imgH_) * l.vs;
-    l.image = {snap(l.stage.cx() - iw / 2, cfg_.scale), snap(l.stage.cy() - ih / 2, cfg_.scale), iw, ih};
+    l.maxScroll = std::max(0.f, ih - l.stage.h);
+    l.maxScrollX = std::max(0.f, iw - l.stage.w);
+    const float top = l.maxScroll > 0 ? l.stage.y - std::clamp(scroll_, 0.f, l.maxScroll) : l.stage.cy() - ih / 2;
+    const float leftX = l.maxScrollX > 0 ? l.stage.x - std::clamp(scrollX_, 0.f, l.maxScrollX) : l.stage.cx() - iw / 2;
+    l.image = {snap(leftX, cfg_.scale), snap(top, cfg_.scale), iw, ih};
     return l;
 }
 
@@ -432,6 +485,12 @@ bool ScreenshotEditor::button(uint32_t button, bool pressed) {
     if (pressed) {
         Event e = ui_.press(button);
         ui_.takeDirty();
+        if (busy_) {
+            // Capturing: only Stop and Close (onEvent), the picture isn't for editing yet.
+            if (e) onEvent(e);
+            damageAll();
+            return true;
+        }
         if (e) {
             ocrFocused_ = e.is("ocrtext");
             onEvent(e);
@@ -482,6 +541,12 @@ bool ScreenshotEditor::button(uint32_t button, bool pressed) {
     }
     // The release.
     onEvent(ui_.release(button));
+    if (busy_) {
+        drag_ = Drag::None;
+        ui_.takeDirty();
+        damageAll();
+        return true;
+    }
     ui_.takeDirty();
     const Drag d = drag_;
     drag_ = Drag::None;
@@ -518,6 +583,16 @@ bool ScreenshotEditor::axis(double dy, int32_t v120y, uint32_t source) {
     if (ocrOpen_ && l.ocr.contains(float(px_) - float(cfg_.x), float(py_) - float(cfg_.y))) {
         ocrText_.scrollBy(float(kit::scrollDelta(dy, v120y, source)));
         damageAll();
+    } else if (l.maxScroll > 0) {
+        // A tall picture: the wheel moves it (busy: back at its end, it follows again).
+        scroll_ = std::clamp(std::clamp(scroll_, 0.f, l.maxScroll) + float(kit::scrollDelta(dy, v120y, source)), 0.f, l.maxScroll);
+        follow_ = scroll_ >= l.maxScroll - 1;
+        damageAll();
+    } else if (l.maxScrollX > 0) {
+        // A wide picture: the wheel moves it sideways.
+        scrollX_ = std::clamp(std::clamp(scrollX_, 0.f, l.maxScrollX) + float(kit::scrollDelta(dy, v120y, source)), 0.f, l.maxScrollX);
+        follow_ = scrollX_ >= l.maxScrollX - 1;
+        damageAll();
     }
     return true;  // nothing under it gets the wheel
 }
@@ -532,6 +607,12 @@ void ScreenshotEditor::onEvent(const Event &e) {
         return;
     }
     std::string rest;
+    if (busy_) {
+        if (e.is("stop")) send({"stop"});
+        else if (e.is("close")) close();
+        damageAll();
+        return;
+    }
     if (e.is("crop")) setTool(Tool::Crop);
     else if (e.is("pen")) setTool(Tool::Pen);
     else if (e.is("highlighter")) setTool(Tool::Highlighter);
@@ -560,6 +641,10 @@ bool ScreenshotEditor::key(uint32_t sym, uint32_t mods) {
     if (!open_) return false;
     if (modifierKey(sym) || systemKey(sym) || (mods & MS_MOD_LOGO)) return false;
     repeatStop();
+    if (busy_) {
+        if (sym == kEscape) close();  // Esc: no picture (Stop keeps it)
+        return true;
+    }
     const bool ctrl = mods & MS_MOD_CTRL;
     const bool repeats = typing() || ocrFocused_ || (ctrl && is(sym, 'z'));
     if (handleKey(sym, mods) && repeats && open_ && sym != kEscape) repeatStart(sym, mods);
@@ -653,6 +738,29 @@ void ScreenshotEditor::drawStage(const Layout &l) {
         label(ui_, "No capture", l.stage, type::bodyMedium, {1, 1, 1, 1}, Align::Center);
         return;
     }
+    // A tall picture scrolls inside the stage.
+    c->save();
+    if (l.maxScroll > 0 || l.maxScrollX > 0) c->clipRect(l.stage.sk());
+    drawPicture(l);
+    c->restore();
+    if (l.maxScrollX > 0) {
+        const float track = l.stage.w, thumb = std::max(24.f, track * l.stage.w / l.image.w);
+        const float at = std::clamp(scrollX_, 0.f, l.maxScrollX) / l.maxScrollX;
+        const float by = std::min(l.image.bottom() + 8, l.stage.bottom() - 4);
+        fill(ui_, {l.stage.x + at * (track - thumb), by, thumb, 4}, 2, {1, 1, 1, 0.45f});
+    }
+    if (l.maxScroll > 0) {
+        const float track = l.stage.h, thumb = std::max(24.f, track * l.stage.h / l.image.h);
+        const float at = std::clamp(scroll_, 0.f, l.maxScroll) / l.maxScroll;
+        const float bx = std::min(l.image.right() + 8, l.stage.right() - 4);
+        fill(ui_, {bx, l.stage.y + at * (track - thumb), 4, thumb}, 2, {1, 1, 1, 0.45f});
+    }
+    (void)P;
+}
+
+void ScreenshotEditor::drawPicture(const Layout &l) {
+    SkCanvas *c = ui_.canvas();
+    const Palette &P = ui_.pal();
     // The capture.
     c->drawImageRect(image_, l.image.sk(), SkSamplingOptions(SkFilterMode::kLinear, SkMipmapMode::kLinear));
     // The annotations, in image px.
@@ -678,7 +786,7 @@ void ScreenshotEditor::drawStage(const Layout &l) {
     fill(ui_, {l.image.x, y1, l.image.w, l.image.bottom() - y1}, 0, dim);
     fill(ui_, {l.image.x, y0, x0 - l.image.x, y1 - y0}, 0, dim);
     fill(ui_, {x1, y0, l.image.right() - x1, y1 - y0}, 0, dim);
-    const bool cropping = tool_ == Tool::Crop;
+    const bool cropping = tool_ == Tool::Crop && !busy_;
     stroke(ui_, {x0, y0, x1 - x0, y1 - y0}, 0, 1.5f, cropping ? P.primary : Rgba{1, 1, 1, 0.5f});
     if (cropping) {
         for (int i = 0; i < 4; ++i) {
@@ -734,6 +842,7 @@ void ScreenshotEditor::drawToolbar(const Layout &l) {
     float x = bar.x + kBarPad;
     const float by = bar.y + (bar.h - kBtn) / 2;
     auto button = [&](const std::string &id, const char *icon, const std::string &tip, bool checked = false, bool enabled = true) {
+        if (busy_ && id != "stop" && id != "close") enabled = false, checked = false;
         const Box b{x, by, kBtn, kBtn};
         if (checked) fill(ui_, b, 10, P.primaryContainer);
         IconButtonSpec s;
@@ -760,9 +869,10 @@ void ScreenshotEditor::drawToolbar(const Layout &l) {
     for (int i = 0; i < 6; ++i) {
         const Box b{x, bar.y + (bar.h - kSwatch) / 2, kSwatch, kSwatch};
         const bool on = color_ == kSwatches[i];
-        ui_.hit("swatch/" + std::to_string(i), b.inset(-3), kSwatch / 2 + 3);
-        circle(ui_, b.cx(), b.cy(), kSwatch / 2, on ? P.primary : P.outline);
-        circle(ui_, b.cx(), b.cy(), kSwatch / 2 - (on ? 3 : 1), rgba(kSwatches[i]));
+        const float a = busy_ ? 0.35f : 1.f;
+        if (!busy_) ui_.hit("swatch/" + std::to_string(i), b.inset(-3), kSwatch / 2 + 3);
+        circle(ui_, b.cx(), b.cy(), kSwatch / 2, fade(on ? P.primary : P.outline, a));
+        circle(ui_, b.cx(), b.cy(), kSwatch / 2 - (on ? 3 : 1), fade(rgba(kSwatches[i]), a));
         x += kSwatch + 4;
     }
     divider();
@@ -771,7 +881,20 @@ void ScreenshotEditor::drawToolbar(const Layout &l) {
     button("copy", "content_copy", "Copy image (Ctrl+C, Enter copies and closes)");
     button("save", "save", "Save to Pictures/Screenshots (Ctrl+S)");
     divider();
-    button("close", "close", "Close (Esc)");
+    if (busy_) button("stop", "stop", "Stop: keep what's captured so far");
+    button("close", "close", busy_ ? "Cancel (Esc)" : "Close (Esc)");
+
+    // Busy: what the capture is doing, over the toolbar.
+    if (busy_ && !status_.empty()) {
+        const Font font = type::bodySmall;
+        const float tw = textWidth(ui_, status_, font) + 24 + 16;
+        const Box b{std::round(bar.cx() - tw / 2), bar.y - 12 - 32, tw, 32};
+        fill(ui_, b, 16, P.surfaceContainerHighest);
+        const bool on = (ui_.now() / kBlinkMs) % 2 == 0;
+        circle(ui_, b.x + 16, b.cy(), 4, fade(P.primary, on ? 1.f : 0.35f));
+        label(ui_, status_, {b.x + 24, b.y, b.w - 24, b.h}, font, P.colorOnSurface, Align::Center);
+        return;
+    }
 
     // The toast, over the toolbar.
     const float t = ui_.ease("toast", toastShown_ ? 1.f : 0.f, "fade");

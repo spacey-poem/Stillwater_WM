@@ -124,7 +124,7 @@ bool Interface::moveToFixed(uint64_t id, uint32_t n) {
             scheduleCleanup();
             return true;
         }
-        if (tiles(w) && tiles_.count(at) && static_cast<int>(tiles_.at(at).count()) >= settings_.maxWindowsPerWorkspace) return false;
+        if (tiles(w) && tiles_.count(at) && static_cast<int>(tiles_.at(at).count()) >= mainLimit()) return false;
     } else {
         at = ensureFixed(n);
         if (at == kNoWorkspace) return false;

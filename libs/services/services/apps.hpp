@@ -17,6 +17,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <string>
 #include <thread>
 #include <vector>
@@ -48,6 +49,21 @@ struct AppCatalog {
     std::vector<std::string> dock;       // the dock's pins
     std::map<std::string, std::string> placements;  // [Dock] pinPlacements: pin id -> "new" | "offscreen"
     bool showWidgets = true;             // [DesktopDisplay] showWidgets
+    // What the launcher's nine slots and the bar's start tile show (arrangeShown): the person's
+    // pins first, in order, then the most launched apps, then up to three new installs. Each
+    // app once. A new install (first seen less than 48 h ago, launched fewer than 5 times)
+    // takes room before a most-launched one, though it is shown after it.
+    enum class Slot : uint8_t { Empty, Pinned, Auto, New };
+    std::vector<std::string> shown;      // nine, "" empty
+    std::vector<Slot> shownKind;         // nine, beside shown
+    std::set<std::string> running;       // app ids with a window open (Apps::setRunning), lowered
+    std::map<std::string, int64_t> installed;  // id -> first seen (unix s; 0: there before we kept count)
+    int64_t rearrangeAt = 0;             // unix s when a new install ages out (0: never)
+    Slot slotOf(const std::string &id) const {
+        for (size_t i = 0; i < shown.size() && i < shownKind.size(); ++i)
+            if (shown[i] == id) return shownKind[i];
+        return Slot::Empty;
+    }
     const AppEntry *find(const std::string &id) const {
         auto it = byId.find(id);
         return it == byId.end() ? nullptr : &apps[size_t(it->second)];
@@ -73,6 +89,8 @@ public:
     // The scan's apps and the session's own (util/session_apps.hpp: plugin apps, never on disk).
     std::shared_ptr<const AppCatalog> get() const;
     uint64_t version() const;
+    // The app ids with a window open (any case): the automatic slots leave them out.
+    void setRunning(const std::set<std::string> &appIds);
 
 private:
     int64_t stamp() const;
@@ -82,7 +100,8 @@ private:
     std::shared_ptr<const AppCatalog> base_;             // the scan's
     mutable std::shared_ptr<const AppCatalog> catalog_;  // with the session's apps
     mutable uint64_t sessionVersion_ = 0;
-    std::atomic<uint64_t> version_{0};
+    std::set<std::string> running_ids_;
+    mutable std::atomic<uint64_t> version_{0};
     std::atomic<bool> running_{false};
     int64_t stamp_ = -1;
     std::thread worker_;

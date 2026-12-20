@@ -51,6 +51,9 @@ struct Instance final : plugins::draw::Owner {
     Host::Impl *host = nullptr;
     plugins::Package pkg;
     uint32_t perms = 0;  // granted and asked for
+    // The offline tier (docs/plugins.md "Offline bars"): a third party's laid-out bar with no way out
+    // (offlineEligible): it sees what the bar shows (app ids, titles, the real theme) and sends nothing.
+    bool offline = false;
     std::unique_ptr<plugins::SettingsStore> settings;
     std::string error;               // why it isn't running ("" running)
     uint64_t loadMs = 0;             // how long its load and init took
@@ -62,10 +65,13 @@ struct Instance final : plugins::draw::Owner {
     std::vector<std::unique_ptr<Surface>> surfaces;
     std::vector<std::unique_ptr<desktop::DesktopWidgetPlugin>> cards;  // its desktop widgets' adapters
     std::map<std::string, std::string> faces;  // bar widget id -> "icon\tlabel\tbadge"
+    // bar widget id -> its last bar-widget-host.publish (shareWithBars widgets only; offline bars read it)
+    std::map<std::string, std::vector<std::pair<std::string, std::string>>> published;
     std::vector<std::unique_ptr<bar::BarStylePlugin>> styles;  // its bar styles' registry entries
     int paletteStrikes = 0;     // palette calls past the ceiling
     bool paletteOff = false;    // three strikes: its rows stay out until it is reloaded
     bool paletteClashLogged = false;
+    bool publishRefusedLogged = false;
 
     Instance() = default;
     ~Instance() override;
@@ -73,10 +79,12 @@ struct Instance final : plugins::draw::Owner {
     Instance &operator=(const Instance &) = delete;
     const std::string &id() const { return pkg.manifest.id; }
     bool ownsSurface(uint64_t cookie) const;
+    const World &world() const;  // the host's mirror
 
     // plugins::draw::Owner
     Surface *surface(uint64_t cookie) const override;  // null unless one of its own
     const ui::Theme &theme() const override;
+    bool blinded() const override { return !pkg.system && !offline; }  // a third party: the reference palette (draw.hpp)
     float windowRadius() const override;
     float scale() const override;
     ui::Gpu *gpu() const override;
@@ -87,6 +95,7 @@ struct Instance final : plugins::draw::Owner {
     void frameWanted(Surface &s) override;
     void closeWanted(Surface &s) override;
     void keyboardChanged(Surface &s) override;
+    bool startTextDrag(Surface &s, const std::string &text, const ui::kit::Box &box, float hotX, float hotY) override;
 };
 
 // The plugin's ctx (an Owner*, what the shared drawing callbacks take) back to its Instance.

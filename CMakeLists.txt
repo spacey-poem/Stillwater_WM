@@ -8,6 +8,7 @@ if(NOT CMAKE_BUILD_TYPE)
 endif()
 
 include(CTest)
+include(cmake/DevOverrides.cmake)
 
 add_subdirectory(libs)
 add_subdirectory(plugin/stillwater)
@@ -29,5 +30,4 @@ if(TARGET sw::ui_kit)
         add_subdirectory(tools/app-host)  # stillwater-app: plugin apps in their own process
     endif()
     add_subdirectory(tools/wallpaper-viewer)
-    add_subdirectory(sdk/examples/bar-style)  # the sample bar style (.so)
 endif()

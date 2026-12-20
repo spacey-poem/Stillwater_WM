@@ -71,12 +71,35 @@ pub mod ime {
     });
 }
 
+pub mod files_plugin {
+    wasmtime::component::bindgen!({
+        path: "../../sdk/wit",
+        world: "files-plugin",
+        with: {
+            "stillwater:plugin/types": crate::bindings::shell::stillwater::plugin::types,
+            "stillwater:plugin/host": crate::bindings::shell::stillwater::plugin::host,
+            "stillwater:plugin/storage": crate::bindings::shell::stillwater::plugin::storage,
+            "stillwater:plugin/settings": crate::bindings::shell::stillwater::plugin::settings,
+            "stillwater:plugin/notify": crate::bindings::shell::stillwater::plugin::notify,
+            "stillwater:plugin/theme": crate::bindings::shell::stillwater::plugin::theme,
+            "stillwater:plugin/input-types": crate::bindings::shell::stillwater::plugin::input_types,
+            "stillwater:plugin/surface": crate::bindings::shell::stillwater::plugin::surface,
+            "stillwater:plugin/draw": crate::bindings::shell::stillwater::plugin::draw,
+            "stillwater:plugin/controls": crate::bindings::shell::stillwater::plugin::controls,
+            "stillwater:plugin/http": crate::bindings::standalone::stillwater::plugin::http,
+            "stillwater:plugin/clipboard": crate::bindings::standalone::stillwater::plugin::clipboard,
+        },
+    });
+}
+
+pub use files_plugin::exports::stillwater::plugin::files_provider;
+pub use files_plugin::stillwater::plugin::files_host;
 pub use ime::exports::stillwater::plugin::ime_engine;
 pub use ime::stillwater::plugin::ime_assets;
 pub use standalone::stillwater::plugin::{app_host, clipboard, files, frame, http, media, stacks, video, web_resolver};
 
 // bar-model is imported implicitly: the exported bar-style uses its types.
 pub use shell::stillwater::plugin::{
-    bar_model, bar_widget_host, controls, draw, host, input_types, launch, notify, settings, storage, surface,
+    bar_layout, bar_model, bar_widget_host, controls, draw, host, input_types, launch, notify, settings, storage, surface,
     theme, types, wm,
 };

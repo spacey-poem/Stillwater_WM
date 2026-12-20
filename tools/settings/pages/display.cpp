@@ -1,5 +1,6 @@
 #include "app.hpp"
 #include "util/i18n.hpp"
+#include "util/tile_capacity.hpp"
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -599,18 +600,50 @@ LayoutBox snapAgainst(LayoutBox r, const std::vector<LayoutBox> &others) {
     return best;
 }
 constexpr float kNumberRowH = 100.f;  // the numbered workspace's row: its words, then the choice under them
+constexpr float kWindowsRowH = 100.f;  // the windows-per-workspace row, the same way
 LayoutBox boxOf(const MonitorInfo &m) {
     return {m.x, m.y, std::max(1, m.logicalWidth > 0 ? m.logicalWidth : m.width), std::max(1, m.logicalHeight > 0 ? m.logicalHeight : m.height)};
 }
 }  // namespace
 
+// "Windows on this monitor": Auto (as many 640x480 logical cells as fit, the
+// interface layer's roles/capacity.cpp) or fewer; kept by the core under the
+// monitor's connector name. The tile area is guessed here (the bar's room on
+// the main monitor isn't known): the interface layer counts the real one.
+void App::displayWindowsRow(const MonitorInfo &m, float x, float &y, float w) {
+    const auto &p = ui_.pal();
+    const int lw = m.logicalWidth > 0 ? m.logicalWidth : m.width, lh = m.logicalHeight > 0 ? m.logicalHeight : m.height;
+    const auto cap = stillwater::tiles::capacity(lw - 10, lh - 10 - (m.primary ? 56 : 0), 10);
+    const int most = cap.total();
+    std::vector<Segment> opts = {{"0", "Auto", "", ""}};
+    for (int n = 1; n <= most; ++n) opts.push_back({std::to_string(n), std::to_string(n), "", ""});
+    label(ui_, m.primary ? "Windows per workspace" : "Windows on this monitor", {x + 16.f, y + 12.f, 220.f, 22.f}, type::titleSmall, p.colorOnSurface);
+    const int chosen = m.maxWindows > 0 ? std::min(m.maxWindows, most) : 0;
+    char fits[96];
+    std::snprintf(fits, sizeof fits, "About %d × %d fit at this size and scale%s", cap.cols, cap.rows,
+                  chosen ? "" : ": as many as fit");
+    label(ui_, fits, {x + 236.f, y + 12.f, w - 252.f, 22.f}, type::bodySmall, p.colorOnSurfaceVariant, Align::Right);
+    float pad = 12.f;
+    while (pad > 4.f && segmentedWidth(ui_, opts, pad) > w - 32.f) pad -= 2.f;
+    segmented(ui_, "display/maxWindows", x + 16.f, y + 46.f, opts, std::to_string(chosen), true, pad);
+    y += kWindowsRowH;
+}
+
 void App::displayArrangement(float x, float &y, float w) {
+    if (monitors_.size() == 1) {
+        // One monitor: no arrangement, only its windows.
+        card({x, y, w, kWindowsRowH + 8.f});
+        float ry = y + 4.f;
+        displayWindowsRow(monitors_[0], x, ry, w);
+        y += kWindowsRowH + 8.f + 16.f;
+        return;
+    }
     if (monitors_.size() < 2) return;
     const auto &p = ui_.pal();
     const float areaH = 220.f, pad = 20.f;
     const MonitorInfo *sel = activeMonitor();
     const bool selExtra = sel && !sel->primary;
-    const float controlsH = sel ? (selExtra ? 120.f + kNumberRowH : 64.f) : 0.f;
+    const float controlsH = sel ? (selExtra ? 64.f + kWindowsRowH + kNumberRowH : 64.f + kWindowsRowH) : 0.f;
     card({x, y, w, 52.f + areaH + controlsH});
     label(ui_, "Arrangement", {x + 16.f, y + 14.f, w - 32.f, 24.f}, type::titleSmall, p.colorOnSurface);
     label(ui_, "Drag a monitor to where it stands", {x + 16.f, y + 14.f, w - 32.f, 24.f}, type::bodySmall, p.colorOnSurfaceVariant, Align::Right);
@@ -671,12 +704,7 @@ void App::displayArrangement(float x, float &y, float w) {
         pillButton(ui_, "display/makeMain", x + w - 16.f - mw, y + 16.f, mainSpec);
         y += 64.f;
         drawDivider(ui_, x, y, w);
-        const std::vector<Segment> opts = {{"1", "1", "", ""}, {"2", "2", "", ""}, {"3", "3", "", ""}, {"4", "4", "", ""}};
-        const float sw = segmentedWidth(ui_, opts, 14.f);
-        label(ui_, "Windows on this monitor", {x + 16.f, y + 18.f, std::max(80.f, w - sw - 40.f), 24.f}, type::titleSmall, p.colorOnSurface);
-        const int shown = sel->maxWindows > 0 ? sel->maxWindows : 2;
-        segmented(ui_, "display/maxWindows", x + w - 16.f - sw, y + 10.f, opts, std::to_string(shown), true, 14.f);
-        y += 56.f;
+        displayWindowsRow(*sel, x, y, w);
         drawDivider(ui_, x, y, w);
         // The number it is: Super+N goes there, as to a numbered workspace.
         std::vector<Segment> nums = {{"0", "None", "", ""}};
@@ -693,6 +721,8 @@ void App::displayArrangement(float x, float &y, float w) {
         label(ui_, sel->name + " is the main monitor: the workspaces, the bars and the overview", {x + 16.f, y + 20.f, w - 32.f, 24.f},
               type::bodyMedium, p.colorOnSurfaceVariant);
         y += 64.f;
+        drawDivider(ui_, x, y, w);
+        displayWindowsRow(*sel, x, y, w);
     }
     y += 16.f;
 }

@@ -59,7 +59,7 @@ DESTDIR=/work/stage PREFIX="$prefix" JOBS="$jobs" \
     STILLWATER_CARGO_PROFILE="$profile" STILLWATER_FFMPEG_DIR=/deps/ffmpeg MYSHELL_SKIA_DIR=/deps/skia \
     ./install.sh
 # The root services that run on any distribution (system/install.sh: userswitch, storage, netmon,
-# scaphandre), staged with their manifests; the release's install.sh --system turns them on.
+# scaphandre, wasm-compiler), staged with their manifests; the release's install.sh --system turns them on.
 DESTDIR=/work/stage PREFIX="$prefix" STILLWATER_SYSTEM_BUILD=/work/src/build/system system/install.sh
 
 # ---- Split, check, pack ----

@@ -569,6 +569,36 @@ public:
     bool pointerWarp(double x, double y) const { return has(offsetof(ms_host, pointer_warp)) && h_->pointer_warp(h_->ctx, x, y) != 0; }
     // The core tells of subsurfaces' commits (onWindowContent): it came with pointer_warp.
     bool tellsWindowContent() const { return has(offsetof(ms_host, pointer_warp)); }
+    // Scroll capture (ms_host.window_damage / window_read / window_scroll).
+    bool hasWindowProbe() const { return has(offsetof(ms_host, window_scroll)); }
+    // Rects redrawn since the last call (the first starts watching); -1: no window.
+    int windowDamage(uint64_t win, std::vector<ms_rect> &out, int max = 32) const {
+        out.clear();
+        if (!has(offsetof(ms_host, window_damage))) return -1;
+        out.resize(max > 0 ? size_t(max) : 0);
+        int n = h_->window_damage(h_->ctx, win, out.data(), max);
+        out.resize(n > 0 ? size_t(n) : 0);
+        return n;
+    }
+    void windowDamageStop(uint64_t win) const {
+        if (has(offsetof(ms_host, window_damage))) h_->window_damage(h_->ctx, win, nullptr, -1);
+    }
+    // The window's RGBA pixels into `px` (resized as needed); false if it can't be drawn.
+    bool windowRead(uint64_t win, std::vector<uint8_t> &px, int &w, int &h, double scale = 0) const {
+        if (!has(offsetof(ms_host, window_read))) return false;
+        int32_t ww = 0, hh = 0;
+        if (h_->window_read(h_->ctx, win, scale, px.data(), px.size(), &ww, &hh)) { w = ww; h = hh; return true; }
+        if (ww <= 0 || hh <= 0) return false;
+        px.resize(size_t(ww) * size_t(hh) * 4);
+        if (!h_->window_read(h_->ctx, win, scale, px.data(), px.size(), &ww, &hh)) return false;
+        w = ww; h = hh;
+        return true;
+    }
+    // hold: the window keeps the pointer focus after it (one gesture of several scrolls; end it with end).
+    bool windowScroll(uint64_t win, double x, double y, double dx, double dy, bool end, bool hold = false) const {
+        return has(offsetof(ms_host, window_scroll)) &&
+               h_->window_scroll(h_->ctx, win, x, y, dx, dy, (end ? MS_SCROLL_END : 0) | (hold ? MS_SCROLL_HOLD : 0)) != 0;
+    }
     uint32_t processPid(ms_handle proc) const { return has(offsetof(ms_host, process_pid)) ? h_->process_pid(h_->ctx, proc) : 0; }
     bool processSignal(ms_handle proc, int sig) const {
         return has(offsetof(ms_host, process_signal)) && h_->process_signal(h_->ctx, proc, sig) != 0;

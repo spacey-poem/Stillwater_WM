@@ -37,7 +37,7 @@ int64_t stampOf(const std::string &path) {
     return ::stat(path.c_str(), &st) == 0 ? int64_t(st.st_mtim.tv_sec) * 1000000000 + st.st_mtim.tv_nsec : 0;
 }
 // The person's package images as they are now (plugins/image.hpp): each folder, and each image's
-// name, size and time. Two readdirs a second.
+// name, size and time; and each package folder's manifest time. A few readdirs a second.
 std::string imagesStamp() {
     std::string out;
     for (const std::string &folder : plugins::image::folders()) {
@@ -49,6 +49,14 @@ std::string imagesStamp() {
             struct stat st {};
             if (::stat(p.c_str(), &st) == 0) out += p + '/' + std::to_string(st.st_size) + '/' + std::to_string(stampOf(p)) + ';';
         }
+    }
+    // The package folders too (the person's, the system's, the preinstalled): one appearing or going
+    // can change which copy of an id runs (a developer's folder over a preinstalled one, an install).
+    for (const std::string &root : plugins::packageRoots()) {
+        out += root + ':' + std::to_string(stampOf(root)) + ';';
+        std::error_code ec;
+        for (const auto &e : std::filesystem::directory_iterator(root, ec))
+            out += e.path().filename().string() + '/' + std::to_string(stampOf(e.path().string() + "/manifest.json")) + ';';
     }
     return out;
 }
@@ -151,6 +159,9 @@ void Instance::closeWanted(Surface &s) {
     if (s.kind == Surface::Popout) deferHost(*this);  // closed once this call is over
 }
 void Instance::keyboardChanged(Surface &) { host->env.popoutsChanged(); }
+bool Instance::startTextDrag(Surface &s, const std::string &text, const ui::kit::Box &box, float hotX, float hotY) {
+    return host->popout && host->popout->startTextDrag(s, text, box, hotX, hotY);
+}
 
 swr_status guarded(Instance &inst, const char *what, const std::function<swr_status()> &f) {
     static Instance *inCall = nullptr;  // the compositor's one thread
@@ -225,6 +236,11 @@ void cbTimerCancel(void *ctx, uint32_t id) {
 }
 
 int32_t cbOpenUrl(void *ctx, swr_str url, swr_out *err) {
+    if (I(ctx).offline) {  // a URL is a message out (its query, its host)
+        I(ctx).log(1, "open-url refused: an offline bar sends nothing out");
+        swr_out_str(err, S(std::string("an offline bar cannot open URLs")));
+        return 1;
+    }
     const std::string why = I(ctx).host->env.openUrl(str(url));
     if (why.empty()) return 0;
     swr_out_str(err, S(why));
@@ -422,6 +438,52 @@ int32_t cbLaunchApp(void *ctx, swr_str desktopId, swr_out *err) {
     return 1;
 }
 
+// bar-layout: the laid-out sealed bar whose surface this is (ext_bar.cpp, WasmBarView::layoutOp).
+int32_t cbBarLayout(void *ctx, swr_cookie surface, uint32_t op, swr_bytes in, swr_out *out) {
+    Surface *sf = I(ctx).surface(surface);
+    if (!sf || sf->kind != Surface::Bar || !sf->user) return -1;
+    return static_cast<WasmBarView *>(sf->user)->layoutOp(op, in.ptr, in.len, out);
+}
+
+// bar-widget-host.publish: the snapshot is kept for offline bars; nothing goes back to the widget
+// (not whether any bar is in use, nor when one reads it).
+void cbBarWidgetPublish(void *ctx, swr_str widget, swr_bytes data) {
+    Instance &inst = I(ctx);
+    const std::string w = str(widget);
+    const plugins::BarWidgetDecl *d = inst.pkg.manifest.barWidget(w);
+    if (!d || !d->shareWithBars) {
+        if (!inst.publishRefusedLogged) inst.log(1, "publish: bar widget '" + w + "' doesn't share with bars (\"shareWithBars\": true)");
+        inst.publishRefusedLogged = true;
+        return;
+    }
+    std::vector<std::pair<std::string, std::string>> pairs;
+    size_t at = 0;
+    auto u32 = [&](uint32_t &v) {
+        if (at + 4 > data.len) return false;
+        std::memcpy(&v, data.ptr + at, 4);
+        at += 4;
+        return true;
+    };
+    auto text = [&](std::string &s, size_t cap) {
+        uint32_t n = 0;
+        if (!u32(n) || n > cap || at + n > data.len) return false;
+        s.assign(reinterpret_cast<const char *>(data.ptr) + at, n);
+        at += n;
+        return true;
+    };
+    uint32_t n = 0;
+    if (!u32(n)) return;
+    for (uint32_t i = 0; i < n && i < 32; ++i) {
+        std::string k, v;
+        if (!text(k, 32) || !text(v, 256) || k.empty()) break;
+        pairs.emplace_back(std::move(k), std::move(v));
+    }
+    auto &was = inst.published[w];
+    if (was == pairs) return;
+    was = std::move(pairs);
+    inst.host->env.barChanged();
+}
+
 void cbRefreshFace(void *ctx, swr_str widget) {
     Instance &inst = I(ctx);
     const std::string w = str(widget);
@@ -491,12 +553,16 @@ std::string unhex(std::string_view h) {
 
 // ---- loading -------------------------------------------------------------------------------
 
+const World &Instance::world() const { return host->env.world(); }
+
 void Host::Impl::load(const plugins::Package &pkg) {
     auto inst = std::make_unique<Instance>();
     inst->host = this;
     inst->pkg = pkg;
     const plugins::Manifest &m = inst->pkg.manifest;
     inst->perms = m.permissions & enabled.granted(m.id);
+    inst->offline = plugins::offlineBar(inst->pkg);
+    if (inst->offline) inst->perms &= plugins::PermWmRead;  // and the runtime enforces the mask
     inst->settings = std::make_unique<plugins::SettingsStore>(inst->pkg.manifest, plugins::settingsPath(m.id));
     inst->settings->load();
     for (const auto &w : m.warnings) inst->log(2, "manifest: " + w);
@@ -661,6 +727,8 @@ Host::Host(Env &env) : d(std::make_unique<Impl>(env)) {
     h.notify_osd = cbNotifyOsd;
     h.launch_app = cbLaunchApp;
     h.refresh_face = cbRefreshFace;
+    h.bar_layout = cbBarLayout;
+    h.bar_widget_publish = cbBarWidgetPublish;
     h.locale = cbHostLocale;
     h.is_rtl = cbHostIsRtl;
     fillDrawCallbacks(h);
@@ -684,7 +752,6 @@ void Host::start(std::string_view stash) {
         const size_t tab = line.find('\t');
         if (tab != std::string::npos) d->stashes[line.substr(0, tab)] = unhex(std::string_view(line).substr(tab + 1));
     }
-    if (const std::string cache = plugins::cacheDir(); !cache.empty()) swr_set_cache_dir(S(cache));
     d->enabledStamp = stampOf(plugins::enabledPath());
     d->imagesStamp = imagesStamp();
     d->enabled.load();
@@ -696,6 +763,7 @@ void Host::start(std::string_view stash) {
     d->rebind();
     d->env.contributionsChanged();
     d->stashes.clear();
+    d->env.precompileApps();
 }
 
 std::string Host::unload() {
@@ -760,11 +828,29 @@ void Host::Impl::writeStatus() {
     plugins::writeStatus(all);
 }
 
-void Host::poll() {
+// The plugins to run are compiled: loading them won't stop this thread (the compositor's) for it.
+// Those that aren't are started on the runtime's own thread; the caller comes back a second later.
+static bool compiledAhead() {
+    plugins::EnabledList on;
+    on.load();
+    bool ready = true;
+    for (const auto &pkg : plugins::discover()) {
+        if (!pkg.error.empty() || pkg.manifest.shellPart.empty() || !on.enabled(pkg.manifest.id)) continue;
+        const std::string wasm = pkg.dir + "/" + pkg.manifest.shellPart;
+        ready = swr_precompile(S(wasm)) != 0 && ready;
+    }
+    return ready;
+}
+
+void Host::poll(bool wait) {
     if (d->statusDirty) d->writeStatus();  // what changed since the last second
     // The enabled list (Settings, sw-plugin, another host): load what was turned on, drop what was off.
-    if (const int64_t stamp = stampOf(plugins::enabledPath()); stamp != d->enabledStamp) {
-        d->enabledStamp = stamp;
+    const int64_t enabledNow = stampOf(plugins::enabledPath());
+    const std::string imagesNow = imagesStamp();
+    const bool changes = (enabledNow != d->enabledStamp || imagesNow != d->imagesStamp) && (wait || compiledAhead());
+    if (changes) d->env.precompileApps();
+    if (changes && enabledNow != d->enabledStamp) {
+        d->enabledStamp = enabledNow;
         {
             d->enabled.load();
             bool changed = false;
@@ -793,8 +879,8 @@ void Host::poll() {
         }
     }
     // A package image added, replaced or removed (~/Applications, ~/Plugins; stillwater-pkg, Files).
-    if (std::string stamp = imagesStamp(); stamp != d->imagesStamp) {
-        d->imagesStamp = std::move(stamp);
+    if (changes && imagesNow != d->imagesStamp) {
+        d->imagesStamp = imagesNow;
         if (d->syncPackages()) {
             d->rebind();
             d->env.contributionsChanged();
@@ -1051,6 +1137,16 @@ std::string paletteIcon(const Instance &inst, const std::string &icon) {
     return plugins::validLocalId(icon) ? "symbol:" + icon : "symbol:extension";
 }
 
+// A bar or shortcut icon for the bar's drawing (kit::glyph): a glyph name as it is, or a picture in
+// the package as its checked absolute path (plugins::iconFile); "extension" for anything else.
+std::string barIcon(const Instance &inst, const std::string &icon) {
+    if (icon.rfind("assets/", 0) == 0 || icon.rfind("asset:", 0) == 0) {
+        std::string f = plugins::iconFile(inst.pkg.dir, icon);
+        return f.empty() ? "extension" : f;
+    }
+    return !icon.empty() && icon.size() <= 48 && plugins::validLocalId(icon) ? icon : "extension";
+}
+
 std::string lowered(std::string s) {
     for (char &c : s) c = char(std::tolower(static_cast<unsigned char>(c)));
     return s;
@@ -1256,14 +1352,16 @@ std::vector<BarButton> Host::barButtons() const {
             BarButton b;
             b.key = "ext:" + p->id() + "/" + w.id;
             b.title = w.title;
-            b.icon = w.icon;
+            b.icon = barIcon(*p, w.icon);
+            if (w.shareWithBars)
+                if (auto pub = p->published.find(w.id); pub != p->published.end()) b.published = pub->second;
             if (auto f = p->faces.find(w.id); f != p->faces.end()) {
                 std::istringstream in(f->second);
                 std::string icon;
                 std::getline(in, icon, '\t');
                 std::getline(in, b.label, '\t');
                 std::getline(in, b.badge, '\t');
-                if (!icon.empty()) b.icon = icon;
+                if (!icon.empty()) b.icon = barIcon(*p, icon);
             }
             out.push_back(std::move(b));
         }
@@ -1292,7 +1390,7 @@ std::vector<BarButton> Host::shortcuts() const {
             BarButton b;
             b.key = "ext:" + p->id() + "/" + w.id;
             b.title = w.title;
-            b.icon = w.icon;
+            b.icon = barIcon(*p, w.icon);
             out.push_back(std::move(b));
         }
     }
@@ -1325,7 +1423,7 @@ bool Host::barClick(const std::string &key, const ui::hero::Launch &from) {
     if (d->popout) d->popout->close();
     if (!wasThis) {
         if (!d->framed) d->frame.theme = d->env.theme(), d->frame.radius = d->env.windowRadius(), d->frame.scale = d->env.scale();
-        d->popout = std::make_unique<Popout>(d->env.msHost(), *gpu, *inst, *decl);
+        d->popout = std::make_unique<Popout>(d->env.msHost(), *gpu, d->env.dnd(), *inst, *decl);
         d->popout->open(d->frame, from);
     }
     d->env.popoutsChanged();
@@ -1334,6 +1432,21 @@ bool Host::barClick(const std::string &key, const ui::hero::Launch &from) {
 
 bool Host::popoutHeld() const { return d->popout && (d->popout->isOpen() || d->popout->canvas()); }
 bool Host::popoutOpen() const { return d->popout && d->popout->isOpen(); }
+
+bool Host::opensPopout(const std::string &key) const {
+    for (const auto &inst : d->plugins)
+        if (inst->alive())
+            for (const auto &w : inst->pkg.manifest.barWidgets)
+                if (key == "ext:" + inst->id() + "/" + w.id) return w.hasPopout && w.opens.empty() && !(popoutOpen() && d->popout->key() == key);
+    return false;
+}
+
+void Host::dragOpen(const std::string &key, const ui::hero::Launch &from) {
+    // The press that began the drag may have closed this very popout: that was no click on its button.
+    d->pressClosed.clear();
+    if (opensPopout(key)) barClick(key, from);
+}
+
 ms_rect Host::popoutBox() const { return d->popout ? d->popout->box() : ms_rect{}; }
 
 void Host::popoutFrame(const ui::PopoutFrame &f) {
@@ -1391,7 +1504,7 @@ std::string Host::msg(std::string_view args) {
     std::string verb, id;
     in >> verb >> id;
     auto status = [&](const Instance &p) {
-        return p.error.empty() ? std::string(p.alive() ? "running" : "loaded") : "stopped: " + p.error;
+        return p.error.empty() ? std::string(p.alive() ? "running" : "loaded") + (p.offline ? " (offline)" : "") : "stopped: " + p.error;
     };
     if (verb == "popout") {  // popout [close]: the bar widget popout's state
         if (id == "close") closePopout();
@@ -1404,7 +1517,7 @@ std::string Host::msg(std::string_view args) {
         d->enabled.load();
         for (const auto &pkg : plugins::discover()) {
             const std::string &pid = pkg.manifest.id;
-            o << pid << ' ' << pkg.manifest.version << (pkg.system ? " (system)" : "") << ": ";
+            o << pid << ' ' << pkg.manifest.version << (pkg.system ? " (system)" : pkg.preinstalled ? (pkg.image.empty() ? " (preinstalled)" : " (preinstalled, updated)") : "") << ": ";
             if (const Instance *p = d->find(pid)) o << status(*p);
             else if (!pkg.error.empty()) o << "broken: " << pkg.error;
             else o << (d->enabled.enabled(pid) ? "enabled, not loaded" : "disabled");
@@ -1428,7 +1541,7 @@ std::string Host::msg(std::string_view args) {
         }
         else d->enabled.disable(id);
         if (!d->enabled.save()) return "could not write " + plugins::enabledPath();
-        poll();
+        poll(true);  // the answer says how it went
         if (Instance *p = d->find(id)) return id + ": " + status(*p);
         return id + ": " + (verb == "enable" ? "enabled" : "disabled");
     }

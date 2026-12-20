@@ -71,6 +71,7 @@ public:
     // draw::Owner
     draw::Surface *surface(uint64_t cookie) const override;
     const stillwater::ui::Theme &theme() const override { return theme_; }
+    bool blinded() const override { return !pkg_.system; }  // a third party: the reference palette (draw.hpp)
     float windowRadius() const override { return 12; }
     float scale() const override;
     stillwater::ui::Gpu *gpu() const override { return &d_.gpu(); }
@@ -81,6 +82,7 @@ public:
     void closeWanted(draw::Surface &s) override;
     void moveWanted(draw::Surface &s) override;
     void keyboardChanged(draw::Surface &s) override;
+    bool startTextDrag(draw::Surface &s, const std::string &text, const kit::Box &box, float hotX, float hotY) override;
     void copyText(const std::string &text) override;
     std::string pasteText() override;
     size_t maxImages() const override { return 4096; }  // an editor's tiles
@@ -108,6 +110,7 @@ public:
     std::unique_ptr<Resolver> resolver; // web-resolver, with the net permission (resolver.hpp)
     std::unique_ptr<Media> media;       // playback, with the media permission (media.hpp)
     std::unique_ptr<Video> video;       // system video player (video.hpp)
+    void useWasm(std::string path) { wasm_ = std::move(path); }
     const stillwater::plugins::Manifest &manifest() const { return pkg_.manifest; }
     // frame.wit (swr_host.frame): -1 when the window has no frame.
     int32_t frameCall(const swr_frame_call &c, swr_out *out);
@@ -175,6 +178,7 @@ private:
 
     Display &d_;
     stillwater::plugins::Package pkg_;
+    std::string wasm_;  // the code as checked (main.cpp), instead of the package folder's; "" that one
     uint32_t perms_ = 0;
     swr_host table_{};
     stillwater::ui::Theme theme_;

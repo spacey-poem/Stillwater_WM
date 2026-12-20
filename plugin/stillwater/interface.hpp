@@ -25,8 +25,10 @@
 #include "display/adaptive_brightness.hpp"
 #include "display/monitor_brightness.hpp"
 #include "roles/dwindle.hpp"
+#include "services/app_automation.hpp"
 #include "services/apps.hpp"
 #include "services/art_cache.hpp"
+#include "services/atspi_reader.hpp"
 #include "services/browser_tabs.hpp"
 #include "services/dbusmenu.hpp"
 #include "services/notify_daemon.hpp"
@@ -108,6 +110,7 @@ class NotifyCenter;
 class TrayMenu;
 struct NotifyAction;
 class ScreencastOverlay;
+class ScrollCaptureOverlay;
 struct ShotAction;
 class Dnd;
 class MenuPill;
@@ -127,6 +130,7 @@ struct PolkitView;
 }  // namespace stillwater::svc
 
 namespace stillwater::ui { class SessionEndContent; }
+namespace sw::vision { struct Image; }
 namespace stillwater::iface {
 
 // xwayland-satellite or Xwayland: the process behind every X11 window (glue/x11_glue.cpp).
@@ -222,6 +226,7 @@ struct Settings {
     // words above name. The words above are kept in step with it (the nearest built-in family),
     // so everything that asks topBarLayout() and the like treats it as that family.
     std::string barStyle;
+    int barStyleHeight = 0;  // the height the person chose for barStyle (0: its own; `height=` on the line)
     int maxWindowsPerWorkspace = 2;
     int spawnLimit = 2;
     int uiDark = -1;
@@ -637,6 +642,15 @@ public:
     void onDndEnd(bool dropped, uint32_t action) override;
     // Drag and drop for the plugin's UI (ui/dnd.hpp): every canvas's drops and drags go through it.
     ui::Dnd &dnd();
+    // Such a drag held over a bar icon: its workspace, or its popout (glue/drag_hover_glue.cpp).
+    class BarDrop;
+    void barDropSync();     // the bar's canvas hears drags (after the bar is made, updated or gone)
+    void barDropPointer();  // the pointer moved
+    void barDropEnd();      // the drag is over
+    bool barDropTimer(ms_handle t);
+    std::string barDropAt() const;  // what the icon under the pointer would open ("" nothing)
+    // The workspace of the window whose bar icon is there (0: the home icon's desktop), -1: none.
+    int iconWorkspaceAt(double x, double y) const;
     void onActivity() override { kbdActivity(); usageActivity(); }
     void onSettled(ms_handle item) override;
     void onFrame(uint64_t nowUs) override;  // emerging sheets (ui::hero::frameAll), one frame on
@@ -761,6 +775,7 @@ private:
     void switcherUiShow();
     void switcherUiHide();
     void switcherUiSync(const ui::Theme &theme);
+    void switcherRingSync(bool shown);
     // ---- ipc/events.cpp ----
     void stateEvents(const ms_workspaces &ws);
     void minimizeEvents(uint32_t what, const Window &w);
@@ -877,6 +892,16 @@ private:
     void saveTiles(std::ostream &o) const;
     void loadTiles(std::istream &line);
     void loadRestorePoint(const std::string &kind, std::istream &line);
+
+    // ---- roles/capacity.cpp ----
+    DwindleGrid gridIn(ms_rect area) const;   // the 640x480 logical cells an area holds, by its long axis
+    const OutputInfo *mainOutputInfo() const;
+    int mainLimit() const;                     // the most a strip workspace tiles: the main monitor's
+    Dwindle &tileTree(uint32_t ws);            // tiles_[ws], told the main monitor's grid
+    Dwindle &outTree(uint32_t id);             // outTiles_[id], told its monitor's grid
+    void syncGrids();
+    void enforceLimits();                      // workspaces over their limit: the newest out onto the strip
+    bool enforcing_ = false;
 
     // ---- roles/extra_outputs.cpp ----
     const OutputInfo *pointerOutput() const;               // the extra output under the pointer, null on the main one
@@ -1416,6 +1441,11 @@ private:
     void loadSettings();
     void saveDockWidth() const;
     void saveShellLayout() const;
+    bool setBarStyleHeight(int px);
+    // A plugin style asked for before its package is running (the installer's "Use this bar"):
+    // taken when the style joins the registry, within 30 s (barStylesFromPlugins).
+    std::string pendingBarStyle_;
+    std::chrono::steady_clock::time_point pendingBarStyleUntil_{};
     void saveWorkspaceLimits() const;
     void saveInput() const;
     void pushInput() const;
@@ -1709,6 +1739,8 @@ private:
     uint32_t outputFixed(uint32_t id) const;           // extra output id's number, 0: none
     bool setMonitorNumber(const std::string &name, uint32_t n);  // 0: none
     uint32_t extraOutputOf(const Window &w) const;          // the extra output it is on (tiled or floating), 0: the strip
+    uint32_t stripWorkspaceOf(const Window &w, bool current) const;  // its workspace on the strip, kNoWorkspace if not there
+    uint32_t lastUsedStripWorkspace() const;              // the workspace of the last used window on the strip, 0 (home) if none
     uint64_t lastUsedOn(uint32_t output, uint32_t ws, uint64_t but = 0) const;  // the window used last on that output (0: on strip workspace ws), not `but`
     void focusOutput(uint32_t id, uint64_t but = 0);                     // the keyboard there: its last used window, else none
     void focusStrip(uint32_t ws);                      // ...on the strip's workspace
@@ -1814,6 +1846,7 @@ private:
     void skiaMenuSync(const ui::Theme &theme, float barTop);
     void menuBusTarget();            // the focused window's menu address to the dbusmenu reader
     void menuBusReady();             // its fd fired
+    void atspiBusReady();            // the AT-SPI2 reader's fd fired
 
     // ---- roles/account_agent.cpp: another account's agent and its file mirror (docs/second-account.md) ----
     struct AgentAccount {
@@ -1925,14 +1958,18 @@ private:
     void skiaTileLanded(uint64_t id, bool iconComing = false);
     void skiaTileIconComing(uint64_t id);  // a minimize's drop carries the icon to its tile: the bar holds its own back
     void skiaTileIcon(uint64_t id);  // a minimize's carried icon is on its tile: the bar's own in its place
-    // The scratchpad: a plugin app now (packages/scratchpad, dev.stillwater.scratchpad), toggled
-    // from the bar's shortcuts out of `key`'s button (glue/topbar_glue.cpp). False without it.
+    // A plugin shortcut's bar key: its pinned button, else the control square (glue/topbar_glue.cpp).
+    std::string extShortcutKey(const std::string &id) const;
+    // The scratchpad's package, only for carrying the old built-in's pages over (glue/ext_glue.cpp).
     static constexpr const char *kScratchpadPackage = "dev.stillwater.scratchpad";
-    static constexpr const char *kScratchpadShortcut = "ext:dev.stillwater.scratchpad/scratchpad";  // its opener
-    bool scratchpadOpen(const std::string &key);
     // The old scratchpad's pages (scratchpad.json) into the plugin's storage, once per account.
     void scratchpadMigrate();
     void skiaWidgetsToggle(const std::string &key);
+    // The pinned action behind a bar key ("quick:N", "sc:..."; "" not one).
+    std::string barQuickAction(const std::string &key) const;
+    // The widgets popout out of its bar button, the bar's other panels closed: on its Clipboard
+    // tab, or toggled as it was.
+    void barOpenWidgets(const std::string &key, bool clipboard);
     void skiaWidgetsCommand(std::string_view args);
     bool skiaWidgetsGrabEnd();
     void skiaWidgetsClipboardOwner();
@@ -1987,6 +2024,41 @@ private:
     bool shotProcessExit(ms_handle process, int32_t status);
     void shotCommand(std::string_view args);
     std::string shotMsg(std::string_view args);
+    // ---- glue/scroll_capture_glue.cpp: a tall picture of a window's scrolling area ----
+    struct ScrollCaptureFree { void operator()(struct ScrollCapture *c) const; };  // defined in the glue
+    std::unique_ptr<struct ScrollCapture, ScrollCaptureFree> scrollCap_;
+    std::vector<ms_rect> scrollCapDamage_;
+    std::string scrollCapLast_, scrollCapPath_;  // the last result, the last saved picture
+    // Starts one (window-local logical px); "" or why not.
+    std::string scrollCapStart(uint64_t win, double x, double y, int cap, bool here, bool ui = false);  // here: no trip to the start; ui: into the screenshot editor
+    void scrollCapFinishUi(const std::string &why, bool keep);
+    void scrollCapEditorAction(const std::string &verb);  // the editor's stop / closed while capturing
+    void scrollCapPick(double x, double y);  // the picker's click (output px): starts just after it
+    ms_handle scrollCapPickTimer_ = 0;
+    // After a capture the page goes back where it was: the scroll back, lifted after this timer.
+    ms_handle scrollCapRestoreTimer_ = 0;  // the scroll stream's (capture steps and the way back)
+    std::vector<std::pair<double, double>> scrollCapQueue_;  // the stream's deltas still to send (dx, dy logical px)
+    std::pair<double, double> scrollCapThen_{0, 0};  // a movement after this one's lift (the way back's second axis)
+    uint64_t scrollCapStreamLast_ = 0, scrollCapStreamDone_ = 1;  // ms: the last delta, the lift
+    bool scrollCapMove(uint64_t win, double x, double y, double dxLogical, double dyLogical, double thenDx = 0, double thenDy = 0);
+    void scrollCapLift();
+    uint64_t scrollCapRestoreWin_ = 0;
+    double scrollCapRestoreX_ = 0, scrollCapRestoreY_ = 0;
+    double scrollCapPickX_ = 0, scrollCapPickY_ = 0;
+    void scrollCapPickNow();
+    ms_rect scrollCapWindowAt(double x, double y, uint64_t *win = nullptr) const;
+    void scrollCapUiAction(const std::string &verb);  // stop, open, copy
+    void scrollCapUiProgress();
+    std::string scrollCapMsg(std::string_view args);
+    bool scrollCapTimer(ms_handle t);
+    void scrollCapScroll(double dxLogical, double dyLogical);
+    void scrollCapHome();
+    bool scrollCapHasPicture() const;
+    sw::vision::Image scrollCapPicture();
+    void scrollCapSettled();
+    void scrollCapFinish(const std::string &why, bool keep = true);  // keep: save what was stitched
+    void scrollCapButton(bool pressed);
+    void scrollCapStop();
     bool shotPointer(double x, double y);  // true: the editor is up (nothing under it sees the pointer)
     bool shotButton(uint32_t button, bool pressed);
     bool shotAxis(double dy, int32_t v120y, uint32_t source);
@@ -2179,6 +2251,7 @@ private:
 #endif
     std::string castMsg(std::string_view args);
     ui::ScreencastOverlay *castOverlay_ = nullptr;
+    ui::ScrollCaptureOverlay *scrollCapUi_ = nullptr;  // glue/scroll_capture_glue.cpp's picker and pill
     ms_handle castProbe_ = 0, castProcess_ = 0, castStopTimer_ = 0;
     std::string castEncoder_;                // "" not asked yet, "-" none, else ffmpeg's encoder
     int castSignal_ = 0;                     // what the stop timer sends next
@@ -2213,6 +2286,10 @@ private:
     ui::CalendarPopout *skiaCal_ = nullptr;  // the clock's popout (ui/calendar_popout.hpp)
     ui::MediaPopout *skiaMedia_ = nullptr;   // the media panel (ui/media_popout.hpp)
     ui::Dnd *dnd_ = nullptr;  // made on first use, gone in onUnload
+    BarDrop *barDrop_ = nullptr;
+    ms_handle barDropNode_ = 0, barDropWait_ = 0;
+    bool barDropOver_ = false;  // a drag is over the bar
+    std::string barDropKey_;    // what barDropWait_ opens
     ui::WidgetsPopout *skiaWidgets_ = nullptr; // the multiwidget popout (ui/widgets_popout.hpp)
     bool widgetsFlag_ = false;               // EVENT:SHELL_FLAG skia_widgets said 1
     std::string widgetsKey_;                 // the bar key of its pinned button ("" none)
@@ -2223,14 +2300,12 @@ private:
     ms_handle desktopWidgetWakeWatch_ = 0;
     int desktopWidgetWakeFd_ = -1;
     void *desktopWidgetHost_ = nullptr;
-    void *desktopWidgetReg_ = nullptr;
     uint32_t desktopLastWs_ = 0;
     uint64_t desktopLastFocused_ = 0;
     int64_t desktopIniStamp_ = -1, desktopThemeStamp_ = -1;
     std::string desktopWallpaper_;
     std::string shownWallpaper_;  // the file the core was last given ("": its built-in one)
     bool wallpaperFirstRun_ = false;  // the default wallpaper's generator was considered
-    std::vector<stillwater::desktop::DesktopWidgetPlugin *> desktopTrustedWidgets() const;  // the .so ones (desktop_glue.cpp)
     void desktopWidgetsSync();  // the desktop's widget list again (a plugin came or went)
     // ---- glue/ext_glue.cpp: third-party plugins (ext/ext_host.hpp, docs/plugins.md) ----
     class ExtEnv;  // ext::Env on this class
@@ -2284,12 +2359,14 @@ private:
     bool desktopTimer(ms_handle t);
     bool desktopFdReady(ms_handle watch);
     std::string desktopMsg(std::string_view args);
-    std::string scratchKey_;                 // the bar key of its pinned button ("" none)
+    std::map<std::string, std::string> extShortcutKeys_;  // plugin shortcut id -> its pinned button's bar key
     bool appMenuCorner_ = true;              // [TopBar] appMenuCorner: the top-left corner reveals the pill
     ui::MenuPill *skiaMenu_ = nullptr;       // the app-menu pill at the top left (ui/menu_pill.hpp)
     ui::BuiltinDisplayOsd *skiaBuiltinOsd_ = nullptr;  // the brightness/volume cards over the built-in keys
     ui::ModifierHint *modHint_ = nullptr;    // the sticky modifiers' pill at the bottom centre
     ui::SwitcherUi *skiaSwitcher_ = nullptr; // the Alt+Tab window switcher overlay
+    ms_handle switcherRing_ = 0;              // its outline round the picked window (MS_NODE_OUTLINE)
+    uint64_t switcherRingWin_ = 0;
     bool builtinOsdFlag_ = false;            // EVENT:SHELL_FLAG skia_builtin_osd said 1
     int osdKeySize_ = 60, osdLeft_ = -1;     // its placement: TelemetryService.conf [Osd] (osdPrefsLoad), or SHELL_OSD place
     // The keys' step curves (Settings > Desktop > OSD: [Osd] steps\screen|keyboard|volume), as
@@ -2299,6 +2376,9 @@ private:
     std::unique_ptr<svc::DbusMenu> menuBus_; // the focused app's menus (services/dbusmenu.hpp)
     ms_handle menuWatch_ = 0;
     svc::MenuTree menuTree_;
+    std::unique_ptr<svc::AtspiReader> atspiBus_;  // constrained AT-SPI2 reader (services/atspi_reader.hpp)
+    ms_handle atspiWatch_ = 0;
+    svc::AtspiTree atspiTree_;
     std::unique_ptr<svc::SniWatcher> sniWatcher_;
     ms_handle sniWatch_ = 0;
     std::vector<svc::SniItem> sniItems_;
@@ -2363,6 +2443,16 @@ private:
     std::map<std::string, json::Value> paletteTracker_;  // downloaded_files.json by canonical path
     int64_t paletteTrackerMtime_ = -2;
     svc::NativeRows paletteAppMenuRows();
+    svc::AppAutomationMode focusedAutomationMode();
+    svc::AppAutomationConfig appAutomation_;
+    struct PendingShortcut {
+        uint64_t windowId = 0;
+        uint32_t keysym = 0;
+        bool ctrl = false;
+    };
+    PendingShortcut pendingShortcut_;
+    ms_handle paletteShortcutTimer_ = 0;
+    bool paletteShortcutTimer(ms_handle t);
     // The palette opened: every submenu of the focused app's tree gets AboutToShow (apps that fill
     // them only then, Firefox), and those turning up in the next 2 s too.
     void paletteNativeOpened();

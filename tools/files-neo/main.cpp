@@ -4,6 +4,8 @@
 #include "service.hpp"
 #include "spawn.hpp"
 
+#include "plugins/storage_client.hpp"
+
 #include "ui/kit/icon.hpp"
 #include "util/account.hpp"
 #include "util/icon_theme_spec.hpp"
@@ -81,6 +83,7 @@ void refreshAppIcon() {
 }  // namespace
 
 int main(int argc, char **argv) {
+    stillwater::storage::becomeTrusted("files", argc, argv);
     bool debug = false, service = false;
     files::StartOptions opts;
     std::vector<std::string> folders;

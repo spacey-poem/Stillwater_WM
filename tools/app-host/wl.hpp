@@ -6,6 +6,7 @@
 // Adapted from Settings' wl/ (which has one window).
 #pragma once
 
+#include "dnd.hpp"
 #include "ui/kit/frame_damage.hpp"
 #include "ui/skia_gpu.hpp"
 
@@ -122,6 +123,9 @@ public:
     wl_display *display = nullptr;
     wl_compositor *compositor = nullptr;
     wl_seat *seat = nullptr;
+    wl_shm *shm = nullptr;  // the drag icon's buffer
+    wl_data_device_manager *data = nullptr;
+    std::unique_ptr<TextDnd> dnd;  // drag and drop of text (dnd.hpp)
     xdg_wm_base *wm = nullptr;
     wp_viewporter *viewporter = nullptr;
     wp_fractional_scale_manager_v1 *scales = nullptr;
@@ -177,6 +181,7 @@ public:
 
 private:
     friend class Window;
+    friend class TextDnd;
     Window *find(wl_surface *s) const;
     void capabilities(uint32_t caps);
     void keyEvent(uint32_t code, bool pressed);

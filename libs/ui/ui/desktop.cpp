@@ -1,4 +1,5 @@
 #include "ui/desktop.hpp"
+#include "ui/frame_style.hpp"
 
 #include "ui/kit/controls.hpp"
 #include "ui/kit/icon.hpp"
@@ -1219,7 +1220,8 @@ void Desktop::drawCard() {
     const bool hover = ui_.hit("card", card, kCardRadius, kWheel) || (ui_.pointerIn() && card.contains(ui_.pointer().x(), ui_.pointer().y()));
     const bool chrome = hover || moving;
     const float bgA = moving ? 1.f : cfg_.widgetOpacity;
-    rect(ui_, card, kCardRadius, alpha(P.surfaceContainer, bgA), 1, moving ? P.primary : alpha(P.outlineVariant, bgA));
+    if (moving || !drawStyledFrame(ui_.canvas(), FrameKind::Card, card.sk()))  // a bar style's outline (frame_style.hpp)
+        rect(ui_, card, kCardRadius, alpha(P.surfaceContainer, bgA), 1, moving ? P.primary : alpha(P.outlineVariant, bgA));
 
     // The content: a scrolling viewport.
     const Box content = card.inset(kCardPad);
@@ -1372,7 +1374,8 @@ void Desktop::drawPluginWidget(desktop::DesktopWidgetPlugin &plugin, const std::
     const bool hover = ui_.hit(key, card, kCardRadius, kWheel) || (ui_.pointerIn() && card.contains(ui_.pointer().x(), ui_.pointer().y()));
     const bool chrome = hover || moving;
     const float bgA = moving ? 1.f : cfg_.widgetOpacity;
-    rect(ui_, card, kCardRadius, alpha(P.surfaceContainer, bgA), 1, moving ? P.primary : alpha(P.outlineVariant, bgA));
+    if (moving || !drawStyledFrame(ui_.canvas(), FrameKind::Card, card.sk()))  // a bar style's outline (frame_style.hpp)
+        rect(ui_, card, kCardRadius, alpha(P.surfaceContainer, bgA), 1, moving ? P.primary : alpha(P.outlineVariant, bgA));
 
     SkCanvas *c = ui_.canvas();
     c->save();

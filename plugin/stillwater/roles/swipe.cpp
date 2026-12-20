@@ -59,7 +59,7 @@ bool Interface::onGesture(const ms_gesture &g) {
     kbdActivity();
     if (g.kind != MS_GESTURE_SWIPE) return false;
     if (g.phase == MS_GESTURE_BEGIN) {
-        if (g.fingers != 3) return false;
+        if (g.fingers != 3 && g.fingers != 4) return false;  // four fingers act as three
         swipe_ = Swipe{};
         swipe_.active = true;
         swipe_.fullscreen = fullscreenShown() && !overviewShown();

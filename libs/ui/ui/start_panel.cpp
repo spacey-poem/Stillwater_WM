@@ -1,4 +1,5 @@
 #include "ui/start_panel.hpp"
+#include "ui/frame_style.hpp"
 #include "ui/hero.hpp"
 
 #include "ui/draw_util.hpp"
@@ -160,7 +161,7 @@ void StartPanel::rebuild() {
 const StartPanel::App *StartPanel::appAt(const std::string &area, int i) const {
     const auto cat = cfg_.catalog;
     if (!cat || i < 0) return nullptr;
-    if (area == "quick") return i < 9 && !cat->quick[size_t(i)].empty() ? cat->find(cat->quick[size_t(i)]) : nullptr;
+    if (area == "quick") return size_t(i) < cat->shown.size() && !cat->shown[size_t(i)].empty() ? cat->find(cat->shown[size_t(i)]) : nullptr;
     if (area == "top") return filtered_.empty() ? nullptr : filtered_[0];
     const int off = mode() == "search" ? 1 : 0;
     return size_t(i + off) < filtered_.size() ? filtered_[size_t(i + off)] : nullptr;
@@ -813,6 +814,18 @@ void StartPanel::drawRow(const std::string &area, int firstIndex, float x, float
         layer.hoverVisible = false;
         layer.flags = kClick | kRightClick | kHold;
         stateLayer(ui_, id, cb, tabR, P.colorOnSurface, layer);
+        // A slot the launcher filled itself: a tint and an outline, secondary for the most
+        // launched, tertiary (with a dot) for a new install. The person's own pins stay plain.
+        if (!grid && cfg_.catalog) {
+            const auto kind = cfg_.catalog->slotOf(a->id);
+            if (kind == svc::AppCatalog::Slot::Auto || kind == svc::AppCatalog::Slot::New) {
+                const bool fresh = kind == svc::AppCatalog::Slot::New;
+                const Box rb{cb.x + 3, cb.y + 3, cb.w - 6, cb.h - 6};
+                fill(ui_, rb, tabR - 3, fade(fresh ? P.tertiaryContainer : P.secondaryContainer, P.dark ? 0.35f : 0.45f));
+                stroke(ui_, rb, tabR - 3, 1.5f, fade(fresh ? P.tertiary : P.secondary, 0.7f));
+                if (fresh) circle(ui_, rb.x + rb.w - 9, rb.y + 9, 3.5f, P.tertiary);
+            }
+        }
         const float iy = y + 7, ix = cb.cx() - iconSize / 2;
         if (sk_sp<SkImage> img = icon(*a)) {
             SkPaint ip;
@@ -1070,7 +1083,10 @@ void StartPanel::draw() {
     const bool isSidebar = (cfg_.sideRight >= 0 || cfg_.sideLeft >= 0) && th.islands;
     const float R = cfg_.radius;
     const float y0 = kTabsH + kBodyH;
-    if (isSidebar) {
+    static_assert(kW == kLauncherFrameW && kPanelH == kLauncherFrameH, "frame_style.hpp: the launcher's size");
+    // A bar style's backdrop under the content (frame_style.hpp), over the compositor's card fill.
+    if (drawStyledFrame(c, FrameKind::Launcher, SkRect::MakeWH(kW, kPanelH))) {
+    } else if (isSidebar) {
         const Palette &P = ui_.pal();
         const float cardAlpha = hero::cardAlpha(th);
         SkRRect bodyRR;

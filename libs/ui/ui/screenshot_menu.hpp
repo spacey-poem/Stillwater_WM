@@ -1,8 +1,8 @@
 // The screenshot button's menu drawn by the plugin with Skia (the shell's
 // ScreenshotMenuPopout.qml): two rows beside the button, Screenshot (the
 // whole screen; a left click on the button already takes the focused
-// window) and Screencast (the shell's RecordRegionOverlay.qml places the
-// region). It grows out of the button with the popouts' hero, closes on a
+// window), Screencast (the shell's RecordRegionOverlay.qml places the
+// region) and Scrolling capture (ui/scroll_capture.hpp: a click picks the area). It grows out of the button with the popouts' hero, closes on a
 // pick, Esc or a press anywhere else; a pick takes the menu off the screen
 // at once, so a screenshot doesn't catch it.
 #pragma once
@@ -22,6 +22,7 @@ class Gpu;
 
 struct ShotMenuConfig : PopoutFrame {
     bool castEnabled = true; // screenRecorder.available && !recording (the shell says)
+    bool scrollEnabled = true; // the core has window_scroll (scroll capture)
     bool operator==(const ShotMenuConfig &) const = default;
 };
 
@@ -29,7 +30,7 @@ class ScreenshotMenu {
 public:
     ScreenshotMenu(const Host &host, Gpu &gpu);
     ~ScreenshotMenu();
-    // "screen" or "screencast", after the menu is off the screen.
+    // "screen", "screencast" or "scroll", after the menu is off the screen.
     void setHandler(std::function<void(const std::string &)> h) { handler_ = std::move(h); }
 
     bool isOpen() const { return open_; }

@@ -44,6 +44,13 @@ std::string clockSpan(double seconds);
 // translated by a fractional device pixel has its text step a row at a time against its cards:
 // the jitter while scrolling. Moved in whole device pixels, everything moves together.
 float pixelOffset(Ui &ui, float v);
+// A logical point moved onto the device pixel grid through the canvas's whole matrix (its
+// translation included): where a cached raster (scroll tiles drawn at phase 0) must be blitted.
+// Rounding only the scroll offset leaves a container that sits between pixels between pixels:
+// every tile is resampled and its text comes out uneven, at rest and while scrolling.
+SkPoint devicePoint(Ui &ui, float x, float y);
+// The canvas's matrix to device pixels: its own, times Ui::pixelScale (a logical recording).
+SkMatrix deviceMatrix(Ui &ui);
 
 float textWidth(Ui &ui, const std::string &s, Font f);
 // The baseline at `baseline`, `x` its left, centre or right.
@@ -65,6 +72,8 @@ float lines(Ui &ui, const std::vector<std::string> &ls, float x, float firstBase
 
 // A Material Symbols glyph by name, its em box centred on (cx, cy), at a
 // FILL (0..1) and wght, rotated (degrees) and scaled about its centre.
+// A name that is an absolute path draws that picture (SVG, PNG, JPEG, WebP) in its own
+// colours instead, fitted to `size` (color's alpha only): a plugin package's icon.
 void glyph(Ui &ui, const std::string &name, float cx, float cy, float size, Rgba color, float fill = 0, int weight = 400,
            float rotation = 0, float scale = 1);
 

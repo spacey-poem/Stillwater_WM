@@ -101,33 +101,15 @@ else
     install -m755 "$BUILD_DIR/tools/settings/stillwater-settings" "$DEST/bin/stillwater-settings"
 fi
 
-install -d "$STARTERS_DIR/settings" "$STARTERS_DIR/files-neo" "$EXAMPLES_DIR/files-plugin" "$EXAMPLES_DIR/bar-widget" "$EXAMPLES_DIR/desktop-widget"
+install -d "$STARTERS_DIR/settings" "$STARTERS_DIR/files-neo"
 cp -a "$ROOT/tools/settings/." "$STARTERS_DIR/settings/"
 rm -rf "$STARTERS_DIR/settings/tests" "$STARTERS_DIR/settings/build"
 install -m644 "$ROOT/tools/files-neo/prefs.hpp" "$ROOT/tools/files-neo/prefs.cpp" "$STARTERS_DIR/files-neo/"
 
-install -m644 \
-    "$SDK_DIR/examples/files-plugin/sample_plugin.hpp" \
-    "$SDK_DIR/examples/files-plugin/sample_plugin.cpp" \
-    "$SDK_DIR/examples/files-plugin/Makefile" \
-    "$SDK_DIR/examples/files-plugin/README.md" \
-    "$EXAMPLES_DIR/files-plugin/"
-
-install -m644 \
-    "$SDK_DIR/examples/bar-widget/scratchpad_widget.cpp" \
-    "$SDK_DIR/examples/bar-widget/Makefile" \
-    "$SDK_DIR/examples/bar-widget/README.md" \
-    "$EXAMPLES_DIR/bar-widget/"
-
-install -m644 \
-    "$SDK_DIR/examples/desktop-widget/weather_widget.cpp" \
-    "$SDK_DIR/examples/desktop-widget/Makefile" \
-    "$SDK_DIR/examples/desktop-widget/README.md" \
-    "$EXAMPLES_DIR/desktop-widget/"
-
 if [ "$MODE" = "package" ]; then
     install -m644 "$SDK_DIR/package/Makefile.sdk" "$DEST/Makefile"
     install -m644 "$SDK_DIR/README.md" "$DEST/README.md"
+    install -D -m644 "$SDK_DIR/docs/native.md" "$DEST/docs/native.md"
 fi
 
 # Apps (WebAssembly packages): wit/, docs/apps.md, scripts/build-app.sh, examples/app-* beside the rest.

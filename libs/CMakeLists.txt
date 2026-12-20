@@ -22,6 +22,7 @@ get_filename_component(SW_LOCK_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../tools/lock" A
 
 add_subdirectory(util)
 add_subdirectory(services)
+add_subdirectory(vision)
 add_subdirectory(display)
 add_subdirectory(video)
 add_subdirectory(ui)

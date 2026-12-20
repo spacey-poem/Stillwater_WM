@@ -168,6 +168,9 @@ pub fn vtable() -> MsHost {
         remote_input: h_remote_input,
         remote_input_now: h_remote_input_now,
         pointer_warp: h_pointer_warp,
+        window_damage: h_window_damage,
+        window_read: h_window_read,
+        window_scroll: h_window_scroll,
     }
 }
 
@@ -1643,6 +1646,47 @@ unsafe extern "C" fn h_pointer_warp(ctx: *mut c_void, x: f64, y: f64) -> c_int {
         state.needs_redraw = true;
     });
     1
+}
+
+/// window_damage (window_probe.rs): max < 0 stops watching.
+unsafe extern "C" fn h_window_damage(ctx: *mut c_void, window: u64, out: *mut MsRect, max: c_int) -> c_int {
+    let s = st(ctx);
+    if max < 0 {
+        return s.probe_damage(window, &mut [], true);
+    }
+    let mut rects = vec![smithay::utils::Rectangle::<i32, smithay::utils::Logical>::default(); max as usize];
+    let n = s.probe_damage(window, &mut rects, false);
+    if n > 0 && !out.is_null() {
+        for (i, r) in rects[..n as usize].iter().enumerate() {
+            *out.add(i) = MsRect { x: r.loc.x, y: r.loc.y, w: r.size.w, h: r.size.h };
+        }
+    }
+    n
+}
+
+/// window_read (window_probe.rs): the size always, the pixels if they fit.
+unsafe extern "C" fn h_window_read(ctx: *mut c_void, window: u64, scale: f64, rgba: *mut u8, cap: usize, w: *mut i32, h: *mut i32) -> c_int {
+    let s = st(ctx);
+    if s.plugin.painting {
+        return 0;
+    }
+    let Some((px, pw, ph)) = s.probe_read(window, scale) else { return 0 };
+    if let Some(w) = w.as_mut() {
+        *w = pw;
+    }
+    if let Some(h) = h.as_mut() {
+        *h = ph;
+    }
+    if rgba.is_null() || cap < px.len() {
+        return 0;
+    }
+    std::ptr::copy_nonoverlapping(px.as_ptr(), rgba, px.len());
+    1
+}
+
+/// window_scroll (window_probe.rs).
+unsafe extern "C" fn h_window_scroll(ctx: *mut c_void, window: u64, x: f64, y: f64, dx: f64, dy: f64, flags: u32) -> c_int {
+    st(ctx).probe_scroll(window, x, y, dx, dy, flags & super::abi::MS_SCROLL_END != 0, flags & super::abi::MS_SCROLL_HOLD != 0) as c_int
 }
 
 unsafe extern "C" fn h_luminance_watch(ctx: *mut c_void, interval_ms: u32) {

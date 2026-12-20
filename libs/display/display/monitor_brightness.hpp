@@ -11,12 +11,20 @@
 //              sends only the latest value once the monitor is ready for
 //              another (about 20 a second at most). The level shown is the
 //              one asked for at once; the monitor catches up.
+//              A monitor that doesn't answer (asleep, just woken, just
+//              plugged in: DDC/CI comes up seconds after the picture) is
+//              probed again on its own, 1 2 4 8 15 30 s apart (shown as
+//              unsupported meanwhile if it never answered). A failed write drops the bus and probes again
+//              the same way, the level kept. Meanwhile a monitor that
+//              answered before keeps its last level (shown, and settable:
+//              the write waits for the probe), across a replug too.
 //
 // The plugin thread owns every public call. The worker hands results back
 // through an eventfd (fd(), then drain()). The thread stops in the
 // destructor (a hot reload's unload).
 #pragma once
 
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <functional>
@@ -33,7 +41,7 @@ struct BrightnessEntry {
     std::string name;
     bool internal = false;
     State state = Probing;
-    int percent = -1;
+    int percent = -1;  // Ready: its level; Probing: the last one it answered, or -1
     std::string note;  // the bus, or why it can't be set
 };
 
@@ -56,9 +64,9 @@ public:
     // The connected outputs: new ones probed, gone ones forgotten.
     void setOutputs(const std::vector<std::string> &names);
     // 1..100 (never 0: some panels and monitors go black). False when it
-    // can't be set (unknown, unsupported, still probing).
+    // can't be set (unknown, unsupported, probing with no level known yet).
     bool set(const std::string &name, int percent);
-    // Its level now; -1 when it can't be set.
+    // Its level now (the last known while it's probed again); -1 when it can't be set.
     int percent(const std::string &name) const;
     // The panel's level read again, every monitor asked again (one that
     // didn't answer probed again: its DDC/CI may be on now).
@@ -72,16 +80,23 @@ private:
     struct Job {
         bool probe = false, read = false, forget = false;
         int set = -1;
+        int attempt = 0;  // the probe's retry count
     };
     struct Result {
         std::string name;
-        enum Kind { Probed, Failed, Read, SetFailed } kind;
+        enum Kind { Probed, Failed, Read, Retrying } kind;
         int percent = -1;
         std::string note;
+    };
+    struct Retry {
+        std::chrono::steady_clock::time_point at;
+        Job job;
     };
     BrightnessEntry *find(const std::string &name);
     const BrightnessEntry *find(const std::string &name) const;
     void queue(const std::string &name, const Job &j);
+    static void merge(Job &q, const Job &j);  // under mu_
+    bool usable(const BrightnessEntry &e) const;
     void run();
     void post(Result r);
 
@@ -92,6 +107,8 @@ private:
     std::condition_variable cv_;
     bool stop_ = false;
     std::map<std::string, Job> jobs_;       // under mu_
+    std::map<std::string, Retry> retries_;  // under mu_: probes again later
+    std::map<std::string, int> remembered_; // the last level of a monitor gone (a replug, a wake)
     std::vector<Result> results_;           // under mu_
     std::thread thread_;
     int efd_ = -1;

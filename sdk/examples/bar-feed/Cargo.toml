@@ -1,0 +1,19 @@
+# A sample bar widget that publishes snapshots for offline bars (docs/plugins.md "Bar widgets in an offline bar").
+# The probe: scripts/probe/plugin_bar_widgets.sh.
+[package]
+name = "tidegauge-plugin"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+wit-bindgen = "0.64"
+
+[profile.release]
+opt-level = "s"
+panic = "abort"
+
+[workspace]

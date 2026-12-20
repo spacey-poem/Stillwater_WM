@@ -13,6 +13,7 @@ crate-type = ["cdylib", "rlib"]
 [dependencies]
 anyhow.workspace = true
 libc = "0.2"
+sha2 = "0.10"
 wasmtime = { version = "51", default-features = false, features = [
     "std",
     "runtime",

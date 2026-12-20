@@ -814,6 +814,33 @@ void WidgetsPopout::copyClip(const ClipEntry &c) {
     }
 }
 
+// An entry as a drag offers it: what a copy of it would put on the clipboard.
+std::vector<Host::DndItem> WidgetsPopout::clipItems(const ClipEntry &c) const {
+    std::vector<Host::DndItem> items;
+    auto text = [&](const std::string &t) {
+        if (t.empty()) return;
+        for (const std::string &m : Dnd::textTypes())
+            if (m != "text/uri-list") items.push_back({m, t});
+    };
+    if (c.kind == "text") {
+        text(svc::clip::fullText(c));
+        if (const std::string html = svc::clip::fullHtml(c); !html.empty()) items.push_back({"text/html", html});
+    } else if (c.kind == "files") {
+        std::string uris, paths;
+        for (const std::string &u : c.urls) {
+            uris += u + "\r\n";
+            paths += (paths.empty() ? "" : "\n") + urlToLocalPath(u);
+        }
+        if (!uris.empty()) items.push_back({"text/uri-list", uris});
+        text(paths);
+    } else if (c.kind == "image" && !c.imageFile.empty()) {
+        std::ifstream in(c.imageFile, std::ios::binary);
+        std::string bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        if (!bytes.empty()) items.push_back({c.mime.empty() ? std::string("image/png") : c.mime, std::move(bytes)});
+    }
+    return items;
+}
+
 void WidgetsPopout::loadRemoteClipboard() {
     remoteClips_.clear();
     const std::string path = remoteClipboardPath();
@@ -969,9 +996,9 @@ void WidgetsPopout::loadFiles() {
 
 // ── DND ──────────────────────────────────────────────────────────────────────
 
-uint32_t WidgetsPopout::dndOver(double x, double y, const std::vector<std::string_view> &mimes, uint32_t actions, bool, uint32_t &mime) {
+uint32_t WidgetsPopout::dndOver(double x, double y, const std::vector<std::string_view> &mimes, uint32_t actions, bool own, uint32_t &mime) {
     if (!open_) return 0;
-    const float lx = float(x / cfg_.scale), ly = float(y / cfg_.scale);
+    const float lx = float(x), ly = float(y);  // logical px, as everything here
 
     // Tab drag hover switching
     std::string overTab;
@@ -986,6 +1013,12 @@ uint32_t WidgetsPopout::dndOver(double x, double y, const std::vector<std::strin
         dragHoverSince_ = host_.timeMs();
     } else if (!overTab.empty() && overTab != currentWidget_ && host_.timeMs() - dragHoverSince_ >= kTabDragSwitchMs) {
         selectTab(overTab);
+    }
+
+    // One of its own rows, back on the list: it's already there.
+    if (own && clipDrag_ && currentWidget_ == "clipboard") {
+        if (dropHover_) dropHover_ = false, damageAll();
+        return 0;
     }
 
     int bestIdx = -1;
@@ -1043,7 +1076,7 @@ void WidgetsPopout::dndDrop(double, double, std::string_view mime, std::string_v
     }
 }
 
-void WidgetsPopout::dndEnd(bool, uint32_t) {}
+void WidgetsPopout::dndEnd(bool, uint32_t) { clipDrag_ = false; }
 
 // ── Input & Window Events ────────────────────────────────────────────────────
 
@@ -1062,13 +1095,16 @@ void WidgetsPopout::pointer(double x, double y) {
     if (rowPress_.active && !rowPress_.dragging) {
         const double dist = std::hypot(lx - rowPress_.startX, ly - rowPress_.startY);
         if (dist >= kDragPx && dnd_ && canvas_) {
-            const std::string path = rowPress_.isShelf
+            std::vector<Host::DndItem> items;
+            const std::string path = rowPress_.clip ? std::string() : rowPress_.isShelf
                 ? (rowPress_.index < shelf_.size() ? shelf_[rowPress_.index].path : "")
                 : (rowPress_.index < files_.size() ? files_[rowPress_.index].path : "");
             const bool exists = rowPress_.isShelf
                 ? (rowPress_.index < shelf_.size() ? shelf_[rowPress_.index].exists : false)
                 : true;
-            if (!path.empty() && exists) {
+            if (rowPress_.clip) items = clipItems(*rowPress_.clip);
+            else if (!path.empty() && exists) items = {{"text/uri-list", "file://" + path + "\r\n"}};
+            if (!items.empty()) {
                 rowPress_.dragging = true;
                 Dnd::Icon ic;
                 ic.canvas = canvas_;
@@ -1080,8 +1116,10 @@ void WidgetsPopout::pointer(double x, double y) {
                 ic.hotX = float(rowPress_.startX - rowPress_.box.x);
                 ic.hotY = float(rowPress_.startY - rowPress_.box.y);
                 ic.radius = 10.f;
-                dnd_->start(this, {{"text/uri-list", "file://" + path + "\r\n"}}, MS_DND_COPY, ic, x, y);
-                rowPress_.active = false;
+                const bool started = dnd_->start(this, items, MS_DND_COPY, ic, x, y);
+                clipDrag_ = started && rowPress_.clip.has_value();
+                if (started) ui_.cancelPress();  // its release is the drop, not a click on the row
+                rowPress_ = {};
                 return;
             }
         }
@@ -1180,6 +1218,10 @@ bool WidgetsPopout::button(uint32_t button, bool pressed) {
             } else if (rkey.rfind("files:", 0) == 0) {
                 rowPress_.isShelf = false;
                 rowPress_.index = std::stoul(rkey.substr(6));
+            } else if (rkey.rfind("clip:", 0) == 0) {
+                const size_t i = std::stoul(rkey.substr(5));
+                const std::vector<ClipEntry> &from = clipRemote_ ? remoteClips_ : clips_;
+                if (i < from.size()) rowPress_.clip = from[i];
             }
             break;
         }
@@ -1912,6 +1954,9 @@ float WidgetsPopout::drawClipboard(kit::Box view, float &scrollY) {
             const Rgba cardFill = isActive ? fade(P.primary, 0.10f) : P.surfaceContainer;
             rect(ui_, cb, 10.f, cardFill, isActive ? 1.5f : 0.f, isActive ? P.primary : transparent());
             stateLayer(ui_, itemId, cb, 10.f, P.colorOnSurface);
+            // What of it shows in the list: where a press may drag it, and the picture that follows.
+            const float top = std::max(cb.y - scrollY, listView.y), bottom = std::min(cb.bottom() - scrollY, listView.bottom());
+            if (bottom > top) rowBoxes_.push_back({"clip:" + std::to_string(idx), {cb.x, top, cb.w, bottom - top}});
 
             // Row 1: Type Icon + Type Label + "On clipboard" badge + Delete button
             float iy = cb.y + pad;

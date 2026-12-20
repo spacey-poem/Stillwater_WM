@@ -1,5 +1,6 @@
 #include "wl/display.hpp"
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <stdexcept>
 namespace files::wl {
@@ -24,6 +25,23 @@ Display::Display(const std::string &parent) {
             else BIND(gestures, zwp_pointer_gestures_v1, 3);
             else BIND(idleInhibitManager_, zwp_idle_inhibit_manager_v1, 1);
             else BIND(importer_, zxdg_importer_v2, 1);
+            else if (!std::strcmp(iface, "wl_output")) {
+                auto *proxy = static_cast<wl_output *>(
+                    wl_registry_bind(r, name, &wl_output_interface, std::min(ver, uint32_t(4))));
+                auto *out = new Output{&d, proxy, name, 0, 1};
+                d.outputs_.push_back(out);
+                static const wl_output_listener outListener = {
+                    [](void *, wl_output *, int32_t, int32_t, int32_t, int32_t, int32_t, const char *, const char *, int32_t) {},
+                    [](void *q, wl_output *, uint32_t flags, int32_t w, int32_t, int32_t) {
+                        if (flags & WL_OUTPUT_MODE_CURRENT) static_cast<Output *>(q)->modeW = w;
+                    },
+                    [](void *q, wl_output *) { static_cast<Output *>(q)->disp->refreshOutputWidth(); },
+                    [](void *q, wl_output *, int32_t factor) { static_cast<Output *>(q)->scale = std::max(1, factor); },
+                    [](void *, wl_output *, const char *) {},
+                    [](void *, wl_output *, const char *) {},
+                };
+                wl_output_add_listener(proxy, &outListener, out);
+            }
             else if (!std::strcmp(iface, "ext_background_effect_manager_v1") && !d.effects_) {
                 d.effects_ = static_cast<ext_background_effect_manager_v1 *>(
                     wl_registry_bind(r, name, &ext_background_effect_manager_v1_interface, std::min(ver, uint32_t(1))));
@@ -38,7 +56,19 @@ Display::Display(const std::string &parent) {
             }
 #undef BIND
         },
-        [](void *, wl_registry *, uint32_t) {}
+        [](void *p, wl_registry *, uint32_t name) {
+            auto &d = *static_cast<Display *>(p);
+            for (auto it = d.outputs_.begin(); it != d.outputs_.end(); ++it) {
+                if ((*it)->name == name) {
+                    if (d.activeOutput_ == (*it)->proxy) d.activeOutput_ = nullptr;
+                    wl_output_destroy((*it)->proxy);
+                    delete *it;
+                    d.outputs_.erase(it);
+                    d.refreshOutputWidth();
+                    break;
+                }
+            }
+        }
     };
     wl_registry_add_listener(registry_, &registryListener, this);
     if (wl_display_roundtrip(display) < 0 || !compositor || !wm_)
@@ -47,8 +77,19 @@ Display::Display(const std::string &parent) {
     xdg_wm_base_add_listener(wm_, &wmListener, this);
     surface = wl_compositor_create_surface(compositor);
     static const wl_surface_listener surfaceListener = {
-        [](void *, wl_surface *, wl_output *) {}, [](void *, wl_surface *, wl_output *) {},
-        [](void *p, wl_surface *, int32_t s) { auto &d = *static_cast<Display *>(p); if (!d.fractional_) { d.scale = std::max(1, s); if (d.changed) d.changed(); } },
+        [](void *p, wl_surface *, wl_output *o) {
+            auto &d = *static_cast<Display *>(p);
+            d.activeOutput_ = o;
+            d.refreshOutputWidth();
+        },
+        [](void *p, wl_surface *, wl_output *o) {
+            auto &d = *static_cast<Display *>(p);
+            if (d.activeOutput_ == o) {
+                d.activeOutput_ = nullptr;
+                d.refreshOutputWidth();
+            }
+        },
+        [](void *p, wl_surface *, int32_t s) { auto &d = *static_cast<Display *>(p); if (!d.fractional_) { d.scale = std::max(1, s); d.refreshOutputWidth(); if (d.changed) d.changed(); } },
         [](void *, wl_surface *, uint32_t) {}
     };
     wl_surface_add_listener(surface, &surfaceListener, this);
@@ -56,7 +97,7 @@ Display::Display(const std::string &parent) {
     if (scales_ && viewport_) {
         fractional_ = wp_fractional_scale_manager_v1_get_fractional_scale(scales_, surface);
         static const wp_fractional_scale_v1_listener listener = {[](void *p, wp_fractional_scale_v1 *, uint32_t s) {
-            auto &d = *static_cast<Display *>(p); d.scale = std::max(1.f / 120, s / 120.f); if (d.changed) d.changed();
+            auto &d = *static_cast<Display *>(p); d.scale = std::max(1.f / 120, s / 120.f); d.refreshOutputWidth(); if (d.changed) d.changed();
         }};
         wp_fractional_scale_v1_add_listener(fractional_, &listener, this);
     }
@@ -189,7 +230,30 @@ void Display::inhibitIdle(bool on) {
     }
 }
 
+void Display::refreshOutputWidth() {
+    const Output *chosen = nullptr;
+    for (const Output *o : outputs_) {
+        if (o->proxy == activeOutput_ && o->modeW > 0) { chosen = o; break; }
+    }
+    if (!chosen) {
+        for (const Output *o : outputs_) {
+            if (o->modeW > 0) { chosen = o; break; }
+        }
+    }
+    const float div = fractional_ ? std::max(1.f, scale) : float(chosen ? chosen->scale : 1);
+    const int next = chosen ? std::max(1, int(std::lround(float(chosen->modeW) / div))) : 0;
+    if (next != outputWidth) {
+        outputWidth = next;
+        if (changed) changed();
+    }
+}
+
 Display::~Display() {
+    for (Output *o : outputs_) {
+        wl_output_destroy(o->proxy);
+        delete o;
+    }
+    outputs_.clear();
     if (imported_) zxdg_imported_v2_destroy(imported_);
     if (importer_) zxdg_importer_v2_destroy(importer_);
     if (idleInhibitor_) zwp_idle_inhibitor_v1_destroy(idleInhibitor_);

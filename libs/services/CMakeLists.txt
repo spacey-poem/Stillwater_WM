@@ -1,4 +1,5 @@
 add_library(sw_services STATIC
+    services/app_automation.cpp
     services/browser_tabs.cpp
     services/calculator.cpp
     services/clipboard_history.cpp
@@ -29,6 +30,7 @@ if(SDBUS_FOUND)
     target_sources(sw_services PRIVATE
         services/apps.cpp
         services/art_cache.cpp
+        services/atspi_reader.cpp
         services/calendar.cpp
         services/dbusmenu.cpp
         services/files.cpp
@@ -78,6 +80,18 @@ if(BUILD_TESTING OR MYSHELL_TESTS)
     target_compile_options(palette_model_test PRIVATE -Wall -Wextra)
     set_target_properties(palette_model_test PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON)
     add_test(NAME palette_model COMMAND palette_model_test)
+
+    add_executable(app_automation_test
+        tests/app_automation_test.cpp
+        services/app_automation.cpp
+        services/browser_tabs.cpp
+        services/palette_native.cpp
+    )
+    target_include_directories(app_automation_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    target_link_libraries(app_automation_test PRIVATE sw::util)
+    target_compile_options(app_automation_test PRIVATE -Wall -Wextra)
+    set_target_properties(app_automation_test PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON)
+    add_test(NAME app_automation COMMAND app_automation_test)
 
     add_executable(notify_store_test
         tests/notify_store_test.cpp

@@ -8,6 +8,7 @@
 #include "interface.hpp"
 #include "styles/bar_style_registry.hpp"
 #include "pin.hpp"
+#include "services/launcher.hpp"
 #include "util/json.hpp"
 
 #include <algorithm>
@@ -217,7 +218,7 @@ void Interface::handleCommand(ms_handle conn, const std::string &cmd, std::istri
         // (dev.stillwater.scratchpad, its own storage): a toggle opens it, the rest is not served.
         std::string verb;
         args >> verb;
-        if (verb == "toggle") scratchpadOpen("");
+        if (verb == "toggle") extShortcutRun(svc::launcher::currentAction("scratchpad"), "");
     } else if (cmd == "SHELL_WIDGETS") {
         // SHELL_WIDGETS toggle|open ...: the multiwidget popout tool (ui/topbar_glue.cpp).
         std::string rest;
@@ -326,21 +327,23 @@ void Interface::handleCommand(ms_handle conn, const std::string &cmd, std::istri
         uint32_t n = 0;
         if (args >> n) moveToFixed(w, n);
     } else if (cmd == "GET_MAX_WINDOWS_PER_WORKSPACE") {
-        reply(conn, "EVENT:MAX_WINDOWS_PER_WORKSPACE " + std::to_string(settings_.maxWindowsPerWorkspace));
+        reply(conn, "EVENT:MAX_WINDOWS_PER_WORKSPACE " + std::to_string(mainLimit()));
         reply(conn, "EVENT:SPAWN_LIMIT " + std::to_string(settings_.spawnLimit));
     } else if (cmd == "SET_MAX_WINDOWS_PER_WORKSPACE") {
+        // The old shell's control: now the main monitor's own limit (roles/capacity.cpp), kept by the core by connector.
         int v = 0;
         if (args >> v) {
-            settings_.maxWindowsPerWorkspace = std::clamp(v, 1, 8);
-            settings_.spawnLimit = std::min(settings_.spawnLimit, settings_.maxWindowsPerWorkspace);
-            saveWorkspaceLimits();
-            broadcast("EVENT:MAX_WINDOWS_PER_WORKSPACE " + std::to_string(settings_.maxWindowsPerWorkspace));
-            broadcast("EVENT:SPAWN_LIMIT " + std::to_string(settings_.spawnLimit));
+            if (const OutputInfo *m = mainOutputInfo()) {
+                std::ostringstream j;
+                j << R"({"type":"set_monitor_max_windows","name":)" << stillwater::json::quote(m->name) << R"(,"max_windows":)" << std::clamp(v, 0, 16) << "}";
+                host.request(j.str());
+            }
+            broadcast("EVENT:MAX_WINDOWS_PER_WORKSPACE " + std::to_string(mainLimit()));
         }
     } else if (cmd == "SET_SPAWN_LIMIT") {
         int v = 0;
         if (args >> v) {
-            settings_.spawnLimit = std::clamp(v, 1, settings_.maxWindowsPerWorkspace);
+            settings_.spawnLimit = std::clamp(v, 1, 16);
             saveWorkspaceLimits();
             broadcast("EVENT:SPAWN_LIMIT " + std::to_string(settings_.spawnLimit));
         }
@@ -437,11 +440,11 @@ void Interface::handleCommand(ms_handle conn, const std::string &cmd, std::istri
                 ok = true;
             }
         } else if (cmd == "SET_MONITOR_MAX_WINDOWS") {
-            // An extra monitor's tile limit (0: the strip's); roles/extra_outputs.cpp.
+            // A monitor's tile limit (0: as many as fit); roles/capacity.cpp.
             std::string name;
             int n = 0;
             if (args >> name >> n) {
-                j << R"({"type":"set_monitor_max_windows","name":)" << stillwater::json::quote(name) << R"(,"max_windows":)" << std::clamp(n, 0, 4)
+                j << R"({"type":"set_monitor_max_windows","name":)" << stillwater::json::quote(name) << R"(,"max_windows":)" << std::clamp(n, 0, 16)
                   << "}";
                 ok = true;
             }
@@ -486,6 +489,7 @@ void Interface::handleCommand(ms_handle conn, const std::string &cmd, std::istri
         if (args >> word && (word == "sidebar" || word == "topbar" || word == "bottombar" || word == "mac")) {
             normalizeShellLayout(word);
             settings_.barStyle.clear();  // a built-in, by its old name
+            settings_.barStyleHeight = 0;
             styleThickness_ = 0;
             saveShellLayout();
             applyReservedArea();
@@ -502,11 +506,22 @@ void Interface::handleCommand(ms_handle conn, const std::string &cmd, std::istri
         // The bar styles on offer (built in and installed) and the one in force (glue/bar_style_glue.cpp).
         reply(conn, "EVENT:BAR_STYLES " + barStyles().json());
         reply(conn, "EVENT:BAR_STYLE " + barStyleId());
+        reply(conn, "EVENT:BAR_STYLE_HEIGHT " + std::to_string(settings_.barStyle.empty() ? 0 : styleThickness_));
+    } else if (cmd == "SET_BAR_STYLE_HEIGHT") {
+        // <px>: the plugin style in force at that height (Settings > Desktop > Bar styles from plugins).
+        int px = 0;
+        args >> px;
+        if (!setBarStyleHeight(px)) reply(conn, "EVENT:BAR_STYLE_HEIGHT 0");
     } else if (cmd == "SET_BAR_STYLE") {
         // <id> [right|left]
         std::string id, edge;
         args >> id >> edge;
-        if (!setBarStyle(id, edge)) reply(conn, "EVENT:BAR_STYLE " + barStyleId());
+        if (setBarStyle(id, edge)) pendingBarStyle_.clear();
+        else if (id.rfind("ext-", 0) == 0) {
+            // A package just installed and not loaded yet: its style when it comes.
+            pendingBarStyle_ = id;
+            pendingBarStyleUntil_ = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+        } else reply(conn, "EVENT:BAR_STYLE " + barStyleId());
     } else if (cmd == "GET_SIDEBAR_STYLE") {
         sendSideStyle(conn);
     } else if (cmd == "SET_SIDEBAR_STYLE") {
@@ -517,6 +532,7 @@ void Interface::handleCommand(ms_handle conn, const std::string &cmd, std::istri
             if (edge != "right" && edge != "left") edge = settings_.barEdge == "left" ? "left" : "right";
             if (style != settings_.sideStyle || edge != settings_.barEdge || !settings_.barStyle.empty()) {
                 settings_.barStyle.clear();
+                settings_.barStyleHeight = 0;
                 styleThickness_ = 0;
                 settings_.sideStyle = style;
                 settings_.barEdge = edge;
@@ -708,7 +724,7 @@ void Interface::handleCommand(ms_handle conn, const std::string &cmd, std::istri
         setLaunchPlacement(where);
     } else if (cmd == "GET_WORKSPACE_ROOM") {
         reply(conn, "EVENT:WORKSPACE_ROOM " + std::to_string(tiles_[world.workspaces.active].count()) + " " +
-                        std::to_string(settings_.maxWindowsPerWorkspace));
+                        std::to_string(mainLimit()));
     } else if (cmd == "INSERT_WORKSPACE_WITH_WINDOW" || cmd == "INSERT_WORKSPACE_WITH_WINDOW_INSTANT") {
         uint32_t at = 0;
         uint64_t id = 0;

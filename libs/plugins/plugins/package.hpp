@@ -27,6 +27,8 @@ enum Perm : uint32_t {
     PermFiles = 1u << 5,  // folders the person grants (manifest "folders", docs/plugins.md "Access")
     PermNet = 1u << 6,    // the hosts the manifest lists (manifest "net"), approved on the consent card
     PermMedia = 1u << 7,  // playback and audio tags (sdk/wit/media.wit): the system's media player under its name
+    PermMounts = 1u << 8,  // a files part's cloud accounts: browser sign-in, and our mount helper (sdk/wit/files-provider.wit)
+    PermLast = PermMounts,
 };
 // "wm.read" -> PermWmRead; 0 for an unknown name.
 uint32_t permFromName(std::string_view name);
@@ -66,6 +68,9 @@ struct BarWidgetDecl {
     // "status" (default): drawn with the bar's status icons. "shortcut" (an opener only): not drawn
     // there; the bar's shortcut and the control centre's tile that the system binds to it open it.
     std::string slot = "status";
+    // It may publish snapshots for offline bars (bar-widget-host.publish; docs/plugins.md "Bar widgets
+    // in an offline bar"). Off: whatever it publishes is dropped.
+    bool shareWithBars = false;
 };
 
 // Standalone apps (parts.app, run by stillwater-app in a process of its own; sdk/wit/app.wit).
@@ -122,6 +127,30 @@ struct BarStyleDecl {
     bool horizontalWorkspaces = true;
     bool mirrorable = false;  // left / right: the bar follows Settings' bar edge
     float thickness = 32;
+    // A sealed bar (docs/plugins.md "Sealed bars"): the plugin draws only the bar's look; the host
+    // lays out and draws the start button, the apps, the status icons, shortcuts, clock and
+    // notifications over it. Every third party's style is sealed; a system package's when it says
+    // so ("sealed" in the manifest). Only the bottom edge, 43-64 px. These are hints for the host's
+    // layout, the only say the plugin has in it (< 0: the host's default).
+    bool sealed = false;
+    struct SealedHints {
+        float iconSize = -1;          // an app icon's side, 16-48
+        float spacing = -1;           // between cells, 0-16
+        float radius = -1;            // a cell's hover and open fill, 0-32
+        float padding = -1;           // the bar's ends, 0-32
+        std::string indicator = "dot";  // a running app's mark: dot, line, none
+        // The plugin places the host's content itself (sdk/wit/bar.wit "bar-layout"): any edge, its own
+        // geometry, direction and scrolling; the host still draws what is in each slot.
+        bool layout = false;
+        // Frames it paints too (bar-layout.painting): "launcher", "popout", "card".
+        bool frameLauncher = false, framePopout = false, frameCard = false;
+        // An icon pack for the status icons and the notifications bell, never the shortcuts: the
+        // host's glyph name ("battery_android_5", "wifi_2_bar", "notifications") -> pictures in the
+        // package's assets/ (iconFile's rules), for a light and a dark theme (one picture: both).
+        // The host still draws them, in its own cells.
+        struct Pair { std::string light, dark; };
+        std::map<std::string, Pair> statusIcons;
+    } hints;
 };
 
 struct CommandDecl {
@@ -261,7 +290,7 @@ bool netAddressAllowed(const NetRule &r, AddressKind k, std::string &why);
 
 struct Manifest {
     std::string id, name, version, sdk, author, description;
-    std::string shellPart, settingsPart, appPart, imePart;  // file names in the package; "" none
+    std::string shellPart, settingsPart, appPart, imePart, filesPart;  // file names in the package; "" none
     uint32_t permissions = 0;             // Perm bits asked for
     uint32_t events = 0;                  // Event bits
     std::vector<BarWidgetDecl> barWidgets;
@@ -297,6 +326,10 @@ struct Manifest {
 // 128 bytes. A contribution id: [a-z0-9_-], at most 64.
 bool validPackageId(std::string_view id);
 bool validLocalId(std::string_view id);
+// A package's icon picture: the manifest's "assets/<path>" (or a plugin's "asset:<path>") as the
+// absolute path of a regular file under the package's own assets/ folder (symlinks resolved, so
+// none leads out), at most 1 MiB; "" for anything else. kit::glyph draws such a path.
+std::string iconFile(const std::string &packageDir, const std::string &icon);
 
 // False with a reason for a manifest that can't be used (bad JSON, bad id, no parts). Smaller
 // problems are kept as warnings and the entry is skipped.
@@ -305,8 +338,15 @@ bool parseManifest(std::string_view text, Manifest &out, std::string &err);
 struct Package {
     std::string dir;     // the package folder (canonical); an image's unpacked view (plugins/image.hpp)
     std::string image;   // the package image it comes from (~/Applications/X.swapp, ~/Plugins/X.swplugin); "" for a folder
-    bool system = false; // from /usr/share (not removable from Settings)
+    bool system = false; // from /usr/share/stillwater/plugins: part of the system, trusted (not removable from Settings)
+    // Preinstalled (Android's preinstalled apps): shipped root-owned in /usr/share/stillwater/preinstalled,
+    // run as a third party's (sealed, blinded), never removed; on by default when its manifest says so.
+    // An image signed by the shipped copy's publisher and newer than it is an update over it: `image` is
+    // then that image and `shipped` the shipped folder ("Uninstall updates" goes back to it).
+    bool preinstalled = false;
+    std::string shipped, shippedVersion;
     Manifest manifest;
+    std::string publisher;  // who signed it (plugins/signature.hpp's key), checked; "" unsigned (the system's: not looked at)
     std::string error;   // why it can't load ("" fine); manifest.id is the folder name then
 };
 
@@ -314,15 +354,24 @@ struct Package {
 // package images (~/Applications/*.swapp, ~/Plugins/*.swplugin: plugins/image.hpp), then the
 // system's folders. The first of an id hides the others; of two images with one id, the newer
 // version. A folder whose name isn't its manifest's id is reported (error) and not loaded; so is an
-// image that can't be read (its manifest.id is then the file's name).
+// image that can't be read (its manifest.id is then the file's name), one whose signature is wrong, and
+// one that isn't signed by the publisher its id belongs to (EnabledList::publisher). An image can't
+// take the place of a system package, nor of a preinstalled one unless it is an update (Package::preinstalled).
 std::vector<Package> discover();
-// The folders discover() reads, the user's first (for watching).
+// The folders discover() reads, the user's first (for watching): the user's, the system's, the preinstalled.
 std::vector<std::string> packageRoots();
+std::vector<std::string> systemRoots();        // trusted packages (STILLWATER_SYSTEM_PLUGINS in dev builds first)
+// The offline tier (docs/plugins.md "Offline bars"): a third party's package that is only a shell part
+// with a laid-out bar style and asks no permission but wm-read. It is shown what the bar shows (app
+// ids, titles, the real theme) because it has no way to send any of it out.
+bool offlineBar(const Package &pkg);
+std::vector<std::string> preinstalledRoots();  // preinstalled ones (STILLWATER_PREINSTALLED_PLUGINS in dev builds first)
+// The shipped preinstalled folder of `id` ("" none) and its publisher ("" unsigned).
+std::string preinstalledDir(const std::string &id, std::string *publisher = nullptr, std::string *version = nullptr);
 
 std::string dataDir(const std::string &id);      // <data home>/stillwater/plugin-data/<id>
 std::string settingsPath(const std::string &id); // <config home>/stillwater/plugins/<id>.json
 std::string enabledPath();                       // <config home>/stillwater/plugins.json
-std::string cacheDir();                          // <cache home>/stillwater/wasm
 std::string statusPath();                        // <state home>/stillwater/plugin-status.json
 std::string placesPath();                        // <state home>/stillwater/app-places.conf (where app windows closed)
 
@@ -372,6 +421,12 @@ public:
     // that adds one doesn't show it until the plugin is enabled again, as with hosts.
     bool fileActionOn(const std::string &id, const std::string &action) const;
     void setFileActions(const std::string &id, std::vector<std::string> actions);
+    // The publisher's key (plugins/signature.hpp) package `id` belongs to here, from its first signed
+    // install on (plugins.json "publishers"): images of that id signed by others, or not at all, are
+    // neither installed nor run. Turning it off keeps it; forgetPublisher when the person removes it.
+    std::string publisher(const std::string &id) const;
+    void setPublisher(const std::string &id, const std::string &key) { publishers_[id] = key; }
+    bool forgetPublisher(const std::string &id) { return publishers_.erase(id) != 0; }
     const std::map<std::string, uint32_t> &all() const { return granted_; }
     // System packages that ask to be on by default (manifest enabledByDefault: the system's own,
     // such as the scratchpad) are enabled once, with what they ask, the first time they are seen;
@@ -383,6 +438,7 @@ private:
     std::map<std::string, std::map<std::string, FolderGrant>> folders_;  // plugin id -> folder id -> grant
     std::map<std::string, std::vector<std::string>> hosts_;              // plugin id -> approved NetRule::text
     std::map<std::string, std::vector<std::string>> actions_;            // plugin id -> approved file action ids
+    std::map<std::string, std::string> publishers_;                      // plugin id -> key
     std::vector<std::string> seen_;  // system packages adoptDefaults has looked at
 };
 

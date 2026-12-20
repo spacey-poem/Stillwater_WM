@@ -665,6 +665,8 @@ typedef enum {
     SWR_CONTROL_SEGMENTED_WIDTH,/* canvas, items = segments (value, label, icon): *value_out */
     SWR_CONTROL_SEEK_SLIDER,    /* canvas, id, r, a = position-s, b = duration-s */
     SWR_CONTROL_TOAST,          /* canvas, r, title = message, icon (optional), flags = 0 info 1 warn 2 error */
+    SWR_CONTROL_DRAG_TEXT,      /* canvas, id, r, body = the text a drag from there carries */
+    SWR_CONTROL_DROP_TEXT,      /* canvas, id, r: *value_out 1 while a text drag is over it */
 } swr_control_op;
 
 typedef struct { swr_str value, label, icon; int32_t flag; } swr_control_item;
@@ -827,11 +829,60 @@ typedef struct swr_host {
     /* i18n (host.locale / host.is-rtl, appended): swr_out_str writes locale tag ("default", "en_US", ...). */
     void (*locale)(void *ctx, swr_out *out);
     int32_t (*is_rtl)(void *ctx);
+    /* files-host (files-plugin, appended): op is swr_files_host_op. Returns < 0 on failure (err), else 0 or port/bool. */
+    int32_t (*files_host)(void *ctx, uint32_t op, const swr_str *args, size_t n_args,
+                          uint32_t limit, swr_out *out, swr_out *err);
+    /* bar-layout (shell, appended): a laid-out sealed bar's slots and placements; op is
+     * swr_bar_layout_op, the formats are below. Returns < 0 when the surface is no such bar. */
+    int32_t (*bar_layout)(void *ctx, swr_cookie surface, uint32_t op, swr_bytes in, swr_out *out);
+    /* bar-widget-host.publish (shell, appended): data packed as u32 n, then n times u32 key length,
+     * key bytes, u32 value length, value bytes (the runtime caps them first). */
+    void (*bar_widget_publish)(void *ctx, swr_str widget_id, swr_bytes data);
 } swr_host;
+
+/* bar-layout operations. Packed, host order, no padding beyond what is written:
+ *  SLOTS: out (swr_out_bytes) per slot: u32 handle, u8 kind (swr_bar_slot_kind), u8 flags
+ *         (1 pinned, 2 running, 4 focused, 8 minimized), u16 0, u32 group, u32 status length, status bytes,
+ *         u32 app id length, app id bytes, u32 title length, title bytes (both empty unless offline),
+ *         u32 widget length, widget bytes, then the widget's data as bar_widget_publish packs it.
+ *  PLACE: in: u8 axis (0 horizontal, 1 vertical), u8 scroll, u16 0, f32 x y w h (the scroll area), u32 n,
+ *         then n times: u32 handle, f32 x y w h, f32 icon size, f32 opacity, u32 scrolls.
+ *  SCROLL: out: one f32, the scroll offset. */
+/*  PAINTING (any sealed bar): out: one u32, what bar.paint paints now: 0 the bar, 1 the launcher's
+ *         backdrop, 2 a popout's frame, 3 a desktop card's frame. */
+typedef enum { SWR_BAR_LAYOUT_SLOTS = 0, SWR_BAR_LAYOUT_PLACE = 1, SWR_BAR_LAYOUT_SCROLL = 2, SWR_BAR_LAYOUT_PAINTING = 3 } swr_bar_layout_op;
+typedef enum {
+    SWR_BAR_SLOT_START = 0, SWR_BAR_SLOT_APP, SWR_BAR_SLOT_STATUS, SWR_BAR_SLOT_SHORTCUT, SWR_BAR_SLOT_CLOCK,
+    SWR_BAR_SLOT_NOTIFICATIONS
+} swr_bar_slot_kind;
+
+/* files-host operations (SWR_WORLD_FILES_PLUGIN). All but WAKE, NAVIGATE and READ_ASSET need
+ * SWR_PERM_MOUNTS; the host treats every argument as untrusted. */
+typedef enum {
+    SWR_FH_WAKE = 0,
+    SWR_FH_NAVIGATE = 1,            /* args[0]: path */
+    SWR_FH_READ_ASSET = 2,          /* args[0]: path -> out: bytes */
+    SWR_FH_OAUTH_LISTEN = 3,        /* -> return port (> 0) */
+    SWR_FH_OAUTH_POLL = 4,          /* -> return 0 waiting, 1 ok (out: query), 2 err (err: msg) */
+    SWR_FH_OAUTH_CANCEL = 5,
+    SWR_FH_MOUNT_BASE = 6,          /* -> out: path */
+    SWR_FH_FUSE_MOUNTS = 7,         /* args[0]: fstype, args[1]: prefix -> out: NUL-separated paths */
+    SWR_FH_FUSE_UNMOUNT = 8,        /* args[0]: mountpoint */
+    SWR_FH_MOUNT_HELPER_START = 9,  /* args[0]: helper, args[1]: account_id, args[2]: mountpoint, args[3]: token_json */
+    SWR_FH_MOUNT_HELPER_FORGET = 10,/* args[0]: helper, args[1]: account_id */
+    SWR_FH_MOUNT_HELPER_STATUS = 11,/* args[0]: account_id -> return 1 if starting else 0; out: last_error */
+    SWR_FH_READ_MOUNTED_FILE = 12,  /* args[0]: path, limit: max_bytes -> out: bytes */
+} swr_files_host_op;
 
 /* ---- loading ------------------------------------------------------------------------------ */
 
-typedef enum { SWR_WORLD_SHELL = 0, SWR_WORLD_SETTINGS_UI = 1, SWR_WORLD_STANDALONE = 2, SWR_WORLD_IME = 3 } swr_world;
+typedef enum {
+    SWR_WORLD_SHELL = 0,
+    SWR_WORLD_SETTINGS_UI = 1,
+    SWR_WORLD_STANDALONE = 2,
+    SWR_WORLD_IME = 3,
+    SWR_WORLD_FILES_PLUGIN = 4,
+} swr_world;
 
 enum {
     SWR_PERM_WM_READ = 1u << 0,
@@ -842,6 +893,7 @@ enum {
     SWR_PERM_FILES = 1u << 5,
     SWR_PERM_NET = 1u << 6,
     SWR_PERM_MEDIA = 1u << 7,
+    SWR_PERM_MOUNTS = 1u << 8,
 };
 
 typedef struct swr_plugin_config {
@@ -858,13 +910,25 @@ typedef struct swr_plugin_config {
     uint32_t slow_ms;     /* a call past this is logged; 0: 8 */
 } swr_plugin_config;
 
-/* Where compiled plugins are cached (e.g. ~/.cache/stillwater/wasm). Call before the first load;
-   later calls are ignored. Without it nothing is cached. */
-void swr_set_cache_dir(swr_str dir);
+/* Compiled plugins. A plugin is compiled when it is loaded, in memory, once per process. A host may
+   name the folder of the compile service (system/wasm-compiler), read before compiling: it and its
+   files must belong to another account and be writable by nobody else, or they are ignored. */
+void swr_set_compiled_dir(swr_str dir);
+/* 1: the service's folder has this wasm file compiled, for this runtime and CPU. */
+int32_t swr_has_compiled(swr_str wasm_path);
+/* Compiles a wasm file on a thread of the runtime's, for a host whose thread mustn't wait. 1: load it
+   now (compiled, or it can't be and swr_plugin_load says why); 0: in progress, ask again. */
+int32_t swr_precompile(swr_str wasm_path);
+/* For the service: the file name a wasm's compiled form goes by, and that form. On SWR_ERR *out is the
+   reason. */
+swr_status swr_compile_name(swr_bytes wasm, swr_buf *out);
+swr_status swr_compile(swr_bytes wasm, swr_buf *out);
 
 /* NULL on failure, with the reason in *err (if err). `host` is copied; `ctx` is passed back to
-   every callback. Compiles (or reads the cache) and instantiates; call swr_plugin_init next. */
+   every callback. Compiles if it must (above) and instantiates; call swr_plugin_init next. */
 swr_plugin *swr_plugin_load(const swr_plugin_config *cfg, const swr_host *host, void *ctx, swr_buf *err);
+/* 1: loading it had to compile it here. */
+int32_t swr_plugin_compiled(const swr_plugin *p);
 /* Drops every object the plugin still has and frees it. */
 void swr_plugin_free(swr_plugin *p);
 
@@ -972,6 +1036,62 @@ swr_status swr_ime_key(swr_plugin *p, const swr_key_event *e, swr_ime_outcome_fn
 swr_status swr_ime_surrounding(swr_plugin *p, swr_str text, uint32_t cursor, int32_t *has_outcome,
                                swr_ime_outcome_fn cb, void *ud);
 swr_status swr_ime_pick(swr_plugin *p, uint32_t index, swr_ime_outcome_fn cb, void *ud);
+
+/* ---- files-plugin (files.wasm, world files-plugin) ---------------------------------------- */
+
+typedef struct {
+    swr_str id, section, name, icon, path, subtitle;
+    int32_t ejectable, removable, busy;
+} swr_files_place;
+
+typedef struct {
+    swr_str path, name, icon;
+} swr_files_named_root;
+
+typedef struct {
+    swr_str name, path;
+} swr_files_crumb;
+
+typedef struct {
+    swr_str name, display_name, path, icon;
+    int32_t is_dir, is_link, is_hidden;
+    swr_str kind, mime, size;
+    int64_t size_bytes;
+    swr_str modified;
+    int64_t mtime_sec;
+    swr_str permissions, source, source_icon;
+} swr_files_item;
+
+typedef struct {
+    swr_str id, label, icon, shortcut;
+    int32_t destructive, separator, checked;
+} swr_files_menu_item;
+
+typedef struct {
+    swr_str section, action_id, label, icon;
+} swr_files_panel_extra;
+
+typedef struct {
+    swr_str id, title, icon;
+} swr_files_settings_page;
+
+swr_status swr_files_id(swr_plugin *p, swr_buf *out);
+swr_status swr_files_display_name(swr_plugin *p, swr_buf *out);
+swr_status swr_files_sidebar_section(swr_plugin *p, swr_buf *out);
+swr_status swr_files_sidebar_places(swr_plugin *p, void (*cb)(void *ud, const swr_files_place *items, size_t n), void *ud);
+swr_status swr_files_named_roots(swr_plugin *p, void (*cb)(void *ud, const swr_files_named_root *items, size_t n), void *ud);
+swr_status swr_files_can_handle(swr_plugin *p, swr_str path, int32_t *out);
+swr_status swr_files_crumbs(swr_plugin *p, swr_str path, void (*cb)(void *ud, const swr_files_crumb *items, size_t n), void *ud);
+swr_status swr_files_load(swr_plugin *p, swr_str path, int32_t show_hidden, int32_t *handled,
+                          void (*cb)(void *ud, const swr_files_item *items, size_t n), void *ud);
+swr_status swr_files_refresh(swr_plugin *p, int32_t *out);
+swr_status swr_files_panel_extras(swr_plugin *p, swr_str path, void (*cb)(void *ud, const swr_files_panel_extra *items, size_t n), void *ud);
+swr_status swr_files_context_menu_items(swr_plugin *p, const swr_str *paths, size_t n_paths, swr_str current_dir,
+                                        void (*cb)(void *ud, const swr_files_menu_item *items, size_t n), void *ud);
+swr_status swr_files_execute_action(swr_plugin *p, swr_str action_id, const swr_str *paths, size_t n_paths, swr_str current_dir, int32_t *handled);
+swr_status swr_files_tick(swr_plugin *p);
+swr_status swr_files_on_service_start(swr_plugin *p);
+swr_status swr_files_settings_pages(swr_plugin *p, void (*cb)(void *ud, const swr_files_settings_page *items, size_t n), void *ud);
 
 #ifdef __cplusplus
 }

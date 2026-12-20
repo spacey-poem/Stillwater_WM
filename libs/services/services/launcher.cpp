@@ -332,10 +332,21 @@ bool writeBarActions(const std::vector<std::string> &pins) {
     json += "]";
     return qs::setRaw(confPath(), "TopBar", "quickPins", qs::escapeString(json));
 }
-bool sameAction(const std::string &stored, const std::string &action) {
-    return stored == action || (action == kScratchpadShortcut && stored == "scratchpad");
-}
 }  // namespace
+
+std::string currentAction(const std::string &stored) {
+    // Built-in shortcuts that moved into plugin packages: their old pins keep working.
+    static const std::pair<const char *, const char *> kMoved[] = {
+        {"scratchpad", "ext:dev.stillwater.scratchpad/scratchpad"},
+    };
+    for (const auto &[old, now] : kMoved)
+        if (stored == old) return now;
+    return stored;
+}
+
+bool sameAction(const std::string &stored, const std::string &action) {
+    return stored == action || currentAction(stored) == action;
+}
 
 bool toggleBarAction(const std::string &action) {
     if (action.empty()) return false;

@@ -32,6 +32,7 @@ struct Window;
 namespace ui {
 struct Theme;
 class Gpu;
+class Dnd;
 class BarView;
 struct PopoutFrame;
 namespace hero {
@@ -79,6 +80,8 @@ public:
     virtual std::string openUrl(const std::string &url) = 0;
     // Starts `stillwater-app <package id> <app id> [args]` (a running one takes it over): "" or why not.
     virtual std::string startApp(const std::string &packageId, const std::string &appId, const std::vector<std::string> &args) = 0;
+    // Has the compile service prepare the enabled apps (`stillwater-app --precompile`), if it's there.
+    virtual void precompileApps() = 0;
     // Where a bar key's button is now (the popouts' hero launch), false if it isn't on the bar.
     virtual bool barLaunch(const std::string &key, ui::hero::Launch &out) const = 0;
     // A key the user (shortcuts.conf) or a built-in binding already has.
@@ -101,6 +104,7 @@ public:
     virtual void popoutsChanged() = 0;
     // For the popout's card: the compositor.
     virtual const stillwater::Host &msHost() const = 0;
+    virtual ui::Dnd *dnd() = 0;  // its text drags
 };
 
 // A window rule's effect, merged from every rule that matches (later rules win).
@@ -121,9 +125,12 @@ struct Command {
     std::string unbound;    // why not, when keys is set but bound is false
 };
 
-// A bar widget's button, for the bar to draw (target key "ext:<package>/<widget>").
+// A bar widget's button, for the bar to draw (target key "ext:<package>/<widget>"). `icon` is a
+// glyph name or the absolute path of a checked picture in the package (kit::glyph draws both).
 struct BarButton {
     std::string key, title, icon, label, badge;
+    // Its published snapshot (a widget that shares with bars): what an offline bar is told.
+    std::vector<std::pair<std::string, std::string>> published;
 };
 
 // An enabled package's app (manifest apps[]): the session's app list (util/session_apps.hpp).
@@ -180,7 +187,7 @@ public:
 
     bool timer(ms_handle t);
     // Once a second: settings files edited by someone else, the enabled list.
-    void poll();
+    void poll(bool wait = false);  // wait: compile what changed here, now, instead of ahead of time
     // Broadcasts a synthetic host setting change (such as "locale") to every running plugin.
     void notifySettingChanged(std::string_view key, std::string_view value);
 
@@ -221,6 +228,10 @@ public:
     // The popout's share of the bar's drawing and input (glue/topbar_glue.cpp), as the tray menu's.
     bool popoutHeld() const;  // open, or fading out
     bool popoutOpen() const;
+    // A click on this bar button would open a popout (not an app; not the one open now).
+    bool opensPopout(const std::string &key) const;
+    // Opens it for a drag held over the button.
+    void dragOpen(const std::string &key, const ui::hero::Launch &from);
     ms_rect popoutBox() const;
     void popoutFrame(const ui::PopoutFrame &f);  // where popouts hang now (each bar sync)
     void popoutGlass(uint32_t material);

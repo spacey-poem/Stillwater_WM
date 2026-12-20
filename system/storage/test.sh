@@ -2,7 +2,8 @@
 # The storage daemon end to end, as root, on its own folders and socket (nothing of the installed
 # one is touched; no PAM): a first session makes the key, an app's image is made, written through
 # the descriptor, its files belong to you, no path reaches it, lock and unlock, a wrong password,
-# a new password, the image holds no plaintext, a stop closes everything.
+# a new password, the image holds no plaintext, whose package a space belongs to, a stop closes
+# everything. Who may ask at all (no root, podman): system/storage/tests/identity.sh
 #   system/storage/test.sh          (asks sudo; 64 MiB images in a temporary folder)
 set -uo pipefail
 here=$(dirname "$(readlink -f "$0")")
@@ -36,6 +37,22 @@ expect "OK"          as "$cli" open dev.test.app write note.txt hello-secret-tex
 expect "OK hello-secret-text" as "$cli" open dev.test.app read note.txt
 expect "OK $user 700" as "$cli" open dev.test.app owner
 expect "OK dev.test.app" as "$cli" list
+# The first signed package to open a space keeps it (a role by name: --any-client; who may have a role
+# at all: tests/identity.sh)
+ask() { python3 -c 'import socket,sys
+s=socket.socket(socket.AF_UNIX); s.connect(sys.argv[1]); s.sendall(sys.argv[2].encode().decode("unicode_escape").encode()); s.shutdown(socket.SHUT_WR)
+print(s.recv(400).decode().strip())' "$T/sock" "$1"; }
+export -f ask; export T
+k1=$(printf 'a%.0s' {1..64}) k2=$(printf 'b%.0s' {1..64})
+expect "OK"          as bash -c "ask 'OPEN dev.test.app\napp\n'"
+expect "OK"          as bash -c "ask 'OPEN dev.test.app\napp\n$k1'"
+expect "ERR this space belongs to another" as bash -c "ask 'OPEN dev.test.app\napp\n$k2'"
+expect "ERR this space belongs to the signed" as bash -c "ask 'OPEN dev.test.app\napp\n'"
+expect "OK"          as bash -c "ask 'OPEN dev.test.app\napp\n$k1'"
+expect "OK"          as bash -c "ask 'OPEN dev.test.app\nfiles\n'"
+expect "ERR not allowed" as "$cli" forget-publisher dev.test.app
+expect "OK"          env SUDO_UID="$user" "$cli" forget-publisher dev.test.app
+expect "OK"          as bash -c "ask 'OPEN dev.test.app\napp\n$k2'"
 as ls "$T/run/$user" >/dev/null 2>&1 && bad "the mount folder is reachable by path" || ok "no path reaches the mount (as the user)"
 cryptsetup isLuks "$T/state/$user/dev.test.app.img" && ok "the image is LUKS" || bad "the image is not LUKS"
 grep -q hello-secret-text "$T/state/$user/dev.test.app.img" && bad "plaintext in the image" || ok "no plaintext in the image"

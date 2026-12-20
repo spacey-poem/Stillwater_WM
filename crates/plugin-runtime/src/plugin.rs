@@ -8,6 +8,7 @@ use std::time::Instant;
 use wasmtime::component::{Linker, ResourceAny};
 use wasmtime::Store;
 
+use crate::bindings::files_plugin::FilesPlugin;
 use crate::bindings::ime::Ime;
 use crate::bindings::settings_ui::SettingsUi;
 use crate::bindings::shell::Shell;
@@ -21,6 +22,7 @@ pub enum Inst {
     Settings(SettingsUi),
     App(Standalone),
     Ime(Ime),
+    Files(FilesPlugin),
 }
 
 /// The worlds (swr_world).
@@ -28,6 +30,7 @@ pub const WORLD_SHELL: u32 = 0;
 pub const WORLD_SETTINGS_UI: u32 = 1;
 pub const WORLD_STANDALONE: u32 = 2;
 pub const WORLD_IME: u32 = 3;
+pub const WORLD_FILES_PLUGIN: u32 = 4;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Kind {
@@ -45,6 +48,8 @@ pub struct Plugin {
     dead: Option<String>,
     deadline: u64,
     slow_ms: u128,
+    /// Compiled by this process on loading: the compile service had nothing for it.
+    pub compiled: bool,
 }
 
 pub struct Config {
@@ -73,7 +78,7 @@ impl Plugin {
         let engine = engine::engine()?;
         let bytes = std::fs::read(&cfg.wasm_path)
             .map_err(|e| anyhow::anyhow!("{}: {e}", cfg.wasm_path.display()))?;
-        let component = engine::load_component(&bytes)?;
+        let (component, compiled) = engine::load_component(&bytes)?;
         crate::state::make_private_dir(&cfg.data_dir)?;
 
         // MiB of linear memory: what the host passes (it applies its own policy: the compositor at
@@ -115,6 +120,10 @@ impl Plugin {
                 Ime::add_to_linker::<State, wasmtime::component::HasSelf<State>>(&mut linker, |s| s)?;
                 Ime::instantiate(&mut store, &component, &linker).map(Inst::Ime)
             }
+            4 => {
+                FilesPlugin::add_to_linker::<State, wasmtime::component::HasSelf<State>>(&mut linker, |s| s)?;
+                FilesPlugin::instantiate(&mut store, &component, &linker).map(Inst::Files)
+            }
             w => Err(wasmtime::Error::msg(format!("unknown world {w}"))),
         };
         engine::leave();
@@ -125,6 +134,7 @@ impl Plugin {
             dead: None,
             deadline,
             slow_ms: or(cfg.slow_ms, 8) as u128,
+            compiled,
         })
     }
 
@@ -139,6 +149,7 @@ impl Plugin {
             Inst::Settings(_) => WORLD_SETTINGS_UI,
             Inst::App(_) => WORLD_STANDALONE,
             Inst::Ime(_) => WORLD_IME,
+            Inst::Files(_) => WORLD_FILES_PLUGIN,
         }
     }
 

@@ -117,6 +117,7 @@ impl CompositorHandler for State {
 
     fn commit(&mut self, surface: &WlSurface) {
         on_commit_buffer_handler::<Self>(surface);
+        self.probe_commit(surface);
         self.plugin_surface_commit(surface);
 
         // Whether this commit can change what's on screen. A window that
@@ -144,7 +145,7 @@ impl CompositorHandler for State {
                 let visible = self.wm.visible_workspaces();
                 let w = self.wm.get(id).unwrap();
                 w.window.on_commit();
-                redraw = self.wm.on_screen(w, &visible) || self.screencopy.ext.captures_window(id);
+                redraw = self.wm.on_screen(w, &visible) || self.screencopy.ext.captures_window(id) || self.probe.watches(id);
                 if &root != surface {
                     self.plugin_window_content(id);
                 }

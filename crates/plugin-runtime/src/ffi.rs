@@ -375,6 +375,102 @@ pub struct swr_host {
     pub stacks: Option<unsafe extern "C" fn(Ctx, u32, swr_bytes, *mut swr_out) -> i32>,
     pub locale: Option<unsafe extern "C" fn(Ctx, *mut swr_out)>,
     pub is_rtl: Option<unsafe extern "C" fn(Ctx) -> i32>,
+    pub files_host: Option<
+        unsafe extern "C" fn(Ctx, u32, *const swr_str, usize, u32, *mut swr_out, *mut swr_out) -> i32,
+    >,
+    pub bar_layout: Option<unsafe extern "C" fn(Ctx, swr_cookie, u32, swr_bytes, *mut swr_out) -> i32>,
+    pub bar_widget_publish: Option<unsafe extern "C" fn(Ctx, swr_str, swr_bytes)>,
+}
+
+pub const BAR_LAYOUT_PAINTING: u32 = 3;
+pub const BAR_LAYOUT_SLOTS: u32 = 0;
+pub const BAR_LAYOUT_PLACE: u32 = 1;
+pub const BAR_LAYOUT_SCROLL: u32 = 2;
+
+pub const FH_WAKE: u32 = 0;
+pub const FH_NAVIGATE: u32 = 1;
+pub const FH_READ_ASSET: u32 = 2;
+pub const FH_OAUTH_LISTEN: u32 = 3;
+pub const FH_OAUTH_POLL: u32 = 4;
+pub const FH_OAUTH_CANCEL: u32 = 5;
+pub const FH_MOUNT_BASE: u32 = 6;
+pub const FH_FUSE_MOUNTS: u32 = 7;
+pub const FH_FUSE_UNMOUNT: u32 = 8;
+pub const FH_MOUNT_HELPER_START: u32 = 9;
+pub const FH_MOUNT_HELPER_FORGET: u32 = 10;
+pub const FH_MOUNT_HELPER_STATUS: u32 = 11;
+pub const FH_READ_MOUNTED_FILE: u32 = 12;
+
+#[repr(C)]
+pub struct swr_files_place {
+    pub id: swr_str,
+    pub section: swr_str,
+    pub name: swr_str,
+    pub icon: swr_str,
+    pub path: swr_str,
+    pub subtitle: swr_str,
+    pub ejectable: i32,
+    pub removable: i32,
+    pub busy: i32,
+}
+
+#[repr(C)]
+pub struct swr_files_named_root {
+    pub path: swr_str,
+    pub name: swr_str,
+    pub icon: swr_str,
+}
+
+#[repr(C)]
+pub struct swr_files_crumb {
+    pub name: swr_str,
+    pub path: swr_str,
+}
+
+#[repr(C)]
+pub struct swr_files_item {
+    pub name: swr_str,
+    pub display_name: swr_str,
+    pub path: swr_str,
+    pub icon: swr_str,
+    pub is_dir: i32,
+    pub is_link: i32,
+    pub is_hidden: i32,
+    pub kind: swr_str,
+    pub mime: swr_str,
+    pub size: swr_str,
+    pub size_bytes: i64,
+    pub modified: swr_str,
+    pub mtime_sec: i64,
+    pub permissions: swr_str,
+    pub source: swr_str,
+    pub source_icon: swr_str,
+}
+
+#[repr(C)]
+pub struct swr_files_menu_item {
+    pub id: swr_str,
+    pub label: swr_str,
+    pub icon: swr_str,
+    pub shortcut: swr_str,
+    pub destructive: i32,
+    pub separator: i32,
+    pub checked: i32,
+}
+
+#[repr(C)]
+pub struct swr_files_panel_extra {
+    pub section: swr_str,
+    pub action_id: swr_str,
+    pub label: swr_str,
+    pub icon: swr_str,
+}
+
+#[repr(C)]
+pub struct swr_files_settings_page {
+    pub id: swr_str,
+    pub title: swr_str,
+    pub icon: swr_str,
 }
 
 /// Content controls (swr.h swr_control_op): one call, the fields each op reads listed there.
@@ -398,6 +494,8 @@ pub const CONTROL_CHIP_WIDTH: u32 = 16;
 pub const CONTROL_SEGMENTED_WIDTH: u32 = 17;
 pub const CONTROL_SEEK_SLIDER: u32 = 18;
 pub const CONTROL_TOAST: u32 = 19;
+pub const CONTROL_DRAG_TEXT: u32 = 20;
+pub const CONTROL_DROP_TEXT: u32 = 21;
 
 #[repr(C)]
 pub struct swr_control_item {
@@ -935,6 +1033,7 @@ pub const PERM_LAUNCH: u32 = 1 << 4;
 pub const PERM_FILES: u32 = 1 << 5;
 pub const PERM_NET: u32 = 1 << 6;
 pub const PERM_MEDIA: u32 = 1 << 7;
+pub const PERM_MOUNTS: u32 = 1 << 8;
 
 // ---- helpers ----------------------------------------------------------------------------------
 
@@ -1056,11 +1155,14 @@ mod abi_tests {
         assert_eq!(offset_of!(swr_bar_state, media), 80);
         assert_eq!(offset_of!(swr_bar_state, open_popout), 112);
         assert_eq!(size_of::<swr_face>(), 48);
-        assert_eq!(size_of::<swr_host>(), 648);
+        assert_eq!(size_of::<swr_host>(), 672);
+        assert_eq!(offset_of!(swr_host, bar_layout), 656);
+        assert_eq!(offset_of!(swr_host, bar_widget_publish), 664);
         assert_eq!(offset_of!(swr_host, control_ex), 616);
         assert_eq!(offset_of!(swr_host, stacks), 624);
         assert_eq!(offset_of!(swr_host, locale), 632);
         assert_eq!(offset_of!(swr_host, is_rtl), 640);
+        assert_eq!(offset_of!(swr_host, files_host), 648);
         assert_eq!(size_of::<swr_control_call>(), 176);
         assert_eq!(size_of::<swr_control_item>(), 56);
         assert_eq!(offset_of!(swr_control_call, a), 136);

@@ -26,6 +26,13 @@ else()
     message(WARNING "libbpf not found: stillwater-netmon is not built")
 endif()
 
+# The plugin compiler (wasm-compiler/): the runtime library is opened at run time.
+add_executable(stillwater-wasm-compiler wasm-compiler/compiler.cpp)
+target_include_directories(stillwater-wasm-compiler PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../crates/plugin-runtime/include)
+target_compile_definitions(stillwater-wasm-compiler PRIVATE
+    STILLWATER_WASM_LIBRARY="${STILLWATER_PREFIX}/lib/stillwater/libstillwater_wasm.so")
+target_link_libraries(stillwater-wasm-compiler PRIVATE ${CMAKE_DL_LIBS})
+
 # The apps' encrypted storage (docs/storage.md): the root daemon, its PAM module, the key store's test.
 # libcrypto (AES-GCM, HMAC) and libargon2 (Argon2id) are both opened at run time: distributions ship
 # OpenSSL 3 or 4 under different sonames (keystore.cpp). Only OpenSSL's headers are needed here.
@@ -37,7 +44,12 @@ if(OPENSSL_FOUND)
     set_target_properties(swstorage_keystore PROPERTIES POSITION_INDEPENDENT_CODE ON)
     add_executable(stillwater-storaged storage/storaged.cpp)
     target_link_libraries(stillwater-storaged PRIVATE swstorage_keystore)
-    target_compile_definitions(stillwater-storaged PRIVATE STILLWATER_BINDIR="${STILLWATER_PREFIX}/bin")
+    # The setgid door to it (storage_pass.cpp): no library but libc's and libstdc++'s.
+    add_executable(stillwater-storage-pass storage/storage_pass.cpp)
+    target_link_options(stillwater-storage-pass PRIVATE -static-libstdc++ -static-libgcc)
+    set(SW_STORAGED_SOCKET "/run/stillwater-storaged.sock" CACHE STRING "Where stillwater-storage-pass finds the daemon")
+    target_compile_definitions(stillwater-storage-pass PRIVATE STILLWATER_BINDIR="${STILLWATER_PREFIX}/bin"
+        STILLWATER_STORAGED_SOCKET_PATH="${SW_STORAGED_SOCKET}")
     add_library(pam_stillwater_storage MODULE storage/pam_stillwater_storage.cpp)
     target_link_libraries(pam_stillwater_storage PRIVATE pam)
     set_target_properties(pam_stillwater_storage PROPERTIES PREFIX "" CXX_VISIBILITY_PRESET hidden)

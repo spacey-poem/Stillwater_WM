@@ -7,18 +7,22 @@
 //   keys     every key while it is open: a text field's, else the plugin's; Escape closes
 //   close    the button again, a press outside, Escape, the plugin (surface.close) or its end;
 //            the plugin's object is dropped at once, the card fades out on its own
+//   text drags  in and out of it (plugins/draw.hpp): a drag held over its bar button opens it
+//            (glue/drag_hover_glue.cpp)
 #pragma once
 
 #include "ext/ext_internal.hpp"
+#include "ui/dnd.hpp"
 #include "ui/hero.hpp"
 #include "ui/popout_frame.hpp"
 
 namespace stillwater::ext {
 
-class Popout {
+class Popout final : public ui::DropTarget, public ui::DragSource {
 public:
-    Popout(const stillwater::Host &host, ui::Gpu &gpu, Instance &inst, const plugins::BarWidgetDecl &d);
-    ~Popout();
+    // `dnd` may be null (no drag and drop).
+    Popout(const stillwater::Host &host, ui::Gpu &gpu, ui::Dnd *dnd, Instance &inst, const plugins::BarWidgetDecl &d);
+    ~Popout() override;
     Popout(const Popout &) = delete;
     Popout &operator=(const Popout &) = delete;
 
@@ -46,6 +50,13 @@ public:
     bool settled(ms_handle node);
     void paint(const ms_canvas_target &t);
 
+    uint32_t dndOver(double x, double y, const std::vector<std::string_view> &mimes, uint32_t actions, bool own, uint32_t &mime) override;
+    void dndLeave() override;
+    void dndDrop(double x, double y, std::string_view mime, std::string_view data, uint32_t action, bool own) override;
+    void dndEnd(bool dropped, uint32_t action) override;
+    // A press in surface `s` became a text drag (Owner::startTextDrag); false if `s` isn't this popout's.
+    bool startTextDrag(const Surface &s, const std::string &text, const kit::Box &box, float hotX, float hotY);
+
 private:
     void destroyNode();
     void dropSurface();
@@ -54,6 +65,7 @@ private:
 
     const stillwater::Host &host_;
     ui::Gpu &gpu_;
+    ui::Dnd *dnd_;
     Instance *inst_;
     plugins::BarWidgetDecl decl_;
     std::string key_;

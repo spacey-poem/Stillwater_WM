@@ -32,6 +32,7 @@ public:
     zwp_text_input_manager_v3 *texts = nullptr;
     zwp_pointer_gestures_v1 *gestures = nullptr;
     int width = 960, height = 640;
+    int outputWidth = 0;  // logical width of the active output (0 until known)
     float scale = 1;
     bool running = true, configured = false, maximized = false, fullscreen = false, ready = true, blur = false;
     std::function<void()> changed;
@@ -63,5 +64,15 @@ private:
     zwp_idle_inhibit_manager_v1 *idleInhibitManager_ = nullptr;
     zwp_idle_inhibitor_v1 *idleInhibitor_ = nullptr;
     wl_callback *frame_ = nullptr;
+    struct Output {
+        Display *disp = nullptr;
+        wl_output *proxy = nullptr;
+        uint32_t name = 0;
+        int32_t modeW = 0;
+        int32_t scale = 1;
+    };
+    std::vector<Output *> outputs_;
+    wl_output *activeOutput_ = nullptr;
+    void refreshOutputWidth();
 };
 }  // namespace files::wl

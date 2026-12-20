@@ -1,0 +1,132 @@
+package stillwater:plugin@1.0.0;
+
+/// Host services for `world files-plugin` (stillwater-files-neo). Signing in and mounts need the
+/// `mounts` permission; without it those calls fail or answer with nothing.
+interface files-host {
+    /// Wake the Files UI thread to repaint / re-query.
+    wake: func();
+    /// Ask Files to navigate to `path`.
+    navigate: func(path: string);
+
+    /// Read a file from the plugin package's `assets/` directory.
+    read-asset: func(path: string) -> result<list<u8>, string>;
+
+    /// Start a one-shot OAuth 2.0 loopback HTTP listener on 127.0.0.1:0.
+    /// Returns the bound port.
+    oauth-listen: func() -> result<u16, string>;
+    /// It answers one `GET /callback?...` and gives up after 10 minutes.
+    /// Poll for the OAuth redirect query string (e.g. "code=...&state=...").
+    /// Returns none while waiting; once a result is returned, the listener closes.
+    oauth-poll: func() -> option<result<string, string>>;
+    /// Cancel any active OAuth loopback listener.
+    oauth-cancel: func();
+
+    /// Return the base runtime directory for this user's mounts (e.g. $XDG_RUNTIME_DIR/myshell-drive).
+    mount-base: func() -> string;
+    /// List this plugin's own active FUSE mountpoints matching `fstype` under `mount-prefix`.
+    fuse-mounts: func(fstype: string, mount-prefix: string) -> list<string>;
+    /// Unmount one of this plugin's own mountpoints (after locking any active vault on it).
+    fuse-unmount: func(mountpoint: string) -> result<_, string>;
+
+    /// Start an allow-listed mount helper ("myshell-drive") for `account-id` at `mountpoint`
+    /// with `token-json` (written mode 0600 to the helper's config dir). `account-id` is `gdrive-` and
+    /// letters, digits, `.`, `-`, `_`; `mountpoint` is `<mount-base>/<one name>`; the token's
+    /// `token_uri` must be Google's. The account is this plugin's from then on, no other's. Call it for
+    /// every account when the service starts: one that is mounted already is left as it is.
+    mount-helper-start: func(helper: string, account-id: string, mountpoint: string, token-json: string) -> result<_, string>;
+    /// Remove the helper's stored token/config for `account-id` on sign-out.
+    mount-helper-forget: func(helper: string, account-id: string) -> result<_, string>;
+    /// Check status of `mount-helper-start` for `account-id`: (starting, last-error).
+    mount-helper-status: func(account-id: string) -> tuple<bool, string>;
+
+    /// Read up to `max-bytes` from a file inside one of this plugin's own active mounts (no link leads out).
+    read-mounted-file: func(path: string, max-bytes: u32) -> result<list<u8>, string>;
+}
+
+/// Exported by `files.wasm` (`world files-provider`), run by stillwater-files-neo.
+interface files-provider {
+    record place-item {
+        id: string,
+        section: string,
+        name: string,
+        icon: string,
+        path: string,
+        subtitle: string,
+        ejectable: bool,
+        removable: bool,
+        busy: bool,
+    }
+
+    record named-root {
+        path: string,
+        name: string,
+        icon: string,
+    }
+
+    record crumb {
+        name: string,
+        path: string,
+    }
+
+    record file-item {
+        name: string,
+        display-name: string,
+        path: string,
+        icon: string,
+        is-dir: bool,
+        is-link: bool,
+        is-hidden: bool,
+        kind: string,
+        mime: string,
+        size: string,
+        size-bytes: s64,
+        modified: string,
+        mtime-sec: s64,
+        permissions: string,
+        source: string,
+        source-icon: string,
+    }
+
+    record menu-item {
+        id: string,
+        label: string,
+        icon: string,
+        shortcut: string,
+        destructive: bool,
+        separator: bool,
+        checked: bool,
+    }
+
+    record panel-extra {
+        section: string,
+        action-id: string,
+        label: string,
+        icon: string,
+    }
+
+    record settings-page-decl {
+        id: string,
+        title: string,
+        icon: string,
+    }
+
+    id: func() -> string;
+    display-name: func() -> string;
+    sidebar-section: func() -> string;
+
+    sidebar-places: func() -> list<place-item>;
+    named-roots: func() -> list<named-root>;
+    can-handle: func(path: string) -> bool;
+    crumbs: func(path: string) -> list<crumb>;
+    load: func(path: string, show-hidden: bool) -> option<list<file-item>>;
+    refresh: func() -> bool;
+
+    panel-extras: func(path: string) -> list<panel-extra>;
+    context-menu-items: func(paths: list<string>, current-dir: string) -> list<menu-item>;
+    execute-action: func(action-id: string, paths: list<string>, current-dir: string) -> bool;
+
+    tick: func();
+    on-service-start: func();
+
+    settings-pages: func() -> list<settings-page-decl>;
+}

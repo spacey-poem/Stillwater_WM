@@ -1,0 +1,14 @@
+[Unit]
+Description=Stillwater plugin compiler socket
+
+[Socket]
+ListenStream=/run/stillwater-wasm.sock
+RemoveOnStop=yes
+SocketMode=0666
+# One process per request (compiler.cpp); a request past the limit is turned away and its app
+# compiles for itself.
+Accept=yes
+MaxConnections=4
+
+[Install]
+WantedBy=sockets.target

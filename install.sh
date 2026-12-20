@@ -274,7 +274,7 @@ JOBS=${JOBS:-$(nproc)}
 # The interface layer alone gets the absolute installed path: the core loads a copy of it from
 # $XDG_RUNTIME_DIR (hot reload), where $ORIGIN would point.
 mkdir -p build
-cmake -S . -B build/cpp-install -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF \
+cmake -S . -B build/cpp-install -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF -DMYSHELL_DEV_OVERRIDES=OFF \
     -DMYSHELL_PROTOCOLS_DIR="$PROTOCOLS_DIR" \
     -DMYSHELL_AUTOCORRECT_DATA_DIR="$PREFIX/share/myshell-autocorrect" \
     -DMYSHELL_SKIA_DIR="$SKIA_DIR" -DMYSHELL_SKIA_RPATH:STRING='$ORIGIN/../lib/stillwater/skia' \
@@ -433,7 +433,9 @@ if [ -n "$FFMPEG_DIR" ]; then
 fi
 # Plugin apps (docs/plugins.md, "Apps"): the bar's openers start it (stillwater-app <package> <app>).
 if [ -x build/cpp-install/tools/app-host/stillwater-app ]; then
-    put 755 build/cpp-install/tools/app-host/stillwater-app "$PREFIX/bin/stillwater-app"
+    # 711, nobody's to read: the kernel then lets no other program of the person look into it while it
+    # runs (docs/storage.md "Who can reach a space"). Files the same.
+    put 711 build/cpp-install/tools/app-host/stillwater-app "$PREFIX/bin/stillwater-app"
     [ -f tools/app-host/stillwater-web-resolver ] && put 755 tools/app-host/stillwater-web-resolver "$PREFIX/share/stillwater/stillwater-web-resolver"
     [ -f tools/app-host/stillwater-media-extract ] && put 755 tools/app-host/stillwater-media-extract "$PREFIX/share/stillwater/stillwater-media-extract"
 fi
@@ -444,6 +446,27 @@ fi
 if [ "$wasm_ok" = 1 ] && [ -f "$CARGO_OUT/libstillwater_wasm.so" ]; then
     put 755 "$CARGO_OUT/libstillwater_wasm.so" "$PREFIX/lib/stillwater/libstillwater_wasm.so"
 fi
+# Preinstalled packages (docs/plugins.md "Preinstalled packages"): shipped root-owned, run as a third
+# party's. Signed with the project's key (.secrets/signing.key, or STILLWATER_SIGNING_KEY) when there is
+# one: then only updates signed with it go over them, and their storage is that key's. Without a key they
+# ship unsigned and only the next install changes them.
+preinstalled_key=${STILLWATER_SIGNING_KEY:-$PWD/.secrets/signing.key}
+put_preinstalled() {
+    local dir=$1
+    local id; id=$(basename "$dir")
+    rm -f "$dir/SIGNATURE"
+    if [ -f "$preinstalled_key" ] && [ -x build/cpp-install/libs/plugins/stillwater-pkg ]; then
+        STILLWATER_SIGNING_KEY="$preinstalled_key" build/cpp-install/libs/plugins/stillwater-pkg sign "$dir" >/dev/null ||
+            echo "note: $id was not signed" >&2
+    else
+        echo "note: $id ships unsigned (no $preinstalled_key): it takes no updates" >&2
+    fi
+    # Every file of the folder (a signature names them all).
+    local f
+    while IFS= read -r f; do
+        put 644 "$dir/$f" "$PREFIX/share/stillwater/preinstalled/$id/$f"
+    done < <(cd "$dir" && find . -type f ! -name '.*' | sed 's#^\./##' | sort)
+}
 # System plugin packages (enabled the first time they are seen: manifest enabledByDefault). The
 # scratchpad replaced the built-in one; it needs wasm-tools and Rust's wasm32 target to build.
 wasm_missing=()
@@ -470,9 +493,16 @@ if [ ${#wasm_missing[@]} -gt 0 ]; then
 elif ! packages/scratchpad/build.sh build/plugin-pkg >build/scratchpad-build.log 2>&1; then
     echo "note: the scratchpad package did not build (build/scratchpad-build.log): no scratchpad" >&2
 else
-    for f in manifest.json app.wasm shell.wasm; do
-        put 644 "build/plugin-pkg/dev.stillwater.scratchpad/$f" "$PREFIX/share/stillwater/plugins/dev.stillwater.scratchpad/$f"
-    done
+    put_preinstalled build/plugin-pkg/dev.stillwater.scratchpad
+fi
+# Tidebar (sdk/examples/sealed-bar): a sealed bottom bar, preinstalled; on, not in use until picked in
+# Settings > Desktop > Bar styles from plugins.
+if [ ${#wasm_missing[@]} -eq 0 ]; then
+    if ! sdk/examples/sealed-bar/build.sh build/plugin-pkg >build/tidebar-build.log 2>&1; then
+        echo "note: Tidebar did not build (build/tidebar-build.log)" >&2
+    else
+        put_preinstalled build/plugin-pkg/dev.example.tidebar
+    fi
 fi
 # The music player (packages/music): a system package too, off until turned on in Settings > Plugins.
 if [ ${#wasm_missing[@]} -eq 0 ]; then
@@ -505,7 +535,7 @@ else
 fi
 rm -rf "$app_sdk_tmp"
 if [ -n "$files_bin" ]; then
-    put 755 "$files_bin" "$PREFIX/bin/stillwater-files-neo"
+    put 711 "$files_bin" "$PREFIX/bin/stillwater-files-neo"
     # Archives as folders (tools/archive): Files looks beside itself first
     if [ -x build/cpp-install/tools/files-neo/myshell-archive ]; then
         put 755 build/cpp-install/tools/files-neo/myshell-archive "$PREFIX/bin/myshell-archive"

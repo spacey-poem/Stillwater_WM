@@ -3,6 +3,7 @@
 #include "wl.hpp"
 
 #include "plugins/image.hpp"
+#include "plugins/signature.hpp"
 #include "plugins/lang_config.hpp"
 #include "plugins/package.hpp"
 #include "plugins/storage_client.hpp"
@@ -25,6 +26,9 @@
 #include <filesystem>
 #include <poll.h>
 #include <spawn.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <unistd.h>
 #include <time.h>
 
 extern char **environ;
@@ -37,6 +41,31 @@ namespace kit = stillwater::ui::kit;
 namespace sto = stillwater::storage;
 
 namespace {
+
+// One line to the interface layer's socket (myshell-wm.sock); no reply read.
+bool sendWm(const std::string &line) {
+    const char *rt = std::getenv("XDG_RUNTIME_DIR"), *env = std::getenv("MYSHELL_WM_SOCKET");
+    std::string path = env && *env ? (env[0] == '/' ? std::string(env) : rt && *rt ? std::string(rt) + "/" + env : "")
+                       : rt && *rt ? std::string(rt) + "/myshell-wm.sock" : "";
+    if (path.empty() || path.size() >= sizeof(sockaddr_un::sun_path)) return false;
+    const int fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) return false;
+    sockaddr_un addr{};
+    addr.sun_family = AF_UNIX;
+    std::memcpy(addr.sun_path, path.c_str(), path.size() + 1);
+    const std::string msg = line + "\n";
+    const bool ok = ::connect(fd, reinterpret_cast<const sockaddr *>(&addr), sizeof(addr)) == 0 &&
+                    ::send(fd, msg.data(), msg.size(), MSG_NOSIGNAL) == ssize_t(msg.size());
+    ::close(fd);
+    return ok;
+}
+
+// The registry's id for a package's bar style (the interface layer's ext::styleIdFor).
+std::string barStyleId(const std::string &pkg, const std::string &style) {
+    std::string id = "ext-";
+    for (char c : pkg) id += c == '.' ? '-' : c;
+    return id + "-" + style;
+}
 
 constexpr float kW = 520, kH = 620, kPad = 24, kFooterH = 76, kRow = 52;
 
@@ -162,10 +191,21 @@ private:
                  !plugins::parseManifest(text, m_, error_))
             if (error_.empty()) error_ = "its manifest can't be read";
         if (!error_.empty()) return;
+        // Who made it, and whether it may take this id's place (an image already in its folder has it).
+        std::string why;
+        if (!img::signer(image_, idx, publisher_, error_)) return;
+        switch (img::claim(m_, publisher_, why)) {
+        case img::Claim::Refused: error_ = why + "."; return;
+        case img::Claim::Unconfirmed: unconfirmed_ = why + ". It gets what the installed one may do, and its data. Go on only if you know where it comes from."; break;
+        case img::Claim::New: break;
+        }
         for (const auto &p : plugins::discover())
             if (p.manifest.id == m_.id) installedVersion_ = p.manifest.version.empty() ? "?" : p.manifest.version;
+        publisherLine_ = publisher_.empty() ? stillwater::i18n::tr("installer.unsigned", "Not signed: nothing says who made it, or later who made an update")
+                                            : stillwater::i18n::tr("installer.signed", "Signed by its author: only they can update it") + " (" +
+                                                  plugins::signature::fingerprint(publisher_) + ")";
         // Everything it asks for, in words.
-        for (uint32_t bit = 1; bit && bit <= plugins::PermMedia; bit <<= 1) {
+        for (uint32_t bit = 1; bit && bit <= plugins::PermLast; bit <<= 1) {
             if (!(m_.permissions & bit)) continue;
             Ask a{plugins::permIcon(bit), plugins::permTitle(bit), plugins::permDetail(bit)};
             if (bit == plugins::PermFiles && !m_.folders.empty()) {
@@ -180,6 +220,9 @@ private:
             }
             asks_.push_back(std::move(a));
         }
+        for (const auto &b : m_.barStyles)
+            asks_.push_back({"dock_to_bottom", "A bar style: " + (b.title.empty() ? b.id : b.title),
+                             "It paints only the bar's look; the system draws what is on it"});
         if (!m_.appPart.empty()) {
             const sto::State s = sto::state();
             asks_.push_back({"lock", "Its own encrypted storage",
@@ -222,6 +265,7 @@ private:
         // Its storage now, while the person watches (the first image takes a moment to make).
         if (!m_.appPart.empty() && sto::state() == sto::State::Unlocked) {
             std::string why;
+            sto::setPublisher(publisher_);
             if (const int fd = sto::openApp(m_.id, why); fd >= 0) ::close(fd);
             else storageNote_ = "Its storage isn't ready: " + why;
         }
@@ -235,6 +279,10 @@ private:
         else if (std::string rest; e.under("inst/action/", &rest) && state_ == State::Review) {
             const size_t i = size_t(std::atoi(rest.c_str()));
             if (i < actionOn_.size()) actionOn_[i] = !actionOn_[i];
+        }
+        else if (e.is("inst/usebar") && !m_.barStyles.empty()) {
+            sendWm("SET_BAR_STYLE " + barStyleId(m_.id, m_.barStyles.front().id));
+            done_ = true;
         }
         else if (e.is("inst/open")) {
             if (!m_.apps.empty()) spawn({"stillwater-app", m_.id, m_.apps.front().id});
@@ -292,13 +340,17 @@ private:
             if (!error_.empty()) {
                 para(error_, kit::type::bodyMedium, P.errorColor, 6);
             } else if (state_ == State::Done) {
-                para(m_.apps.empty() ? "It is on: Settings > Plugins shows it and what it may do."
+                if (!m_.barStyles.empty() && m_.apps.empty())
+                    para("It is on. Use its bar now, or later from Settings > Desktop > Bar styles from plugins.", kit::type::bodyMedium, P.colorOnSurface, 3);
+                else para(m_.apps.empty() ? "It is on: Settings > Plugins shows it and what it may do."
                                      : "It is on, with what it asked for. Open it now, or later from your apps.",
                      kit::type::bodyMedium, P.colorOnSurface, 3);
                 if (!storageNote_.empty()) para(storageNote_, kit::type::bodySmall, P.colorOnSurfaceVariant, 3);
                 para("Settings > Plugins changes what it may do, or turns it off.", kit::type::bodySmall, P.colorOnSurfaceVariant, 2);
             } else {
+                if (!unconfirmed_.empty()) para(unconfirmed_, kit::type::bodyMedium, P.errorColor, 6);
                 if (!m_.description.empty()) para(m_.description, kit::type::bodyMedium, P.colorOnSurface, 4);
+                para(publisherLine_, kit::type::bodySmall, P.colorOnSurfaceVariant, 2);
                 cy += 6;
                 kit::label(ui_, asks_.empty() ? stillwater::i18n::tr("installer.asksNothing", "It asks for nothing")
                                               : stillwater::i18n::tr("installer.asksHeading", "It will be able to"),
@@ -388,9 +440,14 @@ private:
             const kit::PillSpec wait{.text = stillwater::i18n::tr("installer.installing", "Installing") + "…", .variant = kit::PillVariant::Tonal, .compact = false, .enabled = false};
             pills(wait, "inst/wait", nullptr, {});
         } else if (state_ == State::Done) {
-            const kit::PillSpec open{.text = stillwater::i18n::tr("common.open", "Open"), .variant = kit::PillVariant::Filled, .compact = false};
             const kit::PillSpec close{.text = stillwater::i18n::tr("common.close", "Close"), .variant = kit::PillVariant::Text, .compact = false};
-            pills(open, "inst/open", &close, "inst/close");
+            if (!m_.barStyles.empty() && m_.apps.empty()) {
+                const kit::PillSpec use{.text = stillwater::i18n::tr("installer.useBar", "Use this bar"), .variant = kit::PillVariant::Filled, .compact = false};
+                pills(use, "inst/usebar", &close, "inst/close");
+            } else {
+                const kit::PillSpec open{.text = stillwater::i18n::tr("common.open", "Open"), .variant = kit::PillVariant::Filled, .compact = false};
+                pills(open, "inst/open", &close, "inst/close");
+            }
         } else {
             const kit::PillSpec close{.text = stillwater::i18n::tr("common.close", "Close"), .variant = kit::PillVariant::Filled, .compact = false};
             pills(close, "inst/close", nullptr, {});
@@ -407,7 +464,7 @@ private:
     kit::Ui ui_;
     std::unique_ptr<Window> wl_;
     plugins::Manifest m_;
-    std::string error_, installedVersion_, storageNote_;
+    std::string error_, installedVersion_, storageNote_, publisher_, publisherLine_, unconfirmed_;
     std::vector<Ask> asks_;
     std::vector<bool> actionOn_;  // each of m_.fileActions: the switch
     State state_ = State::Review;

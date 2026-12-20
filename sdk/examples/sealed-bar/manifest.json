@@ -1,0 +1,24 @@
+{
+  "id": "dev.example.tidebar",
+  "name": "Tidebar",
+  "version": "0.1.0",
+  "enabledByDefault": true,
+  "sdk": "^1.0",
+  "author": "Example",
+  "description": "A tall bottom bar with a frosted tide line. Draws only the bar's look.",
+  "parts": { "shell": "shell.wasm" },
+  "contributes": {
+    "barStyles": [
+      { "id": "tide", "title": "Tidebar", "description": "A 56 px bottom bar with a tide line",
+        "edge": "bottom", "frame": "fused", "thickness": 56,
+        "sealed": { "iconSize": 30, "spacing": 6, "radius": 12, "padding": 10, "indicator": "line",
+          "statusIcons": {
+            "notifications": { "light": "assets/status/bell-light.svg", "dark": "assets/status/bell-dark.svg" },
+            "wifi": { "light": "assets/status/wifi-3-light.svg", "dark": "assets/status/wifi-3-dark.svg" },
+            "wifi_2_bar": { "light": "assets/status/wifi-2-light.svg", "dark": "assets/status/wifi-2-dark.svg" },
+            "wifi_1_bar": { "light": "assets/status/wifi-1-light.svg", "dark": "assets/status/wifi-1-dark.svg" }
+          } } }
+    ],
+    "commands": [ { "id": "spy", "title": "What can this plugin see? (tests)" } ]
+  }
+}

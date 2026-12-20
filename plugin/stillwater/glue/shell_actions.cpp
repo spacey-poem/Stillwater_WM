@@ -291,8 +291,8 @@ bool Interface::runQuickAction(const std::string &action, bool held, const std::
         shotCommand(held ? "menu " + key : "window");  // while recording, "window" stops it
         return true;
     }
-    if (action == "scratchpad") return extShortcutRun(kScratchpadShortcut, key);  // its old id
-    if (action.rfind("ext:", 0) == 0) return extShortcutRun(action, key);         // a plugin's shortcut
+    // A plugin's shortcut (also under a built-in's old id that became a plugin's).
+    if (const std::string now = launcher::currentAction(action); now.rfind("ext:", 0) == 0) return extShortcutRun(now, key);
     if (action == "notifications") {
         if (!notifyFlag_) return false;
         notifyCommand("toggle");
@@ -334,7 +334,7 @@ std::vector<std::string> Interface::shownBarActions() const { return shownBarAct
 std::vector<std::string> Interface::shownBarActions(const std::vector<std::string> &stored) const {
     std::vector<std::string> out;
     for (std::string id : stored) {
-        if (id == "scratchpad") id = kScratchpadShortcut;  // the built-in's pin, now the plugin's
+        id = launcher::currentAction(id);  // a built-in's old pin, now a plugin's
         if (quickIcon(id).empty() || std::find(out.begin(), out.end(), id) != out.end()) continue;
         out.push_back(std::move(id));
     }
@@ -342,10 +342,9 @@ std::vector<std::string> Interface::shownBarActions(const std::vector<std::strin
 }
 
 std::string Interface::storedPin(const std::string &id) const {
-    if (id == kScratchpadShortcut) {
-        const auto stored = barQuickActions();
-        if (std::find(stored.begin(), stored.end(), "scratchpad") != stored.end()) return "scratchpad";
-    }
+    // Pinned under an old id: that's the entry to toggle.
+    for (const std::string &stored : barQuickActions())
+        if (stored != id && launcher::sameAction(stored, id)) return stored;
     return id;
 }
 

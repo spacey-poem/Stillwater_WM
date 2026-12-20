@@ -34,6 +34,7 @@
 #ifdef MYSHELL_HAVE_SKIA
 #include "ui/hero.hpp"
 #include "ui/screencast.hpp"
+#include "ui/scroll_capture.hpp"
 #include "ui/screenshot.hpp"
 #include "ui/screenshot_menu.hpp"
 #include "ui/shot_render.hpp"
@@ -59,7 +60,9 @@ std::string quoted(const std::string &s) {
     return o + "'";
 }
 
-// ~/Pictures, or what xdg-user-dirs says (XDG_PICTURES_DIR="$HOME/...").
+}  // namespace
+
+// ~/Pictures, or what xdg-user-dirs says (XDG_PICTURES_DIR="$HOME/..."). Also scroll_capture_glue.cpp's.
 std::string picturesDir() {
     const stillwater::account::Paths acct = stillwater::account::current();
     const std::string h = acct.home.empty() ? "/tmp" : acct.home;
@@ -73,6 +76,8 @@ std::string picturesDir() {
     }
     return h + "/Pictures";
 }
+
+namespace {
 
 // ScreenshotManager::sanitizeFolderName: a client's app id is never trusted as a path component.
 // Letters, digits (any UTF-8 byte past ASCII counts), '.', '-', '_' and spaces stay; runs of
@@ -139,6 +144,7 @@ void Interface::shotStart() {
         shotMenu_->setHandler([this](const std::string &what) {
             if (what == "screen") shotCaptureScreen();
             else if (what == "screencast") castOpen();
+            else if (what == "scroll" && scrollCapUi_) scrollCapUi_->begin();
         });
     }
     if (!castOverlay_) {
@@ -149,6 +155,14 @@ void Interface::shotStart() {
         });
         if (castProcess_) castOverlay_->recording(castRegion_, castStart_);  // across a reload
     }
+    if (!scrollCapUi_) {
+        scrollCapUi_ = new ui::ScrollCaptureOverlay(host, *gpu_);
+        scrollCapUi_->setHitTest([this](double x, double y) { return scrollCapWindowAt(x, y); });
+        scrollCapUi_->setHandler([this](const ui::ScrollCapAction &a) {
+            if (a.verb == "pick") scrollCapPick(a.x, a.y);
+            else if (a.verb != "cancel") scrollCapUiAction(a.verb);
+        });
+    }
     castProbe();
     shotFlag_ = false;  // said again by skiaBarSync
 }
@@ -158,6 +172,8 @@ void Interface::shotStop() {
     shotEditor_ = nullptr;
     delete shotMenu_;
     shotMenu_ = nullptr;
+    delete scrollCapUi_;
+    scrollCapUi_ = nullptr;
     delete castOverlay_;  // a recording goes on (the core's); its frame and pill come back with the next
     castOverlay_ = nullptr;
     shotRequest_ = 0;
@@ -198,10 +214,20 @@ void Interface::shotSync(const ui::PopoutFrame &frame, bool on) {
         cc.radius = windowRadius;
         castOverlay_->update(cc);
     }
+    if (scrollCapUi_) {
+        ui::ScrollCapConfig sc;
+        sc.theme = theme;
+        sc.x = world.output.rect.x, sc.y = world.output.rect.y, sc.w = world.output.rect.w, sc.h = world.output.rect.h;
+        sc.scale = scale;
+        sc.z = heights_.zFor(3.f);
+        sc.radius = windowRadius;
+        scrollCapUi_->update(sc);
+    }
     if (shotMenu_) {
         ui::ShotMenuConfig mc;
         mc.frame() = frame;
         mc.castEnabled = castAvailable() && !castRecording();
+        mc.scrollEnabled = host.hasWindowProbe();
         shotMenu_->update(mc);
         shotMenu_->setGlass(popoutGlass(theme, shotMenu_->box()));
     }
@@ -300,7 +326,10 @@ void Interface::shotAction(const ui::ShotAction &a) {
                                          " 2> " + quoted(base + "-ocr.err"),
                                      "shot-ocr");
         if (!shotOcr_ && shotEditor_) shotEditor_->ocrDone({}, "Could not start tesseract.");
+    } else if (a.verb == "stop") {
+        scrollCapEditorAction("stop");
     } else if (a.verb == "closed") {
+        scrollCapEditorAction("closed");
         shotAppId_.clear();
     }
 }
@@ -361,6 +390,10 @@ void Interface::shotCommand(std::string_view args) {
 
 bool Interface::shotPointer(double x, double y) {
     if (shotMenu_) shotMenu_->pointer(x, y);
+    if (scrollCapUi_) {
+        scrollCapUi_->pointer(x, y);
+        if (scrollCapUi_->picking()) return true;  // picking covers everything
+    }
     if (castOverlay_) {
         castOverlay_->pointer(x, y);
         if (castOverlay_->selecting()) return true;  // placing a region covers everything
@@ -371,6 +404,9 @@ bool Interface::shotPointer(double x, double y) {
 }
 
 bool Interface::shotButton(uint32_t button, bool pressed) {
+    if (scrollCapUi_ && scrollCapUi_->button(button, pressed)) return true;
+    // A click elsewhere stops a running capture (nothing saved); over the editor it's the editor's.
+    if (!(shotEditor_ && shotEditor_->busy())) scrollCapButton(pressed);
     if (castOverlay_ && castOverlay_->button(button, pressed)) return true;
     if (shotEditor_ && shotEditor_->button(button, pressed)) return true;
     return shotMenu_ && shotMenu_->button(button, pressed);
@@ -379,6 +415,7 @@ bool Interface::shotButton(uint32_t button, bool pressed) {
 bool Interface::shotAxis(double dy, int32_t v120y, uint32_t source) { return shotEditor_ && shotEditor_->axis(dy, v120y, source); }
 
 bool Interface::shotKey(uint32_t sym, uint32_t mods) {
+    if (scrollCapUi_ && scrollCapUi_->key(sym)) return true;
     if (castOverlay_ && castOverlay_->key(sym, mods)) return true;
     if (shotEditor_ && shotEditor_->key(sym, mods)) return true;
     return shotMenu_ && shotMenu_->key(sym);
@@ -390,6 +427,7 @@ void Interface::shotKeyUp(uint32_t sym) {
 
 bool Interface::shotTimer(ms_handle t) {
     if (castTimer(t)) return true;
+    if (scrollCapUi_ && scrollCapUi_->timer(t)) return true;
     if (castOverlay_ && castOverlay_->timer(t)) return true;
     if (shotEditor_ && shotEditor_->timer(t)) return true;
     return shotMenu_ && shotMenu_->timer(t);
@@ -401,6 +439,7 @@ bool Interface::shotPaint(ms_handle node, const ms_canvas_target &t) {
     if (shotEditor_ && node == shotEditor_->canvas()) return shotEditor_->paint(t), true;
     if (shotMenu_ && node == shotMenu_->canvas()) return shotMenu_->paint(t), true;
     if (castOverlay_ && castOverlay_->owns(node)) return castOverlay_->paint(node, t), true;
+    if (scrollCapUi_ && scrollCapUi_->owns(node)) return scrollCapUi_->paint(node, t), true;
     return false;
 }
 
@@ -474,7 +513,10 @@ void Interface::onOutputCaptured(ms_handle, const ms_capture *cap) {
 bool Interface::shotProcessExit(ms_handle, int32_t) { return false; }
 void Interface::shotCommand(std::string_view) {}
 bool Interface::shotPointer(double, double) { return false; }
-bool Interface::shotButton(uint32_t, bool) { return false; }
+bool Interface::shotButton(uint32_t, bool pressed) {
+    scrollCapButton(pressed);
+    return false;
+}
 bool Interface::shotAxis(double, int32_t, uint32_t) { return false; }
 bool Interface::shotKey(uint32_t, uint32_t) { return false; }
 void Interface::shotKeyUp(uint32_t) {}
@@ -482,7 +524,6 @@ bool Interface::shotTimer(ms_handle) { return false; }
 bool Interface::shotSettled(ms_handle) { return false; }
 bool Interface::shotPaint(ms_handle, const ms_canvas_target &) { return false; }
 std::string Interface::shotMsg(std::string_view) {
-    (void)picturesDir;
     (void)sanitizeFolderName;
     (void)readFile;
     (void)writeFile;

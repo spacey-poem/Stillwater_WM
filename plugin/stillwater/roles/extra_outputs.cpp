@@ -2,8 +2,8 @@
 // ms_output_info; the main one holds the strip, the bars and the overview)
 // is one plain desktop of its own, out of the strip's workspaces:
 //  - its windows tile dwindle-style in its whole area (no bars there), at
-//    most its Settings' limit (ms_output_info.max_windows; unset: the
-//    strip's maxWindowsPerWorkspace), in its own px and at its own scale
+//    most what fits it, within its Settings' limit (roles/capacity.cpp:
+//    outLimit), in its own px and at its own scale
 //    (the core: item space MS_SPACE_OUTPUT(id), the window's surfaces enter
 //    that output and get its fractional scale);
 //  - a window gets there by being carried there (roles/tile_drag.cpp): the
@@ -42,7 +42,6 @@ namespace stillwater::iface {
 namespace {
 constexpr int kGap = 10;      // between tiles (tiling.cpp's)
 constexpr int kMargin = 5;    // between the tiles and the output's edge
-constexpr int kMaxTiles = 4;  // the most a tree holds
 constexpr float kSymbolW = 260.f, kSymbolH = 150.f;  // the symbolic's most, main px
 constexpr int kSymbolMargin = 28;                     // from the screen's edges
 constexpr uint32_t kLitMs = 700;                      // a drop's light on the symbol
@@ -68,11 +67,6 @@ bool Interface::offMainAt(double x, double y) const {
 ms_rect Interface::outTileArea(const OutputInfo &o) const {
     if (o.rect.w <= 2 * kMargin || o.rect.h <= 2 * kMargin) return {};
     return {kMargin, kMargin, o.rect.w - 2 * kMargin, o.rect.h - 2 * kMargin};
-}
-
-int Interface::outLimit(const OutputInfo &o) const {
-    const int n = o.maxWindows > 0 ? static_cast<int>(o.maxWindows) : settings_.maxWindowsPerWorkspace;
-    return std::clamp(n, 1, kMaxTiles);
 }
 
 std::vector<std::pair<uint64_t, ms_rect>> Interface::outTileRects(uint32_t id, const Dwindle &t) const {
@@ -155,7 +149,7 @@ bool Interface::outputWindow(uint32_t what, const Window &w) {
             tiles_[was].remove(w.id);
             layoutWorkspace(was);
         }
-        outTiles_[w.output].addWindow(w.id);
+        outTree(w.output).addWindow(w.id);
     }
     const uint32_t id = w.output ? w.output : in;
     if (in && !tiles(w)) {
@@ -176,7 +170,7 @@ bool Interface::outputWindow(uint32_t what, const Window &w) {
     }
     if (in && w.output && in != w.output) {
         outTiles_[in].remove(w.id);
-        outTiles_[w.output].addWindow(w.id);
+        outTree(w.output).addWindow(w.id);
         layoutOutput(in);
     }
     if ((w.output || in) && tiles(w) && w.mapped()) tiledMapped_.insert(w.id);
@@ -193,7 +187,7 @@ bool Interface::moveToOutput(uint64_t win, uint32_t id, const DwindleSlot *slot)
     const Window &w = it->second;
     const uint32_t from = outputOf(win);
     if (from == id) return true;
-    auto &tree = outTiles_[id];
+    auto &tree = outTree(id);
     if (static_cast<int>(tree.count()) >= outLimit(*o)) return false;
     if (from) {
         outTiles_[from].remove(win);
@@ -232,7 +226,7 @@ void Interface::outputToStrip(uint64_t win) {
     if (it->second.minimized()) return;  // its restore places it
     uint32_t at = firstFixed();
     if (!insertWorkspace(at)) return;
-    tiles_[at].addWindow(win);
+    tileTree(at).addWindow(win);
     host.item(it->second.surface, Item().space(at));
     host.moveToWorkspace(win, at);
     layoutWorkspace(at, win);
@@ -263,7 +257,7 @@ void Interface::onOutputs() {
             // A numbered monitor's: its number is on the strip again, with them (as many as it takes).
             if (number) {
                 const uint32_t at = ensureFixed(number);
-                if (at != kNoWorkspace && static_cast<int>(tiles_[at].count()) < settings_.maxWindowsPerWorkspace) {
+                if (at != kNoWorkspace && static_cast<int>(tiles_[at].count()) < mainLimit()) {
                     outputToWorkspace(win, at);
                     continue;
                 }
@@ -290,6 +284,7 @@ void Interface::onOutputs() {
         moveToOutput(win, home->id);  // erases its outHome_ entry
     }
     scheduleCleanup();  // settleNumbered(): a number that is a monitor's now
+    enforceLimits();    // a monitor that holds fewer now (roles/capacity.cpp)
     layoutOutputs();
     overviewParams();  // room for the symbolic, or none
     overviewChrome();

@@ -1,4 +1,5 @@
 #include "app.hpp"
+#include "compiled.hpp"
 #include "plugins/lang_config.hpp"
 #include "util/i18n.hpp"
 #include "util/json.hpp"
@@ -7,8 +8,11 @@
 #include "ui/kit/palette.hpp"
 #include "ui/skia_gpu.hpp"
 
+#include "include/core/SkBitmap.h"
 #include "include/core/SkCanvas.h"
 #include "include/core/SkColor.h"
+#include "include/core/SkFont.h"
+#include "include/core/SkRRect.h"
 #include "include/core/SkSurface.h"
 
 #include <chrono>
@@ -42,9 +46,10 @@ namespace {
 
 constexpr uint32_t kMinTimerMs = 16;
 constexpr uint32_t kEscape = 0xff1b;
-// The system does not support per-window resizes; keep edge resize handles disabled
-// behind this condition so per-window resizing can be re-enabled later if needed.
+// The edges don't resize app windows (the system lays them out); the bottom-right corner does: a
+// grip with no picture, only the resize pointer. True brings every edge back.
 constexpr bool kAllowWindowEdgeResize = false;
+constexpr double kGrip = 16;  // the bottom-right corner's grip, logical px square
 
 uint64_t monoMs() {
     timespec t{};
@@ -355,7 +360,7 @@ App::~App() {
 std::string App::load() {
     const plugins::Manifest &m = pkg_.manifest;
     for (const auto &w : m.warnings) log(2, "manifest: " + w);
-    const std::string wasm = pkg_.dir + "/" + m.appPart;
+    const std::string wasm = wasm_.empty() ? pkg_.dir + "/" + m.appPart : wasm_;
     const std::string data = plugins::dataDir(m.id);
     const std::string assets = pkg_.dir + "/assets";
     swr_plugin_config cfg{};
@@ -378,12 +383,15 @@ std::string App::load() {
     p = swr_plugin_load(&cfg, &table_, static_cast<draw::Owner *>(this), &err);
     if (!p) return take(err);
     swr_buf_free(&err);
+    const uint64_t t1 = nowMs();
+    const bool compiled = swr_plugin_compiled(p) != 0;
+    if (compiled) requestCompiledLater(wasm);  // for the next start
     swr_buf ierr{};
     const swr_status st = call("init", [&] { return swr_plugin_init(p, nullptr, &ierr); });
     const std::string why = take(ierr);
     if (st == SWR_ERR) return "init failed: " + why;
     if (st != SWR_OK) return deadWhy_.empty() ? "init failed" : deadWhy_;
-    log(1, "loaded in " + std::to_string(nowMs() - t0) + " ms");
+    log(1, "loaded in " + std::to_string(nowMs() - t0) + " ms (" + (compiled ? "compiled here" : "compiled ahead") + ", " + std::to_string(t1 - t0) + " ms)");
     return {};
 }
 
@@ -494,6 +502,37 @@ void App::moveWanted(draw::Surface &s) {
 
 void App::keyboardChanged(draw::Surface &s) {
     if (auto *w = of(s)) w->dirty = true;
+}
+
+// The text's first line in a pill beside the pointer (a raster of its own: the window's pixels are
+// on the GPU).
+bool App::startTextDrag(draw::Surface &s, const std::string &text, const kit::Box &, float, float) {
+    AppWindow *w = of(s);
+    if (!w || !w->pressed) return false;
+    const size_t from = std::min(text.find_first_not_of(" \t\r\n"), text.size());
+    std::string line = text.substr(from, std::min(text.find_first_of("\r\n", from), from + 400) - from);
+    while (!line.empty() && (static_cast<unsigned char>(text[std::min(from + line.size(), text.size() - 1)]) & 0xc0) == 0x80) line.pop_back();
+    const int k = std::max(1, int(std::ceil(w->wl->scale)));
+    const float f = float(k);
+    SkFont font(d_.gpu().ui(500), 13 * f);
+    line = d_.gpu().elide(line, font, 240 * f);
+    const float tw = font.measureText(line.data(), line.size(), SkTextEncoding::kUTF8);
+    const int lw = std::max(40, int(std::ceil(tw / f)) + 28), lh = 32;
+    TextDnd::Icon ic;
+    ic.w = lw * k, ic.h = lh * k, ic.scale = k, ic.dx = 10, ic.dy = 8;
+    ic.px.resize(size_t(ic.w) * size_t(ic.h));
+    SkBitmap bm;
+    bm.installPixels(SkImageInfo::Make(ic.w, ic.h, kBGRA_8888_SkColorType, kPremul_SkAlphaType), ic.px.data(), size_t(ic.w) * 4);
+    SkCanvas c(bm);
+    const kit::Palette &P = w->ui.pal();
+    auto color = [](const stillwater::ui::Rgba &v) { return SkColor4f{v.r, v.g, v.b, v.a}; };
+    SkPaint paint;
+    paint.setAntiAlias(true);
+    paint.setColor4f(color(P.secondaryContainer));
+    c.drawRRect(SkRRect::MakeRectXY(SkRect::MakeWH(float(ic.w), float(ic.h)), 16 * f, 16 * f), paint);
+    paint.setColor4f(color(P.colorOnSecondaryContainer));
+    c.drawSimpleText(line.data(), line.size(), SkTextEncoding::kUTF8, 14 * f, 20.5f * f, font, paint);
+    return d_.dnd->start(w->wl.get(), w->pressSerial, text, ic);
 }
 
 void App::copyText(const std::string &text) {
@@ -1074,11 +1113,12 @@ void App::pointerEvent(AppWindow &w, uint32_t kind, float x, float y, float dy, 
 // The resize edge at (x, y) in a resizable window: a band along each side, wider at the corners
 // so a corner is easy to catch. 0 inside (and for a window that doesn't resize).
 uint32_t App::resizeEdge(const AppWindow &w, double x, double y) const {
-    if (!kAllowWindowEdgeResize) return 0;
     constexpr double kBand = 6, kCorner = 16;
     if (!w.decl.resizable || !w.wl->resizable || w.wl->maximized) return 0;
     const double W = w.wl->width, H = w.wl->height;
     if (x < 0 || y < 0 || x > W || y > H) return 0;
+    if (!kAllowWindowEdgeResize)
+        return x > W - kGrip && y > H - kGrip ? XDG_TOPLEVEL_RESIZE_EDGE_BOTTOM | XDG_TOPLEVEL_RESIZE_EDGE_RIGHT : 0;
     const bool l = x < kBand, r = x > W - kBand, t = y < kBand, b = y > H - kBand;
     if (!l && !r && !t && !b) return 0;
     uint32_t e = 0;
@@ -1182,6 +1222,33 @@ void App::wireInput() {
         d_.cursor(overApp(*w) ? w->cursor : WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_POINTER);
         if (w->ui.takeDirty()) w->dirty = true;
         afterCall();
+    };
+    // A drag of text: the drawing library finds what takes it under the ui's pointer (no pointer
+    // events come while it lasts, so the pointer is ours to move).
+    d_.dnd->over = [this](Window *wl, double x, double y) {
+        AppWindow *w = find(wl);
+        if (!w || !alive()) return false;
+        w->ui.pointerMove(x, y);
+        return draw::surfaceDragOver(w->s);
+    };
+    d_.dnd->leave = [this](Window *wl) {
+        if (AppWindow *w = find(wl)) {
+            draw::surfaceDragLeave(w->s);
+            w->ui.pointerLeave();
+            w->dirty = true;
+        }
+    };
+    d_.dnd->drop = [this](Window *wl, double x, double y, const std::string &text) {
+        AppWindow *w = find(wl);
+        if (!w || !alive()) return;
+        lastInputMs = nowMs();
+        w->ui.pointerMove(x, y);
+        draw::surfaceDrop(w->s, text);
+        w->dirty = true;
+        afterCall();
+    };
+    d_.dnd->ended = [this] {
+        for (auto &w : windows_) draw::surfaceDragEnded(w->s);
     };
     d_.leave = [this](Window *wl) {
         if (picker_ && picker_->owns(wl)) {

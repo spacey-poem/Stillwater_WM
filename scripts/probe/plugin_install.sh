@@ -20,6 +20,17 @@ command -v ffmpeg >/dev/null || { echo "no ffmpeg" >&2; exit 1; }
 seed="$(mktemp -d)"
 trap 'rm -rf "$seed"' EXIT
 mkdir -p "$seed/cfg"
+# Under an id of its own: where Music came with the system, an image can't take its name.
+pkgtool="$root/build/libs/plugins/stillwater-pkg"
+mkdir "$seed/pkg" && python3 - "$image" "$seed/pkg" <<'EOF'
+import json, sys, zipfile
+with zipfile.ZipFile(sys.argv[1]) as z: z.extractall(sys.argv[2])
+p = sys.argv[2] + "/manifest.json"
+m = json.load(open(p)); m["id"] = "dev.probe.music"; m["enabledByDefault"] = False
+json.dump(m, open(p, "w"), indent=2)
+EOF
+image="$seed/Music.swapp"
+"$pkgtool" pack --unsigned "$seed/pkg" "$image" >/dev/null 2>&1
 lib="$seed/Music"
 ff() { ffmpeg -nostdin -loglevel error -y "$@"; }
 for n in 1 2 3 4 5; do
@@ -76,7 +87,7 @@ shot install-done
 {
 echo "in Downloads: \$(ls "\$HOME/Downloads" | tr '\n' ' ')"
 echo "in Applications: \$(ls "\$HOME/Applications" 2>/dev/null | tr '\n' ' ')"
-python3 -c 'import json,sys; e=json.load(open(sys.argv[1]))["enabled"].get("dev.stillwater.music"); print("turned on:", e)' "\$cfg/stillwater/plugins.json"
+python3 -c 'import json,sys; e=json.load(open(sys.argv[1]))["enabled"].get("dev.probe.music"); print("turned on:", e)' "\$cfg/stillwater/plugins.json"
 echo "its storage: \$(ls -d "\$STILLWATER_STORAGE_DIR"/* 2>/dev/null | xargs -n1 basename | tr '\n' ' ')"
 echo "--- Open"
 read -r ix iy iw ih < <(win myshell-dialog:stillwater-installer)
@@ -84,27 +95,27 @@ read -r ix iy iw ih < <(win myshell-dialog:stillwater-installer)
 sleep 5
 read -r ix iy iw ih < <(win myshell-dialog:stillwater-installer)
 echo "installer after Open: \$ix"
-read -r wx wy ww wh < <(win sw.dev.stillwater.music.music)
+read -r wx wy ww wh < <(win sw.dev.probe.music.music)
 echo "music window: \$wx \$wy \$ww \$wh"
 # Its music folder, as the folder picker would grant it.
 python3 - "\$cfg/stillwater/plugins.json" "\$HOME/Music" <<'PY'
 import json, sys
 p, music = sys.argv[1], sys.argv[2]
 d = json.load(open(p))
-d["enabled"]["dev.stillwater.music"]["folders"] = {"music": {"path": music, "access": "read"}}
+d["enabled"]["dev.probe.music"]["folders"] = {"music": {"path": music, "access": "read"}}
 json.dump(d, open(p, "w"))
 PY
 sleep 3
-start() { "$app" dev.stillwater.music music "\$@" >>\$run/app.log 2>&1 & }
+start() { "$app" dev.probe.music music "\$@" >>\$run/app.log 2>&1 & }
 start scan; sleep 6
 start status; sleep 2; said "command status" 1
 echo "--- its own storage, through the host (folder \"app\")"
 start app-storage; sleep 2; said "command app-storage" 1
-echo "on disk: \$(cat "\$STILLWATER_STORAGE_DIR/dev.stillwater.music/probe.txt" 2>&1)"
+echo "on disk: \$(cat "\$STILLWATER_STORAGE_DIR/dev.probe.music/probe.txt" 2>&1)"
 echo "--- the queue: play every song, two along"
 start play-all; sleep 2
-busctl --user call org.mpris.MediaPlayer2.sw_dev_stillwater_music /org/mpris/MediaPlayer2 org.mpris.MediaPlayer2.Player Next; sleep 1
-busctl --user call org.mpris.MediaPlayer2.sw_dev_stillwater_music /org/mpris/MediaPlayer2 org.mpris.MediaPlayer2.Player Next; sleep 1
+busctl --user call org.mpris.MediaPlayer2.sw_dev_probe_music /org/mpris/MediaPlayer2 org.mpris.MediaPlayer2.Player Next; sleep 1
+busctl --user call org.mpris.MediaPlayer2.sw_dev_probe_music /org/mpris/MediaPlayer2 org.mpris.MediaPlayer2.Player Next; sleep 1
 said "playing " 1
 } >>\$run/answers.txt 2>&1
 shot queue-past
@@ -115,12 +126,12 @@ start page playlist 0; sleep 1; nudge; sleep 1
 } >>\$run/answers.txt 2>&1
 shot playlist-selected
 {
-read -r wx wy ww wh < <(win sw.dev.stillwater.music.music)
+read -r wx wy ww wh < <(win sw.dev.probe.music.music)
 # The second row in the left pane: "New playlist" (a navigation row: the dialog opens)
 echo "--- shuffle on: what played, then what comes"
-busctl --user set-property org.mpris.MediaPlayer2.sw_dev_stillwater_music /org/mpris/MediaPlayer2 org.mpris.MediaPlayer2.Player Shuffle b true; sleep 1
-busctl --user call org.mpris.MediaPlayer2.sw_dev_stillwater_music /org/mpris/MediaPlayer2 org.mpris.MediaPlayer2.Player Next; sleep 1
-busctl --user call org.mpris.MediaPlayer2.sw_dev_stillwater_music /org/mpris/MediaPlayer2 org.mpris.MediaPlayer2.Player Next; sleep 1
+busctl --user set-property org.mpris.MediaPlayer2.sw_dev_probe_music /org/mpris/MediaPlayer2 org.mpris.MediaPlayer2.Player Shuffle b true; sleep 1
+busctl --user call org.mpris.MediaPlayer2.sw_dev_probe_music /org/mpris/MediaPlayer2 org.mpris.MediaPlayer2.Player Next; sleep 1
+busctl --user call org.mpris.MediaPlayer2.sw_dev_probe_music /org/mpris/MediaPlayer2 org.mpris.MediaPlayer2.Player Next; sleep 1
 start page albums; sleep 1; nudge
 } >>\$run/answers.txt 2>&1
 shot shuffle-history

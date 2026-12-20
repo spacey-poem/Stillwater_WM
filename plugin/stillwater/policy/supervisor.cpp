@@ -216,6 +216,9 @@ void Interface::supervisorTick() {
     const int64_t now = static_cast<int64_t>(host.timeMs());
     const bool resumed = lastPingTick_ && now - lastPingTick_ > 3 * kPingMs;
     lastPingTick_ = now;
+    // Back from sleep: monitors' DDC/CI levels read again (glue/brightness_glue.cpp); one not
+    // awake yet is retried by itself.
+    if (resumed && brightness_) brightness_->refresh();
     const std::string ping = "EVENT:PING " + std::to_string(++pingSeq_);
     for (auto &[conn, cl] : clients_) {
         if (!supervisedRole(cl.role)) continue;

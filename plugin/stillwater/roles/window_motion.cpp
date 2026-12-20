@@ -105,6 +105,10 @@ bool Interface::inMotion(uint64_t id) const {
 // rect), else where the core has it. (onScreen(): roles/overview.cpp.)
 
 ms_rect Interface::windowBox(const Window &w) const {
+    // A floating window isn't laid out: any box kept for it is a tile's from
+    // before it floated (a fixed-size dialog the core floats at its first
+    // commit), so a close or minimize from it would stretch to that tile.
+    if (w.floating() && !w.maximized() && !w.fullscreen()) return w.rect;
     auto it = layoutBoxes_.find(w.id);
     return it != layoutBoxes_.end() ? it->second : w.rect;
 }

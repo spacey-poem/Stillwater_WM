@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # The scratchpad plugin (packages/scratchpad, dev.stillwater.scratchpad), headless: installed as a
-# system package (STILLWATER_SYSTEM_PLUGINS), so enabled the first time it is seen; the old
+# preinstalled package (STILLWATER_PREINSTALLED_PLUGINS), so enabled the first time it is seen; the old
 # built-in's scratchpad.json carried over; its bar button opens it on the PiP layer beside the
 # button; typing is saved in its storage; Ctrl+F finds across pages; the palette's Scratchpad group
 # (timed) and a pick that opens the app with args; folded by the overview; moved by its header, closed, reopened where it
@@ -15,13 +15,17 @@ set -euo pipefail
 root="$(cd "$(dirname "$0")/../.." && pwd)"
 plugin="${1:-$root/build/ext/plugin/stillwater/libstillwater-interface.so}"
 app="$root/build/tools/app-host/stillwater-app"
+for f in "$plugin" "$app"; do
+    [ ! -f "$f" ] || grep -q STILLWATER_PREINSTALLED_PLUGINS "$f" ||
+        { echo "$f ignores STILLWATER_PREINSTALLED_PLUGINS: cmake -S . -B build -DMYSHELL_DEV_OVERRIDES=ON, then build" >&2; exit 1; }
+done
 pkg="$root/build/plugin-pkg/dev.stillwater.scratchpad"
 [ -x "$app" ] || { echo "no $app (ninja -C build stillwater-app)" >&2; exit 1; }
 [ -f "$pkg/app.wasm" ] || { echo "no $pkg (packages/scratchpad/build.sh)" >&2; exit 1; }
 seed="$(mktemp -d)"
 trap 'rm -rf "$seed"' EXIT
-mkdir -p "$seed/system" "$seed/MyShell"
-cp -r "$pkg" "$seed/system/"
+mkdir -p "$seed/preinstalled" "$seed/MyShell"
+cp -r "$pkg" "$seed/preinstalled/"
 # Its shortcut pinned in the bar's quick row (as Settings > Bar does), beside the defaults.
 printf '[TopBar]\nquickPins="[\\"settings\\",\\"clipboard\\",\\"scratchpad\\"]"\n' >"$seed/MyShell/TelemetryService.conf"
 
@@ -39,7 +43,7 @@ alive() { pgrep -f "stillwater-app dev.stillwater.scratchpad scratchpad" >/dev/n
 pip() { m plugin pip; }
 box() { m plugin pip | awk '/sw.dev.stillwater.scratchpad/ { print \$5, \$6, \$7, \$8 }'; }
 # The scratchpad's shortcut (its pinned quick action): the plugin's opener has no status icon (slot "shortcut").
-button() { local k; k=\$(m plugin skiabar scratch-key); read -r bx by bw bh < <(m plugin skiabar target "\$k"); echo "button \$k \$bx \$by \$bw \$bh"; click \$((bx + bw / 2)) \$((by + bh / 2)); }
+button() { local k; k=\$(m plugin skiabar shortcut-key ext:dev.stillwater.scratchpad/scratchpad); read -r bx by bw bh < <(m plugin skiabar target "\$k"); echo "button \$k \$bx \$by \$bw \$bh"; click \$((bx + bw / 2)) \$((by + bh / 2)); }
 data="\${XDG_DATA_HOME:-\$HOME/.local/share}"
 state="\${XDG_STATE_HOME:-\$HOME/.local/state}"
 store="\$data/stillwater/plugin-data/dev.stillwater.scratchpad/storage"
@@ -56,7 +60,7 @@ mkdir -p "\$data/MyShell/TelemetryService"
 printf '{"pages":["Groceries\\\\nmilk eggs","tulips by the window"],"current":1}' >"\$data/MyShell/TelemetryService/scratchpad.json"
 sleep 15
 {
-echo "--- enabled by default (a system package); a reload carries the old pages over (as a first start would)"
+echo "--- enabled by default (a preinstalled package); a reload carries the old pages over (as a first start would)"
 m plugin reload
 sleep 4
 m plugin pkg list
@@ -158,7 +162,7 @@ m plugin skiabar control close
 echo "--- disabled: its shortcut and tile go"
 m plugin pkg disable dev.stillwater.scratchpad
 sleep 1
-echo "scratch-key '\$(m plugin skiabar scratch-key)'"
+echo "scratch-key '\$(m plugin skiabar shortcut-key ext:dev.stillwater.scratchpad/scratchpad)'"
 m plugin skiabar control
 sleep 1
 } >>\$run/answers.txt 2>&1
@@ -168,7 +172,7 @@ m plugin skiabar control close
 echo "--- enabled again: back"
 m plugin pkg enable dev.stillwater.scratchpad
 sleep 1
-echo "scratch-key '\$(m plugin skiabar scratch-key)'"
+echo "scratch-key '\$(m plugin skiabar shortcut-key ext:dev.stillwater.scratchpad/scratchpad)'"
 echo "--- the interface's lines"
 grep -h "scratchpad\|palette\|stillwater-app\|app morph" \$run/*.log | grep -v "^\\\$" | head -60
 echo "--- the morphs"
@@ -177,6 +181,6 @@ grep -h "app morph" \$run/*.log
 EOS
 chmod +x "$seed/drive.sh"
 
-STILLWATER_SYSTEM_PLUGINS="$seed/system" STILLWATER_APP_BIN="$app" MYSHELL_CORE_HEADLESS_SHOTS=/tmp/msc-plugin-scratchpad/shots \
+STILLWATER_PREINSTALLED_PLUGINS="$seed/preinstalled" STILLWATER_APP_BIN="$app" MYSHELL_CORE_HEADLESS_SHOTS=/tmp/msc-plugin-scratchpad/shots \
     "$root/scripts/headless-shell.sh" -t 130 -s true -p "$plugin" -n plugin-scratchpad -C "$seed" -- "mkdir -p /tmp/msc-plugin-scratchpad/shots; bash $seed/drive.sh" || true
 echo "answers: /tmp/msc-plugin-scratchpad/answers.txt"

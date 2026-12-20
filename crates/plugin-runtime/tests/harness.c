@@ -1,7 +1,7 @@
 /*
  * The runtime's end-to-end test, written as a host would use swr.h: it loads the test plugin
  * (guest/), drives every export, answers every import through callbacks that record what they
- * were asked, and checks permissions, storage confinement, the cache, and the failure paths
+ * were asked, and checks permissions, storage confinement, reloads, and the failure paths
  * (deadline, crash, memory). Run by run.sh:  harness <guest.wasm> <scratch dir>
  */
 #define _POSIX_C_SOURCE 200809L
@@ -196,7 +196,7 @@ static swr_host make_host(void) {
 }
 
 static char app_wasm[4096];
-static char wasm[4096], dir[4096], data_dir[4200], cache_dir[4200], assets_dir[4200];
+static char wasm[4096], dir[4096], data_dir[4200], assets_dir[4200];
 
 static swr_plugin *load(uint32_t world, uint32_t perms, char **why) {
     swr_plugin_config c;
@@ -254,8 +254,6 @@ int main(int argc, char **argv) {
     snprintf(assets_dir, sizeof assets_dir, "%s", argv[2]);
     snprintf(dir, sizeof dir, "%s", argv[3]);
     snprintf(data_dir, sizeof data_dir, "%s/data", dir);
-    snprintf(cache_dir, sizeof cache_dir, "%s/cache", dir);
-    swr_set_cache_dir(S(cache_dir));
 
     const uint32_t perms = SWR_PERM_WM_READ | SWR_PERM_WM_MANAGE | SWR_PERM_NOTIFY; /* no rules, no launch */
     char *why = NULL;
@@ -405,14 +403,51 @@ int main(int argc, char **argv) {
 
     swr_plugin_free(p); /* the card and the bar are dropped by free */
 
-    /* ---- the cache: the second load reads the compiled plugin ---- */
-    CHECK(count_files(cache_dir) == 1, "one compiled plugin cached (found %d)", count_files(cache_dir));
+    /* ---- a reload: compiled once per process, and nothing compiled goes to disk ---- */
+    CHECK(count_files(dir) == 1, "only the data folder was made (found %d)", count_files(dir));
     t0 = now_ms();
     p = load(SWR_WORLD_SHELL, perms, &why);
     double warm = now_ms() - t0;
     CHECK(p != NULL, "reload: %s", why ? why : "?");
-    fprintf(stderr, "load: cold %.1f ms, cached %.1f ms\n", cold, warm);
-    CHECK(warm < cold, "cached load is faster");
+    fprintf(stderr, "load: cold %.1f ms, again %.1f ms\n", cold, warm);
+    CHECK(warm < cold, "the second load compiles nothing");
+
+    /* ---- compiled ahead, off the caller's thread ---- */
+    CHECK(swr_precompile(S(wasm)) == 1, "what is loaded already needs no compiling");
+    if (argc > 4) {
+        t0 = now_ms();
+        CHECK(swr_precompile(S(app_wasm)) == 0, "a new one is in progress");
+        double asked = now_ms() - t0;
+        CHECK(asked < 10, "asking doesn't wait (%.1f ms)", asked);
+        int n = 0;
+        while (!swr_precompile(S(app_wasm)) && n++ < 1000) nanosleep(&(struct timespec){0, 5000000}, NULL);
+        CHECK(n < 1000, "compiled on its thread");
+    }
+    CHECK(swr_precompile(S("/nonexistent.wasm")) == 1, "nothing to wait for without a file");
+
+    /* ---- the compile service's folder: refused while this account could write it ---- */
+    {
+        char own[4300], at[8600];
+        snprintf(own, sizeof own, "%s/own", data_dir);
+        mkdir(own, 0755);
+        FILE *f = fopen(wasm, "rb");
+        static uint8_t code[4 << 20];
+        size_t len = fread(code, 1, sizeof code, f);
+        fclose(f);
+        swr_buf name = {0}, out = {0};
+        CHECK(swr_compile_name((swr_bytes){code, len}, &name) == SWR_OK && name.len == 70, "a compiled plugin's name");
+        CHECK(swr_compile((swr_bytes){code, len}, &out) == SWR_OK && out.len > len, "compiled for the service");
+        snprintf(at, sizeof at, "%s/%s", own, name.ptr);
+        f = fopen(at, "wb");
+        fwrite(out.ptr, 1, out.len, f);
+        fclose(f);
+        swr_set_compiled_dir(S(own));
+        CHECK(!swr_has_compiled(S(wasm)), "a folder of this account's is not trusted");
+        swr_buf_free(&name);
+        swr_buf_free(&out);
+        CHECK(swr_compile((swr_bytes){(const uint8_t *)"not wasm", 8}, &out) == SWR_ERR && out.len, "garbage is refused");
+        swr_buf_free(&out);
+    }
 
     /* ---- deadline: an endless loop traps; the plugin is dead after ---- */
     log_clear();

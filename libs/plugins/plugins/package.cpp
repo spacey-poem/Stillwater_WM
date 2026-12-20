@@ -22,11 +22,32 @@
 namespace stillwater::plugins {
 
 namespace fs = std::filesystem;
+
+std::string iconFile(const std::string &packageDir, const std::string &icon) {
+    std::string rel;
+    if (icon.rfind("assets/", 0) == 0) rel = icon.substr(7);
+    else if (icon.rfind("asset:", 0) == 0) rel = icon.substr(6);
+    else return {};
+    if (packageDir.empty() || rel.empty() || rel.size() >= 256 || rel.front() == '/' || rel.find("..") != std::string::npos ||
+        rel.find('\0') != std::string::npos)
+        return {};
+    std::error_code ec;
+    const auto root = std::filesystem::weakly_canonical(std::filesystem::path(packageDir) / "assets", ec);
+    if (ec) return {};
+    const auto file = std::filesystem::weakly_canonical(root / rel, ec);
+    if (ec) return {};
+    const std::string r = root.string() + "/", f = file.string();
+    if (f.compare(0, r.size(), r) != 0 || !std::filesystem::is_regular_file(file, ec)) return {};
+    const auto bytes = std::filesystem::file_size(file, ec);
+    if (ec || bytes == 0 || bytes > (1u << 20)) return {};
+    return f;
+}
+
 using JV = json::Value;
 
 namespace {
 
-constexpr const char *kPermNames[] = {"wm.read", "wm.manage", "wm.rules", "notify", "launch", "files", "net", "media"};
+constexpr const char *kPermNames[] = {"wm.read", "wm.manage", "wm.rules", "notify", "launch", "files", "net", "media", "mounts"};
 
 bool lowerAlnum(char c) { return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9'); }
 
@@ -260,6 +281,7 @@ void parseContributes(const JV &c, Manifest &m) {
             }
             d.opens = e.str("opens");
             if (!d.opens.empty()) d.hasPopout = false;
+            d.shareWithBars = boolOf(e, "shareWithBars", false);
             d.slot = e.str("slot", "status");
             if (d.slot != "status" && d.slot != "shortcut") d.slot = "status", m.warnings.push_back("bar widget '" + d.id + "': slot is status or shortcut");
             if (d.slot == "shortcut" && d.opens.empty()) d.slot = "status", m.warnings.push_back("bar widget '" + d.id + "': only an opener can be a shortcut");
@@ -298,6 +320,43 @@ void parseContributes(const JV &c, Manifest &m) {
             d.horizontalWorkspaces = boolOf(e, "horizontalWorkspaces", d.edge == "top" || d.edge == "bottom");
             d.mirrorable = (d.edge == "left" || d.edge == "right") && boolOf(e, "mirrorable", false);
             d.thickness = std::clamp(float(e.num("thickness", 32)), 16.f, 160.f);
+            if (const JV *h = e.get("sealed"); h && (h->isObject() || h->kind == JV::Bool)) {
+                d.sealed = h->kind != JV::Bool || h->b;
+                if (h->isObject()) {
+                    auto hint = [&](const char *k, float lo, float hi) { return h->get(k) ? std::clamp(float(h->num(k, lo)), lo, hi) : -1.f; };
+                    d.hints.iconSize = hint("iconSize", 16, 48);
+                    d.hints.spacing = hint("spacing", 0, 16);
+                    d.hints.radius = hint("radius", 0, 32);
+                    d.hints.padding = hint("padding", 0, 32);
+                    d.hints.indicator = h->str("indicator", "dot");
+                    if (d.hints.indicator != "dot" && d.hints.indicator != "line" && d.hints.indicator != "none") d.hints.indicator = "dot";
+                    d.hints.layout = boolOf(*h, "layout", false);
+                    if (const JV *fr = h->get("frames"); fr && fr->isArray())
+                        for (const JV &f : fr->a) {
+                            const std::string k = f.kind == JV::String ? f.s : std::string();
+                            if (k == "launcher") d.hints.frameLauncher = true;
+                            else if (k == "popout") d.hints.framePopout = true;
+                            else if (k == "card") d.hints.frameCard = true;
+                            else m.warnings.push_back("bar style '" + d.id + "': frames are launcher, popout, card");
+                        }
+                    if (const JV *pack = h->get("statusIcons"); pack && pack->isObject()) {
+                        auto glyphName = [](const std::string &n) {
+                            if (n.empty() || n.size() > 64) return false;
+                            for (char ch : n)
+                                if (!((ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '_')) return false;
+                            return true;
+                        };
+                        for (const auto &[name, v] : pack->o) {
+                            if (d.hints.statusIcons.size() >= 256 || !glyphName(name)) continue;
+                            BarStyleDecl::SealedHints::Pair two;
+                            if (v.kind == JV::String) two.light = two.dark = v.s;
+                            else if (v.isObject()) two.light = v.str("light"), two.dark = v.str("dark", two.light);
+                            if (two.light.empty()) two.light = two.dark;
+                            if (!two.light.empty()) d.hints.statusIcons[name] = std::move(two);
+                        }
+                    }
+                }
+            }
             m.barStyles.push_back(std::move(d));
         }
     }
@@ -814,10 +873,12 @@ bool parseManifest(std::string_view text, Manifest &m, std::string &err) {
         m.settingsPart = p->str("settings");
         m.appPart = p->str("app");
         m.imePart = p->str("ime");
+        m.filesPart = p->str("files");
         if (!m.appPart.empty() && !validPart(m.appPart)) return err = "parts.app must be a .wasm file in the package", false;
         if (!m.shellPart.empty() && !validPart(m.shellPart)) return err = "parts.shell must be a .wasm file in the package", false;
         if (!m.settingsPart.empty() && !validPart(m.settingsPart)) return err = "parts.settings must be a .wasm file in the package", false;
         if (!m.imePart.empty() && !validPart(m.imePart)) return err = "parts.ime must be a .wasm file in the package", false;
+        if (!m.filesPart.empty() && !validPart(m.filesPart)) return err = "parts.files must be a .wasm file in the package", false;
     }
     if (const JV *a = member(root, "permissions", JV::Array)) {
         for (const JV &e : a->a) {
@@ -926,21 +987,95 @@ namespace {
 std::string join(const std::string &a, const char *b) { return a.empty() ? std::string() : a + b; }
 }  // namespace
 
-std::vector<std::string> packageRoots() {
-    std::vector<std::string> roots;
-    if (const std::string d = join(account::dataHome(), "/stillwater/plugins"); !d.empty()) roots.push_back(d);
-    // Extra system roots first (a PREFIX other than /usr/local, the headless probes): colon-separated.
-    if (const char *extra = std::getenv("STILLWATER_SYSTEM_PLUGINS")) {
+namespace {
+#ifdef MYSHELL_DEV_OVERRIDES
+void splitInto(std::vector<std::string> &out, const char *env) {
+    if (const char *extra = std::getenv(env)) {
         std::string list = extra;
         for (size_t at = 0; at <= list.size();) {
             const size_t end = std::min(list.find(':', at), list.size());
-            if (end > at) roots.push_back(list.substr(at, end - at));
+            if (end > at) out.push_back(list.substr(at, end - at));
             at = end + 1;
         }
     }
-    roots.emplace_back("/usr/local/share/stillwater/plugins");
-    roots.emplace_back("/usr/share/stillwater/plugins");
+}
+#endif
+}  // namespace
+
+namespace {
+// Every root with its kind (0 the person's, 1 system, 2 preinstalled), in discover()'s order: the
+// person's, then the developer's (environment) ones, then the installed system and preinstalled ones.
+struct Root {
+    std::string path;
+    int kind;
+};
+std::vector<Root> allRoots() {
+    std::vector<Root> roots;
+    if (const std::string d = join(account::dataHome(), "/stillwater/plugins"); !d.empty()) roots.push_back({d, 0});
+#ifdef MYSHELL_DEV_OVERRIDES
+    // Extra roots first (the headless probes): colon-separated. Developer builds only: such a
+    // package may be enabled, its permissions granted, without asking (adoptDefaults).
+    std::vector<std::string> extra;
+    splitInto(extra, "STILLWATER_SYSTEM_PLUGINS");
+    for (auto &r : extra) roots.push_back({std::move(r), 1});
+    extra.clear();
+    splitInto(extra, "STILLWATER_PREINSTALLED_PLUGINS");
+    for (auto &r : extra) roots.push_back({std::move(r), 2});
+#endif
+    roots.push_back({"/usr/local/share/stillwater/plugins", 1});
+    roots.push_back({"/usr/share/stillwater/plugins", 1});
+    roots.push_back({"/usr/local/share/stillwater/preinstalled", 2});
+    roots.push_back({"/usr/share/stillwater/preinstalled", 2});
     return roots;
+}
+std::vector<std::string> rootsOf(int kind) {
+    std::vector<std::string> out;
+    for (auto &r : allRoots())
+        if (r.kind == kind) out.push_back(std::move(r.path));
+    return out;
+}
+}  // namespace
+
+std::vector<std::string> systemRoots() { return rootsOf(1); }
+std::vector<std::string> preinstalledRoots() { return rootsOf(2); }
+
+// No network, files, mounts, media, launches (an app id is a choice the person sees), notifications,
+// window changes or rules (the runtime refuses each without its bit), no open-url (the interface layer
+// refuses it), no other part (an app process or a files part has exits of its own). Its storage and
+// settings are its own: plugin folders refuse hidden paths (tools/app-host/folders.cpp).
+bool offlineBar(const Package &pkg) {
+    const Manifest &m = pkg.manifest;
+    if (pkg.system || !pkg.error.empty() || m.shellPart.empty() || !m.appPart.empty() || !m.filesPart.empty() ||
+        !m.imePart.empty() || !m.settingsPart.empty())
+        return false;
+    if (m.permissions & ~uint32_t(PermWmRead)) return false;
+    for (const auto &d : m.barStyles)
+        if (d.hints.layout) return true;
+    return false;
+}
+
+std::vector<std::string> packageRoots() {
+    std::vector<std::string> out;
+    for (auto &r : allRoots()) out.push_back(std::move(r.path));
+    return out;
+}
+
+std::string preinstalledDir(const std::string &id, std::string *publisher, std::string *version) {
+    if (!validPackageId(id)) return {};
+    std::error_code ec;
+    for (const std::string &r : preinstalledRoots()) {
+        const fs::path d = fs::path(r) / id;
+        if (fs::is_symlink(d, ec) || !fs::exists(d / "manifest.json", ec)) continue;
+        std::string key, err, text;
+        if (publisher && !image::folderSigner(d.string(), key, err)) key.clear();  // a broken signature: no updates
+        if (publisher) *publisher = key;
+        if (version) {
+            Manifest m;
+            if (readFile((d / "manifest.json").string(), text, 256 * 1024) && parseManifest(text, m, err)) *version = m.version;
+        }
+        return fs::weakly_canonical(d, ec).string();
+    }
+    return {};
 }
 
 namespace {
@@ -953,6 +1088,9 @@ void addImages(std::vector<Package> &out, std::set<std::string> &seen) {
         image::Index idx;
     };
     std::map<std::string, Found> best;
+    EnabledList list;
+    list.load();
+    const auto sysRoots = systemRoots();
     std::vector<Package> broken;
     for (const std::string &folder : image::folders()) {
         std::error_code ec;
@@ -980,10 +1118,31 @@ void addImages(std::vector<Package> &out, std::set<std::string> &seen) {
                 p.error = "an application package (.swapp) has no app part";
             if (image::kindOf(p.image) == image::Kind::Lang && p.manifest.languages.empty())
                 p.error = "a language package (.swlang) has no contributes.languages";
-            for (const std::string *part : {&p.manifest.shellPart, &p.manifest.settingsPart, &p.manifest.appPart, &p.manifest.imePart})
+            for (const std::string *part : {&p.manifest.shellPart, &p.manifest.settingsPart, &p.manifest.appPart, &p.manifest.imePart, &p.manifest.filesPart})
                 if (p.error.empty() && !part->empty() && !found.idx.find(*part)) p.error = "the manifest's part " + *part + " isn't in the image";
             const std::string id = p.manifest.id;
+            // The system's own packages keep their names.
+            if (std::any_of(sysRoots.begin(), sysRoots.end(), [&](const std::string &r) { return fs::exists(r + "/" + id + "/manifest.json", ec); })) continue;
+            // A preinstalled package's: only its author's signed update, newer than what was shipped.
+            std::string shippedKey, shippedVersion;
+            const std::string shipped = preinstalledDir(id, &shippedKey, &shippedVersion);
+            const std::string own = shipped.empty() ? list.publisher(id) : shippedKey;
+            if (p.error.empty() && !image::signer(p.image, found.idx, p.publisher, err)) p.error = err;
+            if (!shipped.empty()) {
+                if (!p.error.empty() || shippedKey.empty() || p.publisher != shippedKey ||
+                    appimage::compareVersions(p.manifest.version, shippedVersion) <= 0)
+                    continue;  // not an update of it: the shipped one runs
+                p.preinstalled = true;
+                p.shipped = shipped;
+                p.shippedVersion = shippedVersion;
+            } else if (p.error.empty() && !own.empty() && p.publisher != own)
+                p.error = p.publisher.empty() ? "it isn't signed, and the one installed before was" : "it is signed by someone else than the one installed before";
             auto it = best.find(id);
+            // One that can't run never hides one that can.
+            if (it != best.end() && it->second.pkg.error.empty() != p.error.empty()) {
+                if (p.error.empty()) it->second = std::move(found);
+                continue;
+            }
             if (it == best.end() || appimage::compareVersions(p.manifest.version, it->second.pkg.manifest.version) > 0)
                 best[id] = std::move(found);
         }
@@ -1011,12 +1170,12 @@ void addImages(std::vector<Package> &out, std::set<std::string> &seen) {
 std::vector<Package> discover() {
     std::vector<Package> out;
     std::set<std::string> seen;
-    const auto roots = packageRoots();
+    const auto roots = allRoots();
     for (size_t r = 0; r < roots.size(); ++r) {
         if (r == 1) addImages(out, seen);
         std::error_code ec;
         std::vector<fs::path> dirs;
-        for (const auto &e : fs::directory_iterator(roots[r], ec)) {
+        for (const auto &e : fs::directory_iterator(roots[r].path, ec)) {
             std::error_code e2;
             if (e.is_directory(e2) && !e.is_symlink(e2)) dirs.push_back(e.path());
         }
@@ -1024,10 +1183,15 @@ std::vector<Package> discover() {
         for (const fs::path &d : dirs) {
             const std::string name = d.filename().string();
             if (!validPackageId(name) || seen.count(name)) continue;
+            // An installed folder with no manifest at all (left empty by an install that moved the
+            // package elsewhere) names nothing: it must not hide the package of that id further on.
+            if (roots[r].kind != 0 && !fs::exists(d / "manifest.json", ec)) continue;
             seen.insert(name);
             Package p;
             p.dir = fs::weakly_canonical(d, ec).string();
-            p.system = r > 0;
+            p.system = roots[r].kind == 1;
+            p.preinstalled = roots[r].kind == 2;
+            if (p.preinstalled) p.shipped = p.dir;
             std::string text, err;
             if (!readFile((d / "manifest.json").string(), text, 256 * 1024)) {
                 p.manifest.id = name;
@@ -1039,6 +1203,8 @@ std::vector<Package> discover() {
                 p.error = "the folder is named " + name + " but the manifest's id is " + p.manifest.id;
                 p.manifest.id = name;
             }
+            if (!p.system && p.error.empty() && !image::folderSigner(p.dir, p.publisher, err)) p.error = err;
+            if (p.preinstalled) p.shippedVersion = p.manifest.version;
             out.push_back(std::move(p));
         }
     }
@@ -1049,7 +1215,6 @@ std::vector<Package> discover() {
 std::string dataDir(const std::string &id) { return join(account::dataHome(), "/stillwater/plugin-data/") + id; }
 std::string settingsPath(const std::string &id) { return join(account::configHome(), "/stillwater/plugins/") + id + ".json"; }
 std::string enabledPath() { return join(account::configHome(), "/stillwater/plugins.json"); }
-std::string cacheDir() { return join(account::cacheHome(), "/stillwater/wasm"); }
 std::string statusPath() { return join(account::stateHome(), "/stillwater/plugin-status.json"); }
 std::string placesPath() { return join(account::stateHome(), "/stillwater/app-places.conf"); }
 
@@ -1172,9 +1337,13 @@ void EnabledList::load() {
     folders_.clear();
     hosts_.clear();
     actions_.clear();
+    publishers_.clear();
     std::string text;
     if (!readFile(enabledPath(), text)) return;
     const JV root = json::parse(text);
+    if (const JV *pub = root.isObject() ? member(root, "publishers", JV::Object) : nullptr)
+        for (const auto &[id, v] : pub->o)
+            if (validPackageId(id) && v.kind == JV::String && !v.s.empty()) publishers_[id] = v.s;  // a damaged key: nobody's
     const JV *en = root.isObject() ? member(root, "enabled", JV::Object) : nullptr;
     if (!en) return;
     for (const auto &[id, v] : en->o) {
@@ -1205,10 +1374,21 @@ void EnabledList::load() {
             if (e.kind == JV::String && validPackageId(e.s)) seen_.push_back(e.s);
 }
 
+std::string EnabledList::publisher(const std::string &id) const {
+    auto it = publishers_.find(id);
+    return it == publishers_.end() ? std::string() : it->second;
+}
+
 bool EnabledList::adoptDefaults(const std::vector<Package> &pkgs) {
     bool changed = false;
     for (const Package &p : pkgs) {
-        if (!p.system || !p.error.empty() || !p.manifest.enabledByDefault) continue;
+        // A signed image that got here without the installer (put in its folder by hand, or before
+        // there were signatures), and is on: its id is its publisher's from now.
+        if (!p.image.empty() && p.error.empty() && !p.publisher.empty() && granted_.count(p.manifest.id) && !publishers_.count(p.manifest.id)) {
+            publishers_[p.manifest.id] = p.publisher;
+            changed = true;
+        }
+        if (!(p.system || p.preinstalled) || !p.error.empty() || !p.manifest.enabledByDefault) continue;
         const std::string &id = p.manifest.id;
         if (std::find(seen_.begin(), seen_.end(), id) != seen_.end()) continue;
         seen_.push_back(id);
@@ -1290,6 +1470,17 @@ bool EnabledList::save() const {
             arr.a.push_back(std::move(v));
         }
         root.o.emplace_back("seen", std::move(arr));
+    }
+    if (!publishers_.empty()) {
+        JV pub;
+        pub.kind = JV::Object;
+        for (const auto &[id, key] : publishers_) {
+            JV v;
+            v.kind = JV::String;
+            v.s = key;
+            pub.o.emplace_back(id, std::move(v));
+        }
+        root.o.emplace_back("publishers", std::move(pub));
     }
     return writeFileAtomic(enabledPath(), json::dump(root) + "\n");
 }
@@ -1432,6 +1623,7 @@ const char *permTitle(uint32_t bit) {
     case PermFiles: return "Folders you choose";
     case PermNet: return "Reach these websites";
     case PermMedia: return "Play audio";
+    case PermMounts: return "Connect cloud storage";
     default: return "Unknown";
     }
 }
@@ -1445,6 +1637,7 @@ const char *permDetail(uint32_t bit) {
     case PermFiles: return "Only the folders you pick for it, when it asks";
     case PermNet: return "Only the hosts it lists";
     case PermMedia: return "Play music from its folders, shown in your media controls";
+    case PermMounts: return "Sign in through your browser and show those accounts as folders in Files";
     default: return "";
     }
 }
@@ -1458,6 +1651,7 @@ const char *permIcon(uint32_t bit) {
     case PermFiles: return "folder";
     case PermNet: return "language";
     case PermMedia: return "music_note";
+    case PermMounts: return "cloud";
     default: return "help";
     }
 }

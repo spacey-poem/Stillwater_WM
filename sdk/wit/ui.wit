@@ -479,6 +479,18 @@ interface controls {
     /// The width `segmented` draws these options at.
     segmented-width: func(c: borrow<canvas>, options: list<segment>) -> f32;
 
+    // ---- Drag and drop of text. Text fields, search fields and text areas take dropped text by
+    // themselves (told as `edited`), and a text area's selection drags out: nothing to do for either.
+    // These are for what the plugin draws itself. In bar popouts and app windows; on other surfaces
+    // a drag never starts and nothing is dropped.
+
+    /// `r` drags `text` (at most 1 MiB; a copy) to any app, the clipboard or another plugin once it
+    /// is pressed and moved; pressed and let go it is `clicked`. Draw it before the controls inside
+    /// it: they keep their clicks.
+    drag-text: func(c: borrow<canvas>, id: string, r: rect, text: string);
+    /// Text dropped on `r` is `edited(text)`. True while a drag is over it: draw that it takes it.
+    drop-text: func(c: borrow<canvas>, id: string, r: rect) -> bool;
+
     /// How `ease` moves: the theme's curves; `snap` jumps (a wheel's scroll).
     enum curve { standard, quick, emphasized, fade, snap }
     /// A value easing to `target` under `key` (what QML's Behaviors do): the first call starts at the

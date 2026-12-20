@@ -9,8 +9,8 @@ use wasmtime::component::{Resource, ResourceTable};
 use wasmtime::{StoreLimits, StoreLimitsBuilder};
 
 use crate::bindings::{
-    app_host, bar_widget_host, clipboard, stacks, controls, draw, files, frame, host, http, ime_assets, input_types, media, launch, notify, settings, storage, surface,
-    theme, types, video, web_resolver, wm,
+    app_host, bar_layout, bar_widget_host, clipboard, controls, draw, files, files_host, frame, host, http, ime_assets, input_types,
+    launch, media, notify, settings, stacks, storage, surface, theme, types, video, web_resolver, wm,
 };
 use crate::ffi::{self, borrow, borrow_opt, swr_out};
 use types::{Extent, Point, Rect, Severity, Value};
@@ -285,6 +285,22 @@ impl host::Host for State {
             libc::localtime_r(&t, &mut tm);
             (t as i64, tm.tm_gmtoff as i32)
         }
+    }
+
+    fn random_bytes(&mut self, len: u32) -> Vec<u8> {
+        let mut out = vec![0u8; len.min(1024) as usize];
+        let mut at = 0;
+        while at < out.len() {
+            // SAFETY: the rest of `out`, its length beside it.
+            let n = unsafe { libc::getrandom(out[at..].as_mut_ptr().cast(), out.len() - at, 0) };
+            if n > 0 {
+                at += n as usize;
+            } else if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+                // Never weak bytes: the plugin gets none and its sign-in fails.
+                return Vec::new();
+            }
+        }
+        out
     }
 
     fn timer_start(&mut self, ms: u32, repeat: bool) -> u32 {
@@ -1494,6 +1510,224 @@ impl ime_assets::Host for State {
     }
 }
 
+impl State {
+    fn fh_call(
+        &self,
+        op: u32,
+        args: &[&str],
+        limit: u32,
+        out: &mut swr_out,
+        err: &mut swr_out,
+    ) -> i32 {
+        let Some(f) = self.host.files_host else {
+            return -1;
+        };
+        let sargs: Vec<ffi::swr_str> = args.iter().map(|s| borrow(s)).collect();
+        unsafe { f(self.ctx, op, sargs.as_ptr(), sargs.len(), limit, out as *mut _, err as *mut _) }
+    }
+}
+
+impl files_host::Host for State {
+    fn wake(&mut self) {
+        let mut out = swr_out::Str(None);
+        let mut err = swr_out::Str(None);
+        self.fh_call(ffi::FH_WAKE, &[], 0, &mut out, &mut err);
+    }
+
+    fn navigate(&mut self, path: String) {
+        let mut out = swr_out::Str(None);
+        let mut err = swr_out::Str(None);
+        self.fh_call(ffi::FH_NAVIGATE, &[&path], 0, &mut out, &mut err);
+    }
+
+    fn read_asset(&mut self, path: String) -> Result<Vec<u8>, String> {
+        let p = self
+            .confined_asset(&path, 16 * 1024 * 1024)
+            .ok_or_else(|| "asset not found".to_string())?;
+        std::fs::read(p).map_err(|e| e.to_string())
+    }
+
+    fn oauth_listen(&mut self) -> Result<u16, String> {
+        if !self.can(ffi::PERM_MOUNTS) {
+            return Err("not allowed (the manifest lacks the mounts permission)".into());
+        }
+        let mut out = swr_out::Str(None);
+        let mut err = swr_out::Str(None);
+        let r = self.fh_call(ffi::FH_OAUTH_LISTEN, &[], 0, &mut out, &mut err);
+        if r > 0 && r <= 65535 {
+            Ok(r as u16)
+        } else {
+            let msg = match err {
+                swr_out::Str(Some(s)) if !s.is_empty() => s,
+                _ => "oauth-listen failed".to_string(),
+            };
+            Err(msg)
+        }
+    }
+
+    fn oauth_poll(&mut self) -> Option<Result<String, String>> {
+        if !self.can(ffi::PERM_MOUNTS) {
+            return None;
+        }
+        let mut out = swr_out::Str(None);
+        let mut err = swr_out::Str(None);
+        let r = self.fh_call(ffi::FH_OAUTH_POLL, &[], 0, &mut out, &mut err);
+        match r {
+            1 => Some(Ok(match out {
+                swr_out::Str(Some(s)) => s,
+                _ => String::new(),
+            })),
+            2 => Some(Err(match err {
+                swr_out::Str(Some(s)) if !s.is_empty() => s,
+                _ => "oauth failed".to_string(),
+            })),
+            _ => None,
+        }
+    }
+
+    fn oauth_cancel(&mut self) {
+        if !self.can(ffi::PERM_MOUNTS) {
+            return;
+        }
+        let mut out = swr_out::Str(None);
+        let mut err = swr_out::Str(None);
+        self.fh_call(ffi::FH_OAUTH_CANCEL, &[], 0, &mut out, &mut err);
+    }
+
+    fn mount_base(&mut self) -> String {
+        if !self.can(ffi::PERM_MOUNTS) {
+            return String::new();
+        }
+        let mut out = swr_out::Str(None);
+        let mut err = swr_out::Str(None);
+        self.fh_call(ffi::FH_MOUNT_BASE, &[], 0, &mut out, &mut err);
+        match out {
+            swr_out::Str(Some(s)) => s,
+            _ => String::new(),
+        }
+    }
+
+    fn fuse_mounts(&mut self, fstype: String, mount_prefix: String) -> Vec<String> {
+        if !self.can(ffi::PERM_MOUNTS) {
+            return Vec::new();
+        }
+        let mut out = swr_out::Bytes(None);
+        let mut err = swr_out::Str(None);
+        self.fh_call(ffi::FH_FUSE_MOUNTS, &[&fstype, &mount_prefix], 0, &mut out, &mut err);
+        match out {
+            swr_out::Bytes(Some(b)) => b
+                .split(|&c| c == 0)
+                .filter(|s| !s.is_empty())
+                .filter_map(|s| std::str::from_utf8(s).ok().map(str::to_string))
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    fn fuse_unmount(&mut self, mountpoint: String) -> Result<(), String> {
+        if !self.can(ffi::PERM_MOUNTS) {
+            return Err("not allowed (the manifest lacks the mounts permission)".into());
+        }
+        let mut out = swr_out::Str(None);
+        let mut err = swr_out::Str(None);
+        if self.fh_call(ffi::FH_FUSE_UNMOUNT, &[&mountpoint], 0, &mut out, &mut err) >= 0 {
+            Ok(())
+        } else {
+            Err(match err {
+                swr_out::Str(Some(s)) if !s.is_empty() => s,
+                _ => "unmount failed".to_string(),
+            })
+        }
+    }
+
+    fn mount_helper_start(
+        &mut self,
+        helper: String,
+        account_id: String,
+        mountpoint: String,
+        token_json: String,
+    ) -> Result<(), String> {
+        if !self.can(ffi::PERM_MOUNTS) {
+            return Err("not allowed (the manifest lacks the mounts permission)".into());
+        }
+        let mut out = swr_out::Str(None);
+        let mut err = swr_out::Str(None);
+        let r = self.fh_call(
+            ffi::FH_MOUNT_HELPER_START,
+            &[&helper, &account_id, &mountpoint, &token_json],
+            0,
+            &mut out,
+            &mut err,
+        );
+        if r >= 0 {
+            Ok(())
+        } else {
+            Err(match err {
+                swr_out::Str(Some(s)) if !s.is_empty() => s,
+                _ => "mount helper failed".to_string(),
+            })
+        }
+    }
+
+    fn mount_helper_forget(&mut self, helper: String, account_id: String) -> Result<(), String> {
+        if !self.can(ffi::PERM_MOUNTS) {
+            return Err("not allowed (the manifest lacks the mounts permission)".into());
+        }
+        let mut out = swr_out::Str(None);
+        let mut err = swr_out::Str(None);
+        let r = self.fh_call(
+            ffi::FH_MOUNT_HELPER_FORGET,
+            &[&helper, &account_id],
+            0,
+            &mut out,
+            &mut err,
+        );
+        if r >= 0 {
+            Ok(())
+        } else {
+            Err(match err {
+                swr_out::Str(Some(s)) if !s.is_empty() => s,
+                _ => "mount helper forget failed".to_string(),
+            })
+        }
+    }
+
+    fn mount_helper_status(&mut self, account_id: String) -> (bool, String) {
+        if !self.can(ffi::PERM_MOUNTS) {
+            return (false, String::new());
+        }
+        let mut out = swr_out::Str(None);
+        let mut err = swr_out::Str(None);
+        let r = self.fh_call(ffi::FH_MOUNT_HELPER_STATUS, &[&account_id], 0, &mut out, &mut err);
+        let msg = match out {
+            swr_out::Str(Some(s)) => s,
+            _ => String::new(),
+        };
+        (r > 0, msg)
+    }
+
+    fn read_mounted_file(&mut self, path: String, max_bytes: u32) -> Result<Vec<u8>, String> {
+        if !self.can(ffi::PERM_MOUNTS) {
+            return Err("not allowed (the manifest lacks the mounts permission)".into());
+        }
+        let mut out = swr_out::Bytes(None);
+        let mut err = swr_out::Str(None);
+        let limit = max_bytes.min(4 * 1024 * 1024);
+        let r = self.fh_call(ffi::FH_READ_MOUNTED_FILE, &[&path], limit, &mut out, &mut err);
+        if r >= 0 {
+            Ok(match out {
+                swr_out::Bytes(Some(b)) => b,
+                _ => Vec::new(),
+            })
+        } else {
+            Err(match err {
+                swr_out::Str(Some(s)) if !s.is_empty() => s,
+                _ => "read failed".to_string(),
+            })
+        }
+    }
+}
+
 impl draw::HostPath for State {
     fn new(&mut self) -> Resource<PathRep> {
         self.table.push(PathRep::default()).expect("resource table full")
@@ -2370,6 +2604,14 @@ impl controls::Host for State {
         };
         self.ctl(k, 0.0);
     }
+    fn drag_text(&mut self, c: Resource<CanvasRep>, id: String, r: Rect, text: String) {
+        let k = Ctl { op: ffi::CONTROL_DRAG_TEXT, canvas: self.canvas(&c), id: &id, r: Some(r), body: &text, ..Default::default() };
+        self.ctl(k, 0.0);
+    }
+    fn drop_text(&mut self, c: Resource<CanvasRep>, id: String, r: Rect) -> bool {
+        let k = Ctl { op: ffi::CONTROL_DROP_TEXT, canvas: self.canvas(&c), id: &id, r: Some(r), ..Default::default() };
+        self.ctl(k, 0.0) > 0.0
+    }
     fn media_tile_height(&mut self, c: Resource<CanvasRep>, width: f32, aspect: f32) -> f32 {
         let k = Ctl {
             op: ffi::CONTROL_TILE_HEIGHT,
@@ -2574,6 +2816,142 @@ impl controls::Host for State {
 impl bar_widget_host::Host for State {
     fn refresh_face(&mut self, widget_id: String) {
         cb!(self, refresh_face, (), borrow(&widget_id))
+    }
+    fn publish(&mut self, widget_id: String, data: Vec<(String, String)>) {
+        let Some(f) = self.host.bar_widget_publish else { return };
+        // Capped here (32 pairs, keys 1-32 bytes, values 256): the host checks the rest.
+        let mut b = Vec::new();
+        let kept: Vec<_> = data.iter().filter(|(k, v)| !k.is_empty() && k.len() <= 32 && v.len() <= 256).take(32).collect();
+        b.extend_from_slice(&(kept.len() as u32).to_ne_bytes());
+        for (k, v) in kept {
+            b.extend_from_slice(&(k.len() as u32).to_ne_bytes());
+            b.extend_from_slice(k.as_bytes());
+            b.extend_from_slice(&(v.len() as u32).to_ne_bytes());
+            b.extend_from_slice(v.as_bytes());
+        }
+        unsafe { f(self.ctx, borrow(&widget_id), ffi::swr_bytes { ptr: b.as_ptr(), len: b.len() }) }
+    }
+}
+
+// ---- bar-layout (shell) ------------------------------------------------------------------------
+
+impl State {
+    /// One bar-layout op: the bytes the host wrote (SLOTS, SCROLL), None when it refused.
+    fn bar_layout_op(&self, s: &Resource<SurfaceRep>, op: u32, input: &[u8]) -> Option<Vec<u8>> {
+        let f = self.host.bar_layout?;
+        let c = self.surface(s);
+        let mut out = swr_out::Bytes(None);
+        let rc = unsafe { f(self.ctx, c, op, ffi::swr_bytes { ptr: input.as_ptr(), len: input.len() }, &mut out) };
+        if rc < 0 {
+            return None;
+        }
+        match out {
+            swr_out::Bytes(b) => Some(b.unwrap_or_default()),
+            _ => Some(Vec::new()),
+        }
+    }
+}
+
+/// A u32-length-prefixed string at `at`, moving past it ("" when short).
+fn text_at(b: &[u8], at: &mut usize) -> String {
+    let n = u32_at(b, *at).unwrap_or(0) as usize;
+    *at += 4;
+    let v = b.get(*at..*at + n).map(|v| String::from_utf8_lossy(v).into_owned()).unwrap_or_default();
+    *at += n;
+    v
+}
+
+fn u32_at(b: &[u8], at: usize) -> Option<u32> {
+    b.get(at..at + 4).map(|v| u32::from_ne_bytes(v.try_into().unwrap()))
+}
+
+impl bar_layout::Host for State {
+    fn slots(&mut self, bar: Resource<SurfaceRep>) -> Vec<bar_layout::Slot> {
+        let Some(b) = self.bar_layout_op(&bar, ffi::BAR_LAYOUT_SLOTS, &[]) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        let mut at = 0;
+        while at + 16 <= b.len() {
+            let handle = u32_at(&b, at).unwrap_or(0);
+            let kind = match b[at + 4] {
+                0 => bar_layout::SlotKind::Start,
+                1 => bar_layout::SlotKind::App,
+                2 => bar_layout::SlotKind::Status,
+                3 => bar_layout::SlotKind::Shortcut,
+                4 => bar_layout::SlotKind::Clock,
+                _ => bar_layout::SlotKind::Notifications,
+            };
+            let flags = b[at + 5];
+            let group = u32_at(&b, at + 8).unwrap_or(0);
+            let n = u32_at(&b, at + 12).unwrap_or(0) as usize;
+            at += 16;
+            let status = b.get(at..at + n).map(|v| String::from_utf8_lossy(v).into_owned()).unwrap_or_default();
+            at += n;
+            // Then two more length-prefixed strings: the app id and title (an offline bar's only).
+            // Then the app id, title, widget and its data (an offline bar's only; else empty).
+            let app_id = text_at(&b, &mut at);
+            let title = text_at(&b, &mut at);
+            let widget = text_at(&b, &mut at);
+            let n = u32_at(&b, at).unwrap_or(0).min(32) as usize;
+            at += 4;
+            let mut data = Vec::with_capacity(n);
+            for _ in 0..n {
+                let k = text_at(&b, &mut at);
+                let v = text_at(&b, &mut at);
+                data.push((k, v));
+            }
+            out.push(bar_layout::Slot {
+                handle,
+                kind,
+                group,
+                pinned: flags & 1 != 0,
+                running: flags & 2 != 0,
+                focused: flags & 4 != 0,
+                minimized: flags & 8 != 0,
+                status,
+                app_id,
+                title,
+                widget,
+                data,
+            });
+        }
+        out
+    }
+    fn place(&mut self, bar: Resource<SurfaceRep>, flow: bar_layout::Flow, placements: Vec<bar_layout::Placement>) {
+        let mut b = Vec::with_capacity(24 + placements.len() * 32);
+        b.push(match flow.axis {
+            bar_layout::Axis::Horizontal => 0,
+            bar_layout::Axis::Vertical => 1,
+        });
+        b.push(flow.scroll as u8);
+        b.extend_from_slice(&[0, 0]);
+        for v in [flow.scroll_area.x, flow.scroll_area.y, flow.scroll_area.w, flow.scroll_area.h] {
+            b.extend_from_slice(&v.to_ne_bytes());
+        }
+        let n = placements.len().min(4096);
+        b.extend_from_slice(&(n as u32).to_ne_bytes());
+        for p in placements.iter().take(n) {
+            b.extend_from_slice(&p.handle.to_ne_bytes());
+            for v in [p.rect.x, p.rect.y, p.rect.w, p.rect.h, p.icon_size, p.opacity] {
+                b.extend_from_slice(&v.to_ne_bytes());
+            }
+            b.extend_from_slice(&(p.scrolls as u32).to_ne_bytes());
+        }
+        self.bar_layout_op(&bar, ffi::BAR_LAYOUT_PLACE, &b);
+    }
+    fn painting(&mut self, bar: Resource<SurfaceRep>) -> bar_layout::FrameKind {
+        match self.bar_layout_op(&bar, ffi::BAR_LAYOUT_PAINTING, &[]).and_then(|b| u32_at(&b, 0)) {
+            Some(1) => bar_layout::FrameKind::Launcher,
+            Some(2) => bar_layout::FrameKind::Popout,
+            Some(3) => bar_layout::FrameKind::Card,
+            _ => bar_layout::FrameKind::Bar,
+        }
+    }
+    fn scroll_offset(&mut self, bar: Resource<SurfaceRep>) -> f32 {
+        self.bar_layout_op(&bar, ffi::BAR_LAYOUT_SCROLL, &[])
+            .and_then(|b| b.get(0..4).map(|v| f32::from_ne_bytes(v.try_into().unwrap())))
+            .unwrap_or(0.0)
     }
 }
 

@@ -1494,7 +1494,35 @@ typedef struct ms_host {
      * nothing done while the screen is locked, a button or drag holds the
      * pointer, or no output is there. */
     int (*pointer_warp)(void *ctx, double x, double y);
+
+    /* --- scroll capture (the core's window_probe.rs) ---
+     * What each window's clients said they redrew since the last call, in
+     * window-local logical px (the window's geometry): at most `max` rects
+     * (more: one box around them), then cleared. A hint only: clients often
+     * damage everything, and carets or videos damage all the time. The first
+     * call starts watching the window (0 rects; a watched window off screen
+     * still gets frame callbacks); max < 0 stops. -1: no such window. */
+    int (*window_damage)(void *ctx, uint64_t window, ms_rect *out, int max);
+    /* The window's pixels now (RGBA, rows top first, w*4 bytes each), drawn
+     * at `scale` (0: the main output's), offscreen or not. *w and *h are
+     * always set when the window can be drawn; the pixels are copied only if
+     * `cap` >= w*h*4. 1 if copied, 0 otherwise. Not while painting. */
+    int (*window_read)(void *ctx, uint64_t window, double scale, uint8_t *rgba, size_t cap, int32_t *w, int32_t *h);
+    /* A touchpad-style scroll of (dx, dy) px to the window's surface at
+     * (x, y), window-local logical px. The pointer doesn't move: the surface
+     * has pointer focus for the scroll only. MS_SCROLL_END: the fingers lift
+     * after it (axis_stop) and the focus goes back. MS_SCROLL_HOLD: the surface
+     * keeps the focus after it (a stream of small scrolls is one gesture to the
+     * client; end it with MS_SCROLL_END). Clients scale the px as they like
+     * (Chrome: x12): measure how far it moved. 0 if refused: locked, the pointer held by a
+     * button or drag, nothing of the window there. */
+    int (*window_scroll)(void *ctx, uint64_t window, double x, double y, double dx, double dy, uint32_t flags);
 } ms_host;
+
+enum ms_scroll_flags {
+    MS_SCROLL_END = 1u << 0,
+    MS_SCROLL_HOLD = 1u << 1,
+};
 
 enum ms_capture_flags {
     MS_CAPTURE_CURSOR = 1u << 0, /* output_capture: include the pointer */

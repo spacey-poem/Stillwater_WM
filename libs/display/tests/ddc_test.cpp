@@ -11,6 +11,7 @@
 #include <poll.h>
 #include <string>
 #include <thread>
+#include <sys/stat.h>
 #include <unistd.h>
 
 using namespace stillwater::iface;
@@ -40,8 +41,8 @@ static std::string readAll(const std::string &p) {
 
 // Drains until `done` or 3 s.
 template <class F>
-static bool waitFor(MonitorBrightness &mb, F done) {
-    for (int i = 0; i < 300; ++i) {
+static bool waitFor(MonitorBrightness &mb, F done, int ms = 3000) {
+    for (int i = 0; i < ms / 10; ++i) {
         pollfd p{mb.fd(), POLLIN, 0};
         ::poll(&p, 1, 10);
         mb.drain();
@@ -103,6 +104,26 @@ int main() {
         CHECK(mb.percent("DP-1") == -1);
         mb.setOutputs({"eDP-1", "DP-1"});
         CHECK(waitFor(mb, [&] { return mb.percent("DP-1") == 75; }));
+        // Asleep (a suspend): it stops answering and a write fails. The slider keeps its level and
+        // still moves; the monitor is probed again by itself and the last level lands once it's awake.
+        { std::ofstream(dir + "/DP-1") << "asleep\n"; }
+        ::chmod((dir + "/DP-1").c_str(), 0444);
+        CHECK(mb.set("DP-1", 40));
+        CHECK(waitFor(mb, [&] { return mb.json().find(R"("name":"DP-1","kind":"ddc","state":"probing","percent":40)") != std::string::npos; }));
+        CHECK(mb.percent("DP-1") == 40 && mb.set("DP-1", 45));
+        // Unplugged and back while asleep (a monitor's wake): its level is remembered.
+        mb.setOutputs({"eDP-1"});
+        mb.setOutputs({"eDP-1", "DP-1"});
+        CHECK(mb.percent("DP-1") == 45 && mb.set("DP-1", 45));
+        ::chmod((dir + "/DP-1").c_str(), 0644);
+        { std::ofstream(dir + "/DP-1") << "150 200\n"; }
+        CHECK(waitFor(mb, [&] { return readAll(dir + "/DP-1") == "90 200" && mb.json().find(R"("name":"DP-1","kind":"ddc","state":"ready","percent":45)") != std::string::npos; }, 20000));
+        // A monitor that never answered is unsupported, yet found by itself once its DDC/CI comes up.
+        mb.setOutputs({"eDP-1", "DP-1", "HDMI-A-1"});
+        CHECK(waitFor(mb, [&] { return mb.json().find(R"("name":"HDMI-A-1","kind":"ddc","state":"unsupported")") != std::string::npos; }));
+        CHECK(!mb.set("HDMI-A-1", 30));
+        { std::ofstream(dir + "/HDMI-A-1") << "30 100\n"; }
+        CHECK(waitFor(mb, [&] { return mb.percent("HDMI-A-1") == 30; }, 20000));
         std::printf("%s", mb.describe().c_str());
     }  // the thread stops here
     std::filesystem::remove_all(dir);

@@ -384,18 +384,24 @@ void App::sidebar() {
     ui_.hit("sidebar", {0, kTitlebarH, sw, h}, 0, kWheel);
 
     const float itemW = sw - 16.f;
-    float y = kTitlebarH + 12.f;
+    // The list scrolls when the window is too short for it; Settings stays pinned below it.
+    const float listTop = kTitlebarH, listBottom = float(wl_.height) - 46.f - 6.f;
+    sidebarScroll_ = std::clamp(sidebarScroll_, 0.f, sidebarMaxScroll_);
+    float y = kTitlebarH + 12.f - sidebarScroll_;
     const float groupH = 30.f;
 
     // Render grouped sidebar sections: Places, Devices, Shortcuts
     std::string currentSec;
     placeRects_.clear();
-    float zoneTop = -1.f;
+    float zoneTop = -1.f, zoneBottom = -1.f;
+    std::optional<Ui::Scope> listClip;
+    listClip.emplace(ui_, Box{0, listTop, sw, std::max(0.f, listBottom - listTop)});
     for (const auto &pl : fsModel_.places()) {
         if (pl.section != currentSec) {
+            if (currentSec == "Shortcuts" && zoneBottom < 0.f) zoneBottom = y;
             currentSec = pl.section;
             if (currentSec == "Shortcuts") zoneTop = y + 6.f;
-            if (y > kTitlebarH + 16.f) {
+            if (y + sidebarScroll_ > kTitlebarH + 16.f) {
                 y += 6.f;
                 fill(ui_, {16.f, y, itemW - 8.f, 1.f}, 0, fade(P.outlineVariant, 0.4f));
                 y += 10.f;
@@ -465,12 +471,17 @@ void App::sidebar() {
 
         y += rH + 2.f;
     }
+    listClip.reset();
+    sidebarMaxScroll_ = std::max(0.f, y + sidebarScroll_ + 8.f - listBottom);
+    if (zoneTop >= 0.f) zoneTop = std::max(zoneTop, listTop);
+    if (zoneBottom >= 0.f) zoneBottom = std::min(zoneBottom, listBottom);
 
     // Where a dragged folder becomes a shortcut: the Shortcuts section, or the free space below the list
     {
         const float settingsTop = float(wl_.height) - 46.f - 6.f;
         const float z0 = zoneTop >= 0.f ? zoneTop : y + 4.f;
-        shortcutsZone_ = (settingsTop - z0 >= 28.f) ? Box{8.f, z0, itemW, settingsTop - z0} : Box{};
+        const float z1 = zoneTop >= 0.f ? (zoneBottom >= 0.f ? zoneBottom : settingsTop) : settingsTop;
+        shortcutsZone_ = (z1 - z0 >= 28.f) ? Box{8.f, z0, itemW, z1 - z0} : Box{};
     }
 
     // Settings at the bottom of the sidebar (matches ShelfNavItem settings in FilesWindow.qml)
@@ -1185,8 +1196,10 @@ void App::folderView() {
                 const int pxW = std::max(1, int(std::ceil(w * devScale)));
                 const int pxH = std::max(1, int(std::ceil(tileH * devScale)));
                 const float screenY = viewTop + tileTopY - folderScroll_;
-                const float drawX = left;
-                const float drawY = screenY;
+                // On the device grid as a whole (origin + scroll): tiles are rasterized at phase 0.
+                const SkPoint at = kit::devicePoint(ui_, left, screenY);
+                const float drawX = at.fX;
+                const float drawY = at.fY;
                 const SkRect dst = SkRect::MakeXYWH(drawX, drawY, float(pxW) / devScale, float(pxH) / devScale);
                 const uint64_t expectedHash = tileHashes[size_t(t - firstTile)];
 
@@ -1470,14 +1483,27 @@ void App::folderView() {
         } else {
             statusText = std::to_string(items.size()) + (items.size() == 1 ? " item" : " items");
         }
+        const float statW = textWidth(ui_, statusText, type::bodySmall);
         const float statBaseline = midBaseline(ui_, type::bodySmall, statusY, statusH);
         text(ui_, statusText, left + 16.f, statBaseline, type::bodySmall, P.colorOnSurfaceVariant);
+
+        float nextX = left + 16.f + statW + 12.f;
+        if (canPasteHere()) {
+            const float btnW = pillButton(ui_, "status/paste", nextX, statusY + (statusH - 28.f) * 0.5f, {
+                .text = "Paste here",
+                .icon = "content_paste",
+                .variant = PillVariant::Tonal,
+                .compact = true,
+                .zoomHover = true
+            });
+            nextX += btnW + 12.f;
+        }
 
         if (showHidden_) {
             const std::string hidText = "Showing hidden files";
             const float hidW = textWidth(ui_, hidText, type::bodySmall);
             const float hidX = stackBtnX - hidW - 12.f;
-            if (hidX > left + 16.f) {
+            if (hidX > nextX) {
                 text(ui_, hidText, hidX, midBaseline(ui_, type::bodySmall, statusY, statusH),
                      type::bodySmall, fade(P.colorOnSurfaceVariant, 0.7f));
             }
@@ -2982,6 +3008,72 @@ void App::nameDialog() {
     pillButton(ui_, "namedlg/ok", bx, y, ok);
     bx -= 8.f + pillWidth(ui_, cancel);
     pillButton(ui_, "namedlg/cancel", bx, y, cancel);
+}
+
+void App::conflictDialog() {
+    if (conflictDlg_.index >= conflictDlg_.sources.size()) return;
+    const auto &P = ui_.pal();
+    const float winW = float(wl_.width), winH = float(wl_.height);
+    const Box scrim{0.f, 0.f, winW, winH};
+    fill(ui_, scrim, 0.f, fade(P.scrim, 0.35f));
+    ui_.hit("conflictdlg/scrim", scrim, 0, kClick);
+
+    const std::string &src = conflictDlg_.sources[conflictDlg_.index];
+    std::error_code ec;
+    const bool isDir = std::filesystem::is_directory(src, ec);
+    const std::string name = std::filesystem::path(src).filename().string();
+    const std::string destName = std::filesystem::path(conflictDlg_.dest).filename().string();
+    const std::string title = "“" + name + "” already exists";
+    const std::string msg = std::string("A ") + (isDir ? "folder" : "file") +
+                            " with this name is already in “" + (destName.empty() ? conflictDlg_.dest : destName) + "”.";
+
+    const float cardW = std::min(480.f, winW - 48.f), innerW = cardW - 48.f;
+    const auto lines = wrapAnywhere(ui_, msg, type::bodyMedium, innerW, 3);
+    const float cardH = 24.f + 26.f + 12.f + float(lines.size()) * 22.f + 16.f + 40.f + 8.f + 20.f + 14.f + 32.f + 24.f;
+    const Box card{std::round((winW - cardW) / 2.f), std::round((winH - cardH) / 2.f), cardW, cardH};
+    fx::glow(ui_, SkRRect::MakeRectXY(card.sk(), 16.f, 16.f), Rgba{0.f, 0.f, 0.f, 0.35f}, 24.f);
+    fill(ui_, card, 16.f, P.surfaceContainerHigh);
+    stroke(ui_, card, 16.f, 1.f, fade(P.outlineVariant, 0.45f));
+    ui_.hit("conflictdlg/card", card, 0, kClick | kNoHover);
+
+    float y = card.y + 24.f;
+    text(ui_, kit::elided(ui_, title, type::titleLarge, innerW), card.x + 24.f,
+         midBaseline(ui_, type::titleLarge, y, 26.f), type::titleLarge, P.colorOnSurface);
+    y += 26.f + 12.f;
+
+    for (const auto &l : lines) {
+        text(ui_, l, card.x + 24.f, midBaseline(ui_, type::bodyMedium, y, 22.f), type::bodyMedium, P.colorOnSurfaceVariant);
+        y += 22.f;
+    }
+    y += 16.f;
+
+    std::string problem = conflictDlg_.error;
+    if (problem.empty()) problem = ops::checkName(conflictDlg_.dest, conflictDlg_.edit.text);
+
+    PillSpec renameSpec{.text = "Rename", .variant = PillVariant::Filled, .compact = true, .enabled = problem.empty()};
+    const float renameW = pillWidth(ui_, renameSpec);
+    const float fieldW = std::max(120.f, innerW - renameW - 8.f);
+    textField(ui_, "conflictdlg/field", {card.x + 24.f, y, fieldW, 40.f}, conflictDlg_.edit, {
+        .placeholder = "New name", .focused = focus_ == 10, .error = !problem.empty()
+    });
+    pillButton(ui_, "conflictdlg/rename", card.x + 24.f + fieldW + 8.f, y + 4.f, renameSpec);
+    y += 40.f + 8.f;
+
+    if (!problem.empty()) {
+        text(ui_, kit::elided(ui_, problem, type::bodySmall, innerW), card.x + 24.f,
+             midBaseline(ui_, type::bodySmall, y, 20.f), type::bodySmall, P.errorColor);
+    }
+    y += 20.f + 14.f;
+
+    PillSpec skipSpec{.text = conflictDlg_.sources.size() > 1 ? "Skip" : "Cancel", .variant = PillVariant::Text, .compact = true};
+    pillButton(ui_, "conflictdlg/skip", card.x + 24.f, y, skipSpec);
+
+    PillSpec replaceSpec{.text = "Replace", .variant = PillVariant::Tonal, .destructive = true, .compact = true};
+    PillSpec keepSpec{.text = "Keep both", .variant = PillVariant::Tonal, .compact = true};
+    float bx = card.x + cardW - 24.f - pillWidth(ui_, replaceSpec);
+    pillButton(ui_, "conflictdlg/replace", bx, y, replaceSpec);
+    bx -= 8.f + pillWidth(ui_, keepSpec);
+    pillButton(ui_, "conflictdlg/keepboth", bx, y, keepSpec);
 }
 
 // Extract (7-Zip's two): "Extract here" beside the archive, or "Extract to “name/”" (several

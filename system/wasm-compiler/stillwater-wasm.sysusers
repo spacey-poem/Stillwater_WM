@@ -1,0 +1,2 @@
+# The account the plugin compiler runs as, and the only one that may write its cache.
+u stillwater-wasm - "Stillwater plugin compiler" /var/cache/stillwater-wasm

@@ -31,6 +31,11 @@ interface bar-widget {
 interface bar-widget-host {
     /// The host calls `bar-widget.get-face` again.
     refresh-face: func(widget-id: string);
+    /// A snapshot for offline bars (docs/plugins.md "Bar widgets in an offline bar"): only for a
+    /// widget whose manifest entry says `"shareWithBars": true`. Replaces the last one. At most 32
+    /// pairs, keys 1-32 bytes, values up to 256. The widget is never told whether a bar reads it,
+    /// and no bar can ask it anything: data goes one way, from the widget into the bar.
+    publish: func(widget-id: string, data: list<tuple<string, string>>);
 }
 
 /// Desktop widgets: cards on the desktop grid. Several instances of one widget can exist.

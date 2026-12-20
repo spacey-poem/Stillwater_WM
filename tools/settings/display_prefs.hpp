@@ -35,7 +35,7 @@ struct MonitorInfo {
     // The arrangement: top-left and size in logical px, the main monitor at 0,0.
     int x = 0, y = 0, logicalWidth = 0, logicalHeight = 0;
     bool primary = false;  // holds the strip, the bars and the overview
-    int maxWindows = 0;    // an extra monitor's tile limit (0: the strip's)
+    int maxWindows = 0;    // the monitor's tile limit (0: as many as fit, util/tile_capacity.hpp)
     int workspace = 0;     // an extra monitor's numbered workspace (Super+N), 0: none
     bool operator==(const MonitorInfo &) const = default;
 };

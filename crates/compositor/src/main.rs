@@ -30,6 +30,7 @@ mod plugin;
 mod protocols;
 mod tile_drag;
 mod users;
+mod window_probe;
 mod wm;
 
 use std::io::{BufRead, BufReader, Write};

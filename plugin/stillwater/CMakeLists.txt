@@ -7,6 +7,7 @@ if(NOT CMAKE_BUILD_TYPE)
     set(CMAKE_BUILD_TYPE RelWithDebInfo)
 endif()
 
+include(${CMAKE_CURRENT_SOURCE_DIR}/../../cmake/DevOverrides.cmake)
 if(NOT TARGET sw_util)
     add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/../../libs ${CMAKE_CURRENT_BINARY_DIR}/libs)
 endif()
@@ -36,6 +37,7 @@ add_library(stillwater-interface SHARED
     protocols/capture_monitor.cpp
     roles/account_agent.cpp
     roles/tiling.cpp
+    roles/capacity.cpp
     roles/launches.cpp
     roles/dialogs.cpp
     glue/x11_glue.cpp
@@ -70,7 +72,9 @@ add_library(stillwater-interface SHARED
     glue/brightness_glue.cpp
     glue/topbar_glue.cpp
     glue/clipboard_glue.cpp
+    glue/drag_hover_glue.cpp
     glue/screenshot_glue.cpp
+    glue/scroll_capture_glue.cpp
     glue/screencast_glue.cpp
     glue/notify_glue.cpp
     glue/polkit_glue.cpp
@@ -84,11 +88,8 @@ add_library(stillwater-interface SHARED
     glue/reminder_glue.cpp
     glue/shell_actions.cpp
     glue/video_glue.cpp
-    widgets/bar_widget_registry.cpp
-    widgets/trusted_so.cpp
     styles/bar_style_registry.cpp
     glue/bar_style_glue.cpp
-    widgets/desktop_widget_registry.cpp
     glue/ext_glue.cpp
     # The lock PIN's file and PAM check, shared with myshell-lock.
     ../../tools/lock/pin.cpp
@@ -113,6 +114,7 @@ endif()
 
 target_link_libraries(stillwater-interface PRIVATE
     sw::plugins
+    sw::vision
     sw::util
     sw::services
     sw::display

@@ -1,5 +1,6 @@
 // libs/plugins: manifest parsing, discovery, the enabled list, settings files.
 #include "plugins/image.hpp"
+#include "plugins/signature.hpp"
 #include "plugins/lang_config.hpp"
 #include "plugins/package.hpp"
 #include "util/i18n.hpp"
@@ -7,6 +8,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <functional>
 #include <fstream>
 #include <iterator>
 #include <string>
@@ -103,6 +105,44 @@ static void testApps() {
     CHECK(!parseManifest(R"({"id": "dev.example.pad", "parts": {"app": "app.wasm"},
         "contributes": {"apps": [{"id": "pad", "windows": [{"id": "main"}]}], "barWidgets": [{"id": "w"}]}})", m3, err));
     CHECK(err.find("parts.shell") != std::string::npos);  // a drawn button still needs shell.wasm
+}
+
+// A sealed bar's hints (clamped, unknown indicator: dot) and a package's icon pictures
+// (iconFile: inside its assets/ only).
+static void testSealedBar(const fs::path &root) {
+    Manifest m;
+    std::string err;
+    CHECK(parseManifest(R"({"id": "dev.example.tide", "parts": {"shell": "shell.wasm"},
+        "contributes": {"barStyles": [
+            {"id": "tide", "edge": "bottom", "thickness": 56,
+             "sealed": {"iconSize": 99, "spacing": 6, "radius": -4, "indicator": "sparkles"}},
+            {"id": "plain"}, {"id": "on", "sealed": true}]}})", m, err));
+    CHECK(m.barStyles.size() == 3);
+    const auto &h = m.barStyles[0].hints;
+    CHECK(m.barStyles[0].sealed && h.iconSize == 48 && h.spacing == 6 && h.radius == 0 && h.padding < 0 && h.indicator == "dot");
+    CHECK(!m.barStyles[1].sealed && m.barStyles[2].sealed && m.barStyles[2].hints.iconSize < 0);
+    // The icon pack: glyph names only; one picture or a light/dark pair.
+    Manifest pack;
+    CHECK(parseManifest(R"({"id": "dev.example.pack", "parts": {"shell": "shell.wasm"},
+        "contributes": {"barStyles": [{"id": "p", "sealed": {"statusIcons": {
+            "wifi": "assets/w.svg", "notifications": {"light": "assets/l.svg", "dark": "assets/d.svg"},
+            "Bad Name": "assets/x.svg", "../x": "assets/x.svg", "empty": {}, "dark_only": {"dark": "assets/d.svg"}}}}]}})", pack, err));
+    const auto &icons = pack.barStyles[0].hints.statusIcons;
+    CHECK(icons.size() == 3 && icons.at("wifi").light == "assets/w.svg" && icons.at("wifi").dark == "assets/w.svg");
+    CHECK(icons.at("notifications").light == "assets/l.svg" && icons.at("notifications").dark == "assets/d.svg");
+    CHECK(icons.at("dark_only").light == "assets/d.svg");
+
+    const fs::path pkg = root / "iconpkg";
+    fs::create_directories(pkg / "assets" / "sub");
+    { std::ofstream(pkg / "assets" / "sub" / "a.svg") << "<svg/>"; }
+    { std::ofstream(root / "outside.svg") << "<svg/>"; }
+    fs::create_symlink(root / "outside.svg", pkg / "assets" / "out.svg");
+    CHECK(iconFile(pkg.string(), "assets/sub/a.svg") == fs::canonical(pkg / "assets" / "sub" / "a.svg").string());
+    CHECK(iconFile(pkg.string(), "asset:sub/a.svg") == iconFile(pkg.string(), "assets/sub/a.svg"));
+    CHECK(iconFile(pkg.string(), "assets/out.svg").empty());       // a link out of the package
+    CHECK(iconFile(pkg.string(), "assets/../../outside.svg").empty());
+    CHECK(iconFile(pkg.string(), "assets/missing.svg").empty());
+    CHECK(iconFile(pkg.string(), "edit_note").empty());            // a glyph name is no file
 }
 
 static void testFiles(const fs::path &root) {
@@ -516,6 +556,209 @@ static void testLanguages(const fs::path &root) {
     CHECK(resolvePackageAsset(src.string(), "../etc/passwd").empty());
 }
 
+void writeText(const fs::path &p, const std::string &t) {
+    fs::create_directories(p.parent_path());
+    std::ofstream(p, std::ios::binary | std::ios::trunc) << t;
+}
+
+// Signed packages: what a signature covers, whose an id is, what may replace what.
+void testSigned(const fs::path &root) {
+    namespace img = image;
+    namespace sig = signature;
+    std::string a, aPub, b, bPub, err, key;
+    CHECK(sig::generate(a, aPub, err) && sig::generate(b, bPub, err) && a != b && aPub.size() == 64 && sig::publicOf(a) == aPub);
+    // RFC 8032, 7.1 TEST 1: the key derivation is Ed25519's
+    CHECK(sig::publicOf("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60") == "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a");
+    CHECK(sig::sha256Hex("abc", 3) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+
+    const fs::path src = root / "signed-src";
+    auto version = [&](const std::string &v, const std::string &code = "code") {
+        writeText(src / "manifest.json", R"({"id":"dev.example.signed","name":"Signed","version":")" + v + R"(","sdk":"1","parts":{"app":"app.wasm"},"contributes":{"apps":[{"id":"main","title":"Signed"}]}})");
+        writeText(src / "app.wasm", code);
+        writeText(src / "assets/a.txt", "asset");
+    };
+    auto make = [&](const std::string &name, const std::string &secret) {
+        const std::string out = (root / name).string();
+        CHECK(img::pack(src.string(), out, err, secret));
+        return out;
+    };
+    auto who = [&](const std::string &path) {
+        img::Index i;
+        std::string k, e;
+        if (!img::readIndex(path, i, e)) return "unreadable: " + e;
+        return img::signer(path, i, k, e) ? k : "bad: " + e;
+    };
+    version("1.0.0");
+    const std::string a1 = make("a1.swapp", a);
+    CHECK(who(a1) == aPub);
+    CHECK(who(make("plain.swapp", "")) == "");
+    std::string x, y;
+    CHECK(readFile(a1, x) && readFile(make("a1-again.swapp", a), y) && x == y);  // the same bytes every time
+
+    // Changed after signing, each with its checksums right (a package taken apart and packed again)
+    auto repacked = [&](const std::string &name, const std::function<void(const fs::path &)> &change) {
+        const fs::path d = root / ("x-" + name);
+        img::Index i;
+        std::string t;
+        CHECK(img::readIndex(a1, i, err));
+        for (const auto &e : i.entries) {
+            CHECK(img::readMember(a1, i, e.name, t, 1 << 20, err));
+            writeText(d / e.name, t);
+        }
+        change(d);
+        const std::string out = (root / (name + ".swapp")).string();
+        const std::string cmd = "cd '" + d.string() + "' && python3 -c \"import zipfile,os,sys\nz=zipfile.ZipFile(sys.argv[1],'w')\n"
+                                "[z.write(os.path.join(r,f)[2:]) for r,_,fs in os.walk('.') for f in fs]\nz.close()\" '" + out + "'";
+        CHECK(std::system(cmd.c_str()) == 0);
+        return out;
+    };
+    CHECK(who(repacked("same", [](const fs::path &) {})) == aPub);  // any packer's archive of the same files
+    CHECK(who(repacked("code", [](const fs::path &d) { writeText(d / "app.wasm", "evil"); })).rfind("bad: app.wasm", 0) == 0);
+    CHECK(who(repacked("added", [](const fs::path &d) { writeText(d / "more.txt", "x"); })).rfind("bad:", 0) == 0);
+    CHECK(who(repacked("gone", [](const fs::path &d) { fs::remove(d / "assets/a.txt"); })).rfind("bad:", 0) == 0);
+    CHECK(who(repacked("swapped", [](const fs::path &d) { fs::rename(d / "assets/a.txt", d / "assets/b.txt"); })).rfind("bad:", 0) == 0);
+    auto inSignature = [&](const std::string &name, const std::string &from, const std::string &to) {
+        return who(repacked(name, [&](const fs::path &d) {
+            std::string t;
+            readFile((d / "SIGNATURE").string(), t);
+            const size_t at = t.find(from);
+            CHECK(at != std::string::npos);
+            t.replace(at, from.size(), to);
+            writeText(d / "SIGNATURE", t);
+        }));
+    };
+    CHECK(inSignature("otherkey", aPub, bPub) == "bad: its signature is wrong");  // claimed by someone else
+    CHECK(inSignature("list", "assets/a.txt", "assets/c.txt") == "bad: its signature is wrong");
+    CHECK(inSignature("magic", "signature 1", "signature 2").rfind("bad:", 0) == 0);
+    CHECK(inSignature("empty", "key ", "").rfind("bad:", 0) == 0);
+
+    // Installing: the first signed one takes the id, its publisher's updates go in, nobody else's.
+    auto claimOf = [&](const std::string &path) {
+        img::Index i;
+        std::string t, k, why;
+        Manifest m;
+        CHECK(img::readIndex(path, i, err) && img::readMember(path, i, "manifest.json", t, 1 << 20, err) && parseManifest(t, m, err) && img::signer(path, i, k, err));
+        return img::claim(m, k, why);
+    };
+    auto found = [&]() -> Package {
+        for (auto &p : discover())
+            if (p.manifest.id == "dev.example.signed") return p;
+        return {};
+    };
+    version("0.9.0");
+    const std::string plain0 = make("plain0.swapp", "");
+    CHECK(claimOf(plain0) == img::Claim::New);
+    CHECK(!img::install(plain0, false, err).empty() && found().publisher.empty() && found().error.empty());
+    CHECK(claimOf(a1) == img::Claim::Unconfirmed);  // an unsigned one is there: no telling
+    CHECK(claimOf((root / "plain.swapp").string()) == img::Claim::Unconfirmed);
+    CHECK(!img::install(a1, false, err).empty());
+    CHECK(found().publisher == aPub && found().error.empty() && found().manifest.version == "1.0.0");
+    version("2.0.0");
+    const std::string a2 = make("a2.swapp", a), b2 = make("b2.swapp", b), plain2 = make("plain2.swapp", "");
+    CHECK(claimOf(a2) == img::Claim::New && claimOf(b2) == img::Claim::Refused && claimOf(plain2) == img::Claim::Refused);
+    CHECK(img::install(b2, false, err).empty() && err.find("another author") != std::string::npos);
+    CHECK(img::install(plain2, false, err).empty() && err.find("isn’t signed") != std::string::npos);
+    CHECK(img::install((root / "code.swapp").string(), false, err).empty() && err.find("app.wasm") != std::string::npos);
+    CHECK(found().manifest.version == "1.0.0");
+    // Put in the folder by hand, newer: it neither runs nor hides the real one
+    fs::copy_file(b2, root / "Applications/zz.swapp");
+    CHECK(found().manifest.version == "1.0.0" && found().error.empty());
+    fs::remove(img::install(a2, false, err));
+    CHECK(found().manifest.version == "2.0.0" && found().error.find("someone else") != std::string::npos);  // alone: shown, not run
+    fs::remove(root / "Applications/zz.swapp");
+    CHECK(claimOf(b2) == img::Claim::Refused);  // uninstalled: the name stays its publisher's
+    {
+        EnabledList l;
+        l.load();
+        CHECK(l.publisher("dev.example.signed") == aPub);
+        l.enable("dev.example.signed", 0);
+        l.disable("dev.example.signed");
+        CHECK(l.publisher("dev.example.signed") == aPub && l.forgetPublisher("dev.example.signed") && l.save());
+    }
+    CHECK(claimOf(b2) == img::Claim::New);
+
+    // A package folder, signed in place
+    CHECK(img::folderSigner(src.string(), key, err) && key.empty());
+    CHECK(img::signFolder(src.string(), a, err) && img::folderSigner(src.string(), key, err) && key == aPub);
+    CHECK(who(make("from-signed.swapp", "")) == "");  // packed without a key: no stale signature
+    writeText(src / "app.wasm", "changed");
+    CHECK(!img::folderSigner(src.string(), key, err) && key.empty());
+
+    // The key file: private, or not used
+    std::string why;
+    CHECK(sig::readKey((root / "none").string(), why).empty() && why.empty());
+    writeText(root / "k", "stillwater-signing-key 1\n" + a + "\n");
+    fs::permissions(root / "k", fs::perms(0644));
+    CHECK(sig::readKey((root / "k").string(), why).empty() && !why.empty());
+    fs::permissions(root / "k", fs::perms(0600));
+    CHECK(sig::readKey((root / "k").string(), why) == a && why.empty());
+}
+
+#ifdef MYSHELL_DEV_OVERRIDES
+// The preinstalled tier: shipped folders that run as a third party's, updated only by images their own
+// publisher signed (and newer), never refused back to the shipped one by an older or stranger's image.
+static void testPreinstalled(const fs::path &root) {
+    namespace img = image;
+    namespace sig = signature;
+    std::string a, aPub, b, bPub, err;
+    CHECK(sig::generate(a, aPub, err) && sig::generate(b, bPub, err));
+    const fs::path pre = root / "preinstalled", ship = pre / "dev.example.pre", src = root / "pre-src";
+    setenv("STILLWATER_PREINSTALLED_PLUGINS", pre.c_str(), 1);
+    auto manifest = [](const std::string &v) {
+        return R"({"id":"dev.example.pre","name":"Pre","version":")" + v + R"(","sdk":"1","enabledByDefault":true,"parts":{"shell":"shell.wasm"}})";
+    };
+    writeText(ship / "manifest.json", manifest("1.0.0"));
+    writeText(ship / "shell.wasm", "shipped");
+    CHECK(img::signFolder(ship.string(), a, err));
+    auto find = [&]() -> Package {
+        for (auto &p : discover())
+            if (p.manifest.id == "dev.example.pre") return p;
+        return {};
+    };
+    Package p = find();
+    CHECK(p.preinstalled && !p.system && p.image.empty() && p.publisher == aPub && p.shippedVersion == "1.0.0");
+    EnabledList list;
+    list.load();
+    CHECK(list.adoptDefaults(discover()) && list.enabled("dev.example.pre"));  // on by default, as a system one
+
+    Manifest m;
+    CHECK(parseManifest(manifest("1.1.0"), m, err));
+    std::string why;
+    CHECK(img::claim(m, aPub, why) == img::Claim::New);
+    CHECK(img::claim(m, bPub, why) == img::Claim::Refused);
+    CHECK(img::claim(m, "", why) == img::Claim::Refused);
+    Manifest old;
+    CHECK(parseManifest(manifest("1.0.0"), old, err) && img::claim(old, aPub, why) == img::Claim::Refused);
+
+    auto pack = [&](const std::string &v, const std::string &secret, const std::string &name) {
+        fs::remove_all(src);
+        writeText(src / "manifest.json", manifest(v));
+        writeText(src / "shell.wasm", "update " + v);
+        const std::string out = (root / name).string();
+        CHECK(img::pack(src.string(), out, err, secret));
+        return out;
+    };
+    // A stranger's image put in the folder by hand: ignored, the shipped one runs.
+    const fs::path plugins = img::folderFor(img::Kind::Plugin);
+    fs::create_directories(plugins);
+    fs::copy_file(pack("2.0.0", b, "stranger.swplugin"), plugins / "Pre.swplugin", fs::copy_options::overwrite_existing);
+    p = find();
+    CHECK(p.image.empty() && p.dir == fs::weakly_canonical(ship).string());
+    // Its author's: an update over it.
+    fs::copy_file(pack("1.1.0", a, "update.swplugin"), plugins / "Pre.swplugin", fs::copy_options::overwrite_existing);
+    p = find();
+    CHECK(p.preinstalled && !p.image.empty() && p.manifest.version == "1.1.0" && p.shipped == fs::weakly_canonical(ship).string());
+    // Uninstall updates: the image goes, the shipped one is back.
+    fs::remove(plugins / "Pre.swplugin");
+    p = find();
+    CHECK(p.preinstalled && p.image.empty() && p.manifest.version == "1.0.0");
+    // Shipped unsigned: nothing replaces it.
+    fs::remove(ship / signature::kMember);
+    CHECK(img::claim(m, aPub, why) == img::Claim::Refused);
+    unsetenv("STILLWATER_PREINSTALLED_PLUGINS");
+}
+#endif
+
 int main() {
     testManifest();
     testApps();
@@ -527,10 +770,15 @@ int main() {
     setenv("XDG_CONFIG_HOME", (root / "config").c_str(), 1);
     setenv("XDG_CACHE_HOME", (root / "cache").c_str(), 1);
     testFiles(root);
+    testSealedBar(root);
     testNet(root);
     testImages(root);
     testFileActions(root);
     testLanguages(root);
+    testSigned(root);
+#ifdef MYSHELL_DEV_OVERRIDES
+    testPreinstalled(root);
+#endif
     fs::remove_all(root);
     if (failures) std::fprintf(stderr, "%d failure(s)\n", failures);
     else std::printf("plugin_package_test: ok\n");

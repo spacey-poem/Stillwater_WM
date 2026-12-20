@@ -4,12 +4,13 @@ add_library(sw_plugins STATIC
     plugins/image.cpp
     plugins/lang_config.cpp
     plugins/package.cpp
+    plugins/signature.cpp
     plugins/storage_client.cpp
 )
 add_library(sw::plugins ALIAS sw_plugins)
 sw_apply_lib_defaults(sw_plugins)
 target_include_directories(sw_plugins PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
-target_link_libraries(sw_plugins PUBLIC sw::util)
+target_link_libraries(sw_plugins PUBLIC sw::util PRIVATE ${CMAKE_DL_LIBS})
 
 # stillwater-pkg: pack, inspect and install package images (plugins/image.hpp).
 add_executable(stillwater-pkg tools/stillwater-pkg.cpp)

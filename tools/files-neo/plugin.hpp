@@ -37,7 +37,7 @@ struct SettingsPage {
 
 class FilesPlugin {
 public:
-    // v2 appended namedRoots(); v1 plugins still load (the host asks them nothing past v1).
+    // Built-in ones (Vault) and WebAssembly ones (plugins/wasm_plugin.hpp); no .so is loaded.
     static constexpr int kApiVersion = 2;
     static constexpr int kMinApiVersion = 1;
 
@@ -111,12 +111,3 @@ protected:
 };
 
 } // namespace files
-
-// Export macro for external runtime-loaded files-neo plugins (.so).
-// Built plugins are discovered from ~/.local/share/stillwater/files-plugins/
-// and /usr/local/lib/stillwater/files-plugins/.
-#define STILLWATER_FILES_PLUGIN(ClassName)                                         \
-    extern "C" __attribute__((visibility("default")))                              \
-    files::FilesPlugin *stillwater_files_plugin_create() {                         \
-        return new ClassName();                                                    \
-    }
