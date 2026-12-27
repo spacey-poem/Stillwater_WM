@@ -1,0 +1,16 @@
+# Written by `stillwater-system-setup keyboards on`; off again: `... keyboards off`.
+# No program of yours reads a keyboard's keys behind the session's back, whatever a vendor's package
+# opened: by what the device is, so keyboards to come too. The session gets its devices from logind
+# and types as before. Not joysticks, mice, tablets or security keys. What breaks: vendor programs
+# that read the keys themselves (OpenRazer's daemon: lighting, macros).
+#
+# A keyboard to leave open: a line in a file of your own, /etc/udev/rules.d/71-open-keyboards.rules,
+# with its USB vendor and product (lsusb):
+#   ATTRS{idVendor}=="1532", ATTRS{idProduct}=="0235", ENV{STILLWATER_KEYBOARD_OPEN}="1"
+ENV{STILLWATER_KEYBOARD_OPEN}=="1", GOTO="stillwater_keyboards_end"
+# Its keys (/dev/input/event*).
+SUBSYSTEM=="input", KERNEL=="event*", ENV{ID_INPUT_KEYBOARD}=="1", GROUP:="input", MODE:="0660", TAG-="uaccess"
+# The same keys as raw HID reports, and the USB device they could be taken from (libusb).
+SUBSYSTEM=="hidraw", ATTRS{bInterfaceClass}=="03", ATTRS{bInterfaceProtocol}=="01", GROUP:="root", MODE:="0600", TAG-="uaccess"
+SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ENV{ID_USB_INTERFACES}=="*:030101:*", GROUP:="root", MODE:="0644", TAG-="uaccess"
+LABEL="stillwater_keyboards_end"

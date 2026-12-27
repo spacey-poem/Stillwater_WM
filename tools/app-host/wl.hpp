@@ -20,6 +20,7 @@
 #include "cursor-shape-v1-client-protocol.h"
 #include "ext-background-effect-v1-client-protocol.h"
 #include "fractional-scale-v1-client-protocol.h"
+#include "idle-inhibit-unstable-v1-client-protocol.h"
 #include "text-input-unstable-v3-client-protocol.h"
 #include "viewporter-client-protocol.h"
 #include "xdg-decoration-unstable-v1-client-protocol.h"
@@ -78,9 +79,13 @@ public:
     bool resizable = true;
     void setTitle(const std::string &title);
     void setParent(const Window *parent);  // a dialog over `parent` (nullptr: none)
-    bool maximized = false;                // the last configure said so
+    bool maximized = false;                // the last configure said so (full screen counts)
+    bool fullscreen = false;               // the same
     bool activated = true;
     void setMaximized(bool on);
+    void setFullscreen(bool on);
+    void setMinSize(int w, int h);
+    void keepAwake(bool on);  // the screens stay on while it shows (idle-inhibit)
     void minimize();
     // A framed window's look (frame.hpp): blur behind all of it (`glass`) and the part that is
     // opaque (logical px; w 0 none). Applied with the next commit; repeated values are skipped.
@@ -98,6 +103,8 @@ private:
     wp_fractional_scale_v1 *fractional_ = nullptr;
     zxdg_toplevel_decoration_v1 *decoration_ = nullptr;
     ext_background_effect_surface_v1 *effect_ = nullptr;
+    zwp_idle_inhibitor_v1 *awake_ = nullptr;
+    int minW_ = 0, minH_ = 0;
     bool regionsSet_ = false, glassSet_ = false;
     Box opaqueSet_;
     int regionW_ = 0, regionH_ = 0;
@@ -105,6 +112,7 @@ private:
     EGLSurface es_ = EGL_NO_SURFACE;
     wl_callback *frame_ = nullptr;
     int bw_ = 0, bh_ = 0;  // the buffer's size (device px)
+    bool resized_ = false;  // the frame begun is the first at this size
     stillwater::ui::kit::FrameDamage damage_;
     bool commitOwed_ = false;  // a configure ack or a region waits for a commit
     SkSurface *begin();        // makes the EGL surface current; the back buffer as a Skia surface
@@ -133,6 +141,7 @@ public:
     zxdg_decoration_manager_v1 *decorations = nullptr;
     zwp_text_input_manager_v3 *texts = nullptr;
     ext_background_effect_manager_v1 *effects = nullptr;
+    zwp_idle_inhibit_manager_v1 *idle = nullptr;
     bool blur = false;  // the compositor blurs behind a surface that asks (its capabilities)
     PFNEGLSWAPBUFFERSWITHDAMAGEKHRPROC swapWithDamage = nullptr;  // EGL_KHR_swap_buffers_with_damage
     bool bufferAge = false;                                       // EGL_EXT_buffer_age
@@ -142,7 +151,9 @@ public:
     EGLDisplay egl = EGL_NO_DISPLAY;
     EGLConfig config = nullptr;
     EGLContext context = EGL_NO_CONTEXT;
-    stillwater::ui::Gpu &gpu() { return *gpu_; }
+    stillwater::ui::Gpu &gpu();        // made at the first call, with EGL; throws without them
+    bool drawing() const { return gpu_ != nullptr; }
+    void setUiFamily(const std::string &family);  // for gpu(), now or when it's made
 
     // Input, for the window it concerns (logical px in that window).
     std::function<void(Window *, double, double)> motion;
@@ -176,6 +187,7 @@ public:
     int repeatFd() const { return repeatFd_; }
     void repeat();  // the repeat timer fired
     void cursor(uint32_t shape);
+    static constexpr uint32_t kNoCursor = ~0u;  // as a shape: none shown
     Window *pointerWindow() const { return pointerWin_; }
     Window *keyboardWindow() const { return keyWin_; }
 
@@ -184,6 +196,7 @@ private:
     friend class TextDnd;
     Window *find(wl_surface *s) const;
     void capabilities(uint32_t caps);
+    uint32_t seatCaps_ = 0;  // what the seat has, as last said: it may be said before the keyboard's things are made
     void keyEvent(uint32_t code, bool pressed);
     void emitKey(uint32_t code, bool composing);
     void cancelRepeat();
@@ -192,7 +205,9 @@ private:
 
     wl_registry *registry_ = nullptr;
     std::vector<Window *> windows_;
+    void startDrawing();
     std::unique_ptr<stillwater::ui::Gpu> gpu_;
+    std::string family_;
     wl_pointer *pointer_ = nullptr;
     wl_keyboard *keyboard_ = nullptr;
     wp_cursor_shape_device_v1 *cursor_ = nullptr;

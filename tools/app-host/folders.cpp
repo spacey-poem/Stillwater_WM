@@ -4,6 +4,7 @@
 #include "ui/kit/paint.hpp"
 #include "ui/kit/palette.hpp"
 #include "plugins/storage_client.hpp"
+#include "util/json.hpp"
 
 #include "include/core/SkCanvas.h"
 #include "include/core/SkSurface.h"
@@ -21,10 +22,12 @@
 #include <fcntl.h>
 #include <fstream>
 #include <sys/prctl.h>
+#include <sys/random.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <time.h>
 #include <unistd.h>
+#include <utility>
 
 namespace swapp {
 
@@ -71,8 +74,8 @@ bool validRel(const std::string &p) { return p.size() <= 4096 && (p.empty() || p
 
 // A path through a hidden name (".ssh", ".config", ".local/share/stillwater/plugin-data/...", "..").
 // A granted folder never reaches those: a person's grant of their home folder is their files, not
-// their keys, their settings or another plugin's storage (an offline bar's back channel: docs/plugins.md
-// "Offline bars"). The app's own storage ("app") may hold any name.
+// their keys, their settings or another plugin's storage (a confined plugin's back channel: docs/plugins.md
+// "Connected and confined packages"). The app's own storage ("app") may hold any name.
 bool hiddenRel(const std::string &p) {
     size_t at = 0;
     while (at < p.size()) {
@@ -311,6 +314,7 @@ std::string Folders::addOpened(const std::string &path, std::string &why) {
         struct stat os;
         if (opened_[i].name == name && ::fstat(opened_[i].dir, &os) == 0 && os.st_dev == ds.st_dev && os.st_ino == ds.st_ino) {
             ::close(fd);
+            opened_[i].readOnly = false;
             return "opened:" + std::to_string(i);
         }
     }
@@ -319,8 +323,13 @@ std::string Folders::addOpened(const std::string &path, std::string &why) {
         why = "too many files handed over";
         return {};
     }
-    opened_.push_back({fd, name, {}});
+    opened_.push_back({fd, name, {}, canon, false});
     return "opened:" + std::to_string(opened_.size() - 1);
+}
+
+std::string Folders::openedPath(const std::string &id) {
+    const Opened *o = openedOf(id);
+    return o ? o->path : std::string();
 }
 
 int32_t Folders::openedCall(Opened &o, const swr_files_call &c, swr_out *out, swr_out *err) {
@@ -362,6 +371,7 @@ int32_t Folders::openedCall(Opened &o, const swr_files_call &c, swr_out *out, sw
         swr_out_entry(out, &e);
         return 0;
     }
+    if (o.readOnly) return fail("a file opened again is read-only, and nothing can be made beside it");
     if (!plainName(path)) return fail("only a name beside the file handed over");
     const bool mine = o.created.count(path) > 0;
     if (!mine && c.op != SWR_FILES_WRITE) return fail(errText(ENOENT));  // others' files there aren't seen
@@ -408,11 +418,10 @@ int32_t Folders::call(const swr_files_call &c, swr_out *out, swr_out *err, std::
         swr_out_str(err, S(why));
         return -1;
     };
+    if (c.op == SWR_FILES_KEEP || c.op == SWR_FILES_RECALL || c.op == SWR_FILES_FORGET) return keepCall(c, out, err);
     if (id.rfind("opened:", 0) == 0) {
-        char *end = nullptr;
-        const unsigned long n = std::strtoul(id.c_str() + 7, &end, 10);
-        if (id.size() == 7 || *end || n >= opened_.size()) return fail("no such file handed over");
-        return openedCall(opened_[n], c, out, err);
+        Opened *o = openedOf(id);
+        return o ? openedCall(*o, c, out, err) : fail("no such file handed over");
     }
     const plugins::FolderDecl *decl = m_.folder(id);
     if (id == kAppFolder) {
@@ -551,6 +560,146 @@ int32_t Folders::call(const swr_files_call &c, swr_out *out, swr_out *err, std::
     }
 }
 
+Folders::Opened *Folders::openedOf(const std::string &id) {
+    if (id.rfind("opened:", 0) != 0 || id.size() == 7) return nullptr;
+    char *end = nullptr;
+    const unsigned long n = std::strtoul(id.c_str() + 7, &end, 10);
+    return *end || n >= opened_.size() ? nullptr : &opened_[n];
+}
+
+int32_t Folders::keepCall(const swr_files_call &c, swr_out *out, swr_out *err) {
+    constexpr size_t kMaxKept = 5000;
+    auto fail = [&](const std::string &why) {
+        swr_out_str(err, S(why));
+        return -1;
+    };
+    if (!keptRead_) {
+        keptRead_ = true;
+        std::ifstream in(plugins::dataDir(m_.id) + "/kept-files.json");
+        const std::string text((std::istreambuf_iterator<char>(in)), {});
+        for (const auto &[name, v] : stillwater::json::parse(text).o)
+            if (v.kind == stillwater::json::Value::String && !v.s.empty() && v.s[0] == '/' && kept_.size() < kMaxKept) kept_[name] = v.s;
+    }
+    if (c.op == SWR_FILES_KEEP) {
+        const Opened *o = openedOf(str(c.id));
+        if (!o) return fail("no such file handed over");
+        for (const auto &[name, path] : kept_)
+            if (path == o->path) return swr_out_str(out, S(name)), 0;
+        if (kept_.size() >= kMaxKept) return fail("too many files kept");
+        unsigned char r[12];
+        if (::getrandom(r, sizeof r, 0) != ssize_t(sizeof r)) return fail("no random numbers");
+        std::string name;
+        for (const unsigned char b : r) name += "0123456789abcdef"[b >> 4], name += "0123456789abcdef"[b & 15];
+        kept_[name] = o->path;
+        if (!saveKept()) {
+            kept_.erase(name);
+            return fail("could not write it down");
+        }
+        swr_out_str(out, S(name));
+        return 0;
+    }
+    const auto it = kept_.find(str(c.path));
+    if (c.op == SWR_FILES_FORGET) {
+        if (it != kept_.end()) kept_.erase(it), saveKept();
+        return 0;
+    }
+    if (it == kept_.end()) return fail("no such file kept");
+    // Still the file itself: a link put in its place could lead anywhere.
+    char *real = ::realpath(it->second.c_str(), nullptr);
+    if (!real) return fail(errText(errno));
+    const bool same = it->second == real;
+    std::free(real);
+    if (!same) return fail("it is a link to another file now");
+    const size_t before = opened_.size();
+    std::vector<bool> was;
+    for (const Opened &o : opened_) was.push_back(o.readOnly);
+    std::string why;
+    const std::string id = addOpened(it->second, why);
+    if (id.empty()) return fail(why);
+    if (opened_.size() > before) opened_.back().readOnly = true;
+    else if (Opened *o = openedOf(id)) o->readOnly = was[size_t(o - opened_.data())];
+    swr_out_str(out, S(id));
+    return 0;
+}
+
+bool Folders::saveKept() const {
+    stillwater::json::Value v;
+    v.kind = stillwater::json::Value::Object;
+    for (const auto &[name, path] : kept_) {
+        stillwater::json::Value p;
+        p.kind = stillwater::json::Value::String;
+        p.s = path;
+        v.o.emplace_back(name, std::move(p));
+    }
+    const std::string file = plugins::dataDir(m_.id) + "/kept-files.json", part = file + ".new", text = stillwater::json::dump(v);
+    {
+        Fd fd(::open(part.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0600));
+        if (!fd || ::write(fd.fd, text.data(), text.size()) != ssize_t(text.size())) return false;
+    }
+    return ::rename(part.c_str(), file.c_str()) == 0;
+}
+
+int Folders::openAny(const std::string &folder, const std::string &path, const std::string &packageDir, std::string &why) {
+    if (folder.rfind("opened:", 0) == 0) {
+        Opened *o = openedOf(folder);
+        const bool mine = o && !path.empty() && o->created.count(path);
+        if (!o || (!path.empty() && !mine)) {
+            why = o ? errText(ENOENT) : "no such file handed over";
+            return -1;
+        }
+        Fd fd(::openat(o->dir, (mine ? path : o->name).c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK));
+        struct stat st;
+        if (!fd || ::fstat(fd.fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+            why = fd ? "not a regular file" : errText(errno);
+            return -1;
+        }
+        return std::exchange(fd.fd, -1);
+    }
+    if (folder == "package") {
+        if (!validRel(path) || path.empty()) return why = "not a path inside the package", -1;
+        Fd root(::open((packageDir + "/assets").c_str(), O_PATH | O_DIRECTORY | O_CLOEXEC));
+        Fd fd(root ? beneath(root.fd, path, O_RDONLY | O_NONBLOCK) : -1);
+        struct stat st;
+        if (!fd || ::fstat(fd.fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+            why = fd ? "not a regular file" : errText(errno);
+            return -1;
+        }
+        return std::exchange(fd.fd, -1);
+    }
+    if (folder != kAppFolder && hiddenRel(path)) return why = "hidden files and folders are not shared", -1;
+    return openFile(folder, path, why);
+}
+
+int Folders::createFile(const std::string &folder, const std::string &path, std::string &why) {
+    int fd = -1;
+    if (folder.rfind("opened:", 0) == 0) {
+        Opened *o = openedOf(folder);
+        if (!o || o->readOnly || !plainName(path)) return why = "only a new name beside a file handed over", -1;
+        fd = ::openat(o->dir, path.c_str(), O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644);
+        if (fd >= 0) o->created.insert(path);
+    } else {
+        std::string parent, name;
+        if (!validRel(path) || !splitLast(path, parent, name) || (folder != kAppFolder && hiddenRel(path))) return why = "not a name inside the folder", -1;
+        Fd root(openRoot(folder, true, why));
+        if (!root) return -1;
+        fd = beneath(root.fd, path, O_RDWR | O_CREAT | O_EXCL, 0644);
+    }
+    if (fd < 0) why = errText(errno);
+    return fd;
+}
+
+void Folders::removeCreated(const std::string &folder, const std::string &path) {
+    if (Opened *o = openedOf(folder)) {
+        if (o->created.erase(path)) ::unlinkat(o->dir, path.c_str(), 0);
+        return;
+    }
+    std::string parent, name, why;
+    if (!splitLast(path, parent, name)) return;
+    Fd root(openRoot(folder, true, why));
+    Fd dir(root ? beneath(root.fd, parent, O_PATH | O_DIRECTORY) : -1);
+    if (dir) ::unlinkat(dir.fd, name.c_str(), 0);
+}
+
 int Folders::openFile(const std::string &folder, const std::string &path, std::string &why) {
     if (!validRel(path) || path.empty()) {
         why = "not a path inside the folder";
@@ -587,35 +736,30 @@ std::string folderError(int e) { return errText(e); }
 
 namespace {
 constexpr float kW = 460, kH = 540, kPad = 20, kRowH = 44, kListTop = 150, kFooterH = 68;
+WindowSpec pickerWindow(const char *appId, std::string title, int height, int minHeight) {
+    WindowSpec spec;
+    spec.appId = appId;  // a dialog: it floats (the core's rule)
+    spec.title = std::move(title);
+    spec.width = int(kW), spec.height = height, spec.minWidth = 360, spec.minHeight = minHeight;
+    return spec;
+}
 }
 
 FolderPicker::FolderPicker(Display &d, const stillwater::ui::Theme &theme, const std::string &folderId, const std::string &appName,
                            const std::string &purpose, bool write, const std::string &start)
-    : d_(d), theme_(theme), id_(folderId), appName_(appName), purpose_(purpose), write_(write) {
-    WindowSpec spec;
-    spec.appId = "myshell-dialog:stillwater-folder-picker";  // a dialog: it floats (the core's rule)
-    spec.title = "Choose a folder for " + appName;
-    spec.width = int(kW), spec.height = int(kH), spec.minWidth = 360, spec.minHeight = 360;
-    wl_ = std::make_unique<Window>(d, spec);
-    wl_->changed = [this] { dirty_ = true; };
-    wl_->closeRequested = [this] { finish(""); };
+    : HostWindow(d, theme, pickerWindow("myshell-dialog:stillwater-folder-picker", "Choose a folder for " + appName, int(kH), 360)), id_(folderId),
+      appName_(appName), purpose_(purpose), write_(write) {
     enter(start);
 }
 
 FolderPicker::FolderPicker(Display &d, const stillwater::ui::Theme &theme, const std::string &appName, FileMode mode,
                            const std::string &start)
-    : d_(d), theme_(theme), appName_(appName), files_(true), mode_(std::move(mode)) {
-    WindowSpec spec;
-    spec.appId = "myshell-dialog:stillwater-file-picker";
-    spec.title = (mode_.title.empty() ? std::string(mode_.multiple ? "Open files" : "Open a file") : mode_.title) + " — " + appName;
-    spec.width = int(kW), spec.height = int(kH) + 40, spec.minWidth = 360, spec.minHeight = 400;
-    wl_ = std::make_unique<Window>(d, spec);
-    wl_->changed = [this] { dirty_ = true; };
-    wl_->closeRequested = [this] { finish(""); };
+    : HostWindow(d, theme, pickerWindow("myshell-dialog:stillwater-file-picker",
+                                        (mode.title.empty() ? std::string(mode.multiple ? "Open files" : "Open a file") : mode.title) + " — " + appName,
+                                        int(kH) + 40, 400)),
+      appName_(appName), files_(true), mode_(std::move(mode)) {
     enter(start);
 }
-
-FolderPicker::~FolderPicker() = default;
 
 bool typeMatches(const std::string &name, const std::vector<std::string> &types) { return plugins::fileTypeMatches(name, types); }
 
@@ -655,12 +799,6 @@ void FolderPicker::finishFiles() {
         paths += (dir_ == "/" ? "/" : dir_ + "/") + fileNames_[i];
     }
     if (!paths.empty()) finish(paths);
-}
-
-void FolderPicker::finish(const std::string &path) {
-    if (finished_) return;
-    finished_ = true;
-    if (done) done(path);  // may destroy this
 }
 
 void FolderPicker::paint() {
@@ -757,38 +895,12 @@ void FolderPicker::act(const kit::Event &e) {
     }
 }
 
-void FolderPicker::motion(double x, double y) {
-    ui_.pointerMove(float(x), float(y));
-    if (ui_.takeDirty()) dirty_ = true;
-    d_.cursor(ui_.under(kit::kClick).empty() ? WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_DEFAULT : WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_POINTER);
-}
-
-void FolderPicker::leave() {
-    ui_.pointerLeave();
-    pressed_ = false;
-    dirty_ = true;
-}
-
-void FolderPicker::button(uint32_t b, bool down) {
-    if (down) {
-        pressed_ = true;
-        ui_.press(b);
-        dirty_ = true;
-        return;
-    }
-    if (!pressed_) return;
-    pressed_ = false;
-    const kit::Event e = ui_.release(b);
-    dirty_ = true;
-    act(e);  // may finish (and destroy this)
-}
-
 void FolderPicker::scroll(double dy) {
     scroll_ = std::clamp(scroll_ + float(dy), 0.f, maxScroll_);
     dirty_ = true;
 }
 
-void FolderPicker::key(uint32_t sym) {
+void FolderPicker::key(uint32_t sym, uint32_t, const std::string &) {
     if (sym == XKB_KEY_Escape) finish("");
     else if (sym == XKB_KEY_Return || sym == XKB_KEY_KP_Enter) {
         if (files_) finishFiles();

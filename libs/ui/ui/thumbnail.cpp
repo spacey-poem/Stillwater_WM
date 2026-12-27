@@ -13,6 +13,7 @@
 // for any of the new thumbnail paths.
 
 #include "ui/thumbnail.hpp"
+#include "ui/picture.hpp"
 #include "util/fsguard.hpp"
 #include "util/media_kind.hpp"
 #include "util/appimage.hpp"
@@ -31,9 +32,6 @@
 #include "include/core/SkStream.h"
 #include "include/core/SkDataTable.h"
 #include "include/encode/SkPngEncoder.h"
-#include "modules/svg/include/SkSVGDOM.h"
-#include "modules/svg/include/SkSVGRenderContext.h"
-#include "modules/svg/include/SkSVGSVG.h"
 
 // --- POSIX / OS ---
 #include <arpa/inet.h>
@@ -470,10 +468,7 @@ sk_sp<SkImage> ThumbnailCache::lookupFreedesktop(const std::string &uri, const s
             if (storedSize != size) continue;
         }
         // Validation passed – decode the PNG
-        if (sk_sp<SkData> d = SkData::MakeFromFileName(candidate.c_str())) {
-            sk_sp<SkImage> img = SkImages::DeferredFromEncodedData(d);
-            if (img) return img;
-        }
+        if (sk_sp<SkImage> img = picture::ofFile(candidate)) return img;
     }
     return nullptr;
 }
@@ -629,9 +624,7 @@ std::shared_ptr<Storyboard> ThumbnailCache::loadStoryboard(const std::string &ur
     sb->frames = sb->cols * sb->rows;
 
     // Load the WebP sprite sheet
-    if (sk_sp<SkData> d = SkData::MakeFromFileName(webpPath.c_str())) {
-        sb->sprite = SkImages::DeferredFromEncodedData(d);
-    }
+    sb->sprite = picture::ofFile(webpPath);
     if (!sb->valid()) return nullptr;
 
     return sb;
@@ -644,38 +637,8 @@ std::shared_ptr<Storyboard> ThumbnailCache::loadStoryboard(const std::string &ur
 sk_sp<SkImage> ThumbnailCache::loadIconOrImage(const std::string &path, int targetSize) {
     if (path.empty()) return nullptr;
 
-    // Try SVG first
-    if (endsWith(path, ".svg")) {
-        if (sk_sp<SkData> data = SkData::MakeFromFileName(path.c_str())) {
-            SkMemoryStream stream(std::move(data));
-            if (sk_sp<SkSVGDOM> dom = SkSVGDOM::Builder().make(stream)) {
-                const int px = targetSize > 0 ? targetSize : 96;
-                SkBitmap bm;
-                bm.allocPixels(SkImageInfo::MakeN32Premul(px, px));
-                bm.eraseColor(SK_ColorTRANSPARENT);
-                SkCanvas c(bm);
-                const SkSize box = SkSize::Make(float(px), float(px));
-                SkSize own = box;
-                if (SkSVGSVG *root = dom->getRoot())
-                    own = root->intrinsicSize(SkSVGLengthContext(box));
-                if (own.isEmpty()) own = box;
-                const float s = std::min(float(px) / own.width(), float(px) / own.height());
-                c.translate((float(px) - own.width() * s) / 2.f,
-                            (float(px) - own.height() * s) / 2.f);
-                c.scale(s, s);
-                dom->setContainerSize(own);
-                dom->render(&c);
-                bm.setImmutable();
-                return bm.asImage();
-            }
-        }
-    }
-
-    // Raster fallback (PNG, JPEG, WebP, …)
-    if (sk_sp<SkData> d = SkData::MakeFromFileName(path.c_str())) {
-        return SkImages::DeferredFromEncodedData(d);
-    }
-    return nullptr;
+    const int px = targetSize > 0 ? targetSize : 96;
+    return picture::ofFile(path, {.square = px, .most = px * 2});
 }
 
 // CBOR encoding helpers
@@ -848,9 +811,7 @@ ThumbInfo ThumbnailCache::loadVaultThumbnail(const std::string &vMount, const st
 
     // 1. Vault poster thumbnail (.myshell-thumbnails/<path>)
     const std::string posterPath = vMount + "/.myshell-thumbnails" + vRel;
-    if (sk_sp<SkData> d = SkData::MakeFromFileName(posterPath.c_str())) {
-        info.image = SkImages::DeferredFromEncodedData(d);
-    }
+    info.image = picture::ofFile(posterPath);
 
     // 2. Video storyboard (.myshell-storyboards/<path> + user.myshell.thumb.story)
     if (info.isVideo) {
@@ -878,9 +839,7 @@ ThumbInfo ThumbnailCache::loadVaultThumbnail(const std::string &vMount, const st
                             try { sb->timesMs.push_back(std::stoll(item)); } catch (...) {}
                         }
                     }
-                    if (sk_sp<SkData> d = SkData::MakeFromFileName(storyPath.c_str())) {
-                        sb->sprite = SkImages::DeferredFromEncodedData(d);
-                    }
+                    sb->sprite = picture::ofFile(storyPath);
                     if (sb->valid()) {
                         info.story = std::move(sb);
                     }
@@ -1189,7 +1148,7 @@ void ThumbnailCache::processBatch(std::vector<Job> &batch) {
                 const CborValue *pgV = cborGet(*recV, "p");  // the poster (\"pg\" is a PDF's page count)
                 if (pgV && pgV->type == CborValue::Bytes && !pgV->s.empty()) {
                     if (sk_sp<SkData> data = SkData::MakeWithCopy(pgV->s.data(), pgV->s.size())) {
-                        if (sk_sp<SkImage> posterImg = SkImages::DeferredFromEncodedData(data)) {
+                        if (sk_sp<SkImage> posterImg = picture::ofBytes(pgV->s.data(), pgV->s.size())) {
                             gotThumb = true;
                             contributeFreedesktop(job.path, uri, md5, job.mime, job.mtime, job.size, posterImg);
                             const std::string v2Dir = cacheRoot() + "/myshell-v2";
@@ -1393,7 +1352,7 @@ void ThumbnailCache::processJob(const Job &job) {
     bool gotThumb = false;
     const std::string posterPath = outDir + "/poster.webp";
     if (sk_sp<SkData> data = SkData::MakeFromFileName(posterPath.c_str())) {
-        sk_sp<SkImage> posterImg = SkImages::DeferredFromEncodedData(data);
+        sk_sp<SkImage> posterImg = picture::ofBytes(data->data(), data->size());
         if (posterImg) {
             gotThumb = true;
             // 1. Contribute to freedesktop large cache (256px)
@@ -1594,9 +1553,7 @@ ThumbInfo ThumbnailCache::loadThumbnail(const std::string &path, const std::stri
 
         // 1. Vault poster thumbnail (.myshell-thumbnails/<path>)
         const std::string posterPath = vMount + "/.myshell-thumbnails" + vRel;
-        if (sk_sp<SkData> d = SkData::MakeFromFileName(posterPath.c_str())) {
-            info.image = SkImages::DeferredFromEncodedData(d);
-        }
+        info.image = picture::ofFile(posterPath);
 
         // 2. Video storyboard (.myshell-storyboards/<path> + user.myshell.thumb.story)
         if (info.isVideo) {
@@ -1623,9 +1580,7 @@ ThumbInfo ThumbnailCache::loadThumbnail(const std::string &path, const std::stri
                                 try { sb->timesMs.push_back(std::stoll(item)); } catch (...) {}
                             }
                         }
-                        if (sk_sp<SkData> d = SkData::MakeFromFileName(storyPath.c_str())) {
-                            sb->sprite = SkImages::DeferredFromEncodedData(d);
-                        }
+                        sb->sprite = picture::ofFile(storyPath);
                         if (sb->valid()) {
                             info.story = std::move(sb);
                         }
@@ -1687,18 +1642,14 @@ ThumbInfo ThumbnailCache::loadThumbnail(const std::string &path, const std::stri
         // try loading the poster WebP from myshell-v2
         if (!info.image) {
             const std::string posterPath = cacheRoot() + "/myshell-v2/" + md5 + "-poster.webp";
-            if (sk_sp<SkData> d = SkData::MakeFromFileName(posterPath.c_str())) {
-                info.image = SkImages::DeferredFromEncodedData(d);
-            }
+            info.image = picture::ofFile(posterPath);
         }
     }
 
     // If still no image (e.g. video or audio whose poster was saved to myshell-v2), check myshell-v2
     if (!info.image) {
         const std::string posterPath = cacheRoot() + "/myshell-v2/" + md5 + "-poster.webp";
-        if (sk_sp<SkData> d = SkData::MakeFromFileName(posterPath.c_str())) {
-            info.image = SkImages::DeferredFromEncodedData(d);
-        }
+        info.image = picture::ofFile(posterPath);
     }
 
     // 4. Request background generation when missing (including images on slow/remote mounts)

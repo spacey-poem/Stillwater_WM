@@ -71,7 +71,22 @@ pub struct TextInputHandle {
     pub(crate) inner: Arc<Mutex<TextInput>>,
 }
 
+/// MyShell: a seat's text fields, set aside for a moment.
+#[derive(Debug)]
+pub struct TextInputsAside(TextInput);
+
 impl TextInputHandle {
+    /// MyShell: every text field out of reach until put_back(): for a request of an input method
+    /// that isn't the one on screen, which must neither read nor write there.
+    pub fn set_aside(&self) -> TextInputsAside {
+        TextInputsAside(mem::take(&mut *self.inner.lock().unwrap()))
+    }
+
+    /// MyShell: as they were before set_aside().
+    pub fn put_back(&self, aside: TextInputsAside) {
+        *self.inner.lock().unwrap() = aside.0;
+    }
+
     pub(super) fn add_instance(&self, instance: &ZwpTextInputV3) {
         let mut inner = self.inner.lock().unwrap();
         inner.instances.push(Instance {
@@ -429,6 +444,13 @@ where
         let deactivate_im = {
             let mut inner = data.handle.inner.lock().unwrap();
             inner.instances.retain(|inst| inst.instance.id() != destroyed_id);
+            // MyShell: an active field destroyed without a disable is over. Upstream kept it as the
+            // active one, and every other field was refused until the keyboard went elsewhere.
+            let was_active = inner.active_text_input_id.as_ref() == Some(&destroyed_id);
+            if was_active {
+                inner.active_text_input_id = None;
+                inner.last_sent = None;
+            }
             let destroyed_focused = inner
                 .focus
                 .as_ref()
@@ -437,11 +459,12 @@ where
 
             // Deactivate IM when we either lost focus entirely or destroyed text-input for the
             // currently focused client.
-            destroyed_focused
-                && !inner
-                    .instances
-                    .iter()
-                    .any(|inst| inst.instance.id().same_client_as(&destroyed_id))
+            was_active
+                || destroyed_focused
+                    && !inner
+                        .instances
+                        .iter()
+                        .any(|inst| inst.instance.id().same_client_as(&destroyed_id))
         };
 
         if deactivate_im {

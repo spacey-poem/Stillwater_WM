@@ -1,0 +1,30 @@
+package stillwater:plugin@1.0.0;
+
+/// The host's own settings of this package's bar, for the page the package draws about it (manifest: a bar style's
+/// `settingsPage`). The host keeps the values and does what they say; the page decides whether to show them, and how.
+interface bar-settings {
+    record bar-now {
+        /// The bar style in use (its id in the manifest).
+        style: string,
+        /// Its height (a side bar's width), in logical px, and what it may be.
+        thickness: u32,
+        min-thickness: u32,
+        max-thickness: u32,
+        /// It may hide until it is needed (`floats` in the manifest), and whether it does.
+        can-float: bool,
+        floats: bool,
+        /// It draws windows on their way into it (`windowMotion`, allowed by the person), and whether they shrink
+        /// straight to their icon instead.
+        can-shrink: bool,
+        shrinks: bool,
+    }
+
+    /// None when no bar of this package is in use.
+    current: func() -> option<bar-now>;
+
+    /// These only work while the page is told of a click, a drag or a key; at any other time they are refused.
+    /// A thickness outside the range is brought into it.
+    set-thickness: func(px: u32) -> result<_, string>;
+    set-floats: func(on: bool) -> result<_, string>;
+    set-shrinks: func(on: bool) -> result<_, string>;
+}

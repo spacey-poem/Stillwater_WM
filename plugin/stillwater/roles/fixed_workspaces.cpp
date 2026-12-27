@@ -21,7 +21,7 @@
 //    dynamic ones). That covers a new window over a full fixed workspace, a
 //    maximize out of a shared one, a restore whose workspace has gone, an
 //    overview or tile-drag drop in a gap past the dynamic ones;
-//  - a new window opened on a fixed workspace stays there by the spawn limit,
+//  - a new window opened on a fixed workspace stays there while it has room,
 //    as on any other; past it, it opens at the dynamic ones' end;
 //  - a minimized window remembers its fixed number and comes back to it,
 //    showing it again if it went meanwhile;
@@ -124,7 +124,7 @@ bool Interface::moveToFixed(uint64_t id, uint32_t n) {
             scheduleCleanup();
             return true;
         }
-        if (tiles(w) && tiles_.count(at) && static_cast<int>(tiles_.at(at).count()) >= mainLimit()) return false;
+        if (tiles(w) && !roomOn(at, id)) return false;
     } else {
         at = ensureFixed(n);
         if (at == kNoWorkspace) return false;

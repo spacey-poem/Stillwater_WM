@@ -3,6 +3,7 @@
 #include "plugin.hpp"
 #include "service.hpp"
 #include "spawn.hpp"
+#include "version.hpp"
 
 #include "plugins/storage_client.hpp"
 
@@ -32,7 +33,7 @@ const char *kUsage =
     "                      (file:// URIs as a desktop entry's %U gives them); each\n"
     "                      further folder opens a window of its own\n"
     "  --select ITEM       its folder, with these items selected (FileManager1's ShowItems)\n"
-    "  --details           with the details pane open\n"
+    "  --details           with the (first) item's page open\n"
     "  --service           the session's file manager and file picker on D-Bus\n"
     "                      (FileManager1, the portal's FileChooser), windowless\n"
     "  --pick FD           a file picker: the request (picker.hpp) on stdin, the answer\n"
@@ -83,6 +84,7 @@ void refreshAppIcon() {
 }  // namespace
 
 int main(int argc, char **argv) {
+    files::runThen(argc, argv);  // waits for another app, then says so (spawn.hpp); before anything is this app's
     stillwater::storage::becomeTrusted("files", argc, argv);
     bool debug = false, service = false;
     files::StartOptions opts;
@@ -92,10 +94,7 @@ int main(int argc, char **argv) {
         if (arg == "--debug") {
             debug = true;
         } else if (arg == "--version" || arg == "-v") {
-#ifndef FILES_NEO_VERSION
-#define FILES_NEO_VERSION "dev"
-#endif
-            std::cout << "myshell-files-neo " << FILES_NEO_VERSION
+            std::cout << "myshell-files-neo " << files::version()
                       << " (plugin API v" << files::FilesPlugin::kApiVersion << ")\n";
             return 0;
         } else if (arg == "--help" || arg == "-h") {
@@ -128,6 +127,7 @@ int main(int argc, char **argv) {
             }
             opts.pick = std::move(req);
         } else if (!arg.empty() && arg[0] != '-') {
+            if (files::StackStore::isStackUri(arg)) { folders.push_back(arg); continue; }  // a stack's address (stacks.hpp)
             const std::string p = argPath(arg);
             if (p.empty()) continue;  // another scheme
             struct stat st{};

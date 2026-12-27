@@ -39,6 +39,7 @@ float App::noticeTrayHeight() const {
 
 void App::notices() {
     if (notices_.empty() && notices_.mode() == NoticeMode::Stack) return;
+    const Ui::Group told(ui_, "notices", kit::Role::Status, "Notices");
     const auto &P = ui_.pal();
     const float paneW = std::max(0.f, float(wl_.width) - contentLeft_);
     const float cardW = std::max(0.f, paneW - 24.f);

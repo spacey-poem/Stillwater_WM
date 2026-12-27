@@ -46,7 +46,7 @@ settings 'desktop#shortcuts'
 shot section
 {
 echo "--- its switch in the section: pinned"
-click \${QA_X:-1069} \${QA_Y:-695}
+click \${QA_X:-1069} \${QA_Y:-631}
 sleep 1.5
 pins
 } >>\$run/answers.txt 2>&1
@@ -58,7 +58,7 @@ settings plugins/dev.stillwater.scratchpad
 shot details
 {
 echo "--- its switch on the details page: unpinned"
-click \${PIN_X:-1069} \${PIN_Y:-289}
+click \${PIN_X:-1069} \${PIN_Y:-328}
 sleep 1.5
 pins
 } >>\$run/answers.txt 2>&1

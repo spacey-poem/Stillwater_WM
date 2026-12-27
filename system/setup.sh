@@ -6,16 +6,36 @@
 #
 #   stillwater-system-setup activate SERVICE [ARGS]   turn one on (systemd, PAM, polkit, udev):
 #       userswitch [PRIMARY [USER...]]   sign-in to other accounts; with names, writes who may switch
-#       storage [--pam]                  the apps' encrypted storage; --pam: unlock it at sign-in
+#       storage                          the apps' encrypted storage, unlocked at sign-in (unless `pam off`)
+#       net                              the network broker Stillwater's parts and plugins go through
 #       wasm-compiler                    apps' WebAssembly compiled ahead of time
 #       netmon | scaphandre              per-app network counters | per-app energy
 #       ddc                              external monitors' brightness (DDC/CI: i2c-dev, uaccess)
+#       input                            /dev/uhid for root only (no made-up keyboards)
 #       charge-limit | fan               a Chromebook EC's charge band | fan curve (need ectool)
 #       memory | tuned                   this machine's memory and power tuning (see each)
 #   stillwater-system-setup remove SERVICE...         stop it, disable it and delete its files
 #   stillwater-system-setup pam on|off|status         app storage's unlock at sign-in
 #   stillwater-system-setup fingerprint on|off|status pam_fprintd in the system's PAM stack (the
 #                                                     polkit prompt, sudo, su): a finger or the password
+#   stillwater-system-setup signin-password on|off|status   the login screen (GDM) takes the password
+#                                                     only, no face or finger: it's what opens the
+#                                                     keyring and the apps' storage. The lock screen,
+#                                                     sudo and polkit keep theirs
+#   stillwater-system-setup keyboards on|off|status   keep every keyboard's keys from programs that read
+#                                                     the device itself (off as shipped: it stops
+#                                                     OpenRazer's lighting and macros)
+#   stillwater-system-setup autologin on|off|status   GDM signs the first `primary` account in by itself
+#   stillwater-system-setup display try|on|off|restart|status Stillwater's own login screen, the core in an account of its
+#                                                     own (docs/split-plan.md, section 15). try: now, on virtual
+#                                                     terminal 8, beside what is there (Ctrl+Alt+F8 there,
+#                                                     Ctrl+Alt+F1, F2 back); on: from the next start GDM or SDDM signs
+#                                                     that account in by itself (their own screen comes if it can't
+#                                                     run); off: as before. restart: the core alone, for a new build of it: who is
+#                                                     signed in gives their password and has their windows back (docs/split-plan.md,
+#                                                     section 18). `display state`: for programs, no root
+#   stillwater-system-setup sw0 on|off|status         an interface of its own for what Stillwater's parts and plugins send
+#                                                     (docs/network.md): firewalls, routes and Wireshark see it apart
 #   stillwater-system-setup polkit                    the on-screen person's polkit rules, again
 #
 # Where things go: units, udev rules, tmpfiles and sysctl snippets in $PREFIX/lib/... for /usr and
@@ -52,7 +72,7 @@ sw_paths() {  # PREFIX
 [[ ${BASH_SOURCE[0]} == "$0" ]] || return 0
 
 set -euo pipefail
-[[ $EUID -eq 0 ]] || exec sudo "$0" "$@"
+[[ $EUID -eq 0 || "$*" == "display state" || "$*" == "pam status" ]] || exec sudo "$0" "$@"
 sw_paths "$(dirname "$(dirname "$(dirname "$(readlink -f "$0")")")")"
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 
@@ -102,22 +122,28 @@ pam_stack() {
     return 1
 }
 
+put_pam() {  # FILE NAME: /etc/pam.d/NAME, only when it changed
+    cmp -s "$1" "/etc/pam.d/$2" && return 0
+    install -m 644 "$1" "/etc/pam.d/$2"
+    echo "  /etc/pam.d/$2"
+}
+
 write_switch_pam() {
-    local stack auth acct sess post tmp
+    local stack _ acct sess post tmp
     if ! stack=$(pam_stack); then
         echo "  PAM: no password-auth, common-auth or system-login here: /etc/pam.d/myshell-switch not written" >&2
         echo "       (switching to another account can't check its password)" >&2
         return 0
     fi
-    read -r auth acct sess post <<<"$stack"
+    read -r _ acct sess post <<<"$stack"
     tmp=$(mktemp)
-    sed -e "s/@AUTH@/$auth/; s/@ACCOUNT@/$acct/; s/@SESSION@/$sess/" \
-        -e "$([[ $post == post ]] && echo 's/^@POST@//' || echo '/^@POST@/d')" \
+    # First the one the other names, so it's there when the other is read.
+    sed -e "s/@ACCOUNT@/$acct/" "$SYSTEM_DATA/stillwater-password.pam.in" >"$tmp"
+    put_pam "$tmp" stillwater-password
+    sed -e "s/@ACCOUNT@/$acct/; s/@SESSION@/$sess/; s|@PAM_MODULE@|$PAM_MODULE|" \
+        -e "$([[ $post == post ]] && echo 's/^@POST@//; /^@NOPOST@/d' || echo '/^@POST@/d; s/^@NOPOST@//')" \
         "$SYSTEM_DATA/myshell-switch.pam.in" >"$tmp"
-    if ! cmp -s "$tmp" /etc/pam.d/myshell-switch; then
-        install -m 644 "$tmp" /etc/pam.d/myshell-switch
-        echo "  /etc/pam.d/myshell-switch ($auth)"
-    fi
+    put_pam "$tmp" myshell-switch
     rm -f "$tmp"
 }
 
@@ -140,7 +166,7 @@ activate_userswitch() {
     chmod 644 "$conf"
     "$LIBEXECDIR/myshell/myshell-polkit-rules"
     relabel_service userswitch
-    relabel /etc/pam.d/myshell-switch /etc/myshell
+    relabel /etc/pam.d/myshell-switch /etc/pam.d/stillwater-password /etc/myshell
     systemctl daemon-reload
     systemctl enable --quiet myshell-userswitch.socket
     # A running helper holds people's sessions open: restarting it signs them all out. Started
@@ -155,6 +181,242 @@ activate_userswitch() {
     grep -v '^#' "$conf" | sed '/^$/d; s/^/    /'
 }
 
+# ---- display: the core as the display manager -------------------------------------------------------
+
+DISPLAY_ACCOUNT=stillwater
+DISPLAY_HOME=/var/lib/stillwater-display
+DISPLAY_UNIT=stillwater-display.service
+DISPLAY_VT=/run/stillwater-display.vt
+DISPLAY_SESSION=/usr/share/wayland-sessions/stillwater-display.desktop  # there only while it is on
+DISPLAY_ACCOUNTSSERVICE=/var/lib/AccountsService/users/$DISPLAY_ACCOUNT
+DISPLAY_MARK="stillwater-system-setup display"
+
+# Lines of ours in a login manager's own file, at the top of SECTION between two marks; its own lines for the same keys are
+# set aside with a mark, not lost. ini_drop takes out exactly that, whatever else was changed in the file since.
+ini_put() {  # FILE SECTION KEY=VALUE...
+    local f=$1 section=$2 tmp made=0
+    shift 2
+    ini_drop "$f"
+    [[ -e $f ]] || { install -D -m 644 /dev/null "$f"; made=1; }
+    tmp=$(mktemp "$f.XXXXXX")
+    cp -p "$f" "$tmp"
+    awk -v section="[$section]" -v mark="$DISPLAY_MARK" -v made=$made -v lines="$(printf '%s\n' "$@")" '
+        function block(head) {
+            print "# >>> " mark (made ? " (made this file)" : "")
+            if (head) print section
+            print lines
+            print "# <<< " mark
+            done = 1
+        }
+        BEGIN { n = split(lines, l, "\n"); for (i = 1; i <= n; i++) { k = l[i]; sub(/=.*/, "", k); ours[k] = 1 } }
+        /^[ \t]*\[/ { t = $0; gsub(/^[ \t]+|[ \t]+$/, "", t); in_it = t == section; print; if (in_it && !done) block(0); next }
+        in_it { k = $0; if (k ~ /=/) { sub(/[ \t]*=.*/, "", k); sub(/^[ \t]+/, "", k); if (k in ours) { print "#stillwater-was# " $0; next } } }
+        { print }
+        END { if (!done) block(1) }' "$f" >"$tmp" && mv -f "$tmp" "$f" || { rm -f "$tmp"; return 1; }
+    relabel "$f"
+}
+ini_drop() {  # FILE
+    local f=$1 tmp made
+    ini_has "$f" || return 0
+    made=$(grep -c "^# >>> $DISPLAY_MARK (made this file)" "$f" || true)
+    tmp=$(mktemp "$f.XXXXXX")
+    cp -p "$f" "$tmp"
+    sed -e "/^# >>> $DISPLAY_MARK/,/^# <<< $DISPLAY_MARK/d" -e 's/^#stillwater-was# //' "$f" >"$tmp" && mv -f "$tmp" "$f" || { rm -f "$tmp"; return 1; }
+    if ((made)) && ! grep -q '[^[:space:]]' "$f"; then rm -f "$f"; else relabel "$f"; fi
+}
+ini_has() { grep -qs "^# >>> $DISPLAY_MARK" "$1"; }
+
+display_manager() {  # gdm, sddm, another's name, or none
+    local u
+    u=$(basename "$(readlink /etc/systemd/system/display-manager.service 2>/dev/null || echo none)" .service)
+    [[ $u == gdm3 ]] && u=gdm
+    echo "$u"
+}
+gdm_conf() { if [[ -d /etc/gdm3 ]]; then echo /etc/gdm3/custom.conf; else echo /etc/gdm/custom.conf; fi; }
+SDDM_CONF=/etc/sddm.conf  # read after sddm.conf.d: what is in it wins
+display_boots() { ini_has "$(gdm_conf)" || ini_has "$SDDM_CONF"; }
+display_runs() {  # by the unit (`try`), or in the session a login manager started
+    systemctl is-active --quiet "$DISPLAY_UNIT" && { echo try; return; }
+    pgrep -u "$DISPLAY_ACCOUNT" -x stillwater-core >/dev/null 2>&1 && { echo boot; return; }
+    echo no
+}
+
+activate_display() {
+    relabel_service display
+    systemctl daemon-reload
+    udevadm control --reload 2>/dev/null || true
+    echo "  display: installed, not running (stillwater-system-setup display try)"
+}
+
+display_missing() {  # a line per file that isn't there
+    local f
+    for f in "$BINDIR/stillwater-core" "$BINDIR/stillwater-interface" "$BINDIR/stillwater-person" "$PREFIX/lib/stillwater/libstillwater-relay.so" "$LIBEXECDIR/myshell/myshell-userswitchd" \
+        "$UNITDIR/$DISPLAY_UNIT" "$SYSTEM_DATA/stillwater-display.pam" "$SYSTEM_DATA/stillwater-display.desktop" \
+        /etc/pam.d/myshell-switch /etc/myshell/user-switch.conf; do
+        [[ -e $f ]] || echo "$f"
+    done
+}
+
+display_ready() {  # what `try` and `on` both need; says what is missing
+    local missing
+    missing=$(display_missing)
+    [[ -n $missing ]] && { sed 's/^/  missing: /' <<<"$missing" >&2; echo "(./install.sh, then system/install.sh userswitch display)" >&2; return 1; }
+    grep -q '"PERSON"\|PERSON %s' "$LIBEXECDIR/myshell/myshell-userswitchd" || { echo "myshell-userswitchd is an older one (system/install.sh userswitch)" >&2; return 1; }
+    if ! getent passwd "$DISPLAY_ACCOUNT" >/dev/null; then
+        useradd --system --user-group --home-dir "$DISPLAY_HOME" --shell /bin/bash --comment "Stillwater display" "$DISPLAY_ACCOUNT"
+        echo "  the account $DISPLAY_ACCOUNT (no password: nobody can sign in with it)"
+    fi
+    install -d -m 700 -o "$DISPLAY_ACCOUNT" -g "$DISPLAY_ACCOUNT" "$DISPLAY_HOME"
+    # The sound cards and cameras there are now, by the rule for the people who sign in there (74-stillwater-person.rules).
+    udevadm control --reload 2>/dev/null && udevadm trigger --action=change --settle --tag-match=uaccess --subsystem-nomatch=drm 2>/dev/null || true
+    # It has a session of its own on the screen, and so would have a PipeWire of its own, holding the sound card and the
+    # Bluetooth headset that belong to who is signed in: not for this account.
+    runuser -u "$DISPLAY_ACCOUNT" -- sh -c 'mkdir -p "$1/.config/systemd/user" && cd "$1/.config/systemd/user" && for u in \
+        pipewire.socket pipewire.service pipewire-pulse.socket pipewire-pulse.service wireplumber.service \
+        pulseaudio.socket pulseaudio.service; do ln -sfn /dev/null "$u"; done' sh "$DISPLAY_HOME"
+    put_pam "$SYSTEM_DATA/stillwater-display.pam" stillwater-display
+    relabel /etc/pam.d/stillwater-display "$DISPLAY_HOME"
+    if ! grep -qE '^display *=' /etc/myshell/user-switch.conf; then
+        printf '# The display\x27s own account (stillwater-system-setup display).\ndisplay = %s\n' "$DISPLAY_ACCOUNT" >>/etc/myshell/user-switch.conf
+    fi
+    # As that account, before anything changes on the screen: what it can't start would leave an empty terminal there.
+    runuser -u "$DISPLAY_ACCOUNT" -- "$LIBEXECDIR/stillwater/stillwater-display" --check || { echo "Stillwater's display can't start: nothing was changed on the screen." >&2; return 1; }
+    # The tag for devices that are here already (their permissions are only given again, not changed).
+    udevadm control --reload
+    udevadm trigger --action=change --tag-match=uaccess
+    udevadm settle --timeout=10 2>/dev/null || true
+    # The helper that runs may be from before it was installed. It holds the people it signed in: not under them.
+    if systemctl is-active --quiet myshell-userswitch.service; then
+        if [[ -n $(pgrep -P "$(systemctl show -p MainPID --value myshell-userswitch.service)" || true) ]]; then
+            echo "  myshell-userswitchd has somebody signed in: kept as it is (if it is an older one, sign them out and run this again)" >&2
+        else
+            systemctl restart myshell-userswitch.service
+        fi
+    fi
+    systemctl start myshell-userswitch.socket
+}
+
+display_try() {
+    display_ready || return 1
+    case $(display_runs) in
+        try) echo "it runs already: Ctrl+Alt+F8"; return 0 ;;
+        boot) echo "it is what this machine started with: nothing to try"; return 0 ;;
+    esac
+    fgconsole >"$DISPLAY_VT" 2>/dev/null || true
+    systemctl reset-failed "$DISPLAY_UNIT" 2>/dev/null || true
+    local ok=1
+    systemctl start "$DISPLAY_UNIT" || ok=0
+    for _ in 1 2 3 4 5 6; do  # started is not up: it may end at once
+        ((ok)) || break
+        sleep 0.5
+        systemctl is-active --quiet "$DISPLAY_UNIT" || ok=0
+    done
+    if ((!ok)); then
+        systemctl stop "$DISPLAY_UNIT" 2>/dev/null || true
+        display_back
+        journalctl -b -u "$DISPLAY_UNIT" -n 30 --no-pager >&2
+        echo "Stillwater's display didn't start (its log is above): back to where you were." >&2
+        return 1
+    fi
+    echo "It is on virtual terminal 8. Ctrl+Alt+F$(cat "$DISPLAY_VT" 2>/dev/null || echo 2) goes back to where you were, Ctrl+Alt+F8 to it."
+    echo "Somebody with a session here already can't sign in there too: another account, or sign out of this one first."
+    echo "To end it: stillwater-system-setup display off. Its log: journalctl -u $DISPLAY_UNIT"
+}
+
+display_back() {  # to the terminal it was started from, if its own is on the screen
+    [[ $(fgconsole 2>/dev/null) == 8 && -s $DISPLAY_VT ]] && chvt "$(cat "$DISPLAY_VT")" || true
+}
+
+display_on() {
+    local dm conf
+    dm=$(display_manager)
+    case $dm in
+        gdm)
+            conf=$(gdm_conf)
+            if grep -qsE '^[[:space:]]*WaylandEnable[[:space:]]*=[[:space:]]*false' "$conf"; then
+                echo "$conf says WaylandEnable=false: GDM would start no Wayland session. Take that line out first." >&2
+                return 1
+            fi ;;
+        sddm) conf=$SDDM_CONF ;;
+        *) echo "This machine's login manager is \"$dm\": only GDM and SDDM can be told to start Stillwater's display. Nothing was changed." >&2; return 1 ;;
+    esac
+    display_ready || return 1
+    install -D -m 644 "$SYSTEM_DATA/stillwater-display.desktop" "$DISPLAY_SESSION"
+    relabel "$DISPLAY_SESSION"
+    if [[ $dm == gdm ]]; then
+        # GDM asks AccountsService which session an account has.
+        install -d /var/lib/AccountsService/users
+        printf '[User]\nSession=stillwater-display\nXSession=stillwater-display\nSystemAccount=true\n' >"$DISPLAY_ACCOUNTSSERVICE"
+        chmod 600 "$DISPLAY_ACCOUNTSSERVICE"
+        systemctl try-restart accounts-daemon.service 2>/dev/null || true
+        ini_put "$conf" daemon AutomaticLoginEnable=true "AutomaticLogin=$DISPLAY_ACCOUNT"
+    else
+        ini_put "$conf" Autologin "User=$DISPLAY_ACCOUNT" Session=stillwater-display Relogin=false
+    fi
+    display_status
+    echo "Nothing changes until you restart. Back to how it was, any time: $SETUP display off"
+    echo "If Stillwater's screen doesn't come up: Ctrl+Alt+F3, sign in, and run that there."
+}
+
+display_off() {
+    local runs
+    runs=$(display_runs)
+    ini_drop "$(gdm_conf)"
+    ini_drop "$SDDM_CONF"
+    rm -f "$DISPLAY_SESSION"
+    if [[ -e $DISPLAY_ACCOUNTSSERVICE ]]; then
+        rm -f "$DISPLAY_ACCOUNTSSERVICE"
+        systemctl try-restart accounts-daemon.service 2>/dev/null || true
+    fi
+    if [[ $runs == boot ]]; then
+        # Whoever is signed in there stays, and can lock and sign in again until then.
+        echo "It goes on until you restart."
+    else
+        # (The helper goes on for the switching there was before.)
+        sed -i '/^# The display.s own account (stillwater-system-setup display)\.$/d; /^display *= *'"$DISPLAY_ACCOUNT"'$/d' /etc/myshell/user-switch.conf 2>/dev/null || true
+    fi
+    display_status
+    if [[ $runs == try ]]; then
+        # Last: this may be running in a terminal on that very screen, which goes with it.
+        trap '' HUP TERM
+        display_back
+        systemctl stop "$DISPLAY_UNIT" 2>/dev/null || true
+        echo "  ended"
+    fi
+    rm -f "$DISPLAY_VT"
+}
+
+# The core alone, ended and started again by what started it. Not a crash (two of those in ten minutes and nobody's
+# session is kept), so the helper is told first.
+display_restart() {
+    [[ $(display_runs) == no ]] && { echo "Stillwater's display isn't running." >&2; return 1; }
+    runuser -u "$DISPLAY_ACCOUNT" -- "$LIBEXECDIR/stillwater/stillwater-display" --check || { echo "What is installed can't start: nothing was ended." >&2; return 1; }
+    "$LIBEXECDIR/myshell/myshell-userswitchd" --restarting || { echo "The myshell-userswitchd that runs is an older one: nothing was ended. Restart the computer once." >&2; return 1; }
+    echo "The screen starts again: give your password there. What isn't kept over it closes."
+    # (KILL: asked nicely it would sign everybody out. This terminal may go with it: nothing comes after.)
+    pkill -KILL -u "$DISPLAY_ACCOUNT" -x stillwater-core
+}
+
+display_status() {
+    case $(display_runs) in
+        try) echo "  running: on virtual terminal 8" ;;
+        boot) echo "  running: started with the machine" ;;
+        *) echo "  not running" ;;
+    esac
+    if display_boots; then
+        echo "  at the next start: $(display_manager) starts Stillwater's login screen"
+    else
+        echo "  at the next start: $(display_manager), as it always did"
+    fi
+}
+
+display_state() {  # for Settings
+    echo "manager=$(display_manager)"
+    echo "missing=$(display_missing | tr '\n' ' ')"
+    echo "running=$(display_runs)"
+    echo "boots=$(display_boots && echo yes || echo no)"
+}
+
 # ---- storage --------------------------------------------------------------------------------
 
 STORAGE_PAM_LINES=(
@@ -164,6 +426,8 @@ STORAGE_PAM_LINES=(
 )
 AUTHSELECT_DIR=/etc/authselect/custom/stillwater
 AUTHSELECT_BASE=/etc/stillwater/authselect-base
+STORAGE_PAM_OFF=/etc/stillwater/storage-pam-off   # `pam off` was asked for: installing again leaves it off
+STORAGE_STATE=/var/lib/stillwater-storage         # storaged.cpp's: UID/key once somebody has one
 
 # Lines the earlier install added straight into these files (pam_stillwater_storage.so by name):
 # taken out, and the files left as their packages had them. Says whether there were any.
@@ -276,8 +540,9 @@ pam_status() {
     case $(pam_mode) in
         debian) [[ -f /usr/share/pam-configs/stillwater-storage ]] && grep -q "$PAM_MODULE" /etc/pam.d/common-auth 2>/dev/null ;;
         authselect) [[ $(authselect current --raw 2>/dev/null) == custom/stillwater* ]] ;;
-        manual) grep -qsl "pam_stillwater_storage.so" /etc/pam.d/* ;;
-    esac && echo "on ($(pam_mode))" || echo "off ($(pam_mode))"
+        # Not myshell-switch: that one is ours, and only for switching to another account.
+        manual) grep -ls "pam_stillwater_storage.so" /etc/pam.d/* | grep -qv '/myshell-switch$' ;;
+    esac && echo "on ($(pam_mode))" || echo "off ($(pam_mode)$([[ ! -e $STORAGE_PAM_OFF ]] || echo ', as chosen'))"
 }
 
 # ---- fingerprint: pam_fprintd, the distribution's own feature (the lock talks to fprintd itself) --
@@ -324,6 +589,104 @@ fingerprint_status() {
     esac && echo "on ($(pam_mode))" || echo "off ($(pam_mode))"
 }
 
+# ---- signin-password: the login screen takes the typed password only ---------------------------
+#
+# A face or a finger signs in without a password, and the keyring and the apps' storage are locked
+# with it: they stay shut and ask later. GDM has two ways in: the password's (gdm-password, through
+# common-auth, where pam_visage, howdy and pam_fprintd come first) and its own fingerprint one
+# (gdm-fingerprint, which the greeter offers unless its setting says no).
+
+SIGNIN_PROFILE=/usr/share/pam-configs/stillwater-signin
+SIGNIN_SERVICES=gdm-password:sddm:lightdm
+SIGNIN_DCONF=(/usr/share/gdm/dconf /etc/dconf/db/gdm.d)  # Debian's and Ubuntu's; Fedora's and others'
+SIGNIN_DCONF_FILE=95-stillwater-signin
+
+greeter_dconf_again() {  # what the greeter reads the next time it starts
+    if [[ -x /usr/share/gdm/generate-config ]]; then /usr/share/gdm/generate-config || true; fi
+    if [[ -d /etc/dconf/db/gdm.d ]] && command -v dconf >/dev/null; then dconf update || true; fi
+}
+
+signin_in_common_auth() { grep -qsF "service notin $SIGNIN_SERVICES" /etc/pam.d/common-auth; }
+
+# The modules of common-auth's Primary block that aren't known here to take a password or a body
+# part: the profile below would shut out accounts that sign in with one.
+other_primary_modules() {
+    awk '/"Primary" block/ {on = 1; next} /fallback if no module succeeds/ {exit}
+         on && $1 == "auth" && match($0, /pam_[a-z0-9_]+\.so/) {print substr($0, RSTART, RLENGTH)}' /etc/pam.d/common-auth |
+        { grep -vxE 'pam_(unix|sss|visage|howdy|fprintd|succeed_if|deny)\.so' || true; } | sort -u | xargs
+}
+
+signin_password_on() {
+    local other d sss="" skip=2
+    if [[ $(pam_mode) == debian ]]; then
+        other=$(other_primary_modules)
+        [[ -z $other ]] || { echo "  PAM: accounts here may also sign in with $other: left as it is" >&2; return 1; }
+        if grep -qE '^auth.*pam_sss\.so' /etc/pam.d/common-auth; then
+            sss=$'\n\t[success=end default=ignore]\tpam_sss.so use_first_pass'
+            skip=3
+        fi
+        # First in common-auth. Anything but a login screen skips the block; a login screen ends in
+        # it, with the password right or wrong. (pam-auth-update turns "end" into the jump.)
+        cat >"$SIGNIN_PROFILE" <<EOF
+Name: Stillwater: the login screen takes the password only
+Default: no
+Priority: 2000
+Auth-Type: Primary
+Auth:
+	[success=$skip default=ignore]	pam_succeed_if.so quiet service notin $SIGNIN_SERVICES
+	[success=end default=ignore]	pam_unix.so nullok try_first_pass$sss
+	[default=die]	pam_deny.so
+EOF
+        DEBIAN_FRONTEND=noninteractive pam-auth-update --enable stillwater-signin || true
+        # It leaves files that were changed by hand alone, without an exit code to say so.
+        if ! signin_in_common_auth; then
+            rm -f "$SIGNIN_PROFILE"
+            echo "  PAM: pam-auth-update left /etc/pam.d/common-auth as it is (changed by hand?): not turned on" >&2
+            return 1
+        fi
+        echo "  PAM: pam-auth-update profile stillwater-signin (common-auth)"
+    elif grep -qsE '^[^#]*pam_(visage|howdy|fprintd)' /etc/pam.d/gdm-password /etc/pam.d/password-auth; then
+        echo "  PAM: /etc/pam.d/gdm-password or password-auth has a face or fingerprint line: take it out by hand" >&2
+        return 1
+    fi
+    for d in "${SIGNIN_DCONF[@]}"; do
+        [[ -d $d ]] || continue
+        printf '# stillwater-system-setup signin-password on\n[org/gnome/login-screen]\nenable-fingerprint-authentication=false\n' >"$d/$SIGNIN_DCONF_FILE"
+        chmod 644 "$d/$SIGNIN_DCONF_FILE"
+    done
+    greeter_dconf_again
+    echo "  the login screen takes the password only (GDM's fingerprint: from its next start)"
+}
+
+signin_password_off() {
+    local d had=""
+    if [[ -f $SIGNIN_PROFILE ]]; then
+        DEBIAN_FRONTEND=noninteractive pam-auth-update --remove stillwater-signin || true
+        if signin_in_common_auth; then
+            echo "  PAM: pam-auth-update left /etc/pam.d/common-auth as it is (changed by hand?)" >&2
+            return 1
+        fi
+        rm -f "$SIGNIN_PROFILE"
+        had=1
+    fi
+    for d in "${SIGNIN_DCONF[@]}"; do
+        if [[ -f $d/$SIGNIN_DCONF_FILE ]]; then rm -f "$d/$SIGNIN_DCONF_FILE"; had=1; fi
+    done
+    [[ -n $had ]] || return 0
+    greeter_dconf_again
+    echo "  the login screen takes what the system's PAM does again"
+}
+
+signin_password_status() {
+    local d on=""
+    if [[ $(pam_mode) == debian ]]; then
+        if signin_in_common_auth; then on=1; fi
+    else
+        for d in "${SIGNIN_DCONF[@]}"; do if [[ -f $d/$SIGNIN_DCONF_FILE ]]; then on=1; fi; done
+    fi
+    [[ -n $on ]] && echo "on ($(pam_mode))" || echo "off ($(pam_mode))"
+}
+
 activate_storage() {
     local t missing=()
     for t in cryptsetup losetup mkfs.ext4; do command -v "$t" >/dev/null || missing+=("$t"); done
@@ -332,8 +695,7 @@ activate_storage() {
     [[ $libs == *libargon2.so.1* ]] || echo "  note: libargon2 isn't installed: keys can't be made or unwrapped (argon2 / libargon2-1)" >&2
     [[ $libs == *libcrypto.so.[34]\ * ]] || echo "  note: OpenSSL's libcrypto (3 or 4) isn't installed: keys can't be made or unwrapped (openssl-libs / libssl3)" >&2
     retire_etc_units 'stillwater-storaged' stillwater-storaged.socket stillwater-storaged.service
-    local was_on=""
-    strip_legacy_pam && was_on=1
+    strip_legacy_pam || true
     # The module used to go to the system's PAM folder; PAM files now name it by its full path.
     local d
     for d in /usr/lib64/security /usr/lib/security /lib/security /usr/lib/x86_64-linux-gnu/security /usr/lib/aarch64-linux-gnu/security; do
@@ -345,20 +707,73 @@ activate_storage() {
     chown root:stillwater-storage "$LIBEXECDIR/stillwater/stillwater-storage-pass"
     chmod 2755 "$LIBEXECDIR/stillwater/stillwater-storage-pass"
     relabel_service storage
+    # The images are no disks to show (90-stillwater-storage.rules): those open now too
+    udevadm control --reload 2>/dev/null || true
+    udevadm trigger --action=change --subsystem-match=block --property-match='ID_FS_LABEL=stillwater:*' \
+        --property-match=ID_FS_LABEL=swstore 2>/dev/null || true
     modprobe loop 2>/dev/null || true
     modprobe dm_crypt 2>/dev/null || true
     systemctl daemon-reload
     systemctl enable --now --quiet stillwater-storaged.socket
-    # Restarting it would lock everyone's storage until they sign in again.
+    # A new version: at once while nobody has a key yet. After that a restart would close the storage people have open,
+    # until they sign in again.
     if systemctl is-active --quiet stillwater-storaged.service; then
-        echo "  stillwater-storaged: the running one keeps going (the new one runs from the next boot, or:"
-        echo "    sudo systemctl restart stillwater-storaged.service && stillwater-storage unlock)"
+        if compgen -G "$STORAGE_STATE/*/key" >/dev/null; then
+            echo "  stillwater-storaged: the running one keeps going, apps' storage is open in it. RESTART THE COMPUTER for the"
+            echo "    new one, or: sudo systemctl restart stillwater-storaged.service && stillwater-storage unlock"
+        else
+            systemctl restart stillwater-storaged.service
+        fi
     fi
-    if [[ ${1:-} == --pam || -n $was_on ]]; then pam_on; fi
-    echo "  stillwater-storaged: on. App storage opens at sign-in with a password$( [[ $(pam_status) == on* ]] || echo ' once PAM is set up (stillwater-system-setup pam on)')."
+    # Without this nobody ever gets a key, and apps can't save anything.
+    [[ -e $STORAGE_PAM_OFF ]] || pam_on
+    case $(pam_status) in
+        on*) echo "  stillwater-storaged: on. It opens when you sign in with your password; the first time makes your key." ;;
+        *) echo "  stillwater-storaged: on, but no sign-in opens it: apps can't save until: $SETUP pam on" ;;
+    esac
 }
 
 # ---- netmon, scaphandre ---------------------------------------------------------------------
+
+# ---- net ------------------------------------------------------------------------------------
+
+NET_STATE=/var/lib/stillwater-net   # there: a broker that doesn't answer isn't gone around (libs/net/net/client.cpp)
+
+activate_net() {
+    systemd-sysusers "$SYSUSERSDIR/stillwater-net.conf"
+    install -d -m 711 -o stillwater-net -g stillwater-net "$NET_STATE"
+    relabel_service net
+    systemctl daemon-reload
+    systemctl enable --now --quiet stillwater-net-dialer.socket stillwater-net.socket
+    systemctl try-restart stillwater-net-dialer.service stillwater-net.service
+    systemctl try-restart stillwater-net-adapter.service
+    echo "  stillwater-net: on: what Stillwater's own parts and plugins may reach"
+}
+
+SW0=stillwater-net-adapter.service
+
+sw0_on() {
+    [[ -f $UNITDIR/$SW0 ]] || { echo "the network service isn't installed (system/net/install.sh)" >&2; return 1; }
+    local need
+    for need in ip nft; do command -v $need >/dev/null || { echo "it needs $need (packages iproute2 or iproute, nftables)" >&2; return 1; }; done
+    systemctl enable --quiet $SW0
+    systemctl restart $SW0 stillwater-net-sw0-dialer.socket || true
+    sw0_status
+    [[ $(head -1 /run/stillwater-net/sw0.state 2>/dev/null) == up ]]
+}
+
+sw0_off() {
+    systemctl disable --now --quiet stillwater-net-sw0-dialer.socket stillwater-net-sw0-dialer.service $SW0 2>/dev/null || true
+    sw0_status
+}
+
+sw0_status() {
+    local state=/run/stillwater-net/sw0.state
+    if [[ $(head -1 $state 2>/dev/null) == up ]]; then echo "on"
+    elif [[ -f $state ]]; then echo "on, but it doesn't work: $(sed -n 2p $state). Everything goes without it"
+    elif systemctl is-enabled --quiet $SW0 2>/dev/null; then echo "on, but it isn't running (journalctl -u $SW0)"
+    else echo "off"; fi
+}
 
 # ---- wasm-compiler --------------------------------------------------------------------------------
 
@@ -405,6 +820,48 @@ activate_ddc() {
     local n=0 d
     for d in /dev/i2c-*; do [[ -e $d ]] && n=$((n + 1)); done
     echo "  ddc: $n I2C bus(es); the display adapters' open to the person on screen"
+}
+
+# ---- input: who may make up a keyboard, or read one behind the session ---------------------------
+
+KEYBOARD_RULES=/etc/udev/rules.d/72-stillwater-keyboards.rules  # this machine's choice
+
+# The rules again for what is plugged in. "change", never "add": the running session would take each
+# device for a second one.
+input_rules_again() {
+    udevadm control --reload 2>/dev/null || true
+    udevadm trigger --action=change --subsystem-match=misc --sysname-match=uhid 2>/dev/null || true
+    udevadm trigger --action=change --subsystem-match=input --subsystem-match=hidraw --subsystem-match=usb 2>/dev/null || true
+    udevadm settle --timeout=5 2>/dev/null || true
+}
+
+activate_input() {
+    relabel_service input
+    [[ -e $KEYBOARD_RULES ]] && install -m 644 "$SYSTEM_DATA/72-stillwater-keyboards.rules" "$KEYBOARD_RULES"
+    input_rules_again
+    echo "  input: /dev/uhid is root's"
+    keyboards_status
+}
+
+keyboards_on() {
+    [[ -f $SYSTEM_DATA/72-stillwater-keyboards.rules ]] || { echo "its files aren't installed (system/install.sh input)" >&2; return 1; }
+    install -d "$(dirname "$KEYBOARD_RULES")"
+    install -m 644 "$SYSTEM_DATA/72-stillwater-keyboards.rules" "$KEYBOARD_RULES"
+    relabel "$KEYBOARD_RULES"
+    input_rules_again
+    keyboards_status
+    echo "  a program that has a keyboard open keeps it until it ends: restart to be sure"
+}
+
+keyboards_off() {
+    rm -f "$KEYBOARD_RULES"
+    input_rules_again
+    keyboards_status
+    echo "  vendors' programs get their keyboards back when they are plugged in again, or after a restart"
+}
+
+keyboards_status() {
+    if [[ -e $KEYBOARD_RULES ]]; then echo "  keyboards: kept from other programs"; else echo "  keyboards: as their vendors' packages leave them"; fi
 }
 
 # ---- charge-limit, fan (a Chromebook's EC, through ectool) -------------------------------------
@@ -505,7 +962,9 @@ remove_service() {  # SERVICE
     [[ -f $m ]] || { echo "$svc: not installed here (no $m)"; return 0; }
     case $svc in
         storage) pam_off ;;
-        userswitch) rm -f /etc/pam.d/myshell-switch /etc/polkit-1/rules.d/49-myshell-on-screen.rules ;;
+        userswitch) signin_password_off || true; rm -f /etc/pam.d/myshell-switch /etc/pam.d/stillwater-password /etc/polkit-1/rules.d/49-myshell-on-screen.rules ;;
+        display) display_off; rm -f /etc/pam.d/stillwater-display ;;
+        input) rm -f "$KEYBOARD_RULES" ;;
         charge-limit) ectool chargecontrol normal >/dev/null 2>&1 || true ;;
         memory) if [[ -e /etc/uresourced.conf.orig ]]; then mv -f /etc/uresourced.conf.orig /etc/uresourced.conf; fi ;;
         tuned) if [[ -e /etc/tuned/ppd.conf.orig ]]; then mv -f /etc/tuned/ppd.conf.orig /etc/tuned/ppd.conf; fi ;;
@@ -515,9 +974,12 @@ remove_service() {  # SERVICE
     if ((${#units[@]})); then systemctl disable --now --quiet "${units[@]}" 2>/dev/null || true; fi
     while IFS= read -r f; do [[ -n $f ]] && rm -f "$f"; done <"$m"
     if [[ $svc == wasm-compiler ]]; then rm -rf /var/cache/stillwater-wasm; fi
+    # Its folder says that everything goes through it: left there, nothing would get out.
+    if [[ $svc == net ]]; then rm -rf /var/lib/stillwater-net; rm -f /run/stillwater-net.sock; fi
     rm -f "$m"
     systemctl daemon-reload
     udevadm control --reload 2>/dev/null || true
+    if [[ $svc == input ]]; then input_rules_again; fi
     echo "$svc: removed (its settings in /etc/myshell and its data in /var/lib are kept)"
 }
 
@@ -537,8 +999,8 @@ case $cmd in
         for s; do remove_service "$s"; done ;;
     pam)
         case ${1:-status} in
-            on) pam_on ;;
-            off) pam_off ;;
+            on) rm -f "$STORAGE_PAM_OFF"; pam_on ;;
+            off) pam_off; install -d "$(dirname "$STORAGE_PAM_OFF")"; touch "$STORAGE_PAM_OFF" ;;
             status) pam_status ;;
             *) echo "pam on|off|status" >&2; exit 2 ;;
         esac ;;
@@ -548,6 +1010,44 @@ case $cmd in
             off) fingerprint_off ;;
             status) fingerprint_status ;;
             *) echo "fingerprint on|off|status" >&2; exit 2 ;;
+        esac ;;
+    signin-password)
+        case ${1:-status} in
+            on) signin_password_on ;;
+            off) signin_password_off ;;
+            status) signin_password_status ;;
+            *) echo "signin-password on|off|status" >&2; exit 2 ;;
+        esac ;;
+    keyboards)
+        case ${1:-status} in
+            on) keyboards_on ;;
+            off) keyboards_off ;;
+            status) keyboards_status ;;
+            *) echo "keyboards on|off|status" >&2; exit 2 ;;
+        esac ;;
+    display)
+        case ${1:-status} in
+            try) display_try ;;
+            on) display_on ;;
+            off) display_off ;;
+            restart) display_restart ;;
+            status) display_status ;;
+            state) display_state ;;
+            back) display_back ;;  # stillwater-display-back.service
+            *) echo "display try|on|off|restart|status|state" >&2; exit 2 ;;
+        esac ;;
+    autologin)
+        case ${1:-status} in
+            on | off) if display_boots; then echo "Stillwater's display is what starts here: $SETUP display off first" >&2; exit 1; fi ;;&
+            on | off | status) "$LIBEXECDIR/myshell/myshell-userswitchd" --autologin "${1:-status}" ;;
+            *) echo "autologin on|off|status" >&2; exit 2 ;;
+        esac ;;
+    sw0)
+        case ${1:-status} in
+            on) sw0_on ;;
+            off) sw0_off ;;
+            status) sw0_status ;;
+            *) echo "sw0 on|off|status" >&2; exit 2 ;;
         esac ;;
     polkit) "$LIBEXECDIR/myshell/myshell-polkit-rules" ;;
     -h | --help | "") sed -n '2,/^$/s/^# \{0,1\}//p' "$0" ;;

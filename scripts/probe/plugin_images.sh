@@ -5,7 +5,7 @@
 # image replacing it live (the list changes, the view is new), a broken image listed but not loaded,
 # the image removed (its apps go), and no .desktop file anywhere. Answers in /tmp/msc-plugin-images/.
 #   scripts/probe/plugin_images.sh [PLUGIN.so]
-# Needs target/release/myshell-core, target/release/libstillwater_wasm.so, build/tools/app-host/stillwater-app,
+# Needs target/release/stillwater-core, target/release/libstillwater_wasm.so, build/tools/app-host/stillwater-app,
 # build/libs/plugins/stillwater-pkg, build/probe/apps_probe and the example built (sdk/examples/app-frames/build.sh).
 set -euo pipefail
 root="$(cd "$(dirname "$0")/../.." && pwd)"

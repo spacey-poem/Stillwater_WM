@@ -1,9 +1,6 @@
 #include "ui/draw_util.hpp"
+#include "ui/picture.hpp"
 
-#include "include/codec/SkCodec.h"
-#include "include/codec/SkJpegDecoder.h"
-#include "include/codec/SkPngDecoder.h"
-#include "include/codec/SkWebpDecoder.h"
 #include "include/core/SkCanvas.h"
 #include "include/core/SkData.h"
 #include "include/core/SkFontMetrics.h"
@@ -51,15 +48,7 @@ sk_sp<SkImage> loadArt(const std::string &url, int kSide) {
             path += url[i];
         }
     }
-    sk_sp<SkData> data = SkData::MakeFromFileName(path.c_str());
-    if (!data || data->size() < 8) return nullptr;
-    SkCodec::Result r;
-    std::unique_ptr<SkCodec> codec;
-    if (SkPngDecoder::IsPng(data->data(), data->size())) codec = SkPngDecoder::Decode(data, &r);
-    else if (SkJpegDecoder::IsJpeg(data->data(), data->size())) codec = SkJpegDecoder::Decode(data, &r);
-    else if (SkWebpDecoder::IsWebp(data->data(), data->size())) codec = SkWebpDecoder::Decode(data, &r);
-    if (!codec) return nullptr;
-    auto [image, result] = codec->getImage();
+    const sk_sp<SkImage> image = picture::ofFile(path);
     if (!image) return nullptr;
     sk_sp<SkSurface> surf = SkSurfaces::Raster(SkImageInfo::MakeN32Premul(kSide, kSide));
     if (!surf) return nullptr;

@@ -13,8 +13,12 @@
 
 #include <algorithm>
 #include <cstdlib>
+#include <fcntl.h>
 #include <filesystem>
+#include <random>
 #include <sstream>
+#include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <thread>
 #include <unordered_set>
 
@@ -44,6 +48,33 @@ std::string takesText(const StackStore::Stack &st) {
         if (a == "text/*") return "text files";
     }
     return "some kinds of files";
+}
+
+// Where a copy for another app goes: a folder of its own. What is in an app's encrypted storage is
+// kept in memory ($XDG_RUNTIME_DIR), unless it is too big for that; the rest on the disk.
+std::string editFolder(const std::string &pkg, bool secret, uint64_t bytes) {
+    namespace fs = std::filesystem;
+    const char *rt = std::getenv("XDG_RUNTIME_DIR"), *cache = std::getenv("XDG_CACHE_HOME"), *home = std::getenv("HOME");
+    std::string base;
+    struct statvfs v{};
+    if (secret && rt && *rt == '/' && ::statvfs(rt, &v) == 0 && uint64_t(v.f_bavail) * v.f_frsize / 2 >= bytes) base = rt;
+    else base = cache && *cache == '/' ? std::string(cache) : std::string(home ? home : "/tmp") + "/.cache";
+    std::random_device rd;
+    std::string dir = base + "/stillwater/stack-edits/" + pkg + "/" + std::to_string((uint64_t(rd()) << 32) | rd());
+    std::error_code ec;
+    fs::create_directories(dir, ec);
+    for (fs::path p = dir; p != fs::path(base + "/stillwater"); p = p.parent_path()) ::chmod(p.c_str(), 0700);
+    // The app removes it by this name: no link in it
+    const fs::path real = fs::canonical(dir, ec);
+    return ec ? std::string() : real.string();
+}
+
+// "1\t...", "0\t<reason>", "2\t": a running app's answer to --stack (tools/app-host/stacks.cpp)
+std::pair<char, std::string> stackAnswer(const std::vector<std::string> &argv) {
+    std::string out;
+    if (!spawnDetachedReading(argv, out, 40000) || out.size() < 2) return {'0', "The app didn’t answer"};
+    const size_t end = out.find('\n');
+    return {out[0], out.substr(2, end == std::string::npos ? end : end - 2)};
 }
 }  // namespace
 
@@ -206,6 +237,17 @@ void App::offerToAppStack(const StackStore::Stack &st, const std::vector<std::st
 void App::adoptOffers() {
     std::vector<OfferResult> done;
     { std::lock_guard lk(offers_->mu); done.swap(offers_->done); }
+    std::vector<std::pair<bool, std::string>> edits;
+    { std::lock_guard lk(stackEdits_->mu); edits.swap(stackEdits_->done); }
+    for (const auto &[error, text] : edits) {
+        if (text.empty()) continue;
+        if (error) toastError(text);
+        else toastInfo(text);
+    }
+    if (!edits.empty()) {
+        stacks_.reloadIfChanged();
+        stacksChanged();
+    }
     for (const auto &r : done) {
         --offersRunning_;
         std::erase_if(toasts_, [&](const Toast &t) { return t.id == r.toast; });
@@ -229,6 +271,87 @@ void App::adoptOffers() {
         stacks_.reloadIfChanged();
         stacksChanged();
     }
+}
+
+// ── An item edited in another app ──
+void App::askEditStackItem(const FileItem &item) {
+    openWithStackKey_ = item.stackKey;
+    openOpenWith({item.path});
+}
+
+void App::editStackItem(const std::string &path, const std::string &desktop) {
+    const auto *st = shownStack();
+    if (!st || !st->fromApp()) return;
+    const auto &items = fsModel_.items();
+    const auto it = std::find_if(items.begin(), items.end(), [&](const FileItem &f) { return f.path == path && !f.stackKey.empty(); });
+    if (it == items.end()) return;
+    std::string name = it->name;
+    std::replace(name.begin(), name.end(), '/', '-');
+    if (name.empty() || name[0] == '.') name = "_" + name;
+    const std::vector<std::string> base = {"stillwater-app", st->pkg, st->app, "--stack"};
+    const std::string stack = st->id.substr(st->id.rfind('/') + 1);
+    toastInfo("Opening a copy of “" + it->name + "”…");
+    std::thread([box = stackEdits_, w = waker_, base, stack, desktop, path, name, pkg = st->pkg, key = it->stackKey, bytes = uint64_t(it->sizeBytes)] {
+        namespace fs = std::filesystem;
+        const auto with = [&](std::vector<std::string> more) {
+            auto a = base;
+            a.insert(a.end(), more.begin(), more.end());
+            return a;
+        };
+        std::string problem;
+        std::error_code ec;
+        const std::string dir = editFolder(pkg, path.rfind("/proc/", 0) == 0, bytes), copy = dir + "/" + name;
+        if (dir.empty() || !fs::copy_file(path, copy, ec)) {
+            problem = "Couldn’t copy it: " + (ec ? ec.message() : std::string("no folder for it"));
+        } else {
+            ::chmod(copy.c_str(), 0600);
+            const auto [ok, why] = stackAnswer(with({"edit", stack, key, copy}));
+            if (ok != '1') problem = why;
+            else if (!spawnDetachedThen(DesktopApps::launchCommand(desktop, {copy}), with({"closed", stack, key}))) {
+                problem = "Couldn’t start that app";
+                stackAnswer(with({"discard", stack, key}));
+            }
+        }
+        if (!problem.empty() && !dir.empty()) fs::remove_all(dir, ec);
+        { std::lock_guard lk(box->mu); box->done.push_back({true, problem}); }
+        if (w) w->wake();
+    }).detach();
+}
+
+std::vector<const FileItem *> App::stackItemsOut() const {
+    std::vector<const FileItem *> all, selected;
+    if (!inAppStack()) return all;
+    for (const auto &f : fsModel_.items())
+        if (f.editing && !f.stackKey.empty()) {
+            all.push_back(&f);
+            if (selectedPaths_.count(f.path)) selected.push_back(&f);
+        }
+    return selected.empty() ? all : selected;
+}
+
+void App::endStackEdits(bool discard) {
+    const auto *st = shownStack();
+    const auto out = stackItemsOut();
+    if (!st || out.empty()) return;
+    std::vector<std::pair<std::string, std::string>> which;  // key, name
+    for (const auto *f : out) which.push_back({f->stackKey, f->name});
+    const auto go = [this, discard, which, pkg = st->pkg, app = st->app, appName = st->appName, stack = st->id.substr(st->id.rfind('/') + 1)] {
+        std::thread([box = stackEdits_, w = waker_, discard, which, pkg, app, appName, stack] {
+            for (const auto &[key, name] : which) {
+                const auto [ok, said] = stackAnswer({"stillwater-app", pkg, app, "--stack", discard ? "discard" : "done", stack, key});
+                std::string text;
+                if (ok == '0') text = name + ": " + said;
+                else if (ok == '2') text = appName + " is still taking in “" + name + "”";
+                else if (discard) text = "“" + name + "” is as it was";
+                else text = said == "unchanged" ? "“" + name + "” wasn’t changed" : appName + " took the edited “" + name + "”";
+                { std::lock_guard lk(box->mu); box->done.push_back({ok == '0', text}); }
+                if (w) w->wake();
+            }
+        }).detach();
+    };
+    if (!discard) { go(); return; }
+    askConfirm("Discard the changes?", "What the other app saved in " + (which.size() == 1 ? "“" + which.front().second + "”" : itemsText(which.size())) +
+               " is lost. In " + st->appName + " it stays as it was.", "Discard", go);
 }
 
 void App::openStackApp(const StackStore::Stack &st) {
@@ -275,6 +398,7 @@ void App::stacksChanged() {
 
 // The toolbar above a stack's files (in the strip's place)
 void App::drawStackBar(float left, float w) {
+    const kit::Ui::Group told(ui_, "strip", kit::Role::ToolBar, "Stack");
     const auto &P = ui_.pal();
     const float top = kTitlebarH, h = stripH_;
     const Box bar{left, top, w, h};
@@ -294,6 +418,16 @@ void App::drawStackBar(float left, float w) {
         iconButton(ui_, id, rx, cy - 18.f, spec);
         rx -= 4.f;
     };
+    const auto out = stackItemsOut();
+    if (!out.empty()) {
+        // Being edited in another app: back into this one, or not
+        button("stackbar/editdiscard", "undo", "Discard the changes");
+        const PillSpec done{.text = out.size() == 1 ? std::string("Done editing") : "Done editing " + std::to_string(out.size()), .icon = "check", .variant = PillVariant::Filled};
+        const float pw = pillWidth(ui_, done);
+        rx -= pw + 4.f;
+        pillButton(ui_, "stackbar/editdone", rx, cy - pillHeight(done) * 0.5f, done);
+        rx -= 8.f;
+    }
     if (st->fromApp()) {
         // The app's: it decides what's in it. Open it there; offer it the copied files
         button("stackbar/copy", "content_copy", "Copy the stack’s address");
@@ -342,6 +476,13 @@ void App::drawStackBar(float left, float w) {
     for (const auto &it : fsModel_.items()) missing += it.missing;
     std::string sub = st->uri() + "  ·  " + itemsText(st->items.size());
     if (st->fromApp()) sub = "In " + st->appName + "  ·  " + itemsText(st->items.size()) + (offersRunning_ ? "  ·  offering…" : "");
+    std::string turnedDown;
+    for (const auto &i : st->items)
+        if (i.editing && !i.why.empty()) turnedDown = i.name + ": " + i.why;
+    if (!turnedDown.empty()) {
+        label(ui_, turnedDown, {tx, top + 36.f, maxW, 20.f}, type::bodySmall, P.errorColor);
+        return;
+    }
     label(ui_, sub, {tx, top + 36.f, maxW, 20.f}, type::bodySmall, P.colorOnSurfaceVariant);
     if (const float subW = textWidth(ui_, sub, type::bodySmall); missing && subW < maxW - 40.f)
         label(ui_, "  ·  " + std::to_string(missing) + " not found", {tx + subW, top + 36.f, maxW - subW, 20.f}, type::bodySmall,

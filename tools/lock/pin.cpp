@@ -1,88 +1,59 @@
 #include "pin.hpp"
 
+#include <algorithm>
 #include <cerrno>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <crypt.h>
-#include <dlfcn.h>
-#include <fcntl.h>
 #include <pwd.h>
 #include <security/pam_appl.h>
-#include <sys/stat.h>
+#include <sys/socket.h>
+#include <sys/time.h>
+#include <sys/un.h>
 #include <unistd.h>
 
 namespace lockpin {
 
 namespace {
 
-constexpr size_t kMinPin = 4;
-constexpr size_t kMaxPin = 8;
-
-// libxcrypt, opened at run time: Fedora and Arch ship libcrypt.so.2, Debian and Ubuntu the same
-// library as libcrypt.so.1, and a binary linked to one doesn't start on the other. Only the types
-// come from <crypt.h>. nullptr members when neither is there (no PIN then; the password still works).
-struct Crypt {
-    char *(*crypt_r)(const char *, const char *, struct crypt_data *) = nullptr;
-    char *(*gensalt_rn)(const char *, unsigned long, const char *, int, char *, int) = nullptr;
-};
-const Crypt &libcrypt() {
-    static const Crypt c = [] {
-        Crypt r;
-        void *h = dlopen("libcrypt.so.2", RTLD_NOW | RTLD_LOCAL);
-        if (!h) h = dlopen("libcrypt.so.1", RTLD_NOW | RTLD_LOCAL);
-        if (!h) return r;
-        r.crypt_r = reinterpret_cast<decltype(r.crypt_r)>(dlsym(h, "crypt_r"));
-        r.gensalt_rn = reinterpret_cast<decltype(r.gensalt_rn)>(dlsym(h, "crypt_gensalt_rn"));
-        return r;
-    }();
-    return c;
-}
-
-bool sameBytes(const char *a, const char *b, size_t n) {
-    unsigned char d = 0;
-    for (size_t i = 0; i < n; ++i) d |= static_cast<unsigned char>(a[i] ^ b[i]);
-    return d == 0;
-}
-
-std::string readHash(const std::string &p, size_t *len) {
-    if (len) *len = 0;
-    int fd = open(p.c_str(), O_RDONLY | O_CLOEXEC);
-    if (fd < 0) return {};
-    char buf[512];
-    ssize_t n = read(fd, buf, sizeof(buf) - 1);
-    close(fd);
-    if (n <= 0) return {};
-    std::string text(buf, static_cast<size_t>(n));
-    size_t eol = text.find('\n');
-    std::string hash = text.substr(0, eol);
-    while (!hash.empty() && hash.back() == '\r') hash.pop_back();
-    if (hash.rfind("$y$", 0) != 0) return {};  // only ever one we wrote
-    if (len && eol != std::string::npos) {
-        size_t l = strtoul(text.c_str() + eol + 1, nullptr, 10);
-        if (l >= kMinPin && l <= kMaxPin) *len = l;
+// One "PIN <user> <what>" to myshell-userswitchd: its answer, "" when there's none.
+std::string ask(const std::string &user, const std::string &what, int timeoutMs) {
+    if (user.empty() || user.find_first_of(" \n") != std::string::npos || what.find('\n') != std::string::npos) return {};
+    const int s = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (s < 0) return {};
+    const timeval tv{timeoutMs / 1000, (timeoutMs % 1000) * 1000};
+    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    sockaddr_un addr{};
+    addr.sun_family = AF_UNIX;
+    const char *path = getenv("MYSHELL_USER_SWITCH_SOCKET");
+    snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", path && *path ? path : "/run/myshell/user-switch.sock");
+    std::string out;
+    if (connect(s, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) == 0) {
+        std::string req;
+        req.reserve(user.size() + what.size() + 8);
+        req.append("PIN ").append(user).append(" ").append(what).append("\n");
+        const bool sent = send(s, req.data(), req.size(), MSG_NOSIGNAL) == static_cast<ssize_t>(req.size());
+        explicit_bzero(req.data(), req.size());
+        char buf[128];
+        ssize_t n;
+        do n = sent ? recv(s, buf, sizeof(buf), 0) : 0;
+        while (n < 0 && errno == EINTR);
+        if (n > 0) out.assign(buf, static_cast<size_t>(n));
+        out.resize(std::min(out.size(), out.find('\n')));
     }
-    return hash;
+    close(s);
+    return out;
 }
 
-bool writeFile(const std::string &p, const std::string &hash, size_t len) {
-    const std::string text = hash + '\n' + std::to_string(len) + '\n';
-    const std::string tmp = p + ".new";
-    int fd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
-    if (fd < 0) return false;
-    bool ok = write(fd, text.data(), text.size()) == static_cast<ssize_t>(text.size()) && fsync(fd) == 0;
-    close(fd);
-    if (!ok || rename(tmp.c_str(), p.c_str()) != 0) {
-        unlink(tmp.c_str());
-        return false;
-    }
-    return true;
-}
-
-// PAM_RHOST during a password check, so pam_fprintd stands aside (it skips non-local hosts).
+// PAM_RHOST during a password check, so pam_fprintd stands aside (it skips non-local hosts). Only
+// for the services after the first in pamService(): pam_visage doesn't look at it, so with those a
+// face in view passes any text.
 constexpr const char *kPasswordOnlyHost = "stillwater-password-only";
 
 const char *pamService() {
-    for (const char *name : {"stillwater-lock", "myshell-lock", "swaylock"}) {
+    // stillwater-password (system/userswitch): the typed password and nothing else.
+    for (const char *name : {"stillwater-password", "stillwater-lock", "myshell-lock", "swaylock"}) {
         std::string etc = std::string("/etc/pam.d/") + name, lib = std::string("/usr/lib/pam.d/") + name;
         if (access(etc.c_str(), R_OK) == 0 || access(lib.c_str(), R_OK) == 0) return name;
     }
@@ -112,70 +83,31 @@ int conversation(int count, const struct pam_message **msg, struct pam_response 
 
 }  // namespace
 
-std::string path() {
-    const char *xdg = getenv("XDG_CONFIG_HOME");
-    std::string dir;
-    if (xdg && *xdg) {
-        dir = std::string(xdg) + "/stillwater";
-    } else {
-        const char *home = getenv("HOME");
-        if (!home || !*home) return {};
-        dir = std::string(home) + "/.config/stillwater";
-    }
-    mkdir(dir.c_str(), 0755);
-    return dir + "/lock-pin";
+std::string ownName() {
+    const struct passwd *pw = getpwuid(getuid());
+    return pw && pw->pw_name ? pw->pw_name : "";
 }
 
-bool valid(const std::string &pin) {
-    if (pin.size() < kMinPin || pin.size() > kMaxPin) return false;
-    for (char c : pin)
-        if (c < '0' || c > '9') return false;
-    return true;
+State state(const std::string &user) {
+    State st;
+    const std::string r = ask(user, "?", 400);
+    unsigned len = 0;
+    int left = 0;
+    if (sscanf(r.c_str(), "OK %u %d", &len, &left) == 2) st = {true, len, left};
+    return st;
 }
 
-bool isSet() { return isSetAt(path()); }
-bool isSetAt(const std::string &p) {
-    return !p.empty() && !readHash(p, nullptr).empty();
+Answer check(const std::string &user, const std::string &pin) {
+    std::string what = "CHECK " + pin;
+    const std::string r = ask(user, what, 10000);
+    explicit_bzero(what.data(), what.size());
+    return r == "OK" ? Answer::Right : r == "ERR auth" ? Answer::Wrong : Answer::PasswordFirst;
 }
 
-size_t length() { return lengthAt(path()); }
-size_t lengthAt(const std::string &p) {
-    size_t len = 0;
-    if (!p.empty()) readHash(p, &len);
-    return len;
-}
-
-bool check(const std::string &pin) { return checkAt(pin, path()); }
-bool checkAt(const std::string &pin, const std::string &p) {
-    if (p.empty() || !valid(pin)) return false;
-    size_t len = 0;
-    const std::string hash = readHash(p, &len);
-    if (hash.empty()) return false;
-    if (!libcrypt().crypt_r) return false;
-    struct crypt_data data = {};
-    const char *out = libcrypt().crypt_r(pin.c_str(), hash.c_str(), &data);
-    bool ok = out && out[0] != '*' && strlen(out) == hash.size() && sameBytes(out, hash.c_str(), hash.size());
-    explicit_bzero(&data, sizeof(data));
-    if (ok && len == 0) writeFile(p, hash, pin.size());  // an old file learns its length
-    return ok;
-}
-
-bool store(const std::string &pin) { return storeAt(pin, path()); }
-bool storeAt(const std::string &pin, const std::string &p) {
-    if (p.empty() || !valid(pin)) return false;
-    char setting[CRYPT_GENSALT_OUTPUT_SIZE];
-    if (!libcrypt().crypt_r || !libcrypt().gensalt_rn) return false;
-    if (!libcrypt().gensalt_rn("$y$", 0, nullptr, 0, setting, sizeof(setting))) return false;
-    struct crypt_data data = {};
-    const char *out = libcrypt().crypt_r(pin.c_str(), setting, &data);
-    std::string hash = out && out[0] != '*' ? out : "";
-    explicit_bzero(&data, sizeof(data));
-    return !hash.empty() && writeFile(p, hash, pin.size());
-}
-
-bool clear() { return clearAt(path()); }
-bool clearAt(const std::string &p) {
-    return !p.empty() && (unlink(p.c_str()) == 0 || errno == ENOENT);
+void passwordWas(const std::string &user, const std::string &password) {
+    std::string what = "ALLOW " + password;
+    ask(user, what, 5000);
+    explicit_bzero(what.data(), what.size());
 }
 
 bool checkOwnPassword(const std::string &password) {
@@ -185,9 +117,8 @@ bool checkOwnPassword(const std::string &password) {
     pam_handle_t *handle = nullptr;
     int rc = pam_start(pamService(), pw->pw_name, &conv, &handle);
     if (rc != PAM_SUCCESS) return false;
-    // A typed password only: pam_fprintd (in common-auth once fingerprint is on) would otherwise
-    // wait for a finger first, and fight the lock's own fprintd verify. It skips requests with a
-    // remote host, so name one for the check alone.
+    // Without stillwater-password: pam_fprintd (in common-auth once fingerprint is on) would wait for
+    // a finger first, and fight the lock's own fprintd verify. It skips requests with a remote host.
     pam_set_item(handle, PAM_RHOST, kPasswordOnlyHost);
     rc = pam_authenticate(handle, 0);
     pam_set_item(handle, PAM_RHOST, nullptr);

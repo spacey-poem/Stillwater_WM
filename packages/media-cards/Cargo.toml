@@ -1,0 +1,24 @@
+# Sandboxed media metadata cards plugin (media-cards.wasm, world files-archive).
+# Uses pure-Rust crates over a streaming Read+Seek handle: zero ffprobe spawns, zero ambient FS.
+[package]
+name = "stillwater-media-cards"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+wit-bindgen = "0.64"
+imagesize = "0.13"
+kamadak-exif = "0.6"
+lofty = { version = "0.24", default-features = false }
+mp4 = "0.14"
+matroska = "0.30"
+
+[profile.release]
+opt-level = "s"
+panic = "abort"
+
+[workspace]

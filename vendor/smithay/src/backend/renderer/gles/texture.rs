@@ -39,6 +39,7 @@ impl GlesTexture {
             destruction_callback_sender: renderer.destruction_callback_sender.clone(),
             fbo_ctx: renderer.egl.get_context_handle() as usize,
             fbo: Default::default(),
+            counted: Counted::new(size),
         }))
     }
 
@@ -122,6 +123,30 @@ impl TextureSync {
     }
 }
 
+/// MYSHELL: texels in textures that aren't somebody else's buffer (GlesTexture::from_raw,
+/// import_memory), in all renderers together.
+static LIVE_TEXELS: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+
+/// MYSHELL: how many texels the textures made here have now (a client's buffers left out).
+pub fn live_texels() -> i64 {
+    LIVE_TEXELS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[derive(Debug, Default)]
+pub(super) struct Counted(i64);
+impl Counted {
+    pub(super) fn new(size: Size<i32, BufferCoord>) -> Self {
+        let n = size.w.max(0) as i64 * size.h.max(0) as i64;
+        LIVE_TEXELS.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+        Counted(n)
+    }
+}
+impl Drop for Counted {
+    fn drop(&mut self) {
+        LIVE_TEXELS.fetch_sub(self.0, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 #[derive(Debug)]
 pub(super) struct GlesTextureInternal {
     pub(super) texture: ffi::types::GLuint,
@@ -141,6 +166,8 @@ pub(super) struct GlesTextureInternal {
     /// (FBOs aren't shared between contexts) and kept until it's dropped:
     /// upstream made and deleted one on every bind.
     pub(super) fbo: std::sync::atomic::AtomicU32,
+    /// MYSHELL: its part of LIVE_TEXELS.
+    pub(super) counted: Counted,
 }
 unsafe impl Send for GlesTextureInternal {}
 unsafe impl Sync for GlesTextureInternal {}

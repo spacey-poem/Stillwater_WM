@@ -46,7 +46,7 @@ pub fn primary_uid() -> u32 {
 /// MYSHELL_TEST_UID=<n> counts as uid n — headless rigs have one account.
 pub fn uid_of(pid: u32, uid: u32) -> u32 {
     static TEST: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if *TEST.get_or_init(|| std::env::var_os("MYSHELL_TEST_USER_SWITCH").is_some()) && pid > 0 && uid == primary_uid() {
+    if *TEST.get_or_init(|| std::env::var_os("MYSHELL_TEST_USER_SWITCH").is_some()) && pid > 0 && uid == unsafe { libc::geteuid() } {
         if let Ok(env) = std::fs::read(format!("/proc/{pid}/environ")) {
             for var in env.split(|b| *b == 0) {
                 if let Some(v) = var.strip_prefix(b"MYSHELL_TEST_UID=") {
@@ -73,9 +73,55 @@ pub fn client_uid(client: &Client) -> u32 {
     client.get_data::<ClientState>().map(|c| c.uid).unwrap_or_else(primary_uid)
 }
 
-/// The filter of the globals that are the primary account's alone.
+/// The core as the display manager (its own account, nobody's session): STILLWATER_DISPLAY.
+pub fn display() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("STILLWATER_DISPLAY").is_some())
+}
+
+/// Who is signed in there: those with a desk (desks.rs). (Asked by the globals' filters, which have no State.)
+static PEOPLE: std::sync::RwLock<Vec<u32>> = std::sync::RwLock::new(Vec::new());
+pub fn person_in(uid: u32, signed_in: bool) {
+    let mut p = PEOPLE.write().unwrap();
+    p.retain(|u| *u != uid);
+    if signed_in {
+        p.push(uid);
+    }
+}
+pub fn is_person(uid: u32) -> bool {
+    PEOPLE.read().unwrap().contains(&uid)
+}
+
+/// Whose desk is on screen there (wm.owner, but not while another's desk is in place for a moment).
+static ON_SCREEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(u32::MAX);
+static LEFT: std::sync::RwLock<Option<(u32, std::time::Instant)>> = std::sync::RwLock::new(None);
+pub fn now_on_screen(uid: u32) {
+    let before = ON_SCREEN.swap(uid, std::sync::atomic::Ordering::Relaxed);
+    if before != uid {
+        *LEFT.write().unwrap() = Some((before, std::time::Instant::now()));
+    }
+}
+
+/// Who had the screen a moment ago: their session puts the keyboard's light back up as they go.
+pub fn just_left(uid: u32) -> bool {
+    LEFT.read().unwrap().is_some_and(|(who, at)| who == uid && at.elapsed() < std::time::Duration::from_secs(3))
+}
+
+/// Whether a client may know what is on the screen (the clipboard, the windows' titles): with several people
+/// signed in, only whose screen it is.
+pub fn sees_screen(client: &Client) -> bool {
+    if !display() {
+        return true;
+    }
+    let on = ON_SCREEN.load(std::sync::atomic::Ordering::Relaxed);
+    client_uid(client) == if on == u32::MAX { primary_uid() } else { on }
+}
+
+/// The filter of the globals that are the primary account's alone, or the
+/// people's who are signed in.
 pub fn primary_only(client: &Client) -> bool {
-    client_uid(client) == primary_uid()
+    let uid = client_uid(client);
+    uid == primary_uid() || is_person(uid)
 }
 
 /// A client that came in through a security context (a sandbox's socket).
@@ -184,7 +230,64 @@ pub fn exe_of_pid(pid: u32) -> (Option<std::path::PathBuf>, bool) {
     (argv0, false)
 }
 
-/// The filter of the privileged globals (lock, input injection, clipboard
+// ── Who may read or type keys for others ─────────────────────────────────
+//
+// An input method can grab the keyboard (every key of every app) and a
+// virtual keyboard types into whatever has the focus. Both globals are seen
+// only by known input programs: a root-owned file, by its exact path.
+
+/// Known input methods and on-screen keyboards. Also ours beside the core,
+/// root's own additions (INPUT_CLIENTS_FILE, a path a line) and, for test
+/// rigs, MYSHELL_CORE_INPUT_ALLOW (colon-separated, any owner).
+const INPUT_TOOLS: &[&str] = &[
+    "/usr/bin/fcitx5",
+    "/usr/libexec/ibus-ui-gtk3",
+    "/usr/lib/ibus/ibus-ui-gtk3",
+    "/usr/libexec/ibus-wayland",
+    "/usr/lib/ibus/ibus-wayland",
+    "/usr/bin/squeekboard",
+    "/usr/bin/wvkbd-mobintl",
+    "/usr/bin/maliit-keyboard",
+];
+const INPUT_CLIENTS_FILE: &str = "/etc/stillwater/input-clients";
+
+/// A regular file of root's that nobody else can write.
+fn roots_file(path: &std::path::Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.uid() == 0 && m.mode() & 0o022 == 0)
+}
+
+/// Whether `exe` is an input program (`env`: the test rigs' list, `extra`: root's).
+fn input_tool_exe(exe: &std::path::Path, env: &str, extra: &str) -> bool {
+    let same = |p: &std::path::Path| p == exe || std::fs::canonicalize(p).is_ok_and(|c| c == exe);
+    if env.split(':').filter(|p| !p.is_empty()).any(|p| same(std::path::Path::new(p))) {
+        return true;
+    }
+    if !roots_file(exe) {
+        return false;
+    }
+    let ours = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join("myshell-autocorrect")));
+    ours.is_some_and(|p| same(&p))
+        || INPUT_TOOLS.iter().any(|p| same(std::path::Path::new(p)))
+        || extra.lines().map(str::trim).filter(|l| l.starts_with('/')).any(|l| same(std::path::Path::new(l)))
+}
+
+/// The filter of the input method and virtual keyboard globals.
+pub fn input_tool(client: &Client) -> bool {
+    static ALLOWED: std::sync::OnceLock<(String, String)> = std::sync::OnceLock::new();
+    if !trusted(client) {
+        return false;
+    }
+    let Some(cs) = client.get_data::<ClientState>().filter(|c| c.exe_verified) else { return false };
+    let (env, extra) = ALLOWED.get_or_init(|| {
+        let file = std::path::Path::new(INPUT_CLIENTS_FILE);
+        let extra = if roots_file(file) { std::fs::read_to_string(file).unwrap_or_default() } else { String::new() };
+        (stillwater_common::ipc::env_var("INPUT_ALLOW").unwrap_or_default(), extra)
+    });
+    cs.exe.as_deref().is_some_and(|e| input_tool_exe(e, env, extra))
+}
+
+/// The filter of the privileged globals (lock, clipboard
 /// control, output power, security contexts):
 /// the primary account's clients, unless sandboxed.
 pub fn trusted(client: &Client) -> bool {
@@ -210,10 +313,49 @@ impl State {
             );
         }
         let (exe, exe_verified) = exe_of_pid(pid);
+        self.insert_client(stream, pid, uid, security, exe, exe_verified);
+    }
+
+    fn insert_client(
+        &mut self,
+        stream: UnixStream,
+        pid: u32,
+        uid: u32,
+        security: Option<smithay::wayland::security_context::SecurityContext>,
+        exe: Option<std::path::PathBuf>,
+        exe_verified: bool,
+    ) {
         let data = Arc::new(ClientState { pid, uid, security, exe, exe_verified, ..Default::default() });
         if let Err(err) = self.display_handle.insert_client(stream, data) {
             tracing::warn!("client insert failed: {err}");
         }
+    }
+
+    /// client_add: a connection the person's own process (plugin/split/person.cpp)
+    /// accepted. It looked up the program, which only their account can; that word
+    /// counts for the person's own programs and nobody else's.
+    pub fn add_client(&mut self, kind: u32, fd: i32, exe: &str) -> bool {
+        if fd < 0 {
+            return false;
+        }
+        // Safety: the caller hands the fd over.
+        let stream = UnixStream::from(unsafe { OwnedFd::from_raw_fd(fd) });
+        let (pid, uid) = peer_cred(&stream);
+        let uid = uid_of(pid, uid);
+        if pid == 0 || !is_person(uid) {
+            tracing::warn!("a connection from uid {uid} handed over: nobody who is signed in");
+            return false;
+        }
+        match kind {
+            0 => {
+                let exe = Some(std::path::PathBuf::from(exe)).filter(|p| p.is_absolute());
+                let verified = exe.is_some();
+                self.insert_client(stream, pid, uid, None, exe, verified);
+            }
+            1 => self.ipc_accept(stream),
+            _ => return false,
+        }
+        true
     }
 
     /// Accepts Wayland clients on a listening socket made elsewhere (the
@@ -250,6 +392,9 @@ impl State {
         if uid == self.wm.owner {
             return;
         }
+        if display() && !self.desk_may_show(uid) {
+            return;
+        }
         tracing::info!("on screen: uid {} -> {uid}", self.wm.owner);
         let leaving = self.wm.owner;
         self.remote_release_all();
@@ -269,6 +414,9 @@ impl State {
         for w in &self.wm.wins {
             dismiss_popups(w.toplevel().wl_surface());
         }
+        if display() {
+            return self.desk_show(leaving, uid);
+        }
         self.wm.set_overview(false);
         self.wm.overview.reset(0.0);
         self.wm.closing.clear();
@@ -277,15 +425,9 @@ impl State {
         let mut out = Parked::new(0);
         self.wm.swap_user(&mut out);
         out.camera = self.wm.camera.target;
-        for o in self.outputs.clone() {
-            let mut map = layer_map_for_output(&o);
-            let layers: Vec<_> = map.layers().cloned().collect();
-            for l in layers {
-                map.unmap_layer(&l);
-                self.wm.layer_anims.remove(&l.wl_surface().id());
-                dismiss_popups(l.wl_surface());
-                out.layers.push((o.clone(), l));
-            }
+        out.layers = self.layers_park();
+        for (_, l) in &out.layers {
+            self.wm.layer_anims.remove(&l.wl_surface().id());
         }
         self.wm.parked.insert(leaving, out);
 
@@ -294,17 +436,41 @@ impl State {
         self.wm.owner = uid;
         self.wm.camera.reset(arriving.camera);
         self.wm.free_scroll = false;
-        for (o, l) in arriving.layers {
+        self.layers_unpark(arriving.layers);
+        // Stacking as they left it: the most recently focused on top.
+        let history = self.wm.focus_history.clone();
+        self.wm.wins.sort_by_key(|w| history.iter().position(|f| *f == w.id).map(|p| p + 1).unwrap_or(0));
+
+        self.owner_arrived();
+    }
+
+    /// The layer surfaces on screen, taken off it.
+    pub fn layers_park(&mut self) -> Vec<(smithay::output::Output, smithay::desktop::LayerSurface)> {
+        let mut out = Vec::new();
+        for o in self.outputs.clone() {
+            let mut map = layer_map_for_output(&o);
+            let layers: Vec<_> = map.layers().cloned().collect();
+            for l in layers {
+                map.unmap_layer(&l);
+                dismiss_popups(l.wl_surface());
+                out.push((o.clone(), l));
+            }
+        }
+        out
+    }
+
+    pub fn layers_unpark(&mut self, layers: Vec<(smithay::output::Output, smithay::desktop::LayerSurface)>) {
+        for (o, l) in layers {
             let o = if self.outputs.contains(&o) { o } else { match self.primary_output() { Some(p) => p.clone(), None => continue } };
             let res = layer_map_for_output(&o).map_layer(&l);
             if let Err(err) = res {
                 tracing::warn!("layer remap failed: {err}");
             }
         }
-        // Stacking as they left it: the most recently focused on top.
-        let history = self.wm.focus_history.clone();
-        self.wm.wins.sort_by_key(|w| history.iter().position(|f| *f == w.id).map(|p| p + 1).unwrap_or(0));
+    }
 
+    /// Another account's desktop is in place.
+    pub fn owner_arrived(&mut self) {
         // Nothing copied in one account's apps may be pasted into another's.
         smithay::wayland::selection::data_device::clear_data_device_selection(&self.display_handle, &self.seat);
         smithay::wayland::selection::primary_selection::clear_primary_selection(&self.display_handle, &self.seat);
@@ -326,6 +492,7 @@ impl State {
         self.wm.with_parked(uid, |wm| {
             wm.add_window(window);
         });
+        self.desk_touch(uid);
         true
     }
 
@@ -366,6 +533,7 @@ impl State {
                 wm.remove_window(id);
             }
         });
+        self.desk_touch(uid);
         true
     }
 
@@ -414,13 +582,23 @@ impl State {
     }
 }
 
-/// Every xdg popup open on `root` told it's done.
-fn dismiss_popups(root: &WlSurface) {
-    for (popup, _) in PopupManager::popups_for_surface(root) {
+/// How many xdg popups are open on `root`.
+pub fn popup_count(root: &WlSurface) -> u32 {
+    PopupManager::popups_for_surface(root).filter(|(p, _)| matches!(p, PopupKind::Xdg(_))).count() as u32
+}
+
+/// Every xdg popup open on `root` told it's done, the innermost first (a client
+/// must destroy them in that order). How many.
+pub fn dismiss_popups(root: &WlSurface) -> usize {
+    let popups: Vec<_> = PopupManager::popups_for_surface(root).collect();
+    let mut n = 0;
+    for (popup, _) in popups.into_iter().rev() {
         if let PopupKind::Xdg(p) = popup {
             p.send_popup_done();
+            n += 1;
         }
     }
+    n
 }
 
 #[cfg(test)]
@@ -436,5 +614,26 @@ mod capture_tests {
         assert_eq!(capture_mode_of(Path::new("/usr/bin/grim")), None);
         set_capture_clients("");
         assert_eq!(capture_mode_of(Path::new("/usr/bin/obs")), None);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn input_tools() {
+        let me = std::env::current_exe().unwrap();
+        let mine = me.to_str().unwrap();
+        // Unknown programs, ours in a build folder and root's own shell: no.
+        assert!(!input_tool_exe(&me, "", ""));
+        let sh = std::fs::canonicalize("/bin/sh").unwrap();
+        assert!(!input_tool_exe(&sh, "", ""));
+        // Root's list takes root's programs only; the rigs' list any.
+        assert!(input_tool_exe(&sh, "", "# mine\n/bin/sh\n"));
+        assert!(!input_tool_exe(&me, "", mine));
+        assert!(input_tool_exe(&me, mine, ""));
+        assert!(!input_tool_exe(Path::new("/nonexistent"), "", "/nonexistent"));
     }
 }

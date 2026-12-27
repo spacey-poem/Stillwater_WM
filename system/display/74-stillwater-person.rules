@@ -1,0 +1,5 @@
+# What the person at a seat gets by `uaccess` (sound, cameras, gamepads, security keys, monitors' DDC), but for the
+# display cards, for who is on screen of a display that is another account's: their session has no seat. Their
+# access is given by myshell-userswitchd (system/userswitch/devices.hpp); here is only what it is about, and what is
+# plugged in later. After 73-seat-late, whose `uaccess` empties a device's list first.
+ACTION!="remove", TAG=="uaccess", SUBSYSTEM!="drm", ENV{DEVNAME}=="?*", TAG+="stillwater-person", RUN+="@LIBEXECDIR@/myshell/myshell-userswitchd --device $devnode"

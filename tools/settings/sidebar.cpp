@@ -47,6 +47,7 @@ void App::highlighted(const std::string &s, float x, float baseline, float maxW,
     }
 }
 void App::sidebar() {
+    const Ui::Group told(ui_, "sidebar", kit::Role::List, "Pages");
     const auto &p = ui_.pal();
     const float openT = std::clamp((sidebarW_ - kSidebarRail) / (kSidebarFull - kSidebarRail), 0.f, 1.f);
     const float dockedT = std::clamp((contentLeft_ - kSidebarRail) / (kSidebarFull - kSidebarRail), 0.f, 1.f);
@@ -107,6 +108,10 @@ void App::sidebar() {
             if (present > .001f) {
                 Ui::Scope header(ui_, {12, y, itemW, 36 * present});
                 stateLayer(ui_, "group/" + g.id, {12, y, itemW, 36}, radiusSm, p.colorOnSurface, {.zoomHover = true, .enabled = !searching});
+                if (ui_.access())
+                    ui_.describe("group/" + g.id, {12, y, itemW, 36},
+                                 {.role = kit::Role::TreeItem, .name = stillwater::i18n::tr("settings.group." + g.id, g.title),
+                                  .states = kit::kAccExpandable | kit::accIf(open, kit::kAccExpanded) | kit::accIf(searching, kit::kAccDisabled)});
                 if (openT > 0.02f) {
                     glyph(ui_, "chevron_right", trunkX, y + 18, 18, fade(p.colorOnSurfaceVariant, openT), 0, 400, rotation);
                 }
@@ -173,6 +178,10 @@ void App::sidebar() {
                         const bool selected = searching && &pg == highlight;
                         const float lp = 7.5f + 4.5f * openT;
                         listRow(ui_, "page/" + pg.id, {rowX, rowY, rowW, 40}, {.icon = pg.iconSvg.empty() ? pg.icon : "", .selected = selected, .checked = current, .zoomHover = true, .centerFill = true, .radius = ui_.shapeRadius(40), .leftPadding = lp});
+                        if (ui_.access())  // the row has no text of its own, folded or not
+                            ui_.describe("page/" + pg.id, {rowX, rowY, rowW, 40},
+                                         {.role = kit::Role::ListItem, .name = stillwater::i18n::tr("settings.page." + pg.id, pg.title),
+                                          .states = kit::kAccSelectable | kit::accIf(current, kit::kAccSelected)});
                         const float selT = ui_.ease("page/" + pg.id + "#cf#amount", current ? 1.f : 0.f, "standard", true);
                         const auto textCol = mix(p.colorOnSurface, p.colorOnSecondaryContainer, std::clamp(selT, 0.f, 1.f));
                         if (!pg.iconSvg.empty()) {

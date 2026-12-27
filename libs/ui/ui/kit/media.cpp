@@ -309,6 +309,15 @@ void rating(Ui &ui, const std::string &id, Box b, const RatingSpec &s) {
         if (ui.hit(id, stars, 0, kClick | kTrack)) hover = ratingAt(ui.pointer().x() - stars.x, stars.w);
     }
     const int shown = hover > 0 ? hover : int(std::lround(std::clamp(s.value, 0.f, 10.f)));
+    if (ui.access()) {
+        Access a;
+        a.role = s.editable ? Role::Slider : Role::Label;
+        char stars5[32];
+        std::snprintf(stars5, sizeof stars5, "%g of 5 stars", double(std::lround(std::clamp(s.value, 0.f, 10.f))) / 2);
+        a.name = s.editable ? "Rating" : stars5;
+        if (s.editable) a.range = {0, 5, 0.5f, float(std::lround(std::clamp(s.value, 0.f, 10.f))) / 2};
+        ui.describe(id, stars, std::move(a));
+    }
     const Rgba lit = s.color ? *s.color : kStar;
     for (int i = 0; i < 5; ++i) {
         const int full = (i + 1) * 2;
@@ -339,6 +348,12 @@ void progressBar(Ui &ui, Box b, const ProgressSpec &s) {
     const float r = b.h / 2;
     fill(ui, b, r, s.track ? *s.track : P.surfaceContainerHighest);
     if (v > 0) fill(ui, {b.x, b.y, std::max(b.h, b.w * v), b.h}, r, s.color ? *s.color : P.primary);
+    if (ui.access() && !s.key.empty()) {
+        Access a;
+        a.role = Role::Progress;
+        a.range = {.to = 100, .value = std::round(clamp01(s.value) * 100)};
+        ui.describe(s.key, b, std::move(a));
+    }
 }
 
 // ── MediaRow ────────────────────────────────────────────────────────────────────
@@ -418,6 +433,13 @@ void disclosure(Ui &ui, const std::string &id, Box b, const DisclosureSpec &s) {
     stateLayer(ui, id, b, radius, P.colorOnSurface, layer);
     const float turn = ui.ease(id + "#turn", s.expanded ? 180.f : 0.f, "standard");
     glyph(ui, "expand_more", b.x + space3 + 12, b.cy(), 24, P.colorOnSurfaceVariant, 0, 400, turn);
+    if (ui.access()) {
+        Access a;
+        a.role = Role::Button;
+        a.name = s.title;
+        a.states = kAccExpandable | accIf(s.expanded, kAccExpanded);
+        ui.describe(id, b, std::move(a));
+    }
     const float x = b.x + space3 + 24 + space3;
     float right = b.right() - space3;
     for (auto it = s.actions.rbegin(); it != s.actions.rend(); ++it) {

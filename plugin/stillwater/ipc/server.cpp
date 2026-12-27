@@ -12,9 +12,52 @@
 #include "util/json.hpp"
 
 #include <algorithm>
+#include <ctime>
+#include <filesystem>
+#include <fstream>
+#include <map>
 #include <sstream>
+#include <unistd.h>
 
 namespace stillwater::iface {
+
+std::string exeOfPid(uint32_t pid, bool *verified = nullptr);  // glue/cast_pick_glue.cpp
+
+// The core's own GPU time, for settingsd's energy log: no other program of the account can read our
+// /proc/<pid>/fdinfo (main.rs, PR_SET_DUMPABLE). "EVENT:CORE_GPU <pid> <ms, monotonic> <busy ns>".
+// In a process of its own, with ours: the two draw the interface together.
+static std::string coreGpuLine(const Host &host) {
+    static std::vector<std::string> fds;  // ours on /dev/dri, looked for again once in a while
+    static int calls = 0;
+    std::error_code ec;
+    if (calls++ % 12 == 0) {
+        fds.clear();
+        for (std::filesystem::directory_iterator it("/proc/self/fd", ec), end; !ec && it != end; it.increment(ec)) {
+            std::error_code le;
+            if (std::filesystem::read_symlink(it->path(), le).native().rfind("/dev/dri/", 0) == 0) fds.push_back(it->path().filename());
+        }
+    }
+    std::map<uint64_t, uint64_t> clients;  // descriptors of one client all say its whole time
+    for (const std::string &fd : fds) {
+        std::ifstream f("/proc/self/fdinfo/" + fd);
+        std::string line;
+        uint64_t id = 0, ns = 0;
+        bool have = false;
+        while (std::getline(f, line)) {
+            const size_t colon = line.find(':');
+            if (colon == std::string::npos) continue;
+            const uint64_t v = std::strtoull(line.c_str() + colon + 1, nullptr, 10);
+            if (line.rfind("drm-client-id:", 0) == 0) id = v, have = true;
+            else if (line.rfind("drm-engine-", 0) == 0 && line.rfind("drm-engine-capacity", 0) != 0) ns += v;
+        }
+        if (have) clients[id] = ns;
+    }
+    uint64_t total = host.apart() ? host.gpuTime() : 0;
+    for (const auto &[id, ns] : clients) total += ns;
+    timespec t{};
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return "EVENT:CORE_GPU " + std::to_string(host.corePid()) + " " + std::to_string(t.tv_sec * 1000 + t.tv_nsec / 1000000) + " " + std::to_string(total);
+}
 
 void Interface::onSocketOpen(ms_handle listener, ms_handle conn, uint32_t pid, std::string_view tag) {
     if (tabsSocket_ && listener == tabsSocket_) {
@@ -30,27 +73,37 @@ void Interface::onSocketOpen(ms_handle listener, ms_handle conn, uint32_t pid, s
     c.peerPid = tag.empty() ? pid : 0;
     c.uid = host.pidUid(pid);
     // After a reload the tag carries the HELLO, the media key claim and
-    // the capabilities ("<role> <pid> [media] [input]").
+    // the capabilities ("<role, - before HELLO> <pid> [media] [input] [exe|argv <path>]").
     if (!tag.empty()) {
         std::istringstream t{std::string(tag)};
         std::string word;
         t >> c.role >> c.pid;
+        if (c.role == "-") c.role.clear();
         while (t >> word) {
+            if (word == "exe" || word == "argv") {  // the last: a path, spaces and all
+                c.exeVerified = word == "exe";
+                std::getline(t >> std::ws, c.exe);
+                break;
+            }
             if (word == "media") mediaKeyOwner_ = conn;
             else if (word == "input") c.compositorInput = true;
         }
     }
     if (tag.empty()) c.openedMs = static_cast<int64_t>(host.timeMs());
+    if (tag.empty()) c.exe = exeOfPid(pid, &c.exeVerified);
     clients_[conn] = c;
+    if (tag.empty()) tagClient(conn);
     if (c.role == "agent") agentHello(conn, true);  // replayed after a reload
+    if (c.role == "lock") awaySync();
+    if (c.role == "spatial") spatial_.hello(conn, c.exe, c.exeVerified);
     // What it was allowed went with the old version: its sessions end, and ask again.
     if (c.role == "remote" && !tag.empty()) reply(conn, "EVENT:REMOTE_ENDED 0");
 }
 
 void Interface::tagClient(ms_handle conn) {
     const Client &c = clients_[conn];
-    host.setSocketTag(conn, c.role + " " + std::to_string(c.pid) + (conn == mediaKeyOwner_ ? " media" : "") +
-                                (c.compositorInput ? " input" : ""));
+    host.setSocketTag(conn, (c.role.empty() ? std::string("-") : c.role) + " " + std::to_string(c.pid) + (conn == mediaKeyOwner_ ? " media" : "") +
+                                (c.compositorInput ? " input" : "") + (c.exe.empty() ? std::string() : (c.exeVerified ? " exe " : " argv ") + c.exe));
 }
 
 void Interface::onSocketClosed(ms_handle conn) {
@@ -63,9 +116,13 @@ void Interface::onSocketClosed(ms_handle conn) {
         if (browserTabs_) browserTabs_->onDisconnected(conn);
         return;
     }
+    spatial_.closed(conn);
     agentGone(conn);  // an account's agent: its mirror goes with it
+    internalMenuClientGone(conn);
     const bool tookInput = clients_.count(conn) && (clients_[conn].compositorInput || clients_[conn].role == "shell");
+    const bool lockLeft = clients_.count(conn) && clients_[conn].role == "lock";
     clients_.erase(conn);
+    if (lockLeft) awaySync();
     overlayClientGone(conn);  // its overlays close with it
     castConnClosed(conn);     // a share picker it asked for goes too
     remoteEndAll(conn);       // and the remote desktop sessions it ran
@@ -102,7 +159,7 @@ void Interface::onClipboardOwner(std::string_view appId) {
     for (char &c : clean)
         if (c == '\n' || c == '\r') c = ' ';
     broadcast("EVENT:CLIPBOARD_OWNER " + clean);
-    clipboardSelectionChanged(clean);  // into the clipboard history (glue/clipboard_glue.cpp)
+    clipboard_.selectionChanged(clean);  // into the clipboard history (parts/clipboard_part.cpp)
     skiaWidgetsClipboardOwner();
 }
 
@@ -118,8 +175,13 @@ void Interface::onSocketLine(ms_handle conn, std::string_view line) {
     // EVENT:RESYNC. Locking is anyone's call; the switch lock says it's ready.
     // An account's agent keeps its mirror whether or not it is on screen (roles/account_agent.cpp).
     if (agentCommand(conn, cmd, args)) return;
+    if (internalMenuCommand(conn, cmd, args)) return;
+    if (spatial_.said(conn, cmd, args)) return;
     if (remoteCommand(conn, cmd, args)) return;  // glue/remote_desktop_glue.cpp (it checks onScreen itself)
-    if (!onScreen(conn) && cmd != "HELLO" && cmd != "PONG" && cmd != "LOCK" && cmd != "LIST_USERS" && cmd != "SWITCH_READY") return;
+    // The lock belongs to the compositor's account, whoever is on screen behind it.
+    const bool lockControl = lockClient(conn) &&
+                             (cmd == "POWER" || cmd == "SCREEN_OFF" || cmd == "SCREEN_ON" || cmd == "GET_LOCK_MEDIA" || cmd == "LOCK_MEDIA" || cmd == "LOCK_APPS");
+    if (!onScreen(conn) && cmd != "HELLO" && cmd != "PONG" && cmd != "LOCK" && cmd != "LIST_USERS" && cmd != "SWITCH_READY" && !lockControl) return;
     handleCommand(conn, cmd, args);
 }
 
@@ -169,9 +231,9 @@ void Interface::sendShellLayout(ms_handle conn) {
 // comes off each.
 void Interface::applyReservedArea() {
     const bool side = !topBarLayout();
-    const int top = topStripPx();
+    const int top = topStripPx() + styleStripPx();
     // The sidebar's bar keeps its own edge: the right (as the islands), the left, or the bottom bar.
-    const int edge = sideBarEdge(), dock = side ? effectiveDockWidth() : 0;
+    const int edge = sideBarEdge(), dock = side && !barFloats() ? effectiveDockWidth() : 0;
     host.reserveArea(top, edge == 0 ? dock : 0, edge == 2 ? dock : 0, edge == 1 ? dock : 0);
     // The top bar's strip is a row (the original's setHorizontal): the
     // overview, swipes and camera run across.
@@ -203,6 +265,11 @@ void Interface::handleCommand(ms_handle conn, const std::string &cmd, std::istri
         componentHello(conn);
         if (role == "shell") skiaBarSync();  // the bar leaves the pointer to it until SHELL_CAPS says otherwise
         if (role == "agent") agentHello(conn, false);
+        if (role == "spatial") spatial_.hello(conn, c.exe, c.exeVerified);
+        if (role == "lock") {
+            if (!deskShown_) reply(conn, "EVENT:ON_SCREEN 0");
+            awaySync();
+        }
         // The lock this plugin started (its exec'd pid connected): its account tiles may switch.
         if (role == "lock" && lockProcess_ && c.peerPid && c.peerPid == host.processPid(lockProcess_)) greeterLockConn_ = conn;
     } else if (cmd == "SHELL_CAPS") {
@@ -250,7 +317,7 @@ void Interface::handleCommand(ms_handle conn, const std::string &cmd, std::istri
         (which == "timers" ? timersRaw_ : catalogRaw_) = payload;
         skiaBarSync();
     } else if (cmd == "SHELL_OSD") {
-        // SHELL_OSD show|set|place|preview ...: the built-in display's OSD (ui/topbar_glue.cpp);
+        // SHELL_OSD show|set|place|align|preview ...: the volume and brightness OSD (ui/topbar_glue.cpp);
         // the shell steps the values by its curves, the plugin draws them.
         std::string rest;
         std::getline(args >> std::ws, rest);
@@ -328,7 +395,7 @@ void Interface::handleCommand(ms_handle conn, const std::string &cmd, std::istri
         if (args >> n) moveToFixed(w, n);
     } else if (cmd == "GET_MAX_WINDOWS_PER_WORKSPACE") {
         reply(conn, "EVENT:MAX_WINDOWS_PER_WORKSPACE " + std::to_string(mainLimit()));
-        reply(conn, "EVENT:SPAWN_LIMIT " + std::to_string(settings_.spawnLimit));
+        reply(conn, "EVENT:SPAWN_LIMIT " + std::to_string(mainLimit()));  // the same now: one limit (older clients wait for it)
     } else if (cmd == "SET_MAX_WINDOWS_PER_WORKSPACE") {
         // The old shell's control: now the main monitor's own limit (roles/capacity.cpp), kept by the core by connector.
         int v = 0;
@@ -339,13 +406,6 @@ void Interface::handleCommand(ms_handle conn, const std::string &cmd, std::istri
                 host.request(j.str());
             }
             broadcast("EVENT:MAX_WINDOWS_PER_WORKSPACE " + std::to_string(mainLimit()));
-        }
-    } else if (cmd == "SET_SPAWN_LIMIT") {
-        int v = 0;
-        if (args >> v) {
-            settings_.spawnLimit = std::clamp(v, 1, 16);
-            saveWorkspaceLimits();
-            broadcast("EVENT:SPAWN_LIMIT " + std::to_string(settings_.spawnLimit));
         }
     } else if (cmd == "GET_WORKSPACE_ASSIGNMENTS") {
         reply(conn, "EVENT:WORKSPACE_ASSIGNMENTS " + stillwater::util::encodeWorkspaceAssignmentsJson(workspaceAssignments_));
@@ -397,6 +457,14 @@ void Interface::handleCommand(ms_handle conn, const std::string &cmd, std::istri
     } else if (cmd == "GET_MONITORS") {
         const auto evs = host.request(R"({"type":"get_monitors"})");
         reply(conn, "EVENT:MONITORS " + (evs.empty() ? std::string(R"({"type":"monitors","monitors":[]})") : evs[0]));
+    } else if (cmd == "GET_TILE_AREAS") {
+        // Where each monitor tiles, in its own logical px: <connector> <x> <y> <w> <h>, one after another.
+        std::string s = "EVENT:TILE_AREAS";
+        for (auto &o : world.outputs) {
+            const ms_rect a = o.primary ? tileArea() : outTileArea(o);
+            if (a.w > 0) s += ' ' + o.name + ' ' + std::to_string(a.x) + ' ' + std::to_string(a.y) + ' ' + std::to_string(a.w) + ' ' + std::to_string(a.h);
+        }
+        reply(conn, s);
     } else if (cmd == "SET_MONITOR_MODE" || cmd == "SET_MONITOR_TRANSFORM" || cmd == "SET_MONITOR_SCALE" || cmd == "SET_MONITOR_COLOR" ||
                cmd == "SET_MONITOR_POSITION" || cmd == "SET_MONITOR_PRIMARY" || cmd == "SET_MONITOR_MAX_WINDOWS") {
         std::ostringstream j;
@@ -482,6 +550,34 @@ void Interface::handleCommand(ms_handle conn, const std::string &cmd, std::istri
             applyReservedArea();
             broadcast("EVENT:DOCK_WIDTH " + std::to_string(settings_.dockWidth));
         }
+    } else if (cmd == "GET_SIDE_ICON") {
+        reply(conn, "EVENT:SIDE_ICON " + std::to_string(settings_.sideIcon));
+    } else if (cmd == "SET_SIDE_ICON") {
+        // <px>: the side bar's app icons; the bar is 12 px wider.
+        int px = 0;
+        if (args >> px) {
+            settings_.sideIcon = std::clamp(px, 28, 64);
+            saveSideIcon();
+            applyReservedArea();
+#ifdef MYSHELL_HAVE_SKIA
+            skiaBarSync();
+#endif
+            broadcast("EVENT:SIDE_ICON " + std::to_string(settings_.sideIcon));
+        }
+    } else if (cmd == "GET_ISLAND_ICON") {
+        reply(conn, "EVENT:ISLAND_ICON " + std::to_string(settings_.islandIcon));
+    } else if (cmd == "SET_ISLAND_ICON") {
+        // <px>: the islands' app icons; the column widens with them.
+        int px = 0;
+        if (args >> px) {
+            settings_.islandIcon = std::clamp(px, 20, 44);
+            saveIslandIcon();
+            applyReservedArea();
+#ifdef MYSHELL_HAVE_SKIA
+            skiaBarSync();
+#endif
+            broadcast("EVENT:ISLAND_ICON " + std::to_string(settings_.islandIcon));
+        }
     } else if (cmd == "GET_SHELL_LAYOUT") {
         sendShellLayout(conn);
     } else if (cmd == "SET_SHELL_LAYOUT") {
@@ -495,9 +591,7 @@ void Interface::handleCommand(ms_handle conn, const std::string &cmd, std::istri
             applyReservedArea();
             if (skiaBar_) {
                 // The other layout's bar (the top bar or the islands), its popouts anchored there.
-                skiaBarStop();
-                skiaBarOn_ = true;
-                skiaBarStart();
+                skiaBarRemake();
             }
             broadcast("EVENT:SHELL_LAYOUT " + settings_.shellLayout);
             broadcast("EVENT:SHELL_COMPACT " + std::to_string(settings_.shellCompact));
@@ -507,13 +601,25 @@ void Interface::handleCommand(ms_handle conn, const std::string &cmd, std::istri
         reply(conn, "EVENT:BAR_STYLES " + barStyles().json());
         reply(conn, "EVENT:BAR_STYLE " + barStyleId());
         reply(conn, "EVENT:BAR_STYLE_HEIGHT " + std::to_string(settings_.barStyle.empty() ? 0 : styleThickness_));
+        reply(conn, std::string("EVENT:BAR_STYLE_FLOAT ") + (barFloats() ? "1" : "0"));
+        reply(conn, std::string("EVENT:BAR_STYLE_SHRINK ") + (settings_.barShrink ? "1" : "0"));
     } else if (cmd == "SET_BAR_STYLE_HEIGHT") {
-        // <px>: the plugin style in force at that height (Settings > Desktop > Bar styles from plugins).
+        // <px>: the plugin style in force at that height (Settings > Desktop > Bar).
         int px = 0;
         args >> px;
         if (!setBarStyleHeight(px)) reply(conn, "EVENT:BAR_STYLE_HEIGHT 0");
+    } else if (cmd == "SET_BAR_STYLE_FLOAT") {
+        // <0|1>: the plugin style in force floats, or keeps its room.
+        int on = 0;
+        args >> on;
+        if (!setBarStyleFloat(on != 0)) reply(conn, "EVENT:BAR_STYLE_FLOAT 0");
+    } else if (cmd == "SET_BAR_STYLE_SHRINK") {
+        // <0|1>: windows shrink straight to their icon, or go into the bar as its style draws them.
+        int on = 0;
+        args >> on;
+        if (!setBarStyleShrink(on != 0)) reply(conn, "EVENT:BAR_STYLE_SHRINK 0");
     } else if (cmd == "SET_BAR_STYLE") {
-        // <id> [right|left]
+        // <id> [right|left]; "builtin": the built-in as it was before a plugin's
         std::string id, edge;
         args >> id >> edge;
         if (setBarStyle(id, edge)) pendingBarStyle_.clear();
@@ -540,9 +646,7 @@ void Interface::handleCommand(ms_handle conn, const std::string &cmd, std::istri
                 applyReservedArea();
                 if (skiaBar_ && settings_.shellLayout == "sidebar") {
                     // The sidebar again in its new look, its popouts anchored there.
-                    skiaBarStop();
-                    skiaBarOn_ = true;
-                    skiaBarStart();
+                    skiaBarRemake();
                 }
             }
             sendSideStyle(0);
@@ -635,6 +739,7 @@ void Interface::handleCommand(ms_handle conn, const std::string &cmd, std::istri
     // ---- input ----
     } else if (cmd == "RELOAD_SHORTCUTS" || cmd == "CAPTURE_KEYS") {
         shortcutCommand(conn, cmd, args);
+    } else if (spatialSettings(conn, cmd, args)) {
     } else if (cmd == "GET_GAME_KEYS" || cmd == "SET_GAME_APPS") {
         gameKeysCommand(conn, cmd, args);
     } else if (cmd == "GET_LANGUAGES" || cmd == "SET_INPUT_SOURCE" || cmd == "NEXT_INPUT_SOURCE" ||
@@ -650,6 +755,7 @@ void Interface::handleCommand(ms_handle conn, const std::string &cmd, std::istri
             settings_.input[key] = value;
             saveInput();
             pushInput();
+            if (key == "float_containers") skiaBarSync();
             if (key == "game_workspace") {
                 gameWhy_ = "\x01";  // game mode looked at again
                 if (const Window *f = world.focused()) gameKeysCheck(MS_CHANGED, *f);
@@ -662,15 +768,20 @@ void Interface::handleCommand(ms_handle conn, const std::string &cmd, std::istri
         }
 
     // ---- lock and session (ipc/session.cpp) ----
-    } else if (cmd == "LOCK") {
-        lockSession(conn);
+    } else if (cmd == "LOCK" || cmd == "LOCK_AWAKE") {
+        lockSession(conn, cmd == "LOCK_AWAKE");
+    } else if (cmd == "SCREEN_OFF" || cmd == "SCREEN_ON" || cmd == "GET_LOCK_MEDIA" || cmd == "LOCK_MEDIA" || cmd == "LOCK_APPS" || (cmd == "POWER" && !greeterMode() && lockClient(conn))) {
+        std::string rest;
+        std::getline(args >> std::ws, rest);
+        if (lockClient(conn)) lockControlCommand(conn, cmd, rest);
     } else if (cmd == "GET_AUTOLOGIN" || cmd == "SET_AUTOLOGIN" || cmd == "RETURN_TO_GDM" || cmd == "POWER") {
         std::string rest;
         std::getline(args >> std::ws, rest);
         signInCommand(conn, cmd, rest);
+    } else if (cmd == "GET_CORE_GPU") {
+        reply(conn, coreGpuLine(host));
     } else if (cmd == "GET_LOCK_PIN") {
-        const std::string file = lockPinFile(conn);
-        reply(conn, std::string("EVENT:LOCK_PIN ") + ((file.empty() ? lockpin::isSet() : lockpin::isSetAt(file)) ? "1" : "0"));
+        reply(conn, std::string("EVENT:LOCK_PIN ") + (lockPinSet(clients_[conn].uid) ? "1" : "0"));
     } else if (cmd == "SET_LOCK_PIN" || cmd == "CLEAR_LOCK_PIN") {
         std::string rest;
         std::getline(args >> std::ws, rest);
@@ -705,6 +816,7 @@ void Interface::handleCommand(ms_handle conn, const std::string &cmd, std::istri
     } else if (cmd == "SWITCH_USER") {
         std::string name;
         if (args >> name) requestSwitch(name);
+        else if (canSwitchScreen()) switchScreen();  // (the lock's button)
     } else if (cmd == "SESSION_MENU") {  // the shell's power entries (skia_session 1)
         sessionMenu();
     } else if (cmd == "SESSION_END") {
@@ -715,7 +827,8 @@ void Interface::handleCommand(ms_handle conn, const std::string &cmd, std::istri
         if (args >> name) requestLogout(name);
     } else if (cmd == "SWITCH_READY") {  // from myshell-lock --switch
         uint32_t uid = 0;
-        if (args >> uid) switchReady(conn, uid);
+        std::string token;
+        if (args >> uid) args >> token, switchReady(conn, uid, token);
 
     // ---- placement ----
     } else if (cmd == "LAUNCH_PLACEMENT") {
@@ -723,8 +836,10 @@ void Interface::handleCommand(ms_handle conn, const std::string &cmd, std::istri
         args >> where;
         setLaunchPlacement(where);
     } else if (cmd == "GET_WORKSPACE_ROOM") {
-        reply(conn, "EVENT:WORKSPACE_ROOM " + std::to_string(tiles_[world.workspaces.active].count()) + " " +
-                        std::to_string(mainLimit()));
+        // Windows there, and the most it takes: as many as it has when no other fits beside them.
+        const uint32_t ws = world.workspaces.active;
+        const int n = tiles_[ws].count();
+        reply(conn, "EVENT:WORKSPACE_ROOM " + std::to_string(n) + " " + std::to_string(roomOn(ws, ~uint64_t(0)) ? std::max(n + 1, mainLimit()) : n));
     } else if (cmd == "INSERT_WORKSPACE_WITH_WINDOW" || cmd == "INSERT_WORKSPACE_WITH_WINDOW_INSTANT") {
         uint32_t at = 0;
         uint64_t id = 0;

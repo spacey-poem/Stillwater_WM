@@ -175,6 +175,11 @@ pub trait SessionLockHandler {
     /// Handle compositor lock removal.
     fn unlock(&mut self);
 
+    /// The same, told whose lock it was (Stillwater: each account has its own).
+    fn unlock_by(&mut self, _client: &Client) {
+        self.unlock()
+    }
+
     /// Add a new lock surface for an output.
     fn new_surface(&mut self, surface: LockSurface, output: WlOutput);
 

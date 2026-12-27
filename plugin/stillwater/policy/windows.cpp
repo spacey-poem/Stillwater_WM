@@ -90,20 +90,23 @@ void Interface::applyWindowLook(const Window &w) {
     const bool dragged = drag_.win == w.id && drag_.phase != Drag::Idle && drag_.phase != Drag::Armed;
     const bool carried = dragged || (m != motions_.end() && (m->second.kind == WinMotion::Minimize || m->second.kind == WinMotion::Restore));
     const bool lowered = m != motions_.end() && m->second.lowered;
-    if (carried && !lowered) it.z(carriedZ());
+    // Growing back into its tile: its height and content are on their way (dragExpand, landLook).
+    const bool landing = dragged && drag_.hero.heroing;
+    if (landing) {}
+    else if (carried && !lowered) it.z(carriedZ());
     else if (lowered || (look_.heightsSet && !pips_.count(w.id))) it.z(restZ(w));
 
     float opacity = 1.f;
     const uint32_t glass = windowGlass(w, &opacity);
-    // A framed window in flight keeps its look at rest: its frame rides it.
     if (ridesBarDrop(w.id)) {
         // Riding a drop out of the bar: the bar's material (its fill is the sheet's; hero::barFill).
         it.material(barDropGlass()).rim(true).contentOpacity(opacity);
-    } else if (inMotion(w.id) && !(decorated(w) && host.canNodeAttach())) {
+    } else if (inMotion(w.id)) {
         uint32_t material;
         float fill[4];
         motionBody(w, material, fill);
-        it.material(material).rim(true).contentOpacity(opacity);
+        it.material(material).rim(true);
+        if (!landing) it.contentOpacity(opacity);
     } else if (glass != MS_MATERIAL_NONE) {
         it.material(glass).rim(true).contentOpacity(opacity);
     } else if (rulesApplied_) {
@@ -117,8 +120,6 @@ void Interface::applyWindowLook(const Window &w) {
     // Maximized or fullscreen at rest: the screen's edge, no ring,
     // reflection or bloom (a flight keeps its box's rim).
     if (square && !inMotion(w.id)) it.rim(false);
-    // Framed in flight: the slab riding it has the shadow and rim.
-    if (inMotion(w.id) && decorated(w) && host.canNodeAttach()) it.rim(false).shadow(false).radius(decorationContentRadius());
     host.item(w.surface, it);
     host.itemGlassBoxes(w.surface, glass != MS_MATERIAL_NONE ? appGlassBoxes(w) : std::vector<ms_rect>{});
     applyEdgeCover(w);

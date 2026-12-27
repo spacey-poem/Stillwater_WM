@@ -229,14 +229,20 @@ void command(BusState &st, const Command &c) {
     case Command::LocationRefresh:
         locationCommand(st, c);
         break;
-    case Command::PlayerApply:
+    case Command::PlayerApply: {
         st.playerApplySlot = sd_bus_slot_unref(st.playerApplySlot);
-        if (!st.user || sd_bus_call_method_async(st.user, &st.playerApplySlot, "org.myshell.Player", "/org/myshell/Player",
-                                                 "org.myshell.Player", "ApplySettings", onPlayerApply, &st, "") < 0) {
+        // Only a player that is there (one that starts reads them itself).
+        sd_bus_message *ask = nullptr;
+        if (st.user) sd_bus_message_new_method_call(st.user, &ask, "org.myshell.Player", "/org/myshell/Player", "org.myshell.Player", "ApplySettings");
+        if (ask) sd_bus_message_set_auto_start(ask, 0);
+        const bool asked = ask && sd_bus_call_async(st.user, &st.playerApplySlot, ask, onPlayerApply, &st, 0) >= 0;
+        sd_bus_message_unref(ask);
+        if (!asked) {
             st.status.playerNotice = "Saved. The next video plays this way.";
             ++st.status.playerNoticeSeq;
         }
         break;
+    }
     default:
         break;
     }
@@ -331,7 +337,7 @@ void runBus(UiService &svc) {
                 // A burst (NetworkManager sends a dozen while it connects):
                 // let it settle for 50 ms, up to 250 in all, then read once.
                 for (int i = 0; i < 5 && !svc.quitting(); ++i) {
-                    wait(st, svc.busWake(), 50);
+                    wait(st, -1, 50);  // the wake stays for the wait below: taken here, a stop() or a command would wait for the next change
                     int got = 0;
                     for (sd_bus *b : {st.sys, st.user})
                         if (b) while (sd_bus_process(b, nullptr) > 0) ++got;

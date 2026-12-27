@@ -381,6 +381,19 @@ std::vector<MonitorInfo> parseMonitorsJson(const std::string &jsonText) {
     return out;
 }
 
+void parseTileAreas(const std::string &reply, std::vector<MonitorInfo> &monitors) {
+    const std::string prefix = "EVENT:TILE_AREAS ";
+    const size_t at = reply.find(prefix);
+    if (at == std::string::npos) return;
+    const size_t from = at + prefix.size();
+    std::istringstream in(reply.substr(from, reply.find('\n', from) - from));
+    std::string name;
+    TileArea a;
+    while (in >> name >> a.x >> a.y >> a.w >> a.h)
+        for (auto &m : monitors)
+            if (m.name == name && a.w > 0 && a.h > 0) m.tiles = a;
+}
+
 std::vector<MonitorInfo> fetchWmMonitors() {
     std::string resp;
     if (!sendWmCommand("GET_MONITORS\n", &resp)) return {};
@@ -399,6 +412,7 @@ std::vector<MonitorInfo> fetchWmMonitors() {
             for (auto &m : out)
                 if (auto it = map.find(m.name); it != map.end()) m.workspace = static_cast<int>(it->second);
         }
+    if (!out.empty() && sendWmCommand("GET_TILE_AREAS\n", &resp)) parseTileAreas(resp, out);
     return out;
 }
 

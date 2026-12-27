@@ -19,6 +19,7 @@ file(MAKE_DIRECTORY ${GEN})
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../../libs/CMakeLists.txt")
     set(_SW_PROTO_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../protocols")
     set(_SW_FILES_PREFS "${CMAKE_CURRENT_SOURCE_DIR}/../files-neo/prefs.cpp")
+    set(_SW_TILING_DIRS "${CMAKE_CURRENT_SOURCE_DIR}/../../plugin/stillwater/roles" "${CMAKE_CURRENT_SOURCE_DIR}/../../plugin/include")  # lanes.hpp
     set(_SW_FPRINT "${CMAKE_CURRENT_SOURCE_DIR}/../../libs/util/util/fprint.cpp")  # fprintd (not in sw_util: sd-bus)
     if(NOT TARGET sw_util)
         add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/../../libs ${CMAKE_CURRENT_BINARY_DIR}/libs)
@@ -28,6 +29,8 @@ else()
     find_package(StillwaterSDK REQUIRED CONFIG PATHS "${STILLWATER_SDK_DIR}" NO_DEFAULT_PATH)
     set(_SW_PROTO_DIR "${STILLWATER_PROTOCOLS_DIR}")
     set(_SW_FILES_PREFS "${CMAKE_CURRENT_SOURCE_DIR}/../files-neo/prefs.cpp")
+    # The SDK has lanes.hpp beside plugin.h (stage-sdk.sh).
+    set(_SW_TILING_DIRS "${STILLWATER_SDK_ROOT}/include/stillwater" "${STILLWATER_SDK_ROOT}/include/stillwater-sdk/stillwater")
     # The SDK copies libs/util/util whole (stage-sdk.sh), sources included.
     set(_SW_FPRINT "${STILLWATER_SDK_ROOT}/include/util/fprint.cpp")
     if(NOT EXISTS "${_SW_FPRINT}")
@@ -55,15 +58,18 @@ foreach(xml
     list(APPEND PROTO_SOURCES ${GEN}/${base}-client-protocol.h ${GEN}/${base}-protocol.c)
 endforeach()
 
-add_executable(stillwater-settings main.cpp single_instance.cpp app.cpp edge_rim.cpp sidebar.cpp content.cpp notices.cpp notice_queue.cpp terminal.cpp pages.cpp
-    net_usage.cpp screen_usage.cpp power_prefs.cpp appearance_prefs.cpp display_prefs.cpp
+add_executable(stillwater-settings main.cpp single_instance.cpp app.cpp edge_rim.cpp access.cpp sidebar.cpp content.cpp notices.cpp notice_queue.cpp terminal.cpp pages.cpp
+    net_usage.cpp net_broker.cpp screen_usage.cpp power_prefs.cpp appearance_prefs.cpp display_prefs.cpp
     wl/display.cpp wl/egl.cpp wl/input.cpp
-    pages/wifi.cpp pages/bluetooth.cpp pages/location.cpp pages/battery.cpp pages/sound.cpp pages/player.cpp pages/appearance.cpp pages/cursor.cpp pages/windows.cpp pages/display.cpp pages/experiments.cpp blur_trace.cpp pages/timers.cpp pages/time.cpp pages/language.cpp pages/ime.cpp ime_store.cpp pages/pointer.cpp pointer_prefs.cpp pages/keys.cpp shortcut_keys.cpp pages/startup.cpp pages/lock.cpp fingerprint_pam.cpp ${_SW_FPRINT} pages/options.cpp ${_SW_FILES_PREFS} pages/calendars.cpp pages/capture.cpp pages/permissions.cpp pages/screen_time.cpp pages/disk_cleanup.cpp pages/assign_workspaces.cpp pages/plugins_page.cpp pages/packages.cpp pages/desktop.cpp pages/tray.cpp pages/notifications.cpp fan_curve.cpp
-    plugins/register.cpp
+    pages/wifi.cpp pages/system_network.cpp pages/bluetooth.cpp pages/location.cpp pages/battery.cpp pages/sound.cpp pages/player.cpp pages/appearance.cpp pages/cursor.cpp pages/windows.cpp pages/display.cpp pages/desktop_preview.cpp pages/experiments.cpp blur_trace.cpp pages/timers.cpp pages/time.cpp pages/language.cpp pages/ime.cpp ime_store.cpp pages/pointer.cpp pointer_prefs.cpp pages/keys.cpp shortcut_keys.cpp pages/startup.cpp pages/lock.cpp pages/signin.cpp fingerprint_pam.cpp ${_SW_FPRINT} pages/options.cpp ${_SW_FILES_PREFS} pages/calendars.cpp pages/capture.cpp pages/permissions.cpp pages/screen_time.cpp pages/disk_cleanup.cpp pages/app_menus.cpp pages/assign_workspaces.cpp pages/plugins_page.cpp pages/packages.cpp pages/desktop.cpp pages/tray.cpp pages/notifications.cpp fan_curve.cpp
+    plugins/register.cpp plugin_ui.cpp ../../plugin/stillwater/ext/swr_dl.cpp
     ${PROTO_SOURCES})
 target_include_directories(stillwater-settings PRIVATE ${GEN} ${CMAKE_CURRENT_SOURCE_DIR})
+set_source_files_properties(pages/desktop_preview.cpp PROPERTIES INCLUDE_DIRECTORIES "${_SW_TILING_DIRS}")
 target_compile_options(stillwater-settings PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-Wall;-Wextra;-Wno-unused-parameter;-Wno-missing-field-initializers;-fno-rtti>)
-target_link_libraries(stillwater-settings PRIVATE sw::ui_kit sw::ui_terminal sw::plugins sw::services sw::video sw::util PkgConfig::DEPS ${CMAKE_DL_LIBS} Threads::Threads)
+target_link_libraries(stillwater-settings PRIVATE sw::ui_a11y sw::plugin_draw sw::plugin_fetch sw::plugin_preview sw::net sw::ui_kit sw::ui_terminal sw::plugins sw::services sw::video sw::util PkgConfig::DEPS ${CMAKE_DL_LIBS} Threads::Threads)
+target_include_directories(stillwater-settings PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../../plugin/stillwater)
+target_compile_definitions(stillwater-settings PRIVATE MYSHELL_WASM_LIB="${MYSHELL_WASM_LIB}")
 set_target_properties(stillwater-settings PROPERTIES ENABLE_EXPORTS ON BUILD_WITH_INSTALL_RPATH ON INSTALL_RPATH "${MYSHELL_SKIA_RPATH}")
 
 # The settings plugins are installed in lib/stillwater/settings-plugins/: a relative rpath
@@ -89,7 +95,7 @@ if(BUILD_TESTING)
 
     add_executable(settings-netusage-test tests/net_usage.cpp net_usage.cpp)
     target_include_directories(settings-netusage-test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
-    target_link_libraries(settings-netusage-test PRIVATE sw::util Threads::Threads)
+    target_link_libraries(settings-netusage-test PRIVATE sw::plugins sw::net sw::util Threads::Threads)
     add_test(NAME settings-netusage COMMAND settings-netusage-test)
 
     add_executable(settings-screen-usage-test tests/screen_usage.cpp screen_usage.cpp)
@@ -170,4 +176,9 @@ if(BUILD_TESTING)
     target_include_directories(settings-network-test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
     target_link_libraries(settings-network-test PRIVATE sw::services sw::util sw::ui_kit PkgConfig::DEPS Threads::Threads)
     add_test(NAME settings-network COMMAND settings-network-test)
+
+    add_executable(settings-ime-transfer-test tests/ime_transfer.cpp ime_store.cpp)
+    target_include_directories(settings-ime-transfer-test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    target_link_libraries(settings-ime-transfer-test PRIVATE sw::plugins sw::services sw::util PkgConfig::DEPS ${CMAKE_DL_LIBS} Threads::Threads)
+    add_test(NAME settings-ime-transfer COMMAND settings-ime-transfer-test)
 endif()

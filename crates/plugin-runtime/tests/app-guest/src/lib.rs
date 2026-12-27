@@ -13,7 +13,7 @@ use stillwater::plugin::draw::Canvas;
 use stillwater::plugin::input_types::{ControlValue, KeyEvent, PointerEvent};
 use stillwater::plugin::surface::Surface;
 use stillwater::plugin::types::{Rect, Severity, Value};
-use stillwater::plugin::{app_host, controls, files, host, http, media, storage, web_resolver};
+use stillwater::plugin::{app_host, controls, files, host, http, media, sockets, storage, web_resolver};
 
 fn log(s: &str) {
     host::log(Severity::Info, s);
@@ -46,6 +46,21 @@ impl plugin::Guest for Guest {
             if granted {
                 files_cmd(&["list".into(), id.into(), "".into()]);
             }
+        }
+        if let Some(id) = key.strip_prefix("endpoint:") {
+            log(&format!("endpoint {id} {v:?} address={:?}", sockets::address(id)));
+        }
+        if let Some(id) = key.strip_prefix("socket:").and_then(|s| s.parse::<u32>().ok()) {
+            let mut got = Vec::new();
+            loop {
+                let b = sockets::read(id, 65536);
+                if b.is_empty() {
+                    break;
+                }
+                got.extend(b);
+            }
+            let text = String::from_utf8_lossy(&got[..got.len().min(60)]).into_owned();
+            log(&format!("socket {id} {v:?} {:?} len={} {text:?}", sockets::status(id), got.len()));
         }
         // A request ended: take its answer (once; a second take finds nothing).
         if let Some(id) = key.strip_prefix("http:").and_then(|s| s.parse::<u32>().ok()) {
@@ -126,6 +141,26 @@ fn files_cmd(a: &[String]) {
 
 /// `http allowed <url>` | `http cancel <id>` | `http <METHOD> <url> [body] [Name:value]...`: logged as
 /// "http <op> ...: ..."; a sent request's answer comes to setting_changed("http:<id>").
+// "sock OP ENDPOINT|ID [TEXT|COUNT]" (scripts/probe/plugin_sockets.sh).
+fn sock_cmd(a: &[String]) {
+    let arg = |i: usize| a.get(i).cloned().unwrap_or_default();
+    let id = arg(1).parse::<u32>().unwrap_or(0);
+    let out = match arg(0).as_str() {
+        "address" => format!("{:?}", sockets::address(&arg(1))),
+        "ask" => format!("{:?}", sockets::ask(&arg(1))),
+        "connect" => match sockets::connect(&arg(1)) {
+            Ok(id) => format!("id={id} wrote={:?}", if arg(2).is_empty() { Ok(0) } else { sockets::write(id, arg(2).as_bytes()) }),
+            Err(e) => format!("error: {e}"),
+        },
+        "write" => format!("{:?}", sockets::write(id, arg(2).as_bytes())),
+        "fill" => format!("{:?}", sockets::write(id, &vec![b'x'; arg(2).parse().unwrap_or(0)])),
+        "status" => format!("{:?}", sockets::status(id)),
+        "close" => format!("{:?}", sockets::close(id)),
+        _ => "?".into(),
+    };
+    log(&format!("sock {} {}: {out}", arg(0), arg(1)));
+}
+
 fn http_cmd(a: &[String]) {
     let arg = |i: usize| a.get(i).cloned().unwrap_or_default();
     let (op, url) = (arg(0), arg(1));
@@ -153,6 +188,11 @@ impl app::Guest for Guest {
         log(&format!("activate {app_id} {args:?}"));
         if args.first().map(String::as_str) == Some("http") {
             http_cmd(&args[1..]);
+            if app_host::open_window("main").is_err() {}
+            return;
+        }
+        if args.first().map(String::as_str) == Some("sock") {
+            sock_cmd(&args[1..]);
             if app_host::open_window("main").is_err() {}
             return;
         }

@@ -1,5 +1,7 @@
 #include "tracker_index.hpp"
 
+#include <sys/xattr.h>
+
 #include <climits>
 #include <cstdlib>
 #include <fstream>
@@ -50,6 +52,15 @@ const stillwater::attribution::Writer &TrackerIndex::writerFor(const std::string
             if (::realpath(path.c_str(), buf) && path != buf) e = db_.get(buf);
         }
         if (e) w = stillwater::attribution::describe(*e);
+    }
+    if (w.name.empty()) {
+        // Moved out of the tracked folders (or copied): the entry the tracker wrote onto the file
+        char buf[4096];
+        const ssize_t n = ::getxattr(path.c_str(), "user.stillwater.source", buf, sizeof buf);
+        if (n > 0) {
+            const auto v = stillwater::json::parse(std::string(buf, size_t(n)));
+            if (v.isObject()) w = stillwater::attribution::describe(v);
+        }
     }
     return resolved_.emplace(path, std::move(w)).first->second;
 }

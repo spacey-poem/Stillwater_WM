@@ -1,0 +1,26 @@
+{
+  "capitalized": "any",
+  "names": true,
+  "elisions": false,
+  "dictionaries": ["de_DE"],
+  "digraphs": { "ae": "ä", "oe": "ö", "ue": "ü", "ss": "ß", "ß": "ss" },
+  "enclitics": ["s", "n", "ne", "nen", "nem"],
+  "reach": [1.0, 1.3, 2.0],
+  "compounds": true,
+  "abbreviations": ["z.b", "d.h", "u.a", "o.ä", "usw", "bzw", "ca", "dr", "hr", "hrn", "fr", "nr", "prof", "str", "evtl", "ggf", "vgl", "inkl", "exkl",
+                    "mind", "max", "abs", "bspw", "etc", "geb", "gest", "jh", "s", "st", "tel", "v.a", "z.t", "zzgl"],
+  "split": {
+    "short": ["ab", "am", "an", "da", "du", "er", "es", "im", "in", "ja", "ob", "so", "um", "wo", "zu"],
+    "prefixes": ["ab", "an", "auf", "aus", "be", "bei", "da", "dar", "durch", "ein", "ent", "er", "fort", "frei", "ge", "her", "hin", "hinter", "in",
+                 "los", "miss", "mit", "nach", "neben", "nicht", "nieder", "ober", "rück", "über", "um", "un", "unter", "ver", "vor", "weg", "weiter",
+                 "wieder", "zer", "zu", "zurück", "zusammen", "anti", "auto", "bio", "extra", "haupt", "hoch", "inter", "mega", "mini", "multi",
+                 "nah", "selbst", "sonder", "super", "teil", "voll", "zwischen",
+                 "aller", "aneinander", "auseinander", "bekannt", "bereit", "dabei", "daher", "dahin", "daran", "darauf", "davon", "dazu", "durcheinander",
+                 "eben", "empor", "entgegen", "entlang", "fehl", "fest", "geheim", "gegenüber", "gleich", "gut", "heim", "herab", "heran", "herauf",
+                 "heraus", "herein", "herum", "herunter", "hervor", "hierhin", "hinab", "hinauf", "hinaus", "hinein", "hinunter", "kaputt", "kennen",
+                 "klar", "krank", "nahe", "offen", "raus", "rein", "rauf", "rüber", "rum", "runter", "schief", "schwarz", "sicher", "stand", "statt",
+                 "still", "tot", "überein", "umher", "voran", "voraus", "vorbei", "vorher", "vorüber", "wahr", "wohl"],
+    "suffixes": ["bar", "bare", "chen", "ein", "ende", "er", "es", "haft", "heit", "ich", "in", "ig", "isch", "keit", "lein", "lich", "los", "lose",
+                 "mal", "male", "mäßig", "reich", "sam", "schaft", "tum", "um", "ung", "voll", "wert", "zeug"]
+  }
+}

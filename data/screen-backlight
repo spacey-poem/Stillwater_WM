@@ -7,6 +7,7 @@
 #   screen-backlight dim 20%         roll down to N% unless already dimmer (not remembered)
 #   screen-backlight roll-up         roll back to the remembered level
 #   screen-backlight roll-to 40%     roll to N% (not remembered)
+#   screen-backlight sync            remember the level it has now
 #   screen-backlight get             the level now, in percent
 #
 # The remembered level is raw, in ~/.config/myshell/screen_brightness_last
@@ -33,6 +34,20 @@ NAME=$(basename "$DEV")
 MAX=$(cat "$DEV/max_brightness")
 [ "$MAX" -gt 0 ] 2>/dev/null || exit 1
 
+# Several people signed in on one screen (docs/split-plan.md, section 16): the light is whose the screen is.
+mine() {
+    [ -z "${STILLWATER_PERSON:-}" ] || [ ! -e "${MYSHELL_ON_SCREEN_FILE:-/run/myshell/on-screen}" ] || [ "$(cat "${MYSHELL_ON_SCREEN_FILE:-/run/myshell/on-screen}" 2>/dev/null)" = "$(id -un)" ]
+}
+# logind lets the session with the seat set it: ours, or the core's, which does it for us then.
+through_logind() {  # SUBSYSTEM NAME RAW
+    if [ -n "${STILLWATER_PERSON:-}" ]; then
+        stillwater-core msg backlight "$1" "$2" "$3" >/dev/null
+    else
+        busctl call --quiet org.freedesktop.login1 /org/freedesktop/login1/session/auto \
+            org.freedesktop.login1.Session SetBrightness ssu "$1" "$2" "$3"
+    fi
+}
+
 current() { cat "$DEV/brightness"; }
 
 write_raw() {
@@ -42,8 +57,7 @@ write_raw() {
     if [ -w "$DEV/brightness" ]; then
         echo "$v" > "$DEV/brightness"
     else
-        busctl call --quiet org.freedesktop.login1 /org/freedesktop/login1/session/auto \
-            org.freedesktop.login1.Session SetBrightness ssu backlight "$NAME" "$v"
+        through_logind backlight "$NAME" "$v"
     fi
 }
 
@@ -91,8 +105,13 @@ roll() {
 }
 
 cmd=${1:-}
+case "$cmd" in set | dim | roll-up | roll-to) mine || exit 0 ;; esac
 case "$cmd" in
+    sync)
+        remember "$(current)" ;;
     init)
+        # (Somebody else may have set it, and it is one screen: as it is.)
+        [ -z "${STILLWATER_PERSON:-}" ] || { remember "$(current)"; exit; }
         if [ -s "$STATE_FILE" ]; then write_raw "$(remembered)"; else remember "$(current)"; fi ;;
     set)
         [ -n "${2:-}" ] || { echo "usage: screen-backlight set N%|N%+|N%-|RAW" >&2; exit 2; }
@@ -110,5 +129,5 @@ case "$cmd" in
     get)
         echo $(( $(current) * 100 / MAX )) ;;
     *)
-        sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2 ;;
+        sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2 ;;
 esac

@@ -42,8 +42,8 @@ myshell-core --plugin build/plugin/libmyshell-interface.so
 plugin: loaded .../libmyshell-interface.so (generation 2)
 ```
 
-`myshell-core msg plugin status` shows what is live;
-`myshell-core msg plugin <anything>` reaches your `onCommand()`.
+`stillwater-core msg plugin status` shows what is live;
+`stillwater-core msg plugin <anything>` reaches your `onCommand()`.
 
 ## Writing it
 

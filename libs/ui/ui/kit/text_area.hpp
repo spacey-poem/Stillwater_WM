@@ -67,6 +67,8 @@ public:
     size_t positionAt(Ui &ui, float x, float y) const { return hit(ui, x, y); }
     bool inSelection(size_t pos) const { return hasSelection() && pos >= std::min(cursor_, anchor_) && pos < std::max(cursor_, anchor_); }
     Box selectionBounds(Ui &ui) const;
+    // What it says of itself (Ui::describe, on the region its owner made for it).
+    Access access(const std::string &name, bool focused) const;
     void dropCaret(size_t at) { dropAt_ = at; }
     size_t dropCaretAt() const { return dropAt_; }
     // The text replaced with `t` as one undo step, `from`..`to` selected after (a move within it).

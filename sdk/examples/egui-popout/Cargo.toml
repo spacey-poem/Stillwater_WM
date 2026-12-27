@@ -1,0 +1,22 @@
+# egui in a bar widget's popout (docs/plugins.md "UI libraries"). The probe: scripts/probe/plugin_egui.sh.
+[package]
+name = "tidepool-plugin"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+wit-bindgen = "0.64"
+stillwater-egui = { path = "../../rust/stillwater-egui" }
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
+
+[workspace]

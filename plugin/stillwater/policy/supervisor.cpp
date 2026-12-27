@@ -116,23 +116,30 @@ void Interface::setComponentState(Component &c, Component::State s) {
 // A process the core kept across a reload: which component it is.
 void Interface::onProcessOpen(ms_handle process, uint32_t pid, std::string_view tag) {
     if (tag == "switch-lock") sw_.lock = process;  // a switch in flight across the reload
+    if (tag == "spatial") spatial_.processOpen(process);
     if (tag == "cast") castProcess_ = process;     // a recording going on across the reload
+    if (tag.rfind("plugin-app ", 0) == 0) extProcessOpen(process, std::string(tag.substr(11)));
     if (tag.rfind("component ", 0) != 0) return;
-    auto it = components_.find(std::string(tag.substr(10)));
+    const std::string name(tag.substr(10));
+    if (!components_.count(name)) loadComponents();  // the stash is from before it was started
+    auto it = components_.find(name);
     if (it == components_.end()) return;
     it->second.process = process;
     it->second.pid = pid;
 }
 
 void Interface::onProcessExit(ms_handle process, int32_t status) {
-    if (clipboardProcessExit(process, status)) return;
+    if (clipboard_.processExit(process, status)) return;
+    if (spatial_.processExit(process)) return;
+    if (comebackProcessExit(process)) return;
     if (paletteProcessExit(process, status)) return;
     if (overlayProcessExit(process, status)) return;
     if (sessionProcessExit(process, status)) return;
-    if (shotProcessExit(process, status)) return;
     if (castProcessExit(process, status)) return;
     if (lockProcessExit(process, status)) return;
+    if (lockPowerProcessExit(process, status)) return;
     if (userSwitchProcessExit(process)) return;
+    if (extProcessExit(process, status)) return;
     for (auto &[name, c] : components_)
         if (c.process == process) {
             c.process = 0;

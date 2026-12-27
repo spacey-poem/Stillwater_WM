@@ -53,6 +53,7 @@ add_executable(stillwater-files-neo
     main.cpp
     spawn.cpp
     wm_room.cpp
+    wm_menu.cpp
     file_ops.cpp
     transfers.cpp
     udisks.cpp
@@ -70,11 +71,14 @@ add_executable(stillwater-files-neo
     folder_style.cpp
     picker.cpp
     service.cpp
+    access.cpp
+    keyboard_focus.cpp
     app.cpp
     sections.cpp
     page.cpp
     folder_page.cpp
     page_terminal.cpp
+    page_perms.cpp
     folder_survey.cpp
     folder_project.cpp
     folder_wine.cpp
@@ -91,6 +95,7 @@ add_executable(stillwater-files-neo
     stacks.cpp
     stacks_ui.cpp
     fs_model.cpp
+    nav_tree.cpp
     sd_detect.cpp
     desktop_apps.cpp
     tracker_index.cpp
@@ -100,11 +105,13 @@ add_executable(stillwater-files-neo
     wl/dnd.cpp
     ${PROTO_SOURCES}
     ${CMAKE_CURRENT_SOURCE_DIR}/../../libs/ui/ui/thumbnail.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../libs/services/services/internal_menu.cpp
     media_viewer.cpp
     digest.cpp
     mpris_service.cpp
     plugins/register.cpp
     plugins/wasm_plugin.cpp
+    plugins/archive_wasm_plugin.cpp
     plugins/cloud_mounts.cpp
     plugins/oauth_listener.cpp
     ../app-host/net.cpp
@@ -130,6 +137,7 @@ target_include_directories(stillwater-files-neo PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}
     ${CMAKE_CURRENT_SOURCE_DIR}/../app-host
     ${CMAKE_CURRENT_SOURCE_DIR}/../../crates/plugin-runtime/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../libs/services
     ${CMAKE_CURRENT_SOURCE_DIR}/../../plugin/stillwater)
 
 execute_process(
@@ -141,16 +149,21 @@ execute_process(
 if(NOT FILES_NEO_VERSION)
     set(FILES_NEO_VERSION "dev")
 endif()
+# In a source file, not a definition: a changed definition compiles every file of the target again,
+# at each commit. configure_file leaves the file alone when the version is the same.
+configure_file(version.cpp.in ${CMAKE_CURRENT_BINARY_DIR}/version.cpp @ONLY)
+target_sources(stillwater-files-neo PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/version.cpp)
 
 target_compile_definitions(stillwater-files-neo PRIVATE
     MYSHELL_HAVE_MPV
-    MYSHELL_WASM_LIB="${MYSHELL_WASM_LIB}"
-    FILES_NEO_VERSION="${FILES_NEO_VERSION}")
+    MYSHELL_WASM_LIB="${MYSHELL_WASM_LIB}")
 target_compile_options(stillwater-files-neo PRIVATE
     $<$<COMPILE_LANGUAGE:CXX>:-Wall;-Wextra;-Wno-unused-parameter;-Wno-missing-field-initializers;-fno-rtti>)
 target_link_libraries(stillwater-files-neo PRIVATE
+    sw::net
     sw::plugin_draw
     sw::plugins
+    sw::ui_a11y
     sw::ui_kit
     sw::ui_terminal
     sw::video

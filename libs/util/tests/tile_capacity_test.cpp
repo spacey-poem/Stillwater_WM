@@ -1,14 +1,15 @@
-// util/tile_capacity.hpp and the dwindle tree it shapes
-// (plugin/stillwater/roles/dwindle.hpp): capacities, columns first, rows
-// after, balanced splits, the stash, handles for deep trees.
+// util/tile_capacity.hpp and the tiles it limits (plugin/stillwater/roles/tile_tree.hpp): capacities,
+// room, the way back into a tile, drops, the stash and the dwindle tree's before it. The model
+// itself: tools/dwindle-lab/lanes_test.cpp (lanes_test here too).
+#include "tile_tree.hpp"
 #include "util/tile_capacity.hpp"
-#include "dwindle.hpp"
 
 #include <cstdio>
 #include <sstream>
 
 using namespace stillwater;
-using iface::Dwindle;
+using iface::TileTree;
+using tiling::Lanes;
 
 static int failures = 0;
 #define CHECK(c)                                                         \
@@ -24,12 +25,18 @@ static void cap(int w, int h, int cols, int rows) {
     if (c.cols != cols || c.rows != rows) std::fprintf(stderr, "%dx%d: %dx%d, wanted %dx%d\n", w, h, c.cols, c.rows, cols, rows);
     CHECK(c.cols == cols && c.rows == rows);
 }
-
-static Dwindle tree(int prim, int sec, int n) {
-    Dwindle d;
-    d.setGrid({prim, sec, tiles::kFloorW, tiles::kFloorH});
-    for (int i = 1; i <= n; ++i) d.addWindow(i);
-    return d;
+static tiling::Space space(ms_rect area, int chosen = 0) {
+    tiling::Space s;
+    s.area = area;
+    s.rules.least = {tiles::kFitW - s.gap, tiles::kFitH - s.gap};
+    s.rules.limit = tiles::limit(tiles::capacity(area.w, area.h, s.gap), chosen);
+    return s;
+}
+static TileTree tree(const tiling::Space &s, int n) {
+    TileTree t;
+    t.setSpace(s);
+    for (int i = 1; i <= n; ++i) t.addWindow(uint64_t(i));
+    return t;
 }
 
 int main() {
@@ -44,66 +51,83 @@ int main() {
     CHECK(tiles::limit(tiles::capacity(1910, 1020, 10), 2) == 2);
     CHECK(tiles::limit(tiles::capacity(1910, 1020, 10), 12) == 6);
 
-    const ms_rect area{0, 0, 1910, 1020};
-    // 3x2, landscape: three columns of a third, then rows.
-    {
-        auto d = tree(3, 2, 3);
-        auto r = d.layout(area, 10, true);
-        CHECK(r.size() == 3);
-        for (auto &[id, b] : r) CHECK(b.h == 1020 && std::abs(b.w - 630) <= 4);
-        d.addWindow(4);
-        d.addWindow(5);
-        d.addWindow(6);
-        r = d.layout(area, 10, true);
-        CHECK(r.size() == 6);
-        for (auto &[id, b] : r) CHECK(std::abs(b.w - 630) <= 4 && b.h == 505);
-        // Deep: one handle per split, each drags.
-        auto hs = d.handles(area, 10, true);
-        CHECK(hs.size() == 5);
-        for (auto &h : hs) CHECK(h.kind == iface::SplitHandle::Kind::Node);
-        d.dragHandle(hs[0].kind, hs[0].index, area, 10, true, 0, 500);
-        r = d.layout(area, 10, true);
-        CHECK(r[0].second.w >= tiles::kFloorW);
-        // The stash keeps each split's axis.
+    const auto fhd = space({5, 5, 1910, 1020});
+    {   // Full HD: halves, quarters, the third column; six, no seventh.
+        auto t = tree(fhd, 6);
+        CHECK(t.text() == "|1,4|2,3|5,6|");
+        CHECK(!t.hasRoom(7) && t.fits());
+        CHECK(tree(fhd, 5).hasRoom(6));
+        auto four = tree(space({5, 5, 1910, 1020}, 4), 4);
+        CHECK(four.count() == 4 && !four.hasRoom(5));
+        // A smaller limit: the newest go, and only those.
+        t.setSpace(space({5, 5, 1910, 1020}, 4));
+        CHECK(!t.fits());
+        CHECK((t.refit() == std::vector<uint64_t>{6, 5}) && t.count() == 4 && t.fits());
+        // One forced in stays, over the limit.
+        four.addWindow(5);
+        CHECK(four.contains(5) && !four.fits());
+    }
+    {   // A window's own smallest size: none beside it that would squeeze it; larger than the screen, alone.
+        auto s = fhd;
+        s.own[2] = {1400, 600};
+        auto t = tree(s, 1);
+        CHECK(!t.hasRoom(2) || (t.addWindow(2), t.fits()));
+        s.own[2] = {5000, 5000};
+        t = tree(s, 0);
+        t.addWindow(2);
+        CHECK(t.fits() && !t.hasRoom(3));
+        // It grows while there: the others make room or go.
+        t = tree(fhd, 4);
+        s.own[2] = {1000, 422};
+        t.setSpace(s);
+        t.refit();
+        CHECK(t.fits() && t.contains(2));
+    }
+    {   // Out and back into the very tile, dividers and all; not once anything has changed.
+        auto t = tree(fhd, 3);
+        t.drag(t.lanes().handles(fhd).back(), 700, 500);
+        const auto was = t.lanes();
+        std::vector<Lanes> before;
+        t.remove(2, &before);
+        const uint64_t gen = t.generation();
+        t.remove(2);  // not here: nothing changes
+        CHECK(t.generation() == gen && before.size() == 1);
+        CHECK(t.take(2, before[0]) && t.lanes() == was);
+        t.remove(2, &before);
+        t.addWindow(9);
+        CHECK(!t.take(2, before[0]) && t.count() == 3);
+    }
+    {   // A drop commits what it showed, in its own workspace and in another.
+        auto t = tree(fhd, 3);
+        const auto d = t.lanes().dropAt(3, fhd, 1905, 400);
+        CHECK(d.ok && t.take(3, d.to[0]) && t.text() == "|1|2|3|");
+        const auto e = t.lanes().dropAt(8, fhd, 300, 1000);
+        CHECK(e.ok && t.take(8, e.to[0]) && t.contains(8) && t.fits());
+    }
+    {   // The stash.
+        auto t = tree(fhd, 5);
+        t.drag(t.lanes().handles(fhd)[0], 400, 400);
         std::stringstream ss;
-        d.save(ss);
-        Dwindle e;
-        CHECK(e.load(ss));
-        auto le = e.layout(area, 10, true), ld = d.layout(area, 10, true);
-        CHECK(le.size() == ld.size());
-        for (size_t i = 0; i < le.size() && i < ld.size(); ++i)
-            CHECK(le[i].first == ld[i].first && le[i].second.x == ld[i].second.x && le[i].second.y == ld[i].second.y &&
-                  le[i].second.w == ld[i].second.w && le[i].second.h == ld[i].second.h);
-        // Out and in again: still a 3x2 by rows.
-        d.remove(2);
-        d.addWindow(2);
-        r = d.layout(area, 10, true);
-        for (auto &[id, b] : r) CHECK(b.h == 505);
-    }
-    // 2x2: as dwindle always went (halves, then the second half, then the first).
-    {
-        auto d = tree(2, 2, 3);
-        auto r = d.layout(area, 10, true);
-        CHECK(r[0].second.h == 1020 && r[1].second.h == 505 && r[2].second.h == 505);
-        std::stringstream ss;
-        d.save(ss);
-        CHECK(ss.str().find('Q') == std::string::npos && ss.str().find('P') == std::string::npos);
-        d.addWindow(4);
-        CHECK(d.handles(area, 10, true).size() >= 3);  // the 2x2's own handles
-        CHECK(d.handles(area, 10, true)[0].kind != iface::SplitHandle::Kind::Node);
-    }
-    // Old stashes ("S" by depth) still load.
-    {
-        std::stringstream ss(" G 3 S 0.5 L 1 S 0.5 L 2 L 3");
-        Dwindle d;
-        CHECK(d.load(ss));
-        CHECK(d.layout(area, 10, true).size() == 3);
-    }
-    // Portrait 1x3: stacked.
-    {
-        const ms_rect tall{0, 0, 1070, 1910};
-        auto d = tree(3, 1, 3);
-        for (auto &[id, b] : d.layout(tall, 10, false)) CHECK(b.w == 1070 && std::abs(b.h - 630) <= 4);
+        t.save(ss);
+        TileTree u;
+        u.setSpace(fhd);
+        CHECK(u.load(ss) && u.generation() == t.generation() && u.windows() == t.windows());
+        const auto a = t.lanes().layout(fhd), b = u.lanes().layout(fhd);
+        for (size_t i = 0; i < a.size() && i < b.size(); ++i)
+            CHECK(std::abs(a[i].second.x - b[i].second.x) <= 1 && std::abs(a[i].second.h - b[i].second.h) <= 1);
+        // From the dwindle tree: a 2x2 with its ratios, one turned round, three columns, halves of halves.
+        auto old = [&](const char *text) {
+            std::stringstream in(text);
+            TileTree o;
+            o.setSpace(fhd);
+            return o.load(in) ? o.text() : std::string("no");
+        };
+        CHECK(old(" G 3 S 0.5 L 1 S 0.5 L 2 L 3") == "|1|2,3|");
+        CHECK(old(" G 9 S 0.6 S 0.4 L 1 L 4 S 0.5 L 2 L 3") == "|1,4|2,3|");
+        CHECK(old(" G 9 T S 0.5 S 0.5 L 1 L 2 S 0.5 L 3 L 4") == "=1,2=3,4=");
+        CHECK(old(" G 2 S 0.333 L 1 P 0.5 L 2 L 3") == "|1|2|3|");
+        CHECK(old(" G 2 S 0.5 L 1 S 0.5 Q 0.5 L 2 L 4 L 3") == "|1|2,4,3|");
+        CHECK(old(" G 2 L 7") == "|7|" && old("") == "no" && old(" G 2 S 0.5 L 7") == "no" && old(" N 0 1 1 1 5") == "no");
     }
     if (failures) std::fprintf(stderr, "%d failures\n", failures);
     else std::puts("tile_capacity: ok");

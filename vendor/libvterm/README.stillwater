@@ -1,8 +1,15 @@
 libvterm 0.3.3 (MIT, Paul Evans), the terminal state machine behind the item page's terminal in
-Files (libs/ui/ui/kit/terminal.*). Only src/, include/ and LICENSE of the release, unchanged:
+Files (libs/ui/ui/kit/terminal.*). Only src/, include/ and LICENSE of the release, unchanged but for the two
+fixes below:
   https://launchpad.net/libvterm/trunk/v0.3/+download/libvterm-0.3.3.tar.gz
   sha256 09156f43dd2128bd347cbeebe50d9a571d32c64e0cf18d211197946aff7226e0
   (the same bytes as Ubuntu's libvterm_0.3.3.orig.tar.gz)
 Built static by CMakeLists.txt here (the target `vterm`), hidden visibility, so nothing outside
 the program that links it sees its symbols. To update: replace src/ and include/ with a new
-release's and note its checksum here.
+release's, note its checksum here, and keep the fixes the release lacks.
+
+Our fixes, both in src/screen.c, resize_buffer() (marked "Stillwater:"; test: libs/ui/tests/vterm_resize_test.cpp):
+  1. `old_cursor.row <= old_row_end` (was `<`): a wrapped line that no longer fits after a resize, the cursor on
+     its last row, left the cursor without a place, and libvterm called abort(). It ended Settings on 24 December 2026.
+  2. `old_row > 0` (was `>= 0`) where the start of a wrapped line is looked for: one that began above the screen was
+     followed to row -1 and read from before the buffer.

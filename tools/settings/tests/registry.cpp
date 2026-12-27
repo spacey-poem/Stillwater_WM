@@ -12,7 +12,8 @@ int main() {
         check(!p.sections.empty()); ported += p.ported;
         for (const auto &s : p.sections) { check(resolve(p.id + "#" + s.id).section == s.id); check(bool(resolve(s.id))); }
     }
-    check(ids.size() == 29); check(ported == 26);
+    check(ids.size() == 33); check(ported == 30);
+    check(resolve("system_network").page->id == "system_network" && resolve("sn_plugins").section == "sn_plugins");
     check(resolve("sound").page->id == "sound"); check(resolve("sound").page->ported);
     check(resolve("display").page->ported);
     check(resolve("cursor").page->id == "cursor"); check(resolve("cursor").page->ported);
@@ -36,6 +37,9 @@ int main() {
     check(canonicalGroup("automation") == "automation");
     check(canonicalGroup("accounts") == "accounts");
     check(resolve("assign_workspaces").page->id == "assign_workspaces" && resolve("assign_workspaces").page->ported);
+    check(resolve("signin").page->id == "signin" && resolve("signin_do").page->id == "signin");
+    check(!filter("sddm").empty() && filter("sddm")[0]->id == "signin");
+    check(resolve("app_menus").page->id == "app_menus" && resolve("app_menu_apps").page->id == "app_menus");
     // The Power plugin's page (position 0) lands after Display, before Battery.
     registerPluginPage("power", Page{"power", "Power", "bolt", "", true, {{"power", "Power mode", "power"}}, 0});
     check(groups()[1].pages[0].id == "display" && groups()[1].pages[1].id == "power");
@@ -48,7 +52,7 @@ int main() {
     check(resolve("input").page->id == "ime");  // the old "Keyboard & input" page
     check(resolve("keys").page->id == "keys"); check(resolve("remap").page->id == "keys");
     check(resolve("appearance#unknown").section.empty());
-    check(filter("   ").size() == 29); check(filter("no-such-setting").empty());
+    check(filter("   ").size() == 33); check(filter("no-such-setting").empty());
     const auto result = filter("  WIRELESS password  "); check(result.size() == 1 && result[0]->id == "wifi");
     const auto colors = filter("hex saturation"); check(colors.size() == 1 && colors[0]->id == "appearance");
     check(sectionFor(*colors[0], "hex saturation") == "color");

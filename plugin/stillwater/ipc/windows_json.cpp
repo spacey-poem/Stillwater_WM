@@ -17,6 +17,15 @@ void Interface::syncWorkspaceUids() const {
     const uint32_t n = world.workspaces.count;
     if (n == wsUidsSeenCount_ && !wsUids_.empty()) return;
     wsUidsSeenCount_ = n;
+    // One of our own changes, told back: the list has it, and those after it, which the core hadn't heard of when it said this.
+    const auto now = std::chrono::steady_clock::now();
+    while (!wsSpliced_.empty() && now - wsSpliced_.front().second > std::chrono::seconds(2)) wsSpliced_.pop_front();
+    const auto ours = std::find_if(wsSpliced_.begin(), wsSpliced_.end(), [&](const auto &s) { return s.first == n; });
+    if (ours != wsSpliced_.end()) {
+        wsSpliced_.erase(wsSpliced_.begin(), ours + 1);
+        return;
+    }
+    wsSpliced_.clear();
     while (wsUids_.size() < n) wsUids_.push_back(nextWsUid_++);
     if (wsUids_.size() > n) wsUids_.resize(n);
 }
@@ -27,12 +36,13 @@ uint64_t Interface::workspaceUid(uint32_t index) const {
 }
 
 // The plugin inserted (or removed) the workspace at `at`: the core's list
-// has it now; the world mirror only on the next loop, so the count seen
-// stays the mirror's (the sync then finds the sizes already matching).
+// has it now; the world mirror only on the next loop (later still from a
+// process of its own), so the count seen stays the mirror's.
 void Interface::workspaceUidsSplice(uint32_t at, bool inserted) {
     syncWorkspaceUids();
     if (inserted) wsUids_.insert(wsUids_.begin() + std::min<size_t>(at, wsUids_.size()), nextWsUid_++);
     else if (at < wsUids_.size()) wsUids_.erase(wsUids_.begin() + at);
+    wsSpliced_.emplace_back(uint32_t(wsUids_.size()), std::chrono::steady_clock::now());
 }
 
 std::string Interface::windowsJson() const {

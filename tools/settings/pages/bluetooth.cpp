@@ -226,6 +226,7 @@ void App::bluetoothOverlay() {
     const bool isForget = !forgetPath_.empty();
     if (!isPairing && !isForget) return;
 
+    const Ui::Group told(ui_, "bt/dialog", kit::Role::Dialog);
     // Full window dimmed backdrop scrim
     const Box scrimBox{0, 0, float(wl_.width), float(wl_.height)};
     const float scrimA = ui_.ease("bt/overlay/scrim", 1.f, "standard", true);
@@ -268,6 +269,7 @@ void App::bluetoothOverlay() {
             passwordBox_ = b;
             rect(ui_, b, radiusSm, ui_.pal().surface, focus_ == 2 ? 2.f : 1.f, focus_ == 2 ? ui_.pal().primary : ui_.pal().outlineVariant);
             ui_.hit("password", b, radiusSm);
+            if (ui_.access()) ui_.describe("password", b, accessOf(password_, req.kind == "passkey" ? "Passkey" : "PIN", focus_ == 2, true));
             const auto full = password_.text.substr(0, password_.cursor) + preedit_ + password_.text.substr(password_.cursor);
             const std::string shown = mask(full);
             label(ui_, shown.empty() ? (req.kind == "passkey" ? "Enter passkey" : "Enter PIN") : shown,

@@ -1,6 +1,6 @@
 # Browser Tab Sync
 
-A Chrome/Chromium window's tabs in the dock menu (`libs/ui/ui/dock_menu.cpp`) and the command
+A Chrome/Chromium window's tabs in the dock menu (`libs/shell_ui/shell_ui/bar/dock_menu.cpp`) and the command
 palette's "Chrome Tabs" group (`plugin/stillwater/ipc/palette_native.cpp`). The tab state and the
 window matching are `libs/services/services/browser_tabs.*`; the interface layer listens on
 `$XDG_RUNTIME_DIR/myshell-browser-tabs.sock`.

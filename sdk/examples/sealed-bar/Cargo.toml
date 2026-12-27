@@ -2,7 +2,7 @@
 # and a "spy" command that tries what a third party can learn of the person (the probe's test
 # target: scripts/probe/plugin_sealed_bar.sh).
 [package]
-name = "tidebar-plugin"
+name = "tideline-plugin"
 version = "0.1.0"
 edition = "2021"
 publish = false

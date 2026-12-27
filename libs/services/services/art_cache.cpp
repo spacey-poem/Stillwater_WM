@@ -12,6 +12,7 @@
 
 #ifdef MYSHELL_HAVE_CURL
 #include <curl/curl.h>
+#include "net/client.hpp"
 #include "util/curl_compat.hpp"
 #endif
 
@@ -103,7 +104,9 @@ bool ArtCache::fetch(const std::string &url, const std::string &path) {
     curl_easy_setopt(c, CURLOPT_NOPROGRESS, 0L);
     curl_easy_setopt(c, CURLOPT_XFERINFOFUNCTION, progress);
     curl_easy_setopt(c, CURLOPT_XFERINFODATA, &sink);
+    const stillwater::net::Via via(c, "media.art");
     const CURLcode rc = curl_easy_perform(c);
+    via.done(rc);
     curl_easy_cleanup(c);
     fclose(f);
     if (rc != CURLE_OK || sink.bytes == 0) {

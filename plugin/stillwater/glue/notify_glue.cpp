@@ -3,7 +3,7 @@
 //   daemon   services/notify_daemon.hpp: org.freedesktop.Notifications on the plugin's own
 //            sd-bus thread, in place of the shell's Qt NotificationManager
 //   list     services/notify_store.hpp: notifications.json and the [Notifications] settings
-//   cards    ui/notify_ui.hpp: the banners (top middle) and the center (a hero out of the
+//   cards    shell_ui/prompts/notify_ui.hpp: the banners (top middle) and the center (a hero out of the
 //            bell button)
 //
 // The shell is told (EVENT:SHELL_FLAG skia_notify 1) only while this process owns the bus
@@ -23,10 +23,10 @@
 #include "services/notify_daemon.hpp"
 #include "services/notify_store.hpp"
 #include "ui/bar_theme.hpp"
-#include "ui/hero.hpp"
-#include "ui/notify_ui.hpp"
+#include "shell_ui/base/hero.hpp"
+#include "shell_ui/prompts/notify_ui.hpp"
 #include "ui/skia_gpu.hpp"
-#include "ui/topbar.hpp"
+#include "shell_ui/bar/topbar.hpp"
 #include "util/icons.hpp"
 
 #include "include/core/SkBitmap.h"
@@ -156,7 +156,18 @@ void Interface::notifyCenterCards() {
 // What the shell may show (a badge, a DND icon).
 void Interface::notifyState() {
     if (!notifyStore_) return;
+    if (ext_) ext_->systemChanged({"notifications"});
     broadcast("EVENT:SHELL_OPEN notify state " + std::to_string(notifyStore_->unreadCount()) + " " + (notifyStore_->settings().dnd ? "1" : "0"));
+    const int unread = int(notifyStore_->unreadCount());
+    if (notifyUnread_ >= 0 && unread > notifyUnread_) ++notifyRings_;
+    notifyUnread_ = unread;
+    if (!notifySyncing_) skiaBarSync();  // the bell
+}
+
+void Interface::notifyBell(bool &unread, bool &dnd) const {
+    if (!notifyStore_) return;
+    unread = notifyStore_->unreadCount() > 0;
+    dnd = notifyStore_->settings().dnd;
 }
 
 // ---- per account: each has its list; the one on screen is notifyStore_, the others wait ----
@@ -195,6 +206,7 @@ void Interface::noteClosed(uint32_t uid, uint32_t id, uint32_t reason) {
     }
 }
 void Interface::noteAction(uint32_t uid, uint32_t id, const std::string &key) {
+    if (comebackAct(id, key)) return;
     if (uid == primaryUid()) {
         if (notifyDaemon_) notifyDaemon_->actionInvoked(id, key);
     } else if (auto it = agents_.find(uid); it != agents_.end()) {
@@ -314,6 +326,7 @@ void Interface::notifyAct(const ui::NotifyAction &a) {
         notifyStore_->clearAll();
         if (notifyBanners_) notifyBanners_->closeAll();
         break;
+    case K::Dnd: notifyStore_->setDnd(!notifyStore_->settings().dnd); break;
     case K::Close: break;
     }
     notifyCenterCards();
@@ -326,17 +339,20 @@ void Interface::notifySync(const ui::PopoutFrame &frame, bool on) {
     if (on != notifyFlag_) {
         notifyFlag_ = on;
         broadcast(std::string("EVENT:SHELL_FLAG skia_notify ") + (on ? "1" : "0"));
+        notifySyncing_ = true;
         if (on) notifyState();
         else {
             if (notifyCenter_) notifyCenter_->close();
             if (notifyBanners_) notifyBanners_->closeAll();
         }
+        notifySyncing_ = false;
     }
     if (!notifyBanners_ || !notifyCenter_ || !notifyStore_) return;
     // The centre is a card in the popouts' frame; the banners keep to the top right under the bar,
     // over the popouts (a notice's height).
     ui::NotifyConfig c;
     c.frame() = frame;
+    c.dnd = notifyStore_->settings().dnd;
     notifyCenter_->update(c);
     notifyCenter_->setGlass(popoutGlass(frame.theme, notifyCenter_->box()));
     c.z = heights_.zFor(3.f);
@@ -351,9 +367,10 @@ void Interface::notifyCommand(std::string_view args) {
     in >> verb >> val;
     if (!notifyStore_) return;
     auto toggleAt = [&](const std::string &key) {
-        if (notifyCenter_ && notifyFlag_) notifyCenter_->toggle(notifyLaunch(skiaBar_, !key.empty() ? key : !notifyKey_.empty() ? notifyKey_ : "square"));
+        if (notifyCenter_ && notifyFlag_) notifyCenter_->toggle(notifyLaunch(skiaBar_, !key.empty() ? key : !notifyKey_.empty() ? notifyKey_ : overflowKey()));
     };
     if (verb == "toggle") {
+        if (!(notifyCenter_ && notifyCenter_->isOpen()) && barPluginOpen("notifications", "", !val.empty() ? val : !notifyKey_.empty() ? notifyKey_ : overflowKey(), false)) return;
         toggleAt(val);
         if (notifyCenter_ && notifyCenter_->isOpen()) notifyStore_->markAllRead(), notifyState();  // reading clears the badge
     } else if (verb == "dnd") notifyStore_->setDnd(val == "1");
@@ -404,7 +421,8 @@ std::string Interface::notifyMsg(std::string_view arg) {
 
 // A plugin's notification (ext/): into the list and a banner as a bus one would be, under an id
 // the daemon will never hand out. 0 when there's no notification centre.
-uint32_t Interface::notifyLocal(const std::string &app, const std::string &title, const std::string &body, const std::string &icon) {
+uint32_t Interface::notifyLocal(const std::string &app, const std::string &title, const std::string &body, const std::string &icon,
+                                std::vector<svc::NoteAction> actions) {
     if (!notifyStore_) return 0;
     svc::DaemonEvent e;
     e.kind = svc::DaemonEvent::Notify;
@@ -414,6 +432,8 @@ uint32_t Interface::notifyLocal(const std::string &app, const std::string &title
     n.summary = title;
     n.body = body;
     n.appIcon = icon;
+    if (!actions.empty()) n.expire = 0;  // (it waits for an answer)
+    n.actions = std::move(actions);
     noteRemember(notifyStoreUid_, n.id);
     notifyArrive(notifyStoreUid_, e);
     return n.id;
@@ -435,11 +455,22 @@ bool Interface::notifyPointer(double x, double y) {
 
 bool Interface::notifyButton(uint32_t button, bool pressed) {
     if (notifyBanners_ && notifyBanners_->button(button, pressed)) return true;
+    const bool wasOpen = notifyCenter_ && notifyCenter_->isOpen();
+    if (pressed) notifyWasOpen_ = wasOpen;
+    if (wasOpen && !notifyCenter_->button(button, pressed)) {
+        if (!notifyCenter_->isOpen()) skiaBarSync();  // the bell's well goes
+        return false;
+    }
+    if (wasOpen) return true;
     return notifyCenter_ && notifyCenter_->button(button, pressed);
 }
 
 bool Interface::notifyAxis(double dy, int32_t v120y, uint32_t source) { return notifyCenter_ && notifyCenter_->axis(dy, v120y, source); }
-bool Interface::notifyKey(uint32_t sym) { return notifyCenter_ && notifyCenter_->key(sym); }
+bool Interface::notifyKey(uint32_t sym) {
+    if (!notifyCenter_ || !notifyCenter_->key(sym)) return false;
+    skiaBarSync();
+    return true;
+}
 
 bool Interface::notifyTimerFired(ms_handle t) {
     if (t && t == notifyTimer_) {
@@ -476,6 +507,7 @@ void Interface::noteForget(uint32_t, uint32_t) {}
 void Interface::noteClosed(uint32_t, uint32_t, uint32_t) {}
 void Interface::noteAction(uint32_t, uint32_t, const std::string &) {}
 bool Interface::notifyBusReady() const { return false; }
+void Interface::notifyBell(bool &, bool &) const {}
 void Interface::notifyArrive(uint32_t, svc::DaemonEvent &) {}
 void Interface::notifySwitchAccount() {}
 void Interface::notifyStop() {}
@@ -483,7 +515,7 @@ void Interface::notifyDrain() {}
 void Interface::notifySync(const ui::PopoutFrame &, bool) {}
 void Interface::notifyCommand(std::string_view) {}
 std::string Interface::notifyMsg(std::string_view) { return "no Skia or sd-bus in this build"; }
-uint32_t Interface::notifyLocal(const std::string &, const std::string &, const std::string &, const std::string &) { return 0; }
+uint32_t Interface::notifyLocal(const std::string &, const std::string &, const std::string &, const std::string &, std::vector<svc::NoteAction>) { return 0; }
 void Interface::notifyLocalWithdraw(uint32_t) {}
 bool Interface::notifyPointer(double, double) { return false; }
 bool Interface::notifyButton(uint32_t, bool) { return false; }

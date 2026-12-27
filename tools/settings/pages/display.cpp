@@ -1,4 +1,5 @@
 #include "app.hpp"
+#include "pages/desktop_preview.hpp"
 #include "util/i18n.hpp"
 #include "util/tile_capacity.hpp"
 #include <algorithm>
@@ -600,42 +601,72 @@ LayoutBox snapAgainst(LayoutBox r, const std::vector<LayoutBox> &others) {
     return best;
 }
 constexpr float kNumberRowH = 100.f;  // the numbered workspace's row: its words, then the choice under them
-constexpr float kWindowsRowH = 100.f;  // the windows-per-workspace row, the same way
+constexpr float kWindowsRowH = 100.f;  // the windows-per-workspace row, the same way, over its preview
+constexpr float kPreviewMostH = 220.f, kPreviewNoteH = 32.f;
 LayoutBox boxOf(const MonitorInfo &m) {
     return {m.x, m.y, std::max(1, m.logicalWidth > 0 ? m.logicalWidth : m.width), std::max(1, m.logicalHeight > 0 ? m.logicalHeight : m.height)};
 }
+// Its desktop in miniature, under the choice: the monitor's shape in the row's width.
+struct PreviewSize { float w, h; };
+PreviewSize previewSize(const MonitorInfo &m, float w) {
+    const LayoutBox b = boxOf(m);
+    const float k = std::min((w - 32.f) / float(b.w), kPreviewMostH / float(b.h));
+    return {std::round(b.w * k), std::round(b.h * k)};
+}
+// Where it tiles: as the interface layer says, else guessed (its margins, and a bar's room on the main one).
+TileArea tileAreaOf(const MonitorInfo &m) {
+    const LayoutBox b = boxOf(m);
+    if (m.tiles.w > 0 && m.tiles.x + m.tiles.w <= b.w && m.tiles.y + m.tiles.h <= b.h) return m.tiles;
+    return {5, 5, std::max(1, b.w - 10 - (m.primary ? 54 : 0)), std::max(1, b.h - 10)};
+}
 }  // namespace
+
+float App::displayWindowsHeight(const MonitorInfo &m, float w) { return kWindowsRowH + previewSize(m, w).h + kPreviewNoteH; }
 
 // "Windows on this monitor": Auto (as many 640x480 logical cells as fit, the
 // interface layer's roles/capacity.cpp) or fewer; kept by the core under the
-// monitor's connector name. The tile area is guessed here (the bar's room on
-// the main monitor isn't known): the interface layer counts the real one.
+// monitor's connector name. Under it, that many windows on its desktop.
 void App::displayWindowsRow(const MonitorInfo &m, float x, float &y, float w) {
     const auto &p = ui_.pal();
-    const int lw = m.logicalWidth > 0 ? m.logicalWidth : m.width, lh = m.logicalHeight > 0 ? m.logicalHeight : m.height;
-    const auto cap = stillwater::tiles::capacity(lw - 10, lh - 10 - (m.primary ? 56 : 0), 10);
+    const TileArea area = tileAreaOf(m);
+    const auto cap = stillwater::tiles::capacity(area.w, area.h, 10);
     const int most = cap.total();
     std::vector<Segment> opts = {{"0", "Auto", "", ""}};
     for (int n = 1; n <= most; ++n) opts.push_back({std::to_string(n), std::to_string(n), "", ""});
     label(ui_, m.primary ? "Windows per workspace" : "Windows on this monitor", {x + 16.f, y + 12.f, 220.f, 22.f}, type::titleSmall, p.colorOnSurface);
     const int chosen = m.maxWindows > 0 ? std::min(m.maxWindows, most) : 0;
     char fits[96];
-    std::snprintf(fits, sizeof fits, "About %d × %d fit at this size and scale%s", cap.cols, cap.rows,
+    std::snprintf(fits, sizeof fits, "%s%d × %d fit at this size and scale%s", m.tiles.w > 0 ? "" : "About ", cap.cols, cap.rows,
                   chosen ? "" : ": as many as fit");
     label(ui_, fits, {x + 236.f, y + 12.f, w - 252.f, 22.f}, type::bodySmall, p.colorOnSurfaceVariant, Align::Right);
     float pad = 12.f;
     while (pad > 4.f && segmentedWidth(ui_, opts, pad) > w - 32.f) pad -= 2.f;
     segmented(ui_, "display/maxWindows", x + 16.f, y + 46.f, opts, std::to_string(chosen), true, pad);
-    y += kWindowsRowH;
+    // A number pointed at shows before it's chosen.
+    int shown = chosen ? chosen : most;
+    for (int n = 0; n <= most; ++n)
+        if (ui_.hovered("display/maxWindows/" + std::to_string(n))) shown = n ? n : most;
+    const LayoutBox screen = boxOf(m);
+    const PreviewSize ps = previewSize(m, w);
+    const bool dark = appearCfg_.isDarkMode;
+    const std::string &wall = dark && !appearCfg_.darkWallpaperPath.empty() ? appearCfg_.darkWallpaperPath : appearCfg_.wallpaperPath;
+    const DesktopPreview d{.screenW = screen.w, .screenH = screen.h, .area = area, .windows = shown,
+                           .barPieces = shellLayout_ == "sidebar" && sideStyle_ == "islands"};
+    drawDesktopPreview(ui_, "display/preview/" + m.name, {x + std::round((w - ps.w) / 2), y + kWindowsRowH - 4.f, ps.w, ps.h}, d,
+                       resolvedAppearanceScheme(appearCfg_, dark), dark, getWallpaperThumb(wall, 640, 360));
+    label(ui_, shown == 1 && m.primary ? "Each window opens on a workspace of its own" : "Numbered in the order they open; drag them to rearrange",
+          {x + 16.f, y + kWindowsRowH + ps.h + 2.f, w - 32.f, 20.f}, type::bodySmall, p.colorOnSurfaceVariant, Align::Center);
+    y += displayWindowsHeight(m, w);
 }
 
 void App::displayArrangement(float x, float &y, float w) {
     if (monitors_.size() == 1) {
         // One monitor: no arrangement, only its windows.
-        card({x, y, w, kWindowsRowH + 8.f});
+        const float top = y, h = displayWindowsHeight(monitors_[0], w) + 8.f;
+        card({x, y, w, h});
         float ry = y + 4.f;
         displayWindowsRow(monitors_[0], x, ry, w);
-        y += kWindowsRowH + 8.f + 16.f;
+        y = top + h + 16.f;
         return;
     }
     if (monitors_.size() < 2) return;
@@ -643,7 +674,7 @@ void App::displayArrangement(float x, float &y, float w) {
     const float areaH = 220.f, pad = 20.f;
     const MonitorInfo *sel = activeMonitor();
     const bool selExtra = sel && !sel->primary;
-    const float controlsH = sel ? (selExtra ? 64.f + kWindowsRowH + kNumberRowH : 64.f + kWindowsRowH) : 0.f;
+    const float controlsH = sel ? 64.f + displayWindowsHeight(*sel, w) + (selExtra ? kNumberRowH : 0.f) : 0.f;
     card({x, y, w, 52.f + areaH + controlsH});
     label(ui_, "Arrangement", {x + 16.f, y + 14.f, w - 32.f, 24.f}, type::titleSmall, p.colorOnSurface);
     label(ui_, "Drag a monitor to where it stands", {x + 16.f, y + 14.f, w - 32.f, 24.f}, type::bodySmall, p.colorOnSurfaceVariant, Align::Right);

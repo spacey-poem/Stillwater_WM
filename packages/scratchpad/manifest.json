@@ -5,6 +5,16 @@
   "sdk": "^1.0",
   "author": "Stillwater",
   "description": "A notepad of pages that keeps itself: opened from the bar, found from the command palette.",
+  "icon": "edit_note",
+  "preview": [
+    { "box": [0, 0, 100, 100], "fill": ["secondaryContainer", "tertiaryContainer"] },
+    { "box": [18, 14, 64, 72], "fill": "surface" },
+    { "box": [27, 27, 34, 6], "fill": "primary", "round": "full" },
+    { "box": [27, 42, 46, 4], "fill": "onSurfaceVariant", "opacity": 0.6, "round": "full" },
+    { "box": [27, 53, 40, 4], "fill": "onSurfaceVariant", "opacity": 0.6, "round": "full" },
+    { "box": [27, 64, 24, 4], "fill": "onSurfaceVariant", "opacity": 0.6, "round": "full" },
+    { "icon": "edit", "at": [72, 72, 28], "fill": "tertiary" }
+  ],
   "enabledByDefault": true,
   "parts": { "shell": "shell.wasm", "app": "app.wasm" },
   "contributes": {

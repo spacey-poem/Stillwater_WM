@@ -71,7 +71,8 @@ bool inside(const ms_rect &r, double x, double y) { return x >= r.x && y >= r.y 
 // Ours if the core can take the strip's geometry from us (camera_params
 // came with MS_TAKE_OVERVIEW).
 void Interface::setupOverview() {
-    ownsOverview_ = host.cameraParams(nullptr);
+    ownsOverview_ = host.canCameraParams();
+    host.cameraParams(nullptr);
     overviewParams();
     ensureBackdropShadow();
 }
@@ -84,6 +85,7 @@ ms_rect Interface::backdropFrame() const {
     const int W = world.output.rect.w, H = world.output.rect.h;
     const ms_rect u = world.output.usable;
     if (u.w <= 0 || u.h <= 0) return {0, 0, W, H};
+    if (styleStripPx()) return {0, 0, W, H};  // a strip and a dock: nothing runs along an edge
     int x0 = 0, y0 = 0, x1 = W, y1 = H;
     if (topBarLayout()) y0 = std::clamp(u.y, 0, H / 2);
     if (sideBarStyle()) {
@@ -137,7 +139,7 @@ bool Interface::ensureBackdropShadow() {
         const int rw = std::max(1, static_cast<int>(std::lround((r.x + r.w) * sx)) - rx);
         const int rh = std::max(1, static_cast<int>(std::lround((r.y + r.h) * sy)) - ry);
         const std::vector<uint8_t> px = renderBackdropShadowRect(pw, ph, rx, ry, rw, rh);
-        if (!host.nodePixels(ov_.shadow[i], rw, rh, px.data())) ok = false;
+        host.nodePixels(ov_.shadow[i], rw, rh, px.data());
     }
     if (ok) {
         ov_.shadowW = W;
@@ -273,6 +275,7 @@ void Interface::openOverview() {
     ov_.pressed = false;
     ov_.selected = 0;
     ov_.open = true;
+    overviewChrome();  // the backdrop, before anything shrinks away from it
     // Carrying one already: on into its own zoomed-out view, which the
     // overview now keeps open after the drop.
     if (drag_.phase == Drag::Dragging) {
@@ -386,7 +389,7 @@ void Interface::overviewPress(double x, double y) {
     ov_.pressWindow = preview ? outShownWindowAt(preview, lx, ly) : overviewWindowAt(x, y);
     if (!ov_.pressWindow || !onMoveRequest(ov_.pressWindow)) return;
     drag_.fromPreview = preview != 0;
-    if (!host.pointerGrabBegin()) drag_ = Drag{};
+    host.pointerGrabBegin();
 }
 
 void Interface::overviewClick(double x, double y) {
@@ -519,7 +522,7 @@ void Interface::overviewRing() {
         if (auto t = tiles_.find(w->workspace); t != tiles_.end())
             for (auto &[id, tr] : tileRects(t->second))
                 if (id == w->id) r = tr;
-    if (w->fullscreen() || w->maximized()) r = {0, 0, world.output.rect.w, world.output.rect.h};
+    if (w->fullscreen() || w->maximized()) r = coverBox(*w);
     const int pad = static_cast<int>(kRingPx);
     const ui::Rgba c = themePalette().primary;
     Node n;
@@ -547,9 +550,9 @@ void Interface::overviewRing() {
 // the touchpad moves the strip with the fingers along it (sideways for a
 // row, up and down for a column) and settles when they lift. Over the dock
 // in the overview it's the dock's.
-bool Interface::onAxis(double dx, double dy, int32_t /*v120x*/, int32_t v120y, uint32_t source) {
+bool Interface::onAxis(double dx, double dy, int32_t v120x, int32_t v120y, uint32_t source) {
     if (overlayAxis(dy, v120y, source)) return true;
-    if (shotAxis(dy, v120y, source)) return true;
+    if (shotAxis(dx, dy, v120x, v120y, source)) return true;
     if (notifyAxis(dy, v120y, source)) return true;
     if (skiaBarAxis(dy, v120y, source)) return true;
     if (desktopAxis(dy, v120y, source)) return true;
@@ -599,6 +602,13 @@ void Interface::overviewSwipeBegin() {
     ov_.swipeP = viewProgress();
     ov_.swipeV = 0.f;
     ov_.swipeTime = std::chrono::steady_clock::now();
+    overviewSwipeCamera();
+}
+
+// The core goes on with the fingers from here.
+void Interface::overviewSwipeCamera() {
+    const double per = (kViewZoom - 1.0) / kSwipeTravel;
+    host.cameraFollow({swipe_.acc[0], swipe_.acc[1], 0, 0, ov_.camera, ov_.camera, float(per * swipe_.towardX), float(per * swipe_.towardY), kViewZoom, 1.f});
     host.camera(ov_.camera, 1.f + (kViewZoom - 1.f) * ov_.swipeP, true);
 }
 
@@ -610,7 +620,7 @@ void Interface::overviewSwipeMove(double d) {
     const float dt = std::chrono::duration<float>(now - ov_.swipeTime).count();
     if (dt > 0.0005f) ov_.swipeV = 0.6f * dp / dt + 0.4f * ov_.swipeV;
     ov_.swipeTime = now;
-    host.camera(ov_.camera, 1.f + (kViewZoom - 1.f) * ov_.swipeP, true);
+    overviewSwipeCamera();
 }
 
 void Interface::overviewSwipeEnd() {
@@ -671,7 +681,8 @@ void Interface::overviewLabels(float open) {
             int pw = 0, ph = 0;
             const std::vector<uint8_t> px = ui::labelPixels(gpu_->ui(600), std::to_string(number), kLabelFont, kLabelH, P.colorOnPrimaryContainer,
                                                             ui::alpha(P.primaryContainer, 0.92f), static_cast<float>(scale), lw, lh, pw, ph);
-            if (px.empty() || !host.nodePixels(L.node, pw, ph, px.data())) continue;
+            if (px.empty()) continue;
+            host.nodePixels(L.node, pw, ph, px.data());
             L.number = number;
             L.themeStamp = stamp;
             L.w = static_cast<int>(std::lround(lw));
@@ -694,7 +705,7 @@ void Interface::overviewLabels(float open) {
 void Interface::overviewChrome() {
     if (!ownsOverview_) return;
     const float open = viewProgress();
-    if (open <= 0.f && ov_.chromeOpen <= 0.f) return;
+    if (open <= 0.f && ov_.chromeOpen <= 0.f && !ov_.open && !ov_.backdropShown) return;
     ov_.chromeOpen = open;
     const int W = world.output.rect.w, H = world.output.rect.h;
     const ui::kit::Palette &P = themePalette();
@@ -714,14 +725,13 @@ void Interface::overviewChrome() {
             bw = 1920;
         }
         const std::vector<uint8_t> px = renderGradient(splash_, bw, bh);
-        if (host.nodePixels(ov_.backdrop, bw, bh, px.data())) {
-            ov_.gradientW = W;
-            ov_.gradientH = H;
-            ov_.gradientOf = splash_;
-        }
+        host.nodePixels(ov_.backdrop, bw, bh, px.data());
+        ov_.gradientW = W;
+        ov_.gradientH = H;
+        ov_.gradientOf = splash_;
     }
     ensureBackdropShadow();
-    const bool shown = open > 0.f;
+    const bool shown = open > 0.f || ov_.open;  // there before the zoom starts: the core needn't wait for it
     const ms_rect full{0, 0, W, H};
     if (shown != ov_.backdropShown || !(full == ov_.backdropSent)) {
         Node b;

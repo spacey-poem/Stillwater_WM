@@ -1,0 +1,22 @@
+# Sandboxed package inspector plugin (pkg-inspector.wasm, world files-archive).
+# Parses .deb, .rpm, .flatpakref, and .flatpakrepo in pure Rust over host-issued O_RDONLY handles.
+[package]
+name = "stillwater-pkg-inspector"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+wit-bindgen = "0.64"
+flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
+lzma-rust2 = { version = "0.15", default-features = false, features = ["std", "xz"] }
+tar = { version = "0.4", default-features = false }
+
+[profile.release]
+opt-level = "s"
+panic = "abort"
+
+[workspace]

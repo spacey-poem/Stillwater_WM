@@ -290,6 +290,17 @@ impl NodePicture {
     }
 }
 
+/// How the bars' and popouts' glass sees a window or a node (host glass_view).
+#[derive(Default, Clone, Copy, PartialEq, Debug)]
+pub enum GlassView {
+    #[default]
+    Seen,
+    /// Not at all: a stand-in is there for it.
+    Unseen,
+    /// A stand-in: in that glass, and nowhere else.
+    Only,
+}
+
 /// The properties a plugin took over for one surface; `None` = the
 /// fallback policy decides.
 #[derive(Default, Clone, PartialEq)]
@@ -315,6 +326,8 @@ pub struct ItemProps {
     pub content_opacity: Option<f32>,
     pub space: Option<Space>,
     pub passthrough: Option<bool>,
+    /// MS_INPUT_KEYLESS (Wm::keyless).
+    pub keyless: bool,
     pub configure: Option<(i32, i32)>,
     pub shadow: Option<bool>,
     /// The rounded rect (item-local) its shadow, material and rim are
@@ -323,6 +336,10 @@ pub struct ItemProps {
     /// item_glass_boxes: where its glass is (item-local rects); None: all
     /// of it.
     pub glass_boxes: Option<Vec<[f32; 4]>>,
+    /// item_frame: the plugin's titlebar, this many logical px over the window (0: none).
+    pub frame_top: f32,
+    /// item_frame: a radius per corner (logical px), for its content and glass.
+    pub corners: Option<[f32; 4]>,
     /// Scales its shadow (layer-shadow's alpha).
     pub shadow_strength: Option<f32>,
     pub reveal: Option<Reveal>,
@@ -333,6 +350,11 @@ pub struct ItemProps {
     pub cover: Option<f32>,
     /// item_edge_outline: its declared outline, item px (its reveal's).
     pub edge: Option<EdgeOutline>,
+    pub glass_view: GlassView,
+    /// node_follow on a window: where the pointer was for its next rect; and, while it goes with the
+    /// pointer, the rect as given and that place.
+    pub follow_from: Option<(f64, f64)>,
+    pub follow: Option<([f32; 4], (f64, f64))>,
 }
 
 impl ItemProps {
@@ -347,15 +369,19 @@ impl ItemProps {
             && self.content_opacity.is_none()
             && self.space.is_none()
             && self.passthrough.is_none()
+            && !self.keyless
             && self.configure.is_none()
             && self.shadow.is_none()
             && self.shape.is_none()
             && self.glass_boxes.is_none()
+            && self.corners.is_none()
+            && self.frame_top == 0.0
             && self.shadow_strength.is_none()
             && self.reveal.is_none()
             && self.fx_opacity.is_none()
             && self.cover.is_none()
             && self.edge.is_none()
+            && self.glass_view == GlassView::Seen
     }
 
     pub fn animating(&self) -> bool {
@@ -402,6 +428,8 @@ pub struct Node {
     pub space: Space,
     pub material: Material,
     pub desktop: bool,
+    /// Captures get a plain box in its place (MS_NODE_SET_PRIVATE).
+    pub private: bool,
     pub rim: bool,
     pub shadow: bool,
     pub ring_px: f32,
@@ -418,6 +446,10 @@ pub struct Node {
     pub drop_target: bool,
     /// SNAPSHOT: the picture (node_snapshot) and its serial.
     pub picture: Option<(smithay::backend::renderer::gles::GlesTexture, u64)>,
+    /// SNAPSHOT: the window the picture is of (capture_hidden), if one.
+    pub picture_win: Option<u64>,
+    /// SNAPSHOT: whose desk it shows (node_desk): the login screen's only, and drawn over its lock.
+    pub desk: Option<u32>,
     /// SNAPSHOT: held still and clipped (node_picture), else stretched.
     pub placement: Option<NodePicture>,
     /// SNAPSHOT: the part of the texture that is the picture (uv).
@@ -455,6 +487,31 @@ pub struct Node {
     /// rect's: a canvas zoomed (its rect springing smaller than the texture) keeps its box in the
     /// texture's own px, box and texture scaling together.
     pub reveal_size: Option<(f32, f32)>,
+    /// glass_view; a stand-in's (Only) node it is placed by (0: itself) and
+    /// how far it reaches past that one's rect (logical px).
+    pub glass_view: GlassView,
+    pub stands_for: (u64, f32),
+    /// node_follow: where the pointer was for its next rect, and whether it goes with the pointer now.
+    pub follow_from: Option<(f64, f64)>,
+    pub follows: bool,
+}
+
+impl Node {
+    /// All of it, by so much: where it is and where it is going.
+    pub fn shift(&mut self, dx: f32, dy: f32) {
+        let by = |r: &mut RectSpring| {
+            r.x.value += dx;
+            r.x.target += dx;
+            r.y.value += dy;
+            r.y.target += dy;
+        };
+        by(&mut self.rect);
+        if let Some(p) = &mut self.placement {
+            p.picture[0] += dx;
+            p.picture[1] += dy;
+            by(&mut p.clip);
+        }
+    }
 }
 
 /// How many paints back an output's canvas element can catch up from
@@ -498,6 +555,18 @@ pub struct Canvas {
     /// The paint that is out: its buffer (index in `ring`), the rects asked
     /// for, whether whole, and the GLsync handed with it (deleted at ready).
     pub in_flight: Option<InFlight>,
+    /// Painted by another process (canvas_buffer, canvas_show).
+    pub outer: Outer,
+}
+
+/// A canvas's buffers of another process: what `texture` is one of.
+#[derive(Default)]
+pub struct Outer {
+    pub buffers: Vec<(u32, smithay::backend::renderer::gles::GlesTexture)>,
+    /// The one shown.
+    pub front: u32,
+    /// (shown, freed) to be told of before the next frame.
+    pub told: Vec<(u32, u32)>,
 }
 
 /// One texture of an async canvas's ring.
@@ -517,6 +586,11 @@ pub struct InFlight {
 impl Canvas {
     pub fn pending(&self) -> bool {
         self.size.0 > 0 && self.in_flight.is_none() && (self.whole || !self.dirty.is_empty() || self.texture.is_none())
+    }
+
+    /// Something of it waits to be shown or painted.
+    pub fn held(&self) -> bool {
+        self.pending() || !self.outer.told.is_empty()
     }
 
     /// Async and not composing (a compose canvas is always painted in place).
@@ -542,6 +616,7 @@ impl Node {
             space: Space::Screen,
             material: Material::None,
             desktop: false,
+            private: false,
             rim: false,
             shadow: false,
             ring_px: 2.0,
@@ -549,8 +624,10 @@ impl Node {
             hole_radius: 0.0,
             icon: String::new(),
             picture: None,
+            picture_win: None,
             placement: None,
             picture_uv: [0.0, 0.0, 1.0, 1.0],
+            desk: None,
             catch_pointer: false,
             catch_rects: None,
             drop_target: false,
@@ -568,6 +645,10 @@ impl Node {
             edge: None,
             reveal: None,
             reveal_size: None,
+            glass_view: GlassView::Seen,
+            stands_for: (0, 0.0),
+            follow_from: None,
+            follows: false,
         }
     }
 
@@ -614,7 +695,7 @@ pub struct Entry {
     pub desktop: bool,
     pub z: f32,
     /// Tie-break for equal heights: the old fixed stacking order.
-    band: u8,
+    pub band: u8,
     /// Where it is drawn in the stack, if not at its height (ms_item
     /// order: a bar under window flights that still shadows as a popout).
     pub order: Option<f32>,
@@ -736,7 +817,8 @@ const BAND_PHANTOMS: u8 = 4;
 const BAND_TOP: u8 = 5;
 const BAND_CARRIED: u8 = 6;
 const BAND_CARD: u8 = 7;
-const BAND_FULLSCREEN: u8 = 8;
+/// A window at rest in full screen (render::cover).
+pub const BAND_FULLSCREEN: u8 = 8;
 const BAND_OVERLAY: u8 = 9;
 const BAND_INPUT: u8 = 10;
 
@@ -800,6 +882,16 @@ pub fn build(wm: &Wm, cfg: &ShadowConfig, output: &Output, primary: bool) -> Vec
             e.gain = wm.shroud.gain(None);
             out.push(e);
         }
+        // The people page's pictures (desk_pictures.rs), on the login screen.
+        for (id, n) in wm.nodes.iter().filter(|(_, n)| primary && n.placed && n.desk.is_some()) {
+            let r = landed(&n.rect, &n.land, (0.0, 0.0), 1.0, grid);
+            let mut e = bare(What::Node(*id), n.z.value.max(0.1), BAND_INPUT, r);
+            (e.radius, e.alpha) = (n.radius, n.opacity.value.clamp(0.0, 1.0));
+            if e.alpha > 0.002 {
+                out.push(e);
+            }
+        }
+        out.sort_by(|a, b| a.z.total_cmp(&b.z));
         return out;
     }
     let glass_rule = wm.tuning.glass_windows;
@@ -1076,46 +1168,65 @@ pub fn build(wm: &Wm, cfg: &ShadowConfig, output: &Output, primary: bool) -> Vec
             if !n.placed {
                 continue;
             }
-            let alpha = n.opacity.value.clamp(0.0, 1.0);
+            // A stand-in goes where the node it is there for goes, on the main output only.
+            let mut by = n;
+            if n.glass_view == GlassView::Only {
+                if !primary {
+                    continue;
+                }
+                if n.stands_for.0 != 0 {
+                    let Some(o) = wm.nodes.get(&n.stands_for.0).filter(|o| o.placed) else { continue };
+                    by = o;
+                }
+            }
+            let mut alpha = n.opacity.value.clamp(0.0, 1.0);
+            if !std::ptr::eq(by, n) {
+                alpha *= by.opacity.value.clamp(0.0, 1.0);
+            }
             if alpha <= 0.002 {
                 continue;
             }
             // Attached: in its item's own px, at its height plus the node's.
             // `nr`: its own rect now (its px, landed), which its shapes and reveal are relative to.
-            let (rect, zoom, radius_k, z, order, nr) = match &n.attach {
+            let (mut rect, zoom, radius_k, z, order, nr) = match &by.attach {
                 Some(sid) => {
                     let Some(it) = out[..items].iter().find(|e| entry_surface(wm, e).as_ref() == Some(sid)) else { continue };
                     let [ox, oy, kx, ky] = it.local.unwrap_or([it.rect[0], it.rect[1], 1.0, 1.0]);
                     let zoom = if (kx - 1.0).abs() < 1e-3 && (ky - 1.0).abs() < 1e-3 { 1.0 } else { kx };
-                    let r = landed(&n.rect, &n.land, (ox, oy), zoom, grid);
-                    ([ox + r[0] * kx, oy + r[1] * ky, r[2] * kx, r[3] * ky], it.zoom, kx.min(ky), it.z + n.z.value, it.order.map(|o| o + n.z.value), r)
+                    let r = landed(&by.rect, &by.land, (ox, oy), zoom, grid);
+                    ([ox + r[0] * kx, oy + r[1] * ky, r[2] * kx, r[3] * ky], it.zoom, kx.min(ky), it.z + by.z.value, it.order.map(|o| o + by.z.value), r)
                 }
-                None => match n.space {
+                None => match by.space {
                     Space::Output(o) if wm.extra_output(o).is_some() => {
                         if o != extra_id {
                             continue;
                         }
-                        let r = landed(&n.rect, &n.land, (0.0, 0.0), 1.0, grid);
-                        (r, 1.0, 1.0, n.z.value, n.order, r)
+                        let r = landed(&by.rect, &by.land, (0.0, 0.0), 1.0, grid);
+                        (r, 1.0, 1.0, by.z.value, by.order, r)
                     }
                     _ if extra_id != 0 => {
-                        if !(n.span && n.space == Space::Screen) {
+                        if !(by.span && by.space == Space::Screen) {
                             continue;
                         }
-                        let own = landed(&n.rect, &n.land, (0.0, 0.0), 1.0, grid);
+                        let own = landed(&by.rect, &by.land, (0.0, 0.0), 1.0, grid);
                         let r = [own[0] - extra_loc.0, own[1] - extra_loc.1, own[2], own[3]];
                         if r[0] >= extra_size.0 || r[1] >= extra_size.1 || r[0] + r[2] <= 0.0 || r[1] + r[3] <= 0.0 {
                             continue;
                         }
-                        (r, 1.0, 1.0, n.z.value, n.order, own)
+                        (r, 1.0, 1.0, by.z.value, by.order, own)
                     }
                     _ => {
-                        let zoom = wm.space_zoom(n.space);
-                        let own = landed(&n.rect, &n.land, (0.0, 0.0), zoom, grid);
-                        (wm.map_space(n.space, own), zoom, zoom, n.z.value, n.order, own)
+                        let zoom = wm.space_zoom(by.space);
+                        let own = landed(&by.rect, &by.land, (0.0, 0.0), zoom, grid);
+                        (wm.map_space(by.space, own), zoom, zoom, by.z.value, by.order, own)
                     }
                 },
             };
+            if !std::ptr::eq(by, n) {
+                let p = n.stands_for.1;
+                let (kx, ky) = (rect[2] / nr[2].max(1.0) * p, rect[3] / nr[3].max(1.0) * p);
+                rect = [rect[0] - kx, rect[1] - ky, rect[2] + 2.0 * kx, rect[3] + 2.0 * ky];
+            }
             let mut entry = Entry {
                 what: What::Node(*id),
                 // Below z 0: part of the desktop, under its layers; or tagged desktop.
@@ -1178,7 +1289,7 @@ pub fn build(wm: &Wm, cfg: &ShadowConfig, output: &Output, primary: bool) -> Vec
                 entry.edge = Some(std::sync::Arc::new(eo.mapped((entry.rect[0], entry.rect[1]), kx, ky)));
             }
             match (&n.reveal, &n.shapes) {
-                (Some(rv), _) => apply_reveal(&mut entry, rv, n.reveal_size.unwrap_or((nr[2], nr[3])), false, grid),
+                (Some(rv), _) => apply_reveal(&mut entry, rv, n.reveal_size.unwrap_or((nr[2], nr[3])), 0.0, false, grid),
                 // Its bodies, in the node's own px to the screen.
                 (None, Some(ss)) => {
                     let kx = if nr[2] > 0.0 { entry.rect[2] / nr[2] } else { 1.0 };
@@ -1475,7 +1586,8 @@ pub fn landed(r: &RectSpring, land: &Land, origin: (f32, f32), zoom: f32, grid: 
 
 /// A reveal's box, content cut, outline and fill on an entry. `size`: the
 /// px the reveal's coordinates are relative to (a surface's, a node's own).
-fn apply_reveal(e: &mut Entry, rv: &Reveal, size: (f32, f32), follow: bool, grid: f32) {
+/// `top`: px of them over it that are its too (its titlebar, the plugin's).
+fn apply_reveal(e: &mut Entry, rv: &Reveal, size: (f32, f32), top: f32, follow: bool, grid: f32) {
     let kx = if size.0 > 0.0 { e.rect[2] / size.0 } else { 1.0 };
     let ky = if size.1 > 0.0 { e.rect[3] / size.1 } else { 1.0 };
     let map = |s: [f32; 4]| [e.rect[0] + s[0] * kx, e.rect[1] + s[1] * ky, s[2].max(0.0) * kx, s[3].max(0.0) * ky];
@@ -1509,7 +1621,8 @@ fn apply_reveal(e: &mut Entry, rv: &Reveal, size: (f32, f32), follow: bool, grid
     // a box that starts beside it, a popout's button outside it.)
     if follow {
         e.rect[0] += follow_edge(e.rect[0], e.rect[2], b[0], b[2]);
-        e.rect[1] += follow_edge(e.rect[1], e.rect[3], b[1], b[3]);
+        let top = top * ky;
+        e.rect[1] += follow_edge(e.rect[1] - top, e.rect[3] + top, b[1], b[3]);
     }
 }
 
@@ -1542,7 +1655,12 @@ fn apply(e: &mut Entry, p: &ItemProps, size: (f32, f32), grid: f32) {
     if let Some(rv) = &p.reveal {
         // (In its rect's px the box is where the plugin wants it: a surface lagging its rect isn't
         // dragged along by it, then snapped back when the reveal ends.)
-        apply_reveal(e, rv, size, !rect_px, grid);
+        apply_reveal(e, rv, size, p.frame_top, !rect_px, grid);
+    }
+    // Its corners one by one (a reveal has a shape of its own).
+    if let Some(c) = p.corners.filter(|_| p.reveal.is_none()) {
+        e.outline = Some(Outline { corners: c.map(|c| c * e.zoom), join: None, fillet: 0.0, cut: false });
+        e.content_outline = true;
     }
     if let Some(a) = p.shadow_strength {
         e.shadow_alpha = a;
@@ -1662,6 +1780,8 @@ mod tests {
         assert_eq!(follow_edge(0.0, 100.0, -20.0, 50.0), -20.0); // past the near edge
         assert_eq!(follow_edge(0.0, 100.0, 500.0, 40.0), 440.0); // flown off it
         assert_eq!(follow_edge(0.0, 100.0, -10.0, 140.0), 30.0); // bigger: the farther edge
+        // With a titlebar of 52 px over it: the two whole stay where they are.
+        assert_eq!(follow_edge(0.0 - 52.0, 100.0 + 52.0, -52.0, 152.0), 0.0);
     }
 
     use super::landed;

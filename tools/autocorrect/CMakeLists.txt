@@ -63,13 +63,16 @@ set(MYSHELL_WASM_LIB "${MYSHELL_WASM_SRC}" CACHE FILEPATH "Where autocorrect ope
 add_executable(myshell-autocorrect
     main.c
     im_bridge.cpp
+    personal.cpp
     popout.c
     dict.c
     corrector.c
     fixes.c
+    rules.cpp
     learn.c
     decide.c
     pairs.c
+    typed.c
     ${IM_SOURCE}
     ${IM_HEADER}
     ${POPOUT_PROTO_SOURCES}
@@ -85,28 +88,32 @@ target_link_libraries(myshell-autocorrect PRIVATE sw::plugins ${WAYLAND_CLIENT_L
 target_compile_options(myshell-autocorrect PRIVATE ${WAYLAND_CLIENT_CFLAGS_OTHER} ${PANGOCAIRO_CFLAGS_OTHER})
 target_compile_definitions(myshell-autocorrect PRIVATE MYSHELL_WASM_LIB="${MYSHELL_WASM_LIB}")
 
-# The corrector's lexicon and known-fixes table (data/gen-freq.py and
-# data/gen-fixes.py regenerate them) — path baked in at build time.
-# install.sh installs data/en_US.freq, data/fixes.txt and the scripts there.
-set(MYSHELL_AUTOCORRECT_DATA_DIR /usr/local/share/myshell-autocorrect CACHE PATH "myshell-autocorrect's lexicon and fixes table")
-set(AUTOCORRECT_DATA_DIR ${MYSHELL_AUTOCORRECT_DATA_DIR})
-target_compile_definitions(myshell-autocorrect PRIVATE
-    AUTOCORRECT_DATA_DIR="${AUTOCORRECT_DATA_DIR}")
-
+# What the built-in goes by, English (data/gen-freq.py and data/gen-fixes.py regenerate its words and fixes).
+set(ENGLISH_DIR ${CMAKE_CURRENT_SOURCE_DIR}/data)
+set(ENGINE dict.c corrector.c fixes.c rules.cpp)
 
 # Offline accuracy/false-positive harness — see eval/ac-eval.c. Not built
 # by default or installed:
 #   eval/fetch-data.sh && cmake --build <dir> --target ac-eval && <dir>/ac-eval
 add_executable(ac-eval EXCLUDE_FROM_ALL
     eval/ac-eval.c
-    dict.c
-    corrector.c
-    fixes.c
+    ${ENGINE}
 )
 target_compile_definitions(ac-eval PRIVATE
     EVAL_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/eval/data"
-    EVAL_LEXICON_DIR="${CMAKE_CURRENT_SOURCE_DIR}/data")
-target_link_libraries(ac-eval PRIVATE m ${CMAKE_DL_LIBS})
+    EVAL_LEXICON_DIR="${ENGLISH_DIR}")
+target_link_libraries(ac-eval PRIVATE sw::util m ${CMAKE_DL_LIBS})
+
+# This engine's answers for a list of words, to compare with the one packs carry — see eval/engine-dump.c.
+add_executable(engine-dump EXCLUDE_FROM_ALL eval/engine-dump.c ${ENGINE})
+target_link_libraries(engine-dump PRIVATE sw::util m ${CMAKE_DL_LIBS})
+
+# A pack's files broken at random — see eval/files-fuzz.c.
+add_executable(files-fuzz EXCLUDE_FROM_ALL eval/files-fuzz.c ${ENGINE})
+target_compile_definitions(files-fuzz PRIVATE EVAL_LEXICON_DIR="${ENGLISH_DIR}")
+target_compile_options(files-fuzz PRIVATE -fsanitize=address,undefined -fno-sanitize-recover=all -g)
+target_link_options(files-fuzz PRIVATE -fsanitize=address,undefined)
+target_link_libraries(files-fuzz PRIVATE sw::util m ${CMAKE_DL_LIBS})
 
 # learn.c's rules against a fake clock — see eval/learn-test.c. Not built
 # by default:  cmake --build <dir> --target learn-test && <dir>/learn-test $(mktemp -d)
@@ -114,6 +121,18 @@ add_executable(learn-test EXCLUDE_FROM_ALL
     eval/learn-test.c
     learn.c
 )
+
+# Finding words and correcting them in any script, and typed.c (what counts
+# as typing) — see eval/decide-test.c. Not built by default:
+#   cmake --build <dir> --target decide-test && <dir>/decide-test
+add_executable(decide-test EXCLUDE_FROM_ALL
+    eval/decide-test.c
+    decide.c
+    ${ENGINE}
+    typed.c
+)
+target_compile_definitions(decide-test PRIVATE EVAL_LEXICON_DIR="${ENGLISH_DIR}")
+target_link_libraries(decide-test PRIVATE sw::util m ${CMAKE_DL_LIBS})
 
 # pairs.c (auto-closed brackets) against scripted text states — see
 # eval/pairs-test.c. Not built by default:
@@ -129,14 +148,12 @@ add_executable(pairs-test EXCLUDE_FROM_ALL
 add_executable(sentence-eval EXCLUDE_FROM_ALL
     eval/sentence-eval.c
     decide.c
-    corrector.c
-    dict.c
-    fixes.c
+    ${ENGINE}
 )
 target_compile_definitions(sentence-eval PRIVATE
     EVAL_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/eval/data"
-    EVAL_LEXICON_DIR="${CMAKE_CURRENT_SOURCE_DIR}/data")
-target_link_libraries(sentence-eval PRIVATE m ${CMAKE_DL_LIBS})
+    EVAL_LEXICON_DIR="${ENGLISH_DIR}")
+target_link_libraries(sentence-eval PRIVATE sw::util m ${CMAKE_DL_LIBS})
 
 # Renders sample popouts to a PNG (popout.c's drawing only) — see
 # eval/popout-render-test.c. Not built by default.
@@ -150,9 +167,8 @@ target_link_libraries(popout-render-test PRIVATE ${WAYLAND_CLIENT_LIBRARIES} ${P
 add_executable(ime-test EXCLUDE_FROM_ALL
     eval/ime-test.c
     im_bridge.cpp
-    dict.c
-    corrector.c
-    fixes.c
+    decide.c
+    ${ENGINE}
 )
 target_include_directories(ime-test PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/../../crates/plugin-runtime/include
@@ -161,6 +177,12 @@ target_link_libraries(ime-test PRIVATE sw::plugins m ${CMAKE_DL_LIBS})
 target_compile_definitions(ime-test PRIVATE
     MYSHELL_WASM_LIB="${MYSHELL_WASM_LIB}"
     IME_STARTER_OUT_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../../sdk/examples/ime-starter/out/org.example.lang.ime-starter"
+    # FEATURES=faults sdk/examples/corrector-starter/build.sh build/corrector-faults
+    CORRECTOR_STARTER_OUT_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../../build/corrector-faults/org.example.lang.corrector-starter"
+    # packages/lang-*/build.sh
+    PACKS_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../../build/plugin-pkg"
+    # packages/fetch-downloads.sh packages/lang-de-de
+    DOWNLOADS_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../../build/pack-downloads"
 )
 
 # eval/ime-live-test.c (end to end inside the MyShell repo's wlroots

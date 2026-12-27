@@ -1,14 +1,14 @@
-// org.myshell.Player, served by the plugin itself (sd-bus), in place of the
-// MyShell repo's myshell-player process (player/playerhost.h). The apps'
+// org.myshell.Player, the system's video player, as its process serves it (sd-bus):
+// stillwater-app running packages/player (tools/app-host/player.*), started by D-Bus
+// when an app opens a video. The apps'
 // client (stillwater::VideoPlayer, sdk/src/videoplayer.cpp) is unchanged: the
 // same object (/org/myshell/Player), the same methods and signals.
 //
 // Only the bus side lives here, as services/notify_daemon.hpp: a thread with
 // its own session-bus connection claims the name, answers every method at
 // once (they all return nothing) and queues what it was asked for as a
-// PlayerRequest; the thread writes an eventfd, the plugin watches it
-// (Host::fdWatch) and calls take() on the compositor thread, where the video
-// player (ui/video_glue.cpp) lives. What the player tells its owner goes the
+// PlayerRequest; the thread writes an eventfd, the player's loop watches it
+// and calls take(). What the player tells its owner goes the
 // other way through the emit functions: signals carrying the owner's unique
 // name, which the other apps ignore.
 //
@@ -18,18 +18,17 @@
 // goes, an OwnerGone request closes the stream.
 //
 // (c) It is also the system's media player for the stream (MPRIS, org.mpris.MediaPlayer2.stillwater_video):
-// the compositor thread hands it a snapshot (setMpris) whenever the stream changes; properties are
+// the player hands it a snapshot (setMpris) whenever the stream changes; properties are
 // read from that snapshot (the position moves on from it while playing), and the media controls
 // come back as requests marked `mpris` (Play/Pause/Seek/Volume/Stop/Next/Previous). The name is held
 // only while a stream is open whose owner has no MPRIS of its own (Open's mprisName empty).
 //
-// stop() (or the destructor) wakes and joins the thread, so unload() never
-// leaves one running; the bus name goes with the connection. A reload thus
-// frees the name for a moment: don't install org.myshell.Player.service for
-// the core's session (D-Bus would start myshell-player in that gap).
+// stop() (or the destructor) wakes and joins the thread; the bus name goes with
+// the connection. A process that wants to end gives the name up first (leave()).
 #pragma once
 
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <map>
 #include <mutex>
@@ -42,7 +41,7 @@ namespace stillwater::svc {
 // Open / Load's a{sv} (what the SDK's streamOptions and Owner carry).
 struct PlayerOptions {
     std::string videoUrl, audioUrl, userAgent, title, subtitle, thumb;
-    std::string appId, identity, qml, mprisName;  // Open only: who it is for, and its skin (unused: the skin is the core's)
+    std::string appId, identity, qml, mprisName;  // Open only: who it is for, and its skin (unused: the skin is the player's)
     double start = 0, volume = 100;
     bool paused = false, fullscreen = false;
     std::vector<std::string> mpvOptions;  // "name=value"
@@ -80,8 +79,11 @@ public:
     int fd() const { return notify_; }
     // True once this process owns org.myshell.Player (another may hold it: asked again every 5 s).
     bool registered() const { return registered_; }
-    // On the compositor thread when fd() is readable.
+    // When fd() is readable.
     std::vector<PlayerRequest> take();
+    // Gives the name up, to end: who calls from then on has D-Bus start another player. False (the name is
+    // kept) if something came in meanwhile: take() has it.
+    bool leave();
 
     // Whose stream is open (its unique name; "" none): the owner's departure closes it.
     void setOwner(const std::string &owner);
@@ -101,7 +103,7 @@ public:
     void previousRequested(const std::string &owner);
     void action(const std::string &owner, const std::string &name, const std::string &argument);
 
-    // The MPRIS player's state, from the compositor thread (cheap when nothing but the position moved).
+    // The MPRIS player's state, from the player's thread (cheap when nothing but the position moved).
     void setMpris(const PlayerMpris &m);
 
     // Pauses every playing MPRIS player except `mprisName`, the caller's own and the stream's own.
@@ -109,7 +111,7 @@ public:
 
 private:
     struct Out {
-        enum Kind { Position, Duration, Paused, Fullscreen, Loaded, Ended, Failed, Closed, Next, Previous, Action, PauseOthers } kind = Position;
+        enum Kind { Position, Duration, Paused, Fullscreen, Loaded, Ended, Failed, Closed, Next, Previous, Action, PauseOthers, Leave } kind = Position;
         std::string owner, s1, s2;
         double d = 0;
         bool b = false;
@@ -122,8 +124,8 @@ private:
 
     std::thread thread_;
     std::mutex mu_;
-    std::vector<PlayerRequest> in_;  // bus thread -> compositor
-    std::vector<Out> out_;           // compositor -> bus thread
+    std::vector<PlayerRequest> in_;  // bus thread -> player
+    std::vector<Out> out_;           // player -> bus thread
     std::string owner_;
     bool streaming_ = false;
     std::map<std::string, std::string> activePrefs_;
@@ -134,6 +136,8 @@ private:
     double mprisPositionNow() const;  // under mu_
     std::atomic<bool> quit_{false}, registered_{false};
     int notify_ = -1, wake_ = -1;
+    std::condition_variable left_;
+    int leaving_ = 0;  // under mu_: 1 asked, 2 gone, 3 kept
 };
 
 }  // namespace stillwater::svc

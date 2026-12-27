@@ -56,7 +56,7 @@ const char *Interface::ownerByName(OwnerBy by) {
     }
 }
 
-bool Interface::pidUsable(uint32_t pid) const { return pid > 1 && pid != static_cast<uint32_t>(getpid()) && !isWindowServer(pid); }
+bool Interface::pidUsable(uint32_t pid) const { return pid > 1 && pid != host.corePid() && !isWindowServer(pid); }
 
 // Whether a process's main windows (its dialogs aside, and `except`) are of one app. A browser
 // draws its own windows and every PWA's: there a pid says which program, the app id which app.
@@ -243,6 +243,12 @@ void Interface::dialogNote(uint32_t what, const Window &w) {
                           " (" + ownerByName(d.by) + ")");
         }
     }
+    // The core takes a hidden window's xdg dialogs along; those known only by their process, here.
+    if (ridesOwner(w.id) && !w.captureHidden())
+        if (auto o = world.windows.find(dialogOwner(w.id)); o != world.windows.end() && o->second.captureHidden() && dialogs_[w.id].hideAsked != o->first) {
+            dialogs_[w.id].hideAsked = o->first;  // once: shown again by the person, it stays so
+            host.captureHide(w.id, true);
+        }
     dialogsMinimize(w);
     // Its dialogs (of its own, or of its process) go where it went.
     if (w.minimized() || w.output) return;

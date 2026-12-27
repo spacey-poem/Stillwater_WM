@@ -1,0 +1,19 @@
+[package]
+name = "stillwater-between"
+description = "Keeps a program's windows over a new core: a Wayland server to the program, a client to the core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "stillwater-between"
+path = "src/main.rs"
+
+# Of the Wayland crates only the protocols' tables are used (names, signatures); the wire is our own (wire.rs).
+[dependencies]
+libc = "0.2"
+wayland-backend = "0.3"
+wayland-client = "0.31"
+wayland-scanner = "0.31"
+wayland-protocols = { version = "0.32", features = ["client", "staging", "unstable"] }
+wayland-protocols-wlr = { version = "0.3", features = ["client"] }

@@ -3,12 +3,13 @@
 # ($XDG_RUNTIME_DIR, /tmp/msc-NAME):
 #   scripts/headless-shell.sh -n NAME -t SECS -- "$PWD/scripts/probe/scenario.sh CASE"
 # Cases:
-#   tiles   three kittys (2 per workspace by the spawn limit), then a reload:
+#   tiles   three kittys (as many per workspace as fit it), then a reload:
 #           tiles.txt (before / after), shots
 #   ws      workspaces grow from the desktop and the emptied one goes: ws.txt
 #   drag    the left kitty's titlebar dragged onto the right one: swap
-#   split   the split resize handles: a 2-tile root drag, a 2x2's cross and
-#           a root segment pulled apart (the grid turns): split.txt, split-*.png
+#   split   the split resize handles: the line between two tiles, a 2x2's cross and
+#           one piece of its middle line: split.txt, split-*.png (needs a
+#           screen a 2x2 fits: MYSHELL_CORE_HEADLESS=1920x1200)
 #   zoom    the third kitty dragged to the top edge and dropped on workspace 1
 #   overview  the plugin's overview: toggled, stepped, shut, clicked into:
 #           overview.txt, overview-events.txt, open.png, up.png, ...
@@ -66,7 +67,8 @@
 #           tiling, bottom-right over the kitty, gone in the overview: pip.txt
 #   ssd     a Qt window (asks for server-side decorations) beside a kitty:
 #           the frame, then a click on its close button: ssd.txt, ssd.png
-#   window  CAPTURE_WINDOW of a white-over-black window_probe: window.txt
+#   window  CAPTURE_WINDOW of a white-over-black window_probe: window.txt (run with
+#           MYSHELL_CORE_CAPTURE_ALLOW=<python3's real path>: listed programs only)
 #   capture capture_probe as the monitor (run with MYSHELL_SHELL_EXE set to
 #           it): a grim screenshot, a 3 s wf-recorder session, then grim
 #           blanked: capture.txt, a stranger's view (not advertised), gray.png
@@ -85,6 +87,8 @@ R="$XDG_RUNTIME_DIR"
 M="$MSC_BIN"
 here="$(cd "$(dirname "$0")" && pwd)"
 sock() { python3 "$here/sock.py" "$@"; }
+# No kitty: key_probe (build.sh first), a press anywhere on it its title bar.
+command -v kitty >/dev/null || kitty() { PROBE_MOVE=1 exec "$here/../../build/probe/key_probe" 120; }
 kitties() { for _ in $(seq "$1"); do kitty >/dev/null 2>&1 & sleep 2; done; sleep 1; }
 shots() { local tag=$1 n=$2 gap=$3; for i in $(seq 0 $((n - 1))); do grim "$R/$tag-$i.png"; sleep "$gap"; done; }
 plugin_so="$(dirname "$here")/../build/stillwater/libstillwater-interface.so"
@@ -113,10 +117,10 @@ drag)
     { echo "-- after"; $M msg plugin tiles; } >> "$R/drag.txt" ;;
 split)
     # The split resize handles (roles/split_handles.cpp): two kittys, the
-    # root divider dragged right; four (2x2), the cross dragged, then one
-    # root segment pulled apart (the grid turns: T). split.txt, split-*.png
-    sock 0.5 "SET_MAX_WINDOWS_PER_WORKSPACE 4" "SET_SPAWN_LIMIT 4" >/dev/null
-    centre() { $M msg plugin splits | awk -v k="$1" -v i="$2" '$1==k && $2==i {print int($3+$5/2), int($4+$6/2); exit}'; }
+    # line between them dragged right; four (2x2), the cross dragged, then
+    # one piece of the middle line. split.txt, split-*.png
+    sock 0.5 "SET_MAX_WINDOWS_PER_WORKSPACE 4" >/dev/null
+    centre() { $M msg plugin splits | awk -v k="$1" '$1==k {print int($3+$5/2), int($4+$6/2); exit}'; }
     drag() {  # from x y, to x y
         $M msg pointer "$1" "$2"; sleep 0.2
         $M msg plugin splits | head -1 >> "$R/split.txt"
@@ -129,18 +133,18 @@ split)
     kitties 2
     { echo "-- two"; $M msg plugin tiles; $M msg plugin splits; } > "$R/split.txt"
     grim "$R/split-two.png"
-    read -r x y <<< "$(centre root 0)"
+    read -r x y <<< "$(centre line)"
     drag "$x" "$y" $((x + 200)) "$y"
-    { echo "-- root +200"; $M msg plugin tiles; $M msg plugin splits; } >> "$R/split.txt"
-    grim "$R/split-root.png"
+    { echo "-- line +200"; $M msg plugin tiles; $M msg plugin splits; } >> "$R/split.txt"
+    grim "$R/split-line.png"
     kitties 2
     { echo "-- four (reset)"; $M msg plugin tiles; $M msg plugin splits; } >> "$R/split.txt"
     grim "$R/split-four.png"
-    read -r x y <<< "$(centre center 0)"
+    read -r x y <<< "$(centre cross)"
     drag "$x" "$y" $((x - 150)) $((y + 100))
-    { echo "-- centre -150 +100"; $M msg plugin tiles; $M msg plugin splits; } >> "$R/split.txt"
-    grim "$R/split-centre.png"
-    read -r x y <<< "$(centre segment 0)"
+    { echo "-- cross -150 +100"; $M msg plugin tiles; $M msg plugin splits; } >> "$R/split.txt"
+    grim "$R/split-cross.png"
+    read -r x y <<< "$(centre segment)"
     drag "$x" "$y" $((x + 250)) "$y"
     { echo "-- segment 0 +250"; $M msg plugin tiles; $M msg plugin splits; } >> "$R/split.txt"
     grim "$R/split-segment.png"
@@ -419,14 +423,16 @@ switch)
     typekeys() { for k in "$@"; do $M msg testkey "$k" >/dev/null; sleep 0.05; done; }
     python3 "$here/fake_helper.py" "$R" & sleep 0.5
     kitties 1
-    sock 1 "SWITCH_USER bob" > "$R/switch.txt"; sleep 1.5; grim "$R/prompt.png"
+    # Our PIN, kept by the (fake) helper: the plugin asks it, the lock checks with it.
+    # Before the switch: off screen we get no answers.
+    { echo "-- our PIN"; sock 1 "SET_LOCK_PIN 1234 nope"; sock 1 "SET_LOCK_PIN 1234 secret"; sock 0.5 GET_LOCK_PIN; } > "$R/switch.txt" 2>&1
+    sock 1 "SWITCH_USER bob" >> "$R/switch.txt"; sleep 1.5; grim "$R/prompt.png"
     typekeys 30 48 46 28; sleep 0.3; grim "$R/wrong.png"; sleep 2      # abc Enter
     typekeys 31 18 46 19 18 20 28; sleep 1.5                           # secret Enter
     MYSHELL_TEST_UID=2000 WAYLAND_DISPLAY="$R/bob-wl" kitty >/dev/null 2>&1 & sleep 3
     grim "$R/waiting.png"; sleep 12                                    # no desktop of his: the 15 s hold
     MYSHELL_TEST_UID=2000 grim "$R/theirs.png"
     { echo "-- bob on screen"; MYSHELL_TEST_UID=2000 MYSHELL_WM_SOCKET="$R/bob-wm.sock" python3 "$here/sock.py" 0.5 GET_WINDOWS LIST_USERS; } >> "$R/switch.txt"
-    printf '%s\n4\n' "$(mkpasswd -m yescrypt 1234)" > "$XDG_CONFIG_HOME/myshell/lock-pin"
     MYSHELL_TEST_UID=2000 MYSHELL_WM_SOCKET="$R/bob-wm.sock" python3 "$here/sock.py" 1 "SWITCH_USER $(id -un)" >> "$R/switch.txt"
     sleep 1; MYSHELL_TEST_UID=2000 grim "$R/pin.png"
     typekeys 2 3 4 5; sleep 2                                          # the PIN: no Enter
@@ -554,7 +560,7 @@ j=next(json.loads(l) for l in s.recv(1<<20).decode().splitlines() if l.startswit
 w=[w for ws in j['workspaces'] for w in ws['windows'] if 'ssd' in w['title']][0]; print(w['x'], w['y'], w['width'])" 2>>"$R/ssd.txt")
     echo "qt window at: $W" >> "$R/ssd.txt"
     set -- $W
-    cx=$(( $1 + $3 + 6 - 6 - 4 - 13 )); cy=$(( $2 - 38 + 19 ))
+    cx=$(( $1 + $3 - 22 )); cy=$(( $2 - 26 ))
     $M msg pointer $cx $cy; sleep 0.2; $M msg pointer $cx $cy press; $M msg pointer $cx $cy release
     sleep 1.5; grim "$R/closed.png"; sock 0.5 GET_WINDOWS >> "$R/ssd.txt" ;;
 window)

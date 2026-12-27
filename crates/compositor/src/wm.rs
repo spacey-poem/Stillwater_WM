@@ -3,7 +3,7 @@
 //! compositor draws — each driven by the motion style's spring for it
 //! (motion::Curve), as the original's Window/Server do.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use stillwater_common::ipc::{Effects, Rect, Tuning, WindowInfo};
 use stillwater_common::motion::{self, Curve, RectSpring, Spring, Style};
@@ -230,6 +230,8 @@ pub struct Closing {
     pub blur: bool,
     /// The extra output it was on (Win::output; rect then in its px), 0: the main one.
     pub output: u32,
+    /// The window it is of (capture_hidden).
+    pub win: WinId,
 }
 
 /// A shell popout's hero box (HeroBox): grows from its origin into the
@@ -261,6 +263,55 @@ pub struct Parked {
     /// Where the camera was (a workspace position).
     pub camera: f32,
     pub layers: Vec<(smithay::output::Output, smithay::desktop::LayerSurface)>,
+    /// With an interface of their own (desks.rs): all it had made and set.
+    pub scene: Option<Box<DeskScene>>,
+}
+
+/// What an interface makes of its person's desktop, traded whole with theirs (desks.rs). In C terms: a struct
+/// with the members listed, and a function that swaps each of them with Wm's of the same name.
+macro_rules! desk_scene {
+    ($($field:ident: $t:ty = $init:expr;)*) => {
+        pub struct DeskScene { $(pub $field: $t,)* }
+        impl DeskScene {
+            pub fn new() -> DeskScene { DeskScene { $($field: $init,)* } }
+        }
+        impl Wm {
+            fn swap_scene(&mut self, d: &mut DeskScene) { $(std::mem::swap(&mut self.$field, &mut d.$field);)* }
+        }
+    };
+}
+desk_scene! {
+    camera: Spring = Spring::new(0.0);
+    overview: Spring = Spring::new(0.0);
+    overview_on: bool = false;
+    camera_params: CameraParams = CameraParams::default();
+    slot_before: usize = 0;
+    slot: Spring = Spring::new(0.0);
+    slot_curve: Curve = Curve::Overview;
+    slot_closing_before: usize = 0;
+    slot_closing: Spring = Spring::new(0.0);
+    camera_shift: Spring = Spring::new(0.0);
+    camera_moving: bool = false;
+    camera_events: Vec<bool> = Vec::new();
+    settled: Vec<Settled> = Vec::new();
+    usable: Rectangle<i32, Logical> = Rectangle::from_size((1280, 800).into());
+    vertical: bool = true;
+    closing: Vec<Closing> = Vec::new();
+    layer_anims: HashMap<ObjectId, LayerAnim> = HashMap::new();
+    closing_layers: Vec<ClosingLayer> = Vec::new();
+    hero_origins: HashMap<String, [f32; 4]> = HashMap::new();
+    layer_styles: HashMap<String, stillwater_common::ipc::LayerStyle> = HashMap::new();
+    dock_icons: HashMap<String, Rect> = HashMap::new();
+    reserved: [i32; 4] = [0; 4];
+    items: HashMap<ObjectId, crate::scene::ItemProps> = HashMap::new();
+    nodes: std::collections::BTreeMap<u64, crate::scene::Node> = std::collections::BTreeMap::new();
+    takeover: u32 = 0;
+    shroud: Shroud = Shroud::default();
+    im_pin: Option<Rectangle<i32, Logical>> = None;
+    locked: bool = false;
+    lock_covered: bool = false;
+    lock_surfaces: Vec<(smithay::wayland::session_lock::LockSurface, smithay::output::Output)> = Vec::new();
+    lock_leaving: Vec<(smithay::wayland::session_lock::LockSurface, smithay::output::Output)> = Vec::new();
 }
 
 impl Parked {
@@ -273,6 +324,7 @@ impl Parked {
             focus_history: Vec::new(),
             camera: 0.0,
             layers: Vec::new(),
+            scene: None,
         }
     }
 }
@@ -285,6 +337,10 @@ pub struct Wm {
     /// How many workspaces a user starts with.
     pub initial_workspaces: usize,
     pub wins: Vec<Win>,
+    /// Windows left out of every screen capture (window_capture_hide), their
+    /// dialogs too. An id stays after its window closed (ids are never used
+    /// again): its closing picture is still on screen for a moment.
+    pub capture_hidden: HashSet<WinId>,
     pub next_id: WinId,
     pub tiles: Vec<Dwindle>,
     pub active_ws: usize,
@@ -407,6 +463,7 @@ impl Wm {
             parked: HashMap::new(),
             initial_workspaces: workspaces,
             wins: Vec::new(),
+            capture_hidden: HashSet::new(),
             next_id: 1,
             tiles: (0..workspaces).map(|_| Dwindle::default()).collect(),
             active_ws: 0,
@@ -528,20 +585,27 @@ impl Wm {
         true
     }
 
-    /// Removes the empty workspace `at` (false if anything is still on it,
-    /// or it's the last one); those after it move back one, the camera with them.
+    /// Removes the workspace `at` (false if it's the last one); those after it
+    /// move back one, the camera with them. The interface asks for this of an empty
+    /// one; a window that opened there meanwhile goes to the one before, so that
+    /// both sides go on counting the workspaces alike.
     pub fn remove_workspace(&mut self, at: usize) -> bool {
         let count = self.workspace_count();
-        if count <= 1 || at >= count || self.wins.iter().any(|w| w.ws == at) {
+        if count <= 1 || at >= count {
             return false;
+        }
+        for w in self.wins.iter_mut().filter(|w| w.ws == at) {
+            w.ws = at.saturating_sub(1);
         }
         let on_it = self.active_ws == at;
         self.clear_slot();
         self.tiles.remove(at);
         self.remap_workspaces(|ws| if ws > at { ws - 1 } else { ws });
-        if self.camera.value > at as f32 + 0.5 || (on_it && at == count - 1) {
-            self.camera.value -= 1.0;
-            self.camera.target -= 1.0;
+        // Where it is and where it goes, each by itself: on its way past the removed one, only one of them moves.
+        for v in [&mut self.camera.value, &mut self.camera.target] {
+            if *v > at as f32 + 0.5 || (on_it && at == count - 1) {
+                *v = (*v - 1.0).max(0.0);
+            }
         }
         if on_it {
             self.active_ws = at.min(count - 2);
@@ -558,6 +622,19 @@ impl Wm {
         std::mem::swap(&mut self.active_ws, &mut p.active_ws);
         std::mem::swap(&mut self.focus, &mut p.focus);
         std::mem::swap(&mut self.focus_history, &mut p.focus_history);
+        if let Some(d) = p.scene.as_mut() {
+            self.swap_scene(d);
+        }
+    }
+
+    /// How this desk looks (desks.rs), the window manager's part.
+    pub fn swap_look(&mut self, l: &mut crate::render::Look) {
+        std::mem::swap(&mut self.gaps, &mut l.gaps);
+        std::mem::swap(&mut self.radius, &mut l.radius);
+        std::mem::swap(&mut self.style, &mut l.style);
+        std::mem::swap(&mut self.effects, &mut l.effects);
+        std::mem::swap(&mut self.tuning, &mut l.tuning);
+        self.tuning.scale = l.tuning.scale; // (the monitor's)
     }
 
     /// Runs `f` on `uid`'s parked windows as if they were on screen (a
@@ -602,6 +679,46 @@ impl Wm {
         self.wins.iter().find(|w| w.id == id)
     }
 
+    /// Hides a window, and the dialogs under it, from screen captures, or
+    /// shows them again. None: no such window; else whether anything changed.
+    pub fn set_capture_hidden(&mut self, id: WinId, on: bool) -> Option<bool> {
+        self.get(id)?;
+        let mut family = vec![id];
+        let mut i = 0;
+        while i < family.len() {
+            let Some(surface) = self.get(family[i]).map(|w| w.toplevel().wl_surface().clone()) else { break };
+            for w in &self.wins {
+                if w.toplevel().parent().as_ref() == Some(&surface) && !family.contains(&w.id) {
+                    family.push(w.id);
+                }
+            }
+            i += 1;
+        }
+        let mut changed = false;
+        for f in family {
+            changed |= if on { self.capture_hidden.insert(f) } else { self.capture_hidden.remove(&f) };
+        }
+        Some(changed)
+    }
+
+    /// A window got a parent: a hidden window's dialog is hidden too. True
+    /// if it just became so.
+    pub fn inherit_capture_hidden(&mut self, id: WinId) -> bool {
+        let parent = self.get(id).and_then(|w| w.toplevel().parent()).and_then(|p| self.find_toplevel(&p));
+        parent.is_some_and(|p| self.capture_hidden.contains(&p)) && self.set_capture_hidden(id, true) == Some(true)
+    }
+
+    /// Something hidden from captures may be on screen: a window, or a
+    /// picture of one (closing, minimizing, carried).
+    pub fn has_capture_hidden(&self) -> bool {
+        let hidden = |id: &WinId| self.capture_hidden.contains(id);
+        self.nodes.values().any(|n| n.private)
+            || !self.capture_hidden.is_empty()
+            && (self.wins.iter().any(|w| hidden(&w.id))
+                || self.closing.iter().any(|c| hidden(&c.win))
+                || self.nodes.values().any(|n| n.picture_win.as_ref().is_some_and(hidden)))
+    }
+
     pub fn get_mut(&mut self, id: WinId) -> Option<&mut Win> {
         self.wins.iter_mut().find(|w| w.id == id)
     }
@@ -639,6 +756,27 @@ impl Wm {
     /// The zoom's pivot (output-relative).
     fn pivot(&self) -> (f32, f32) {
         self.camera_params.pivot.unwrap_or((self.output.size.w as f32 / 2.0, self.output.size.h as f32 / 2.0))
+    }
+
+    /// What to_screen() goes by, for the plugin's own arithmetic (plugin.h ms_strip_now). Not the
+    /// last fraction of a pixel (`land`).
+    pub fn strip_now(&self) -> crate::plugin::abi::MsStripNow {
+        let (pivot_x, pivot_y) = self.pivot();
+        crate::plugin::abi::MsStripNow {
+            count: self.workspace_count() as u32,
+            horizontal: !self.vertical as u32,
+            w: self.output.size.w as f32,
+            h: self.output.size.h as f32,
+            pivot_x,
+            pivot_y,
+            zoom: self.zoom(),
+            camera: self.camera.value,
+            step: self.step_now(),
+            slot_before: self.slot_before as u32,
+            slot_closing_before: self.slot_closing_before as u32,
+            slot: self.slot.value,
+            slot_closing: self.slot_closing.value,
+        }
     }
 
     /// Where `r` (output-relative, workspace `ws` at rest) is on screen
@@ -1000,7 +1138,9 @@ impl Wm {
             w.target = target;
             // An instant placement lands even on the target it's already
             // springing toward (a plugin taking over a window mid-move).
-            if (moved || instant) && w.mapped && !w.opening {
+            // While it opens too (its scale is about whatever the rect is): `target` is the new one
+            // from here on, so a move left out now would never be made up for.
+            if (moved || instant) && w.mapped {
                 let was = w.rect.target();
                 w.rect.set_target(target_f);
                 if !anim_on || w.grabbed || instant {
@@ -1118,6 +1258,15 @@ impl Wm {
         })
     }
 
+    /// The smallest size its client says it can take (xdg_toplevel.set_min_size), 0 where it says none.
+    pub fn min_size(&self, id: WinId) -> Option<Size<i32, Logical>> {
+        self.get(id).map(|w| {
+            with_states(w.toplevel().wl_surface(), |states| {
+                states.cached_state.get::<smithay::wayland::shell::xdg::SurfaceCachedState>().current().min_size
+            })
+        })
+    }
+
     /// The first commit (no buffer yet, its min/max size known): a fixed-size window floats
     /// now, before the plugin sees it, so it is never tiled first and floated as it maps (its
     /// neighbours shrinking for it and growing back).
@@ -1171,7 +1320,7 @@ impl Wm {
         let elsewhere = self
             .get(id)
             .is_some_and(|w| !w.screen_fixed && w.output == 0 && w.ws != self.active_ws && w.ws != 0);
-        if !elsewhere {
+        if !elsewhere && !self.keyless(id) {
             self.focus_window(Some(id));
         }
         self.ipc_dirty = true;
@@ -1196,12 +1345,18 @@ impl Wm {
         Some(w)
     }
 
+    /// Doesn't take the keyboard by opening or a click (MS_INPUT_KEYLESS: a video over the
+    /// person's work); in full screen it is a window like any other.
+    pub fn keyless(&self, id: WinId) -> bool {
+        self.get(id).is_some_and(|w| !w.fullscreen && self.items.get(&w.surface_id()).is_some_and(|p| p.keyless))
+    }
+
     /// The window to focus on `ws` when the focused one goes: the most
     /// recently focused there, else the topmost.
     fn focus_candidate(&self, ws: usize) -> Option<WinId> {
-        let ok = |id: &WinId| self.get(*id).is_some_and(|w| (w.ws == ws || w.screen_fixed) && w.mapped && !w.minimized);
+        let ok = |id: &WinId| self.get(*id).is_some_and(|w| (w.ws == ws || w.screen_fixed) && w.mapped && !w.minimized) && !self.keyless(*id);
         self.focus_history.iter().rev().find(|id| ok(id)).copied().or_else(|| {
-            self.wins.iter().rev().find(|w| w.ws == ws && w.mapped && !w.minimized).map(|w| w.id)
+            self.wins.iter().rev().find(|w| w.ws == ws && w.mapped && !w.minimized && !self.keyless(w.id)).map(|w| w.id)
         })
     }
 
@@ -1843,6 +1998,23 @@ impl Wm {
         self.snapshot_serial
     }
 
+    /// A full-screen window's place in its whole screen `t`: all of it, but for one whose picture has another
+    /// shape (a 4:3 game): as large as it fits, black beside it (render::cover). Not before it has drawn for
+    /// full screen: until then its last picture is stretched over the motion.
+    pub fn full_screen_rect(&self, w: &Win, t: [f32; 4]) -> [f32; 4] {
+        let s = w.geo_size();
+        if s.w <= 0 || s.h <= 0 || !w.toplevel().current_state().states.contains(xdg_toplevel::State::Fullscreen) {
+            return t;
+        }
+        let k = (t[2] / s.w as f32).min(t[3] / s.h as f32);
+        let (fw, fh) = (s.w as f32 * k, s.h as f32 * k);
+        if t[2] - fw < 2.0 && t[3] - fh < 2.0 {
+            return t;
+        }
+        let (x0, y0) = (self.snap_px(t[0] + (t[2] - fw) / 2.0), self.snap_px(t[1] + (t[3] - fh) / 2.0));
+        [x0, y0, self.snap_px(x0 + fw) - x0, self.snap_px(y0 + fh) - y0]
+    }
+
     /// Where a window is drawn this frame (screen, output-relative) and its
     /// opacity — or None while tucked away.
     pub fn window_screen_rect(&self, w: &Win) -> Option<([f32; 4], f32)> {
@@ -1874,7 +2046,7 @@ impl Wm {
         rest[0] += (self.snap_px(rest[0]) - rest[0]) * lw;
         rest[1] += (self.snap_px(rest[1]) - rest[1]) * lw;
         let r = if w.rect.is_settled() {
-            rest
+            if w.fullscreen { self.full_screen_rect(w, rest) } else { rest }
         } else {
             // Moving: steered onto that rest over the last LAND_PX, so the
             // motion ends there instead of jumping to it when it settles
@@ -2081,6 +2253,23 @@ mod landing_tests {
             }
         }
         xs
+    }
+
+    /// A workspace removed while the camera is on its way past it: it still arrives where it was sent.
+    #[test]
+    fn camera_past_a_removed_workspace() {
+        for (from, to, removed, lands) in [(0, 2, 1, 1), (2, 0, 1, 0), (0, 3, 1, 2), (3, 2, 1, 1), (1, 1, 2, 1)] {
+            let mut wm = wm();
+            wm.insert_workspace(1);
+            wm.insert_workspace(1);
+            wm.insert_workspace(1);
+            wm.set_workspace(from);
+            wm.camera.reset(from as f32);
+            wm.set_workspace(to);
+            assert!(wm.remove_workspace(removed));
+            run(&mut wm, lands);
+            assert_eq!((wm.active_ws, wm.camera.value), (lands, lands as f32), "{from} to {to}, {removed} removed");
+        }
     }
 
     fn on_pixel(v: f32) -> bool {

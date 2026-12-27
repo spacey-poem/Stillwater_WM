@@ -1,0 +1,68 @@
+{
+  "id": "dev.stillwater.lang.de-de",
+  "name": "German (Germany)",
+  "version": "1.0.0",
+  "sdk": "1",
+  "author": "Stillwater",
+  "description": "German as a full language pack: its own words, autocorrect with compound words and a spelling dictionary to download, a QWERTZ keyboard, and the interface's texts.",
+  "parts": {
+    "corrector": "corrector.wasm"
+  },
+  "downloads": [
+    {
+      "id": "dictionary",
+      "title": "German spelling dictionary",
+      "description": "Knows rarer words and mends slips inside long compounds. Until it is here, the pack goes by its own list of common words.",
+      "source": "https://www.j3e.de/ispell/igerman98/",
+      "license": {
+        "name": "GPL 2 or 3",
+        "url": "https://github.com/LibreOffice/dictionaries/blob/31bc2a1104a1cd175f900902f994c76dea35c763/de/COPYING_GPLv3"
+      },
+      "files": [
+        {
+          "url": "https://raw.githubusercontent.com/LibreOffice/dictionaries/31bc2a1104a1cd175f900902f994c76dea35c763/de/de_DE_frami.aff",
+          "sha256": "646bf3333ac69c23e9d794533ee5241d6f755c359e8fe10a648f87613743d594",
+          "size": 19067,
+          "as": "words.aff"
+        },
+        {
+          "url": "https://raw.githubusercontent.com/LibreOffice/dictionaries/31bc2a1104a1cd175f900902f994c76dea35c763/de/de_DE_frami.dic",
+          "sha256": "4ca3c958b0e5545910999bc246f668840bf8ede3df8e5e6790d05edd5a586c38",
+          "size": 4356903,
+          "as": "words.dic"
+        }
+      ]
+    }
+  ],
+  "contributes": {
+    "languages": [
+      {
+        "locale": "de_DE",
+        "nativeName": "Deutsch (Deutschland)",
+        "direction": "ltr",
+        "ui": {
+          "catalog": "assets/ui/de_DE.json"
+        },
+        "inputs": [
+          {
+            "id": "de-qwertz",
+            "title": "Deutsch",
+            "badge": "DE",
+            "xkb": {
+              "layout": "de",
+              "variant": ""
+            },
+            "ime": {
+              "kind": "none"
+            },
+            "autocorrect": {
+              "kind": "wasm",
+              "keyboard": "assets/keyboard.json",
+              "rules": "assets/rules.json"
+            }
+          }
+        ]
+      }
+    ]
+  }
+}

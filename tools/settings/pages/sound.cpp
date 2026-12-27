@@ -2,6 +2,9 @@
 // per-app streams (via UiService), plus Audio focus (PlayerManager.conf) and
 // Notification & system sounds (via myshell-settingsd).
 #include "app.hpp"
+#include "services/apps.hpp"
+#include "util/icons.hpp"
+#include "util/json.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -57,6 +60,93 @@ constexpr ToneOption kNotificationTones[] = {
 };
 
 }  // namespace
+
+std::string askWmLine(const std::string &cmd, const std::string &eventPrefix, int timeoutMs = 400);  // assign_workspaces.cpp
+
+void App::spatialAsk(const std::string &line) {
+    if (!wsApps_) wsApps_ = std::make_unique<stillwater::svc::Apps>();  // names and icons
+    else wsApps_->poll();
+    const stillwater::json::Value v = stillwater::json::parse(askWmLine(line, "EVENT:SPATIAL_INFO "));
+    SpatialState s;
+    if (v.isObject()) {
+        auto yes = [](const stillwater::json::Value &o, const char *k) { const auto *b = o.get(k); return b && b->b; };
+        s.there = true, s.speakers = yes(v, "speakers"), s.headphones = yes(v, "headphones"), s.installed = yes(v, "installed");
+        s.onHeadphones = yes(v, "onHeadphones"), s.follows = yes(v, "follows"), s.fault = v.str("fault"), s.room = int(v.num("room", 60));
+        s.strength = int(v.num("strength", 100)), s.away = int(v.num("away", 6));
+        if (const auto *apps = v.get("apps"))
+            for (const auto &a : apps->a) s.apps.push_back({a.str("id"), a.str("name"), a.str("note"), yes(a, "out"), yes(a, "playing")});
+    }
+    if (s != spatial_) spatial_ = std::move(s), dirty_ = true;
+}
+
+void App::soundWindows(float x, float &y, float w) {
+    const auto &P = ui_.pal();
+    const SpatialState &s = spatial_;
+    section("sound_windows", "Sound follows windows", x, y, w);
+    const bool can = s.there && s.installed && !readOnly_, any = can && (s.speakers || s.headphones), live = can && s.follows;
+    const std::string missing = !s.there ? "Needs the Stillwater session" : !s.installed ? "stillwater-spatial isn't installed" : "";
+    constexpr float kRow = 62.f, kSlide = 98.f;
+    card({x, y, w, 8.f + 2.f * kRow + 1.f + (any ? (s.headphones ? 3.f : 2.f) * (1.f + kSlide) : 0.f)});
+    float ry = y + 4.f;
+    auto output = [&](const std::string &id, const char *icon, const char *title, const std::string &desc, bool on, bool inUse) {
+        const Box slot = listRow(ui_, id, {x + 4.f, ry, w - 8.f, kRow},
+                                 {.icon = icon, .text = title, .supportingText = !missing.empty() ? missing : inUse ? desc + " \u00b7 In use now" : desc, .zoomHover = true, .enabled = can, .trailingWidth = 64.f});
+        toggleSwitch(ui_, id + "/sw", slot.x, slot.cy() - kSwitchH / 2.f, on, can, false);
+        ry += kRow;
+    };
+    auto divider = [&](float yy) { fill(ui_, {x + kCardPad, yy, w - 2.f * kCardPad, 1.f}, 0, fade(P.outlineVariant, 0.55f)); };
+    output("sound/spatial/speakers", "speaker", "On speakers", "Each app is heard from its window's side of the screen", s.speakers, s.there && !s.onHeadphones);
+    divider(ry), ry += 1.f;
+    output("sound/spatial/headphones", "headphones", "On headphones",
+           !s.fault.empty() ? "Can't be done: " + s.fault : "The same, as if from a screen a metre away", s.headphones, s.onHeadphones);
+    auto slider = [&](const std::string &id, const char *title, const char *desc, int now, float most, const std::string &unit) {
+        divider(ry);
+        ry += 1.f;
+        const int v = soundDragId_ == id ? soundDragValue_ : now;
+        const float ix = x + kCardPad, iw = w - 2.f * kCardPad;
+        text(ui_, title, ix, ry + 24.f, type::bodyLarge, P.colorOnSurface);
+        text(ui_, std::to_string(v) + unit, ix + iw, ry + 24.f, type::bodyMedium, P.colorOnSurfaceVariant, Align::Right);
+        label(ui_, desc, {ix, ry + 30.f, iw, 20.f}, type::bodySmall, P.colorOnSurfaceVariant);
+        seekBar(ui_, "sound/slider/" + id, {ix, ry + 56.f, iw, 26.f}, {.range = {0.f, most, 1.f, float(v)}, .enabled = !readOnly_});
+        ry += kSlide;
+    };
+    if (any) {
+        slider("spatial-strength", "Strength", "How far a sound is pulled from the app's own stereo to its window's place", s.strength, 100.f, "%");
+        slider("spatial-away", "Quieter out of sight", "For each screen between you and a window on another workspace", s.away, 20.f, " dB");
+        if (s.headphones) slider("spatial-room", "Room on headphones", "The screen's surroundings heard with it: more of it is further from your head", s.room, 100.f, "%");
+    }
+    y = ry + 4.f + 16.f;
+    if (!live && std::none_of(s.apps.begin(), s.apps.end(), [](const SpatialApp &a) { return a.out; })) return;
+
+    label(ui_, live ? "Apps" : "Apps left out", {x + 4.f, y, w - 8.f, 28.f}, type::titleSmall, P.colorOnSurfaceVariant);
+    y += 32.f;
+    if (s.apps.empty()) {
+        card({x, y, w, 68.f});
+        listRow(ui_, "sound/spatial/none", {x + 4.f, y + 4.f, w - 8.f, 60.f},
+                {.icon = "music_note", .text = "Nothing is playing", .supportingText = "An app that plays can be left out here, or on its media card", .flags = kNoHover});
+        y += 84.f;
+        return;
+    }
+    const auto catalog = wsApps_ ? wsApps_->get() : nullptr;
+    card({x, y, w, 8.f + float(s.apps.size()) * 63.f - 1.f});
+    float ay = y + 4.f;
+    int budget = 8;
+    for (size_t i = 0; i < s.apps.size(); ++i) {
+        const SpatialApp &a = s.apps[i];
+        if (i) divider(ay), ay += 1.f;
+        const auto *entry = catalog && !a.id.empty() ? catalog->findLoose(a.id) : nullptr;
+        const sk_sp<SkImage> img = a.id.empty() ? nullptr : appIcon(stillwater::iface::iconPathFor(a.id), budget);
+        const bool choice = !a.id.empty();  // no window, no app to remember it by
+        const std::string id = "sound/spatial/app/" + (choice ? a.id : "?" + std::to_string(i));
+        const std::string note = a.out ? (a.playing ? "Left out: it plays as it is" : "Left out \u00b7 Not playing") : !a.note.empty() ? a.note : "Follows its window";
+        const Box as = listRow(ui_, id, {x + 4.f, ay, w - 8.f, 62.f},
+                               {.icon = img ? "" : "music_note", .image = img, .text = entry ? entry->name : a.name, .supportingText = note, .zoomHover = choice,
+                                .enabled = !readOnly_, .trailingWidth = choice ? 64.f : 0.f, .flags = choice ? uint32_t(kClick) : uint32_t(kNoHover)});
+        if (choice) toggleSwitch(ui_, id + "/sw", as.x, as.cy() - kSwitchH / 2.f, !a.out, !readOnly_, false);
+        ay += 62.f;
+    }
+    y = ay + 4.f + 16.f;
+}
 
 void App::sound(float x, float &y, float w) {
     const auto &p = ui_.pal();
@@ -176,6 +266,8 @@ void App::sound(float x, float &y, float w) {
             y += dh + 16.f;
         }
     }
+
+    soundWindows(x, y, w);
 
     // ── Audio focus ──
     section("audio_focus", "Audio focus", x, y, w);
@@ -383,8 +475,14 @@ bool App::soundSlider(const Event &e, bool commit) {
     std::string tail;
     if (!e.under("sound/slider/", &tail) || tail.find("/tick/") != std::string::npos) return false;
     if (readOnly_) return true;
-    const SliderRange r{0.f, tail == "in" ? 100.f : 150.f, 1.f, 0.f};
+    const bool spatial = tail.rfind("spatial-", 0) == 0;
+    const SliderRange r{0.f, tail == "spatial-away" ? 20.f : tail == "in" || spatial ? 100.f : 150.f, 1.f, 0.f};
     const int v = int(std::lround(sliderValue(e, r)));
+    if (spatial) {  // heard as it is dragged
+        if (soundDragId_ != tail || soundDragValue_ != v) spatialAsk("SET_SPATIAL " + tail.substr(8) + " " + std::to_string(v));
+        soundDragId_ = commit ? "" : tail, soundDragValue_ = v;
+        return true;
+    }
     if (commit) {
         soundDragId_.clear();
     } else {
@@ -416,6 +514,7 @@ bool App::soundEvent(const Event &e) {
         if (roBlock()) return true;
         const std::string id = tail.substr(7, tk - 7);
         const int v = std::clamp(std::atoi(tail.substr(tk + 6).c_str()), 0, id == "in" ? 100 : 150);
+        if (id.rfind("spatial-", 0) == 0) return spatialAsk("SET_SPATIAL " + id.substr(8) + " " + std::to_string(v)), true;
         if (id == "out") send({Command::OutVolume, {}, {}, double(v), false});
         else if (id == "in") send({Command::InVolume, {}, {}, double(v), false});
         else if (id.rfind("s", 0) == 0) {
@@ -447,6 +546,18 @@ bool App::soundEvent(const Event &e) {
     if (tail.rfind("source/", 0) == 0) {
         if (roBlock()) return true;
         send({Command::DefaultSource, tail.substr(7), {}, 0, false});
+        return true;
+    }
+    if (tail.rfind("spatial/speakers", 0) == 0 || tail.rfind("spatial/headphones", 0) == 0) {
+        const bool phones = tail[8] == 'h';
+        if (!roBlock()) spatialAsk(std::string("SET_SPATIAL ") + (phones ? "headphones " : "speakers ") + ((phones ? spatial_.headphones : spatial_.speakers) ? "0" : "1"));
+        return true;
+    }
+    if (tail.rfind("spatial/app/", 0) == 0) {
+        std::string id = tail.substr(12);
+        if (id.size() > 3 && id.compare(id.size() - 3, 3, "/sw") == 0) id.resize(id.size() - 3);
+        for (const SpatialApp &a : spatial_.apps)
+            if (a.id == id && !id.empty()) return roBlock() || (spatialAsk(std::string("SPATIAL_APP ") + (a.out ? "1 " : "0 ") + id), true);
         return true;
     }
     if (tail == "audioFocus" || tail == "audioFocus/sw") {

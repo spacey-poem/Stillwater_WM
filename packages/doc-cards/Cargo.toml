@@ -1,0 +1,21 @@
+# Sandboxed document metadata cards plugin (doc-cards.wasm, world files-archive).
+# Parses PDF, Office/ODF (OOXML/ODF ZIP + XML), Markdown, and plain text/code metadata in pure Rust
+# over host-issued O_RDONLY handles. Preview/rendering and editing stay in the native host.
+[package]
+name = "stillwater-doc-cards"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+wit-bindgen = "0.64"
+flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
+
+[profile.release]
+opt-level = "s"
+panic = "abort"
+
+[workspace]

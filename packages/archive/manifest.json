@@ -1,0 +1,13 @@
+{
+  "id": "dev.stillwater.archive",
+  "name": "Archive Browser",
+  "version": "0.1.0",
+  "sdk": "^1.0",
+  "author": "Stillwater",
+  "description": "Sandboxed pure-Rust archive browser and extractor (.zip, .cbz, .tar, .tar.gz, .tgz, .tar.xz, .txz, .7z, .cb7) running lazily on a worker thread. Falls back to myshell-archive for RAR, encrypted, and writable mounts.",
+  "icon": "folder_zip",
+  "enabledByDefault": true,
+  "parts": { "archive": "archive.wasm" },
+  "memoryMiB": 128,
+  "callMs": 60000
+}

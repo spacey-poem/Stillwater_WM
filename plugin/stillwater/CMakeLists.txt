@@ -21,6 +21,7 @@ add_library(stillwater-interface SHARED
     ipc/windows_json.cpp
     ipc/events.cpp
     ipc/session.cpp
+    ipc/lock_controls.cpp
     ipc/palette.cpp
     ipc/timers.cpp
     ipc/palette_native.cpp
@@ -47,32 +48,51 @@ add_library(stillwater-interface SHARED
     roles/output_previews.cpp
     roles/output_workspaces.cpp
     roles/pip.cpp
+    roles/float_containers.cpp
     roles/decoration.cpp
     roles/tile_drag.cpp
     roles/split_handles.cpp
     roles/overview.cpp
     roles/window_motion.cpp
+    roles/glass_stills.cpp
     roles/swipe.cpp
     roles/user_switch.cpp
+    policy/key_rules.cpp
     policy/keys.cpp
     policy/game_keys.cpp
     policy/languages.cpp
     policy/shortcuts.cpp
     policy/switcher.cpp
+    policy/coming_going.cpp
+    glue/login_look_glue.cpp
     policy/kbd_idle.cpp
     policy/rim_bench.cpp
     policy/supervisor.cpp
     policy/heartbeat.cpp
-    policy/shell_watch.cpp
     policy/display_frame.cpp
     policy/layers.cpp
     policy/windows.cpp
     policy/usage.cpp
     glue/ui_glue.cpp
     glue/brightness_glue.cpp
+    parts/bar_part.cpp
+    parts/clipboard_part.cpp
+    parts/comeback.cpp
+    parts/keep_apps.cpp
+    parts/sound_places.cpp
+    parts/spatial_part.cpp
+    glue/spatial_glue.cpp
+    glue/comeback_glue.cpp
+    parts/bar_right.cpp
+    glue/control_glue.cpp
+    glue/icon_menu_glue.cpp
+    glue/bar_part_glue.cpp
     glue/topbar_glue.cpp
-    glue/clipboard_glue.cpp
+    glue/app_menu_glue.cpp
+    glue/strip_menu_glue.cpp
     glue/drag_hover_glue.cpp
+    glue/capture_program.cpp
+    glue/picture_program.cpp
     glue/screenshot_glue.cpp
     glue/scroll_capture_glue.cpp
     glue/screencast_glue.cpp
@@ -87,10 +107,11 @@ add_library(stillwater-interface SHARED
     glue/theme_sync.cpp
     glue/reminder_glue.cpp
     glue/shell_actions.cpp
-    glue/video_glue.cpp
     styles/bar_style_registry.cpp
     glue/bar_style_glue.cpp
     glue/ext_glue.cpp
+    glue/system_glue.cpp
+    glue/bar_menu_glue.cpp
     # The lock PIN's file and PAM check, shared with myshell-lock.
     ../../tools/lock/pin.cpp
 )
@@ -114,11 +135,9 @@ endif()
 
 target_link_libraries(stillwater-interface PRIVATE
     sw::plugins
-    sw::vision
     sw::util
     sw::services
     sw::display
-    sw::video
     ${CMAKE_DL_LIBS}
     pam
 )
@@ -129,16 +148,16 @@ target_link_libraries(stillwater-interface PRIVATE
 get_filename_component(MYSHELL_WASM_SRC "${CMAKE_CURRENT_SOURCE_DIR}/../../target/release/libstillwater_wasm.so" ABSOLUTE)
 set(MYSHELL_WASM_LIB "${MYSHELL_WASM_SRC}" CACHE FILEPATH "Where the interface layer opens the plugin runtime first")
 target_include_directories(stillwater-interface PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../../crates/plugin-runtime/include)
-if(TARGET sw::ui)
-    target_sources(stillwater-interface PRIVATE ext/ext_host.cpp ext/ext_draw.cpp ext/ext_bar.cpp ext/ext_popout.cpp ext/swr_dl.cpp)
+if(TARGET sw::shell_ui)
+    target_sources(stillwater-interface PRIVATE ext/ext_host.cpp ext/ext_background.cpp ext/ext_draw.cpp ext/ext_bar.cpp ext/ext_popout.cpp ext/ext_system.cpp ext/swr_dl.cpp)
     target_link_libraries(stillwater-interface PRIVATE sw::plugin_draw)
     target_compile_definitions(stillwater-interface PRIVATE MYSHELL_WASM_LIB="${MYSHELL_WASM_LIB}")
 else()
     target_sources(stillwater-interface PRIVATE ext/ext_stub.cpp)
 endif()
 
-if(TARGET sw::ui)
-    target_link_libraries(stillwater-interface PRIVATE sw::ui)
+if(TARGET sw::shell_ui)
+    target_link_libraries(stillwater-interface PRIVATE sw::shell_ui)
     # Not $ORIGIN, unlike the programs: the core dlopens a copy of this library from
     # $XDG_RUNTIME_DIR (hot reload), where $ORIGIN would point. install.sh passes the installed
     # Skia directory ($PREFIX/lib/stillwater/skia); a dev build uses where Skia was found.
@@ -179,3 +198,19 @@ if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
     target_compile_options(stillwater-interface PRIVATE -fno-gnu-unique)
 endif()
 target_compile_options(stillwater-interface PRIVATE -Wall -Wextra)
+
+# A part that needs no core: run by hand or by ctest.
+if(TARGET sw::shell_ui)
+    add_executable(bar_right_test EXCLUDE_FROM_ALL parts/bar_right_test.cpp parts/bar_right.cpp)
+    target_include_directories(bar_right_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/../include)
+    target_link_libraries(bar_right_test PRIVATE sw::shell_ui sw::services)
+    set_target_properties(bar_right_test PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON)
+    add_executable(comeback_test EXCLUDE_FROM_ALL parts/comeback_test.cpp parts/comeback.cpp)
+    target_include_directories(comeback_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/../include)
+    set_target_properties(comeback_test PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON)
+    add_executable(keep_apps_test EXCLUDE_FROM_ALL parts/keep_apps_test.cpp parts/keep_apps.cpp)
+    set_target_properties(keep_apps_test PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON)
+    add_executable(sound_places_test EXCLUDE_FROM_ALL parts/sound_places_test.cpp parts/sound_places.cpp)
+    target_include_directories(sound_places_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../include)
+    set_target_properties(sound_places_test PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON)
+endif()

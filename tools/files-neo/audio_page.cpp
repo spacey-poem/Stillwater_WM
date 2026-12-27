@@ -564,6 +564,8 @@ void App::audioPreview(const FileItem *f, const doc::Info &info, bool have, kit:
             fill(ui_, {x, wb.cy() - h / 2.f, bw, h}, std::min(bw / 2.f, 2.f), col);
         }
         ui_.hit("page/media/seek", wb, 0.f, kClick | kDrag);
+        if (ui_.access())
+            ui_.describe("page/media/seek", wb, {.role = kit::Role::Slider, .name = "Position", .description = media::clock(pos), .range = {.to = 1, .value = k}});
         du.seekBox = wb;
         if (hoverR >= 0.f && dur > 0) {
             const std::string t = media::clock(double(hoverR) * dur);
@@ -1014,13 +1016,6 @@ bool App::audioPageKey(uint32_t sym, uint32_t mods) {
         return true;
     }
     if (enter) { focus(0); audioSave(); return true; }
-    if (sym == XKB_KEY_Tab || sym == XKB_KEY_ISO_Left_Tab) {
-        const int n = media::kAudioFields;
-        du.propFocus = (du.propFocus + ((mods & MS_MOD_SHIFT) || sym == XKB_KEY_ISO_Left_Tab ? n - 1 : 1)) % n;
-        du.props[du.propFocus].cursor = du.props[du.propFocus].text.size();
-        dirty_ = true;
-        return true;
-    }
     return false;
 }
 

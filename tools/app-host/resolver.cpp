@@ -1,5 +1,7 @@
 #include "resolver.hpp"
 
+#include "outside.hpp"
+
 #include "util/json.hpp"
 
 #include <curl/curl.h>
@@ -64,7 +66,22 @@ bool parseHttpsUrl(const std::string &url, std::string &host, uint16_t &port, st
     return ok;
 }
 
+std::string findHelper(const char *envName, const char *fileName) {
+    if (const char *env = std::getenv(envName); env && *env && ::access(env, R_OK) == 0) return env;
+    const std::string candidates[] = {
+        std::string("/usr/local/share/stillwater/") + fileName,
+        std::string("/usr/share/stillwater/") + fileName,
+        std::string(MYSHELL_SOURCE_DIR "/tools/app-host/") + fileName,
+    };
+    for (const std::string &p : candidates)
+        if (::access(p.c_str(), R_OK) == 0) return p;
+    return {};
+}
+
 }  // namespace
+
+std::string resolverHelper() { return findHelper("STILLWATER_WEB_RESOLVER", "stillwater-web-resolver"); }
+std::string extractHelper() { return findHelper("STILLWATER_MEDIA_EXTRACT", "stillwater-media-extract"); }
 
 struct Resolver::Job {
     uint32_t id = 0;
@@ -110,27 +127,15 @@ struct Resolver::Job {
     }
 };
 
-Resolver::Resolver(std::vector<stillwater::plugins::NetRule> rules, std::string pkgId)
-    : rules_(std::move(rules))
+Resolver::Resolver(Outside &outside, std::string pkgId)
+    : outside_(outside)
     , pkgId_(std::move(pkgId))
-    , helperPath_(findHelper("STILLWATER_WEB_RESOLVER", "stillwater-web-resolver"))
-    , extractPath_(findHelper("STILLWATER_MEDIA_EXTRACT", "stillwater-media-extract")) {}
+    , helperPath_(resolverHelper())
+    , extractPath_(extractHelper()) {}
 
 Resolver::~Resolver() {
     running_.clear();
     done_.clear();
-}
-
-std::string Resolver::findHelper(const char *envName, const char *fileName) {
-    if (const char *env = std::getenv(envName); env && *env && ::access(env, R_OK) == 0) return env;
-    const std::string candidates[] = {
-        std::string("/usr/local/share/stillwater/") + fileName,
-        std::string("/usr/share/stillwater/") + fileName,
-        std::string(MYSHELL_SOURCE_DIR "/tools/app-host/") + fileName,
-    };
-    for (const std::string &p : candidates)
-        if (::access(p.c_str(), R_OK) == 0) return p;
-    return {};
 }
 
 std::vector<int> Resolver::fds() const {
@@ -212,6 +217,10 @@ void Resolver::finishJob(Job &j) {
                 }
             }
             j.ok = true;
+            if (j.kind != Kind::Auth) {
+                outside_.found(j.streamUrl), outside_.found(j.audioUrl), outside_.found(j.thumbnails);
+                for (const auto &sub : j.subtitles) outside_.found(sub.url);
+            }
         }
     }
     if (!j.cookieFile.empty()) {
@@ -264,7 +273,7 @@ int32_t Resolver::call(const swr_resolve_call &c, swr_out *out, swr_out *err) {
         std::string host, why;
         uint16_t port = 0;
         if (!parseHttpsUrl(url, host, port, why)) return fail(err, why), false;
-        if (!stillwater::plugins::netAllowed(rules_, "https", host, port))
+        if (!stillwater::plugins::netAllowed(outside_.hosts(), "https", host, port))
             return fail(err, "host not approved in manifest net"), false;
         return true;
     };
@@ -272,22 +281,14 @@ int32_t Resolver::call(const swr_resolve_call &c, swr_out *out, swr_out *err) {
         if (running_.size() >= kMaxActive) return fail(err, "too many resolver tasks running");
         int pipefd[2];
         if (::pipe2(pipefd, O_CLOEXEC) < 0) return fail(err, "pipe failed");
-        const pid_t pid = ::fork();
+        std::vector<std::string> argv = {"python3"};
+        argv.insert(argv.end(), args.begin(), args.end());
+        std::string why;
+        const pid_t pid = outside_.start(argv, pipefd[1], why);
         if (pid < 0) {
             ::close(pipefd[0]);
             ::close(pipefd[1]);
-            return fail(err, "fork failed");
-        }
-        if (pid == 0) {
-            ::dup2(pipefd[1], STDOUT_FILENO);
-            ::close(pipefd[0]);
-            ::close(pipefd[1]);
-            std::vector<char *> argv;
-            argv.push_back(const_cast<char *>("python3"));
-            for (const auto &s : args) argv.push_back(const_cast<char *>(s.c_str()));
-            argv.push_back(nullptr);
-            ::execvp("python3", argv.data());
-            ::_exit(127);
+            return fail(err, why);
         }
         ::close(pipefd[1]);
         ::fcntl(pipefd[0], F_SETFL, ::fcntl(pipefd[0], F_GETFL, 0) | O_NONBLOCK);

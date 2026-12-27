@@ -152,23 +152,23 @@ shot reopened
 {
 key 1; sleep 1.5
 alive
-echo "--- the control centre lists its tile (screenshot control.png)"
-m plugin skiabar control
+echo "--- the shortcuts list its tile (screenshot control.png)"
+m plugin skiabar shortcuts
 sleep 1
 } >>\$run/answers.txt 2>&1
 shot control
 {
-m plugin skiabar control close
+m plugin skiabar shortcuts close
 echo "--- disabled: its shortcut and tile go"
 m plugin pkg disable dev.stillwater.scratchpad
 sleep 1
 echo "scratch-key '\$(m plugin skiabar shortcut-key ext:dev.stillwater.scratchpad/scratchpad)'"
-m plugin skiabar control
+m plugin skiabar shortcuts
 sleep 1
 } >>\$run/answers.txt 2>&1
 shot disabled
 {
-m plugin skiabar control close
+m plugin skiabar shortcuts close
 echo "--- enabled again: back"
 m plugin pkg enable dev.stillwater.scratchpad
 sleep 1

@@ -51,7 +51,7 @@ const InputPrefs &inputDefaults() {
 }
 
 const InputPrefs &keyboardDefaults() {
-    static const InputPrefs d = {{"sticky_keys", 0}, {"sticky_ms", 3000}, {"shift_caps", 0}, {"caps_key", 0}, {"debounce_ms", 0}, {"games_keys_off", 1}, {"game_workspace", 1}};
+    static const InputPrefs d = {{"sticky_keys", 0}, {"sticky_ms", 3000}, {"shift_caps", 0}, {"caps_key", 0}, {"debounce_ms", 0}, {"games_keys_off", 1}, {"game_workspace", 1}, {"float_containers", 1}, {"float_on_top", 1}};
     return d;
 }
 

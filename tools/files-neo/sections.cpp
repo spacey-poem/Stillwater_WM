@@ -14,6 +14,7 @@
 #include "media_viewer.hpp"
 #include "ui/kit/menu.hpp"
 #include "tracker_index.hpp"
+#include "version.hpp"
 #include "include/codec/SkCodec.h"
 #include "include/core/SkCanvas.h"
 #include "include/core/SkData.h"
@@ -143,8 +144,25 @@ void App::mockupSkeleton(Box b, const std::string &label, int rows,
     }
 }
 
+// A file's row or tile as assistive technology hears it: its text is in cached tiles, so it is said here.
+static void tellFile(Ui &ui, const std::string &id, Box b, const FileItem &f, size_t at, size_t of, bool selected) {
+    if (!ui.access()) return;
+    kit::Access a;
+    a.role = kit::Role::ListItem;
+    a.name = f.label();
+    a.description = f.kind;
+    for (const std::string *more : {&f.size, &f.modified})
+        if (!more->empty()) a.description += (a.description.empty() ? "" : ", ") + *more;
+    a.states = kit::kAccSelectable | kit::accIf(selected, kit::kAccSelected);
+    a.actions = kit::kAccOpen | kit::kAccMenu;
+    a.key = id.substr(0, id.find('/')) + ':' + f.path;
+    if (of > 0) a.pos = int(at) + 1, a.of = int(of);
+    ui.describe(id, b, std::move(a));
+}
+
 // ── Titlebar ──
 void App::titlebar() {
+    const Ui::Group told(ui_, "titlebar", kit::Role::ToolBar, "Title bar");
     const auto &P = ui_.pal();
     const float barA = glass() ? barOpacity_ : 1.f;
     const float dockedT = std::clamp((contentLeft_ - kSidebarRail) / (kSidebarFull - kSidebarRail), 0.f, 1.f);
@@ -220,7 +238,7 @@ void App::titlebar() {
     iconButton(ui_, "maximize", float(wl_.width) - 78, 8, {.icon = wl_.maximized ? "filter_none" : "crop_square", .size = 36, .zoomHover = true, .tip = wl_.maximized ? "Restore" : "Maximize"});
     iconButton(ui_, "close", float(wl_.width) - 42, 8, {.icon = "close", .size = 36, .zoomHover = true, .tip = "Close"});
 
-    // Info toggle button for the details panel
+    // The navigation tree's toggle
     const float infoW = 36.f;
     const float sortW = 36.f;
     const float viewW = 36.f;
@@ -229,14 +247,14 @@ void App::titlebar() {
     if (!panelAutoHidden()) {
         rx -= infoW;
         iconButton(ui_, "panel/info", rx, 8, {
-            .icon = "info",
+            .icon = "account_tree",
             .checkable = true,
             .checked = panelOpen_,
             .size = 36,
             .radius = ui_.shapeRadius(36),
             .fill = panelOpen_ ? 1.f : 0.f,
             .zoomHover = true,
-            .tip = panelOpen_ ? "Hide details (Ctrl I)" : "Show details (Ctrl I)"
+            .tip = panelOpen_ ? "Hide the navigation tree (Ctrl I)" : "Show the navigation tree (Ctrl I)"
         });
     }
 
@@ -331,6 +349,9 @@ void App::titlebar() {
             const Box cb{cx, 10, cw, 32};
             const std::string cid = "crumb/" + std::to_string(i);
             stateLayer(ui_, cid, cb, ui_.shapeRadius(32), P.colorOnSurface, {.zoomHover = true});
+            if (ui_.access())
+                ui_.describe(cid, cb, {.role = kit::Role::Link, .name = crumbName, .states = kit::accIf(last, kit::kAccSelectable | kit::kAccSelected),
+                                       .key = "crumb:" + crumbs_[i].path});
 
             const float baseline = midBaseline(ui_, f, 10, 32);
             text(ui_, crumbName, cx + 8.f, baseline, f, last ? P.colorOnSurface : P.colorOnSurfaceVariant);
@@ -341,6 +362,9 @@ void App::titlebar() {
                 const Box chevBox{cx, 10, 20.f, 32};
                 const std::string chevId = "crumb/sep/" + std::to_string(i);
                 stateLayer(ui_, chevId, chevBox, ui_.shapeRadius(32), P.colorOnSurface, {.zoomHover = true});
+                if (ui_.access())
+                    ui_.describe(chevId, chevBox, {.role = kit::Role::Button, .name = "Folders in " + crumbName, .states = kit::kAccPopup,
+                                                   .key = "crumb/sep:" + crumbs_[i].path});
                 glyph(ui_, "chevron_right", chevBox.cx(), 26, 16, fade(P.colorOnSurfaceVariant, .75f));
                 cx += 20.f + 2.f;
             }
@@ -350,6 +374,7 @@ void App::titlebar() {
 
 // ── Sidebar (Shelf & Shade) ──
 void App::sidebar() {
+    const Ui::Group told(ui_, "sidebar", kit::Role::List, "Places");
     const auto &P = ui_.pal();
     const float h = std::max(0.f, float(wl_.height) - kTitlebarH);
     const float sw = sidebarW_;
@@ -381,7 +406,9 @@ void App::sidebar() {
     }
 
     Ui::Scope scope(ui_, {0, kTitlebarH, sw, h});
-    ui_.hit("sidebar", {0, kTitlebarH, sw, h}, 0, kWheel);
+    // As a shade over the content it is solid: clicks and hover stop here, not on what lies under it
+    const bool shade = sw > contentLeft_ + 0.5f;
+    ui_.hit("sidebar", {0, kTitlebarH, sw, h}, 0, shade ? (kClick | kWheel) : kWheel);
 
     const float itemW = sw - 16.f;
     // The list scrolls when the window is too short for it; Settings stays pinned below it.
@@ -433,6 +460,9 @@ void App::sidebar() {
             .trailingWidth = (isDevice && pl.ejectable) ? 38.f : 0.f,
             .itemKey = pl.id
         });
+        if (ui_.access())
+            ui_.describe("place/" + pl.id, rb, {.role = kit::Role::ListItem, .name = pl.name, .description = pl.subtitle,
+                                                .states = kit::kAccSelectable | kit::accIf(selected, kit::kAccSelected)});
 
         if (pl.icon == "folder-gdrive") {
             const float lp = 12.f + 4.f * (1.f - openT);
@@ -528,6 +558,7 @@ void App::layoutStrip() {
 
 void App::drawStrip(float left, float w) {
     if (fsModel_.isStack()) { drawStackBar(left, w); return; }
+    const Ui::Group told(ui_, "strip", kit::Role::List, "New downloads");
     const auto &P = ui_.pal();
     const float top = kTitlebarH;
     fill(ui_, {left, top, w, stripH_}, 0, P.windowBody);
@@ -555,6 +586,7 @@ void App::drawStrip(float left, float w) {
         if (fresh) stroke(ui_, card, rad, 2.f, P.primary);
         // A click toggles, a double-click opens, a right-click is this file's menu: as the views.
         stateLayer(ui_, "dlcard/" + std::to_string(idx), card, rad, P.colorOnSurface);
+        tellFile(ui_, "dlcard/" + std::to_string(idx), card, f, idx, 0, selected);
 
         const Box prev{card.x + 10.f, card.y + 10.f, card.w - 20.f, 96.f};
         bool needWake = false;
@@ -589,6 +621,7 @@ void App::drawStrip(float left, float w) {
 
 // ── Folder View (Center Content Pane) ──
 void App::folderView() {
+    const Ui::Group told(ui_, "folder", kit::Role::List, crumbs_.empty() ? std::string("Folder") : crumbs_.back().name);
     const auto &P = ui_.pal();
     const float navT = navAnimStep();
     const float left = contentLeft_;
@@ -896,6 +929,7 @@ void App::folderView() {
                             hashStr(th, it.path);
                             hashStr(th, it.icon);  // a folder's look (folder_style.hpp) changes no mtime
                             hashU64(th, uint64_t(it.mtimeSec));
+                            hashU64(th, it.editing ? 1ULL : 0ULL);
                             hashU64(th, uint64_t(it.sizeBytes));
                             hashU64(th, selected ? 1ULL : 0ULL);
                             hashU64(th, reinterpret_cast<uintptr_t>(thumb.image.get()));
@@ -916,6 +950,7 @@ void App::folderView() {
                         }
                         const auto wash = mix(P.colorOnSurface, P.colorOnSecondaryContainer, std::clamp(selT, 0.f, 1.f));
                         stateLayer(ui_, id, tileBox, radiusMd, wash, {.zoomHover = true});
+                        tellFile(ui_, id, tileBox, it, idx, items.size(), selected);
 
                         const float iconY = cy + 12.f;
                         const float maxVisualW = std::round(72.f * zoom_);
@@ -973,6 +1008,7 @@ void App::folderView() {
                             hashStr(th, it.path);
                             hashStr(th, it.icon);  // a folder's look (folder_style.hpp) changes no mtime
                             hashU64(th, uint64_t(it.mtimeSec));
+                            hashU64(th, it.editing ? 1ULL : 0ULL);
                             hashU64(th, uint64_t(it.sizeBytes));
                             hashU64(th, selected ? 1ULL : 0ULL);
                             hashU64(th, reinterpret_cast<uintptr_t>(thumb.image.get()));
@@ -992,6 +1028,7 @@ void App::folderView() {
                         }
                         const auto wash = mix(P.colorOnSurface, P.colorOnSecondaryContainer, std::clamp(selT, 0.f, 1.f));
                         stateLayer(ui_, id, rowBox, radiusSm, wash, {.zoomHover = true});
+                        tellFile(ui_, id, rowBox, it, idx, items.size(), selected);
 
                         const float iconX = nameX + 8.f;
                         const float iconY = ry + (rowH - 26.f) / 2.f;
@@ -1039,7 +1076,7 @@ void App::folderView() {
                             const bool selected = isSelected(it.path);
                             // A stack's item whose file isn't there: faded (stacks.hpp)
                             struct Dim { SkCanvas *c = nullptr; ~Dim() { if (c) c->restore(); } } dim;
-                            if (it.missing) { dim.c = tu.canvas(); dim.c->saveLayerAlphaf(nullptr, 0.45f); }
+                            if (it.missing || it.editing) { dim.c = tu.canvas(); dim.c->saveLayerAlphaf(nullptr, 0.45f); }
                             const float iconY = cy + 12.f;
                             const float maxVisualW = std::round(72.f * zoom_);
                             const float maxVisualH = std::round(64.f * zoom_);
@@ -1134,7 +1171,7 @@ void App::folderView() {
                             const bool selected = isSelected(it.path);
                             // A stack's item whose file isn't there: faded (stacks.hpp)
                             struct Dim { SkCanvas *c = nullptr; ~Dim() { if (c) c->restore(); } } dim;
-                            if (it.missing) { dim.c = tu.canvas(); dim.c->saveLayerAlphaf(nullptr, 0.45f); }
+                            if (it.missing || it.editing) { dim.c = tu.canvas(); dim.c->saveLayerAlphaf(nullptr, 0.45f); }
                             const float iconX = nameX + 8.f;
                             const float iconY = ry + (rowH - 26.f) / 2.f;
 
@@ -1287,6 +1324,9 @@ void App::folderView() {
         const float thumbY = viewTop + 6.f + (trackH - thumbH) * std::clamp(folderScroll_ / folderMaxScroll_, 0.f, 1.f);
         const Box scrollHitBox{left + w - 12.f, viewTop, 12.f, viewH};
         ui_.hit("folder/scrollbar", scrollHitBox, 0, kDrag);
+        if (ui_.access())
+            ui_.describe("folder/scrollbar", scrollHitBox,
+                         {.role = kit::Role::ScrollBar, .name = "Scroll", .range = {0, folderMaxScroll_, viewH * 0.8f, folderScroll_, 0, true}});
         const bool hov = ui_.hovered("folder/scrollbar") || folderScrollDragging_;
         const float barW = hov ? 5.f : 3.5f;
         const float barRad = barW / 2.f;
@@ -1297,6 +1337,7 @@ void App::folderView() {
 
     // ── Column Header for Details / List View ──
     if (curView == "list") {
+        const Ui::Group columns(ui_, "columns", kit::Role::ToolBar, "Columns");
         const float headerY = kTitlebarH + stripH_;
         const Box headerBox{left, headerY, w, headerH};
         fill(ui_, headerBox, 0, P.windowBody);
@@ -1320,6 +1361,9 @@ void App::folderView() {
             const bool isDesc = fsModel_.isDescending();
 
             stateLayer(ui_, id, b, radiusSm, P.colorOnSurface);
+            if (ui_.access())
+                ui_.describe(id, b, {.role = kit::Role::Button, .name = "Sort by " + title,
+                                     .description = !isSorted ? "" : isDesc ? "Sorted, descending" : "Sorted, ascending"});
 
             const auto textCol = isSorted ? P.colorOnSurface : P.colorOnSurfaceVariant;
             const float titleW = textWidth(ui_, title, type::labelMedium);
@@ -1353,6 +1397,7 @@ void App::folderView() {
     const auto indices = filteredIndices();
 
     // ── Status Bar at the bottom extending all the way up to the right edge ──
+    const Ui::Group status(ui_, "status", pick_ ? kit::Role::Panel : kit::Role::ToolBar, pick_ ? "Choose" : "Status bar");
     fill(ui_, {left, statusY, totalW, 1.f}, 0, fade(P.outlineVariant, 0.25f));
     if (pick_) { stackBtnBox_ = {}; pickerBar(left, statusY, totalW); return; }  // a picker's bottom section in its place
 
@@ -1439,13 +1484,15 @@ void App::folderView() {
             acts.push_back({"selection/act/delete",  "Delete permanently…", "delete_forever", true});
         } else {
             acts.push_back({"selection/act/copy",  "Copy",          "content_copy", false});
-            acts.push_back({"selection/act/cut",   "Cut",           "content_cut",  false});
-            if (selectionCount() == 1) {
+            const bool readOnly = inAppStack();  // the app's to change
+            if (!readOnly) acts.push_back({"selection/act/cut",   "Cut",           "content_cut",  false});
+            if (selectionCount() == 1 && !readOnly) {
                 acts.push_back({"selection/act/rename", "Rename…", "edit", false});
             }
             if (allArchives(getSelectedPaths())) acts.push_back({"selection/act/extract", "Extract…", "unarchive", false});
             // Shift turns the red button into a permanent delete (the bar redraws on Shift)
-            if (input_.mods() & 1) acts.push_back({"selection/act/delete", "Delete permanently…", "delete_forever", true});
+            if (readOnly) {}
+            else if (input_.mods() & 1) acts.push_back({"selection/act/delete", "Delete permanently…", "delete_forever", true});
             else acts.push_back({"selection/act/trash", "Move to trash", "delete", true});
         }
 
@@ -1499,7 +1546,19 @@ void App::folderView() {
             nextX += btnW + 12.f;
         }
 
-        if (showHidden_) {
+        const auto ap = archiveWasm_.progress();
+        if (ap.active) {
+            std::string pText = ap.total > 0
+                ? ("Archive: " + std::to_string(std::min<uint64_t>(100, (ap.done * 100) / ap.total)) + "%")
+                : std::string("Working on archive…");
+            if (!ap.current.empty()) pText += " · " + ap.current;
+            const float pW = textWidth(ui_, pText, type::bodySmall);
+            const float pX = stackBtnX - pW - 14.f;
+            if (pX > nextX) {
+                text(ui_, pText, pX, midBaseline(ui_, type::bodySmall, statusY, statusH),
+                     type::bodySmall, P.primary);
+            }
+        } else if (showHidden_) {
             const std::string hidText = "Showing hidden files";
             const float hidW = textWidth(ui_, hidText, type::bodySmall);
             const float hidX = stackBtnX - hidW - 12.f;
@@ -1513,6 +1572,8 @@ void App::folderView() {
 
 // ── Right Panel (DetailsPane) ──
 void App::panel() {
+    treeRects_.clear();
+    const Ui::Group told(ui_, "panel", kit::Role::Panel, "Details");
     const auto &P = ui_.pal();
     const float pw = panelW_;
     if (pw <= 0.5f || panelAutoHidden()) return;
@@ -1535,38 +1596,18 @@ void App::panel() {
     fill(ui_, {panelX - 1.5f, handleY, 3.f, 44.f}, 1.5f,
          fade(P.outlineVariant, handleHover ? 1.0f : 0.65f));
 
-    const float pad = 16.f;
-    const float innerW = std::max(160.f, panelTargetW_ - pad * 2.f);
 
     Ui::Scope panelScope(ui_, {panelX, kTitlebarH, pw, panelH});
 
-    // Header row with Tab 1 (Details) and Tab 2 (Navigation tree)
-    const float headerY = kTitlebarH + 8.f;
-    std::vector<Segment> tabs = {
-        {.value = "details", .label = stillwater::i18n::tr("files.pane.details", "Details"), .icon = "info", .tip = stillwater::i18n::tr("files.pane.details", "Details")},
-        {.value = "tree", .label = stillwater::i18n::tr("files.pane.tree", "Navigation tree"), .icon = "account_tree", .tip = stillwater::i18n::tr("files.pane.tree_tip", "Navigation tree (Ctrl+Shift+I)")},
-    };
-    float tabPad = 10.f;
-    if (segmentedWidth(ui_, tabs, tabPad) > innerW) {
-        tabs[0].icon.clear();
-        tabs[1].icon.clear();
-        tabPad = 8.f;
-        if (segmentedWidth(ui_, tabs, tabPad) > innerW) {
-            tabs[1].label = stillwater::i18n::tr("files.pane.tree_short", "Tree");
-        }
-    }
-    const float segW = segmentedWidth(ui_, tabs, tabPad);
-    segmented(ui_, "pane/tab", panelX + std::max(pad, (pw - segW) * 0.5f), headerY, tabs, paneTab_, true, tabPad);
-
-    const float headerBottom = headerY + 36.f + 6.f;
+    // The pane is the navigation tree only (an item's details are its page: page.cpp)
+    const float headerBottom = kTitlebarH;
     const float viewH = statusY - headerBottom;
     if (viewH <= 0.f) return;
 
-    // Clip scrollable panel contents below the header and above status bar
     Ui::Scope scope(ui_, {panelX, headerBottom, pw, viewH});
     ui_.hit("panel/scroll", {panelX, headerBottom, pw, viewH}, 0, kWheel);
 
-    if (paneTab_ == "tree") {
+    {
         float y = headerBottom + 8.f - treeScroll_;
         const float rowH = 34.f;
         const float indent = 14.f;
@@ -1590,6 +1631,10 @@ void App::panel() {
             if (hasChildren) {
                 const float rot = ui_.ease("tree/rot/" + path, open ? 90.f : 0.f, "standard", true);
                 stateLayer(ui_, "tree/toggle/" + path, {rowX, y + 4.f, 18.f, rowH - 8.f}, radiusSm, P.colorOnSurface, {.zoomHover = true});
+                if (ui_.access())
+                    ui_.describe("tree/toggle/" + path, {rowX, y + 4.f, 18.f, rowH - 8.f},
+                                 {.role = kit::Role::Button, .name = (open ? "Fold " : "Unfold ") + name,
+                                  .states = kit::kAccExpandable | kit::accIf(open, kit::kAccExpanded)});
                 glyph(ui_, "chevron_right", trunkX, y + rowH * 0.5f, 16, P.colorOnSurfaceVariant, 0, 400, rot);
             }
 
@@ -1600,8 +1645,7 @@ void App::panel() {
                     if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_')) return false;
                 }
                 SkFont font(ui_.gpu().icons(0, 400.f), 20.f);
-                sk_sp<SkTextBlob> blob = ui_.gpu().icon(g, font);
-                return blob && blob->bounds().width() <= 20.f * 1.4f;
+                return ui_.gpu().hasIcon(g, font);
             };
             std::string rowIcon;
             if (!isGdrive) {
@@ -1611,6 +1655,10 @@ void App::panel() {
             }
 
             const Box rowBox{rowX + 18.f, y, std::max(24.f, rowW - 18.f), rowH};
+            if (y + rowH * 0.5f > headerBottom && y + rowH * 0.5f < statusY) {
+                const float top = std::max(y, headerBottom);
+                treeRects_.push_back({{rowX, top, rowW, std::min(y + rowH, statusY) - top}, path});
+            }
             listRow(ui_, "tree/nav/" + path, rowBox, {
                 .icon = rowIcon,
                 .checked = isCurrent,
@@ -1619,6 +1667,10 @@ void App::panel() {
                 .radius = ui_.shapeRadius(rowH),
                 .leftPadding = 6.f
             });
+            if (ui_.access())
+                ui_.describe("tree/nav/" + path, rowBox, {.role = kit::Role::TreeItem, .name = name,
+                                                          .states = kit::kAccSelectable | kit::accIf(isCurrent, kit::kAccSelected) |
+                                                                    kit::accIf(hasChildren, kit::kAccExpandable) | kit::accIf(open, kit::kAccExpanded)});
             const float selT = ui_.ease("tree/nav/" + path + "#cf#amount", isCurrent ? 1.f : 0.f, "standard", true);
             const auto textCol = mix(P.colorOnSurface, P.colorOnSecondaryContainer, std::clamp(selT, 0.f, 1.f));
             if (isGdrive) {
@@ -1632,14 +1684,13 @@ void App::panel() {
 
             if (!hasChildren) return;
 
-            const std::vector<TreeDirEntry> *kidsPtr = nullptr;
-            if (open) {
-                kidsPtr = &treeChildren(path);
-            } else {
-                auto it = treeCache_.find(path);
-                if (it != treeCache_.end()) kidsPtr = &it->second;
-            }
-            if (!kidsPtr || kidsPtr->empty()) {
+            // Asking starts the read; a folded one shows what it had while it closes
+            const std::vector<NavTree::Entry> *all = open ? navTree_->children(path) : navTree_->cached(path);
+            std::vector<const NavTree::Entry *> kids;
+            if (all)
+                for (const NavTree::Entry &e : *all)
+                    if (treeShows(e)) kids.push_back(&e);
+            if (kids.empty()) {
                 ui_.ease("tree/h/" + path, 0.f, "emphasized", true);
                 return;
             }
@@ -1647,13 +1698,13 @@ void App::panel() {
             const float childStartY = y;
             // Measure target height for smooth animated expand/collapse
             auto measureH = [&](auto &mSelf, const std::string &pPath) -> float {
-                const auto &kids = treeChildren(pPath);
+                const auto *below = navTree_->children(pPath);
                 float h = 0.f;
-                for (const auto &ch : kids) {
+                if (!below) return h;
+                for (const auto &ch : *below) {
+                    if (!treeShows(ch)) continue;
                     h += rowH;
-                    if (ch.hasChildren && isTreeNodeOpen(ch.path, false)) {
-                        h += mSelf(mSelf, ch.path);
-                    }
+                    if (treeHasArrow(ch) && isTreeNodeOpen(ch.path, false)) h += mSelf(mSelf, ch.path);
                 }
                 return h;
             };
@@ -1664,15 +1715,16 @@ void App::panel() {
             if (amount > 0.5f) {
                 Ui::Scope childrenScope(ui_, {panelX, childStartY, pw, amount});
                 std::vector<kit::TreeBranchChild> branchKids;
-                branchKids.reserve(kidsPtr->size());
+                branchKids.reserve(kids.size());
 
                 const float childRowX = rowX + indent;
                 const float savedY = y;
-                for (const auto &ch : *kidsPtr) {
+                for (const NavTree::Entry *ch : kids) {
+                    const bool arrow = treeHasArrow(*ch);
                     std::optional<float> childEndX;
-                    if (ch.hasChildren) childEndX = childRowX + 2.5f;
+                    if (arrow) childEndX = childRowX + 2.5f;
                     branchKids.push_back({y + rowH * 0.5f, 1.f, childEndX});
-                    self(self, ch.name, ch.path, "folder", false, ch.hasChildren, depth + 1);
+                    self(self, ch->name, ch->path, "folder", false, arrow, depth + 1);
                 }
                 y = savedY + amount;
 
@@ -1713,7 +1765,7 @@ void App::panel() {
                 treeScroll_ = std::clamp(targetRelY - viewH * 0.35f, 0.f, treeMaxScroll_);
                 dirty_ = true;
             }
-            if (!anyBranchAnimating) treeRevealCurrent_ = false;
+            if (!anyBranchAnimating && !navTree_->busy()) treeRevealCurrent_ = false;
         }
 
         if (treeMaxScroll_ > 0.f) {
@@ -1723,410 +1775,6 @@ void App::panel() {
             fill(ui_, {panelX + pw - 4.f, thumbY, 3.f, thumbH}, 1.5f, fade(P.colorOnSurfaceVariant, 0.4f));
         }
         return;
-    }
-
-    const float now = float(monoMs()) * 0.003f;
-    float y = headerBottom + 8.f - panelScroll_;
-
-    const auto &items = fsModel_.items();
-    FileItem cur;
-    bool stackCard = false;          // the shown stack itself (nothing selected in it)
-    std::string stackCreated;
-    if (selectionCount() == 1) {
-        const auto selPaths = getSelectedPaths();
-        for (const auto &it : items) {
-            if (it.path == selPaths[0]) {
-                cur = it;
-                break;
-            }
-        }
-    } else if (selectionCount() > 1) {
-        cur.name = std::to_string(selectionCount()) + " items selected";
-        cur.kind = "Multiple items";
-        cur.isDir = true;
-        cur.icon = "library_add_check";
-        cur.size = selectionSummary();
-        cur.path = "";
-        cur.modified = "";
-        cur.permissions = "";
-    } else if (selectedItem_ >= 0 && selectedItem_ < int(items.size())) {
-        cur = items[size_t(selectedItem_)];
-    } else {
-        cur.name = crumbs_.empty() ? "Folder" : crumbs_.back().name;
-        cur.kind = fsModel_.isStack() ? "Stack" : "Folder";
-        cur.isDir = true;
-        cur.icon = fsModel_.isStack() ? "stacks" : "folder";
-        cur.size = std::to_string(items.size()) + (items.size() == 1 ? " item" : " items");
-        cur.path = currentPath_;
-        cur.modified = "Active";
-        cur.permissions = "Read and write";
-        if (const auto *st = shownStack()) {
-            // The stack itself: what it holds, when it changed and was made (its file's ISO times)
-            stackCard = true;
-            size_t missing = 0;
-            for (const auto &it : items) missing += it.missing;
-            if (missing) cur.size += " (" + std::to_string(missing) + " not found)";
-            const auto when = [](std::string t) { if (t.size() >= 16) { t.resize(16); t[10] = ' '; } return t; };
-            cur.modified = when(st->updated);
-            stackCreated = when(st->created);
-            if (st->fromApp()) {
-                cur.kind = "Stack from " + st->appName;
-                cur.modified.clear();  // the app's own: no times kept here
-            }
-        }
-    }
-
-    // ── Preview Box (matching DetailsPane.qml) ──
-    bool needWake = false;
-    stillwater::ui::ThumbInfo thumb;
-    if (!cur.isDir && !cur.path.empty()) {
-        const auto tg0 = std::chrono::steady_clock::now();
-        thumb = thumbCache_.get(cur.path, cur.mime, cur.mtimeSec, cur.sizeBytes, needWake);
-        if (std::getenv("MYSHELL_FILES_TRACE")) {
-            const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tg0).count();
-            if (ms > 10.0) std::fprintf(stderr, "[files-trace]   panel thumb get %.0f ms (%s, %s)\n", ms, cur.mime.c_str(), cur.path.c_str());
-        }
-        if (needWake) dirty_ = true;
-    }
-
-    const bool hasStory = (thumb.story && thumb.story->valid());
-    const bool hasThumb = (thumb.image != nullptr || hasStory);
-    const bool isLoading = !cur.isDir && !cur.path.empty() && (needWake || thumbCache_.isPending(cur.path));
-
-    float targetH = std::round(innerW * 0.65f); // default fallback height for icons/folders
-    if (hasThumb) {
-        float imgW = float(thumb.image ? thumb.image->width() : thumb.story->frameW);
-        float imgH = float(thumb.image ? thumb.image->height() : thumb.story->frameH);
-        if (imgW > 0.f && imgH > 0.f) {
-            const float aspect = imgW / imgH;
-            targetH = std::round(innerW / aspect);
-            targetH = std::clamp(targetH, 80.f, 340.f);
-        }
-    }
-
-    const float prevH = ui_.ease("panel/preview_h", targetH, "emphasized", true);
-    const Box prevBox{panelX + pad, y, innerW, prevH};
-    const SkRRect prevRR = SkRRect::MakeRectXY(prevBox.sk(), radiusLg, radiusLg);
-
-    // Uniform subtle drop shadow for the thumbnail display
-    fx::glow(ui_, prevRR, fade(P.scrim, P.dark ? 0.38f : 0.16f), 12.f, true);
-
-    // Card background fill and outline
-    fill(ui_, prevBox, radiusLg, P.windowCard);
-    stroke(ui_, prevBox, radiusLg, 1.f, fade(P.outlineVariant, P.dark ? 0.3f : 0.5f));
-
-    if (hasThumb) {
-        ui_.hit("panel/preview", prevBox, 0);
-        const bool prevHover = (px_ >= prevBox.x && px_ < prevBox.right() && py_ >= prevBox.y && py_ < prevBox.bottom());
-
-        auto *c = ui_.canvas();
-        c->save();
-        c->clipRRect(prevRR, true);
-
-        if (prevHover && hasStory) {
-            const float scrub = std::clamp((float(px_) - prevBox.x) / std::max(1.f, prevBox.w), 0.f, 1.f);
-            const int frameIdx = std::clamp(int(scrub * float(thumb.story->frames)), 0, thumb.story->frames - 1);
-            const SkIRect srcR = thumb.story->frameRect(frameIdx);
-            SkPaint p;
-            c->drawImageRect(thumb.story->sprite, SkRect::Make(srcR), prevBox.sk(),
-                             SkSamplingOptions(SkFilterMode::kLinear), &p,
-                             SkCanvas::kFast_SrcRectConstraint);
-
-            const float progW = prevBox.w * float(frameIdx + 1) / float(thumb.story->frames);
-            fill(ui_, {prevBox.x, prevBox.bottom() - 4.f, progW, 4.f}, 0.f, fade(P.primary, 0.9f));
-            dirty_ = true;
-        } else if (thumb.image) {
-            SkPaint p;
-            c->drawImageRect(thumb.image, prevBox.sk(), SkSamplingOptions(SkFilterMode::kLinear), &p);
-        } else if (hasStory) {
-            const SkIRect srcR = thumb.story->frameRect(0);
-            SkPaint p;
-            c->drawImageRect(thumb.story->sprite, SkRect::Make(srcR), prevBox.sk(),
-                             SkSamplingOptions(SkFilterMode::kLinear), &p,
-                             SkCanvas::kFast_SrcRectConstraint);
-        }
-        c->restore();
-
-        if (thumb.isVideo && !prevHover) {
-            int64_t durMs = (thumb.story && !thumb.story->timesMs.empty()) ? thumb.story->timesMs.back() : 0;
-            if (durMs > 0) {
-                const int secs = int(std::round(double(durMs) / 1000.0));
-                char durBuf[32];
-                if (secs >= 3600) {
-                    snprintf(durBuf, sizeof(durBuf), "%d:%02d:%02d", secs / 3600, (secs % 3600) / 60, secs % 60);
-                } else {
-                    snprintf(durBuf, sizeof(durBuf), "%d:%02d", secs / 60, secs % 60);
-                }
-                const std::string durStr = durBuf;
-                const float durW = textWidth(ui_, durStr, type::labelSmall) + 8.f;
-                const float durH = 18.f;
-                const Box durBox{prevBox.right() - durW - 8.f, prevBox.bottom() - durH - 8.f, durW, durH};
-                fill(ui_, durBox, durH / 2.f, Rgba{0.f, 0.f, 0.f, 0.70f});
-                const float baseline = midBaseline(ui_, type::labelSmall, durBox.y, durH);
-                text(ui_, durStr, durBox.x + 4.f, baseline, type::labelSmall, Rgba{1.f, 1.f, 1.f, 1.f});
-            } else {
-                const Box playBox{prevBox.right() - 26.f, prevBox.bottom() - 26.f, 20.f, 20.f};
-                fill(ui_, playBox, 5.f, Rgba{0.f, 0.f, 0.f, 0.70f});
-                glyph(ui_, "play_arrow", playBox.cx(), playBox.cy(), 14, Rgba{1.f, 1.f, 1.f, 0.95f});
-            }
-        }
-    } else {
-        if (isLoading) {
-            const float t = std::fmod(now / 6.28f, 1.f);
-            fx::shine(ui_, prevRR, t, fade(P.primary, 0.12f), 1.f, 0.f, 0.4f);
-            dirty_ = true;
-        }
-        kit::icon(ui_, cur.icon, prevBox.cx(), prevBox.cy(), 64);
-    }
-
-    y += prevH + 18.f;
-
-    // ── Title Section (Clear hierarchy, multiline on up to 3 lines) ──
-    const auto nameLines = wrapAnywhere(ui_, cur.name, type::titleMedium, innerW, 3);
-    const float titleLineH = 20.f;
-    for (size_t li = 0; li < nameLines.size(); ++li) {
-        text(ui_, nameLines[li], panelX + pad,
-             midBaseline(ui_, type::titleMedium, y + float(li) * titleLineH, titleLineH),
-             type::titleMedium, P.colorOnSurface);
-    }
-    y += float(nameLines.size()) * titleLineH + 4.f;
-
-    // Subtitle shows strictly the item kind/type (matching DetailsPane.qml)
-    text(ui_, cur.kind, panelX + pad, midBaseline(ui_, type::bodySmall, y, 18),
-         type::bodySmall, fade(P.colorOnSurfaceVariant, 0.85f));
-    y += 24.f;
-
-    // Divider
-    fill(ui_, {panelX + pad, y, innerW, 1.f}, 0, fade(P.outlineVariant, 0.35f));
-    y += 16.f;
-
-    const bool single = (selectionCount() <= 1);
-
-    // ── "Who made it": the app that downloaded or saved it (DetailsPane.qml:194, the file tracker) ──
-    if (single && !cur.isDir && !cur.path.empty()) {
-        const auto &w = TrackerIndex::instance().writerFor(cur.path);
-        if (!w.name.empty()) {
-            const bool hasIcon = !w.icon.empty();
-            const float cardH = 52.f;
-            const Box wb{panelX + pad, y, innerW, cardH};
-            fill(ui_, wb, ui_.shapeRadius(cardH), P.secondaryContainer);
-            if (hasIcon) kit::icon(ui_, w.icon, wb.x + 10.f + 14.f, wb.cy(), 28);
-            const float tx = wb.x + 10.f + (hasIcon ? 38.f : 0.f);
-            const float tw = wb.right() - 10.f - tx;
-            const bool downloads = cur.path.rfind(FsModel::xdgDir("DOWNLOAD") + "/", 0) == 0;
-            label(ui_, (downloads ? "Downloaded by " : "Saved by ") + w.name, {tx, wb.y + 8.f, tw, 20.f}, type::labelLarge, P.colorOnSecondaryContainer);
-            if (w.timeMs > 0) {
-                // longTime(): "22 November 2026, 10:15"
-                const std::time_t t = std::time_t(w.timeMs / 1000);
-                std::tm tm{};
-                localtime_r(&t, &tm);
-                char when[64];
-                std::strftime(when, sizeof when, "%e %B %Y, %H:%M", &tm);
-                std::string ws = when;
-                if (!ws.empty() && ws[0] == ' ') ws.erase(0, 1);
-                label(ui_, ws, {tx, wb.y + 27.f, tw, 18.f}, type::bodySmall, fade(P.colorOnSecondaryContainer, 0.8f));
-            }
-            y += cardH + 12.f;
-        }
-    }
-
-    // ── Download Origin Card: the page it came from (the file's own xdg.origin.url, else the
-    // browser history's, through the file tracker) ──
-    if (single && !cur.isDir && !cur.path.empty()) {
-        std::string origin = FsModel::originUrl(cur.path);
-        if (origin.empty()) origin = TrackerIndex::instance().writerFor(cur.path).sourceUrl;
-        if (!origin.empty()) {
-            std::string host = origin;
-            auto p = host.find("://");
-            if (p != std::string::npos) host = host.substr(p + 3);
-            auto slash = host.find('/');
-            if (slash != std::string::npos) host = host.substr(0, slash);
-
-            const float cardH = 46.f;
-            const Box ob{panelX + pad, y, innerW, cardH};
-            fill(ui_, ob, radiusSm, P.secondaryContainer);
-            glyph(ui_, "download", ob.x + 20.f, ob.cy(), 20, P.colorOnSecondaryContainer);
-            const float ow = ob.w - 38.f - 12.f;
-            text(ui_, kit::elided(ui_, "Downloaded from " + host, type::labelLarge, ow), ob.x + 38.f, ob.y + 18.f, type::labelLarge, P.colorOnSecondaryContainer);
-            text(ui_, kit::elided(ui_, origin, type::labelSmall, ow), ob.x + 38.f, ob.y + 34.f, type::labelSmall, fade(P.colorOnSecondaryContainer, 0.75f));
-            y += cardH + 16.f;
-        }
-    }
-
-    // ── Metadata Fields (matching DetailsPane.qml with generous spacing & multiline support) ──
-    auto drawField = [&](const std::string &fieldLabel, const std::string &fieldValue, bool link = false,
-                         const std::string &linkPath = {}) {
-        if (fieldValue.empty()) return;
-        text(ui_, fieldLabel, panelX + pad, midBaseline(ui_, type::labelMedium, y, 16),
-             type::labelMedium, fade(P.colorOnSurfaceVariant, 0.75f));
-        y += 18.f;
-
-        const auto valCol = link ? P.primary : P.colorOnSurface;
-        const int maxLines = (fieldLabel == "Location" || fieldLabel == "Links to") ? 4 : 2;
-        const auto valLines = wrapAnywhere(ui_, fieldValue, type::bodyMedium, innerW, maxLines);
-        const float valLineH = 19.f;
-        const float blockH = float(valLines.size()) * valLineH;
-
-        if (link) {
-            const Box linkBox{panelX + pad, y, innerW, blockH};
-            ui_.hit("panel/location", linkBox, 0, kClick);
-            panelLocationPath_ = linkPath.empty() ? fieldValue : linkPath;
-            if (ui_.hovered("panel/location")) {
-                for (size_t li = 0; li < valLines.size(); ++li) {
-                    const float lw = std::min(innerW, textWidth(ui_, valLines[li], type::bodyMedium));
-                    fill(ui_, {panelX + pad, y + float(li) * valLineH + valLineH - 1.5f, lw, 1.2f}, 0.f, P.primary);
-                }
-            }
-        }
-
-        for (size_t li = 0; li < valLines.size(); ++li) {
-            text(ui_, valLines[li], panelX + pad,
-                 midBaseline(ui_, type::bodyMedium, y + float(li) * valLineH, valLineH),
-                 type::bodyMedium, valCol);
-        }
-        y += blockH + 8.f;
-    };
-
-    // What takes reading comes from the details thread (details.cpp): the pane asks every frame
-    // and shows what's known so far, never touching the disk itself
-    std::vector<std::string> detailPaths;
-    if (selectionCount() > 1) detailPaths = getSelectedPaths();
-    else if (!cur.path.empty()) detailPaths = {cur.path};
-    std::erase_if(detailPaths, [](const std::string &p) { return p.empty() || p[0] != '/'; });
-    const Details::Info info = detailPaths.empty() ? Details::Info{}
-                             : details_.get(detailPaths, cur.mime, cur.mtimeSec * 1000003 + cur.sizeBytes);
-    auto countText = [&]() -> std::string {
-        if (!info.counting && !info.counted) return {};
-        auto n = [](uint64_t v, const char *one, const char *many) {
-            return std::to_string(v) + " " + (v == 1 ? one : many);
-        };
-        std::string t = n(info.files, "file", "files") + ", " + n(info.folders, "folder", "folders");
-        if (info.truncated) t = "More than " + t;
-        if (info.shallow) t += " (top level)";
-        if (info.counting) t += "…";
-        return t;
-    };
-    if (info.stuck) drawField("Drive", "Not responding");
-
-    if (single) {
-        if (!cur.isDir) {
-            drawField("Size", cur.size + " (" + std::to_string(cur.sizeBytes) + " bytes)");
-
-            // Dimensions for images and videos: the thumbnail's, else the file header's (details)
-            std::string dims = info.dims;
-            if (dims.empty() && thumb.story && thumb.story->valid()) {
-                dims = std::to_string(thumb.story->frameW) + " × " + std::to_string(thumb.story->frameH);
-            }
-            if (!dims.empty()) drawField("Dimensions", dims);
-        } else if (stackCard) {
-            drawField("Contains", cur.size);
-        } else {
-            const std::string counted = countText();
-            drawField("Contains", counted.empty() ? (info.ready || info.stuck ? std::string() : std::string("Counting…")) : counted);
-            if (info.counting || info.counted)
-                drawField("Total size", FsModel::formatSize(int64_t(info.bytes), false) + (info.counting ? "…" : ""));
-        }
-    } else {
-        drawField("Selected", std::to_string(selectionCount()) + " items");
-        if (info.counting || info.counted) {
-            drawField("Total size", FsModel::formatSize(int64_t(info.bytes), false) + (info.counting ? "…" : ""));
-            drawField("Contains", countText());
-        } else {
-            drawField("Total size", cur.size);
-        }
-    }
-
-    drawField("Modified", cur.modified);
-    drawField("Created", stackCard ? stackCreated : info.created);
-    if (single) {
-        drawField("Accessed", info.accessed);
-        drawField("Owner", info.owner);
-    }
-
-    {
-        // In a folder a plugin names (an unlocked vault): that name and the path inside, not where it's mounted
-        const std::string where = cur.path.empty() ? currentPath_ : cur.path;
-        if (NamedRoot nr; !stackCard && registry_.namedRootFor(where, &nr))
-            drawField("Location", nr.name + where.substr(nr.path.size()), true, where);
-        else if (const PlaceItem *nm = !stackCard ? fsModel_.networkMountFor(where) : nullptr)
-            drawField("Location", nm->name + where.substr(nm->path.size()), true, where);
-        else
-            drawField(stackCard ? "Address" : "Location", FsModel::collapseHome(Archives::displayPath(where)), !stackCard);
-    }
-
-    // A trashed item: where it came from (Restore puts it back there) and when it went
-    drawField("Deleted from", info.trashFrom);
-    drawField("Deleted", info.trashDeleted);
-
-    if (!info.linkTarget.empty()) drawField("Links to", info.linkTarget + (info.linkBroken ? " (missing)" : ""));
-
-    if (!stackCard) drawField("Permissions", cur.permissions.empty() ? "Read and write" : cur.permissions);
-
-    // ── Comment Section (matching DetailsPane.qml) ──
-    const bool canComment = single && info.ready && info.canComment;
-    if (canComment) {
-        if (commentTargetFile_ != cur.path) {
-            commitComment();
-            commentTargetFile_ = cur.path;
-            currentComment_ = info.comment;
-            commentEdit_.setText(currentComment_);
-        }
-
-        fill(ui_, {panelX + pad, y, innerW, 1.f}, 0, fade(P.outlineVariant, 0.35f));
-        y += 16.f;
-
-        text(ui_, "Comment", panelX + pad, midBaseline(ui_, type::labelMedium, y, 16),
-             type::labelMedium, fade(P.colorOnSurfaceVariant, 0.75f));
-        y += 20.f;
-
-        const float commentH = 80.f;
-        commentEditBox_ = {panelX + pad, y, innerW, commentH};
-        ui_.hit("details/comment", commentEditBox_, 8.f, kClick | kDrag);
-
-        fill(ui_, commentEditBox_, 8.f, P.dark ? P.surfaceContainerLow : P.surfaceContainerLowest);
-        stroke(ui_, commentEditBox_, 8.f, (focus_ == 3) ? 2.f : 1.f,
-               (focus_ == 3) ? P.primary : fade(P.outlineVariant, 0.45f));
-
-        TextAreaSpec ts;
-        ts.font = type::bodyMedium.px(13);
-        ts.placeholder = std::string("Add a note about this ") + (cur.isDir ? "folder" : "file");
-        ts.focused = (focus_ == 3);
-        commentEdit_.draw(ui_, commentEditBox_.inset(10.f, 8.f), ts);
-        y += commentH + 16.f;
-    }
-
-    // ── Action Buttons (matching DetailsPane.qml) ──
-    if (single && !cur.isDir && !cur.path.empty() && !fsModel_.isRecent()) {
-        const float openW = pillButton(ui_, "details/act/open", panelX + pad, y, {
-            .text = "Open",
-            .variant = PillVariant::Tonal,
-            .zoomHover = true
-        });
-        pillButton(ui_, "details/act/openwith", panelX + pad + openW + 8.f, y, {
-            .text = "Open with…",
-            .variant = PillVariant::Outlined,
-            .zoomHover = true
-        });
-        y += 34.f + 16.f;
-    }
-
-    // ── Plugin extras ──
-    if (!registry_.empty()) {
-        for (const auto &plg : registry_.plugins()) {
-            plg->panelExtras(ui_, cur, y, panelX, pad, innerW);
-        }
-    }
-
-    // Compute max scroll for details pane flickable
-    const float contentTotalH = y + panelScroll_ - (headerBottom + 8.f);
-    panelMaxScroll_ = std::max(0.f, contentTotalH - viewH + 24.f);
-
-    // Subtle scrollbar on the right edge if scrollable
-    if (panelMaxScroll_ > 0.f) {
-        const float trackH = viewH - 16.f;
-        const float thumbH = std::max(28.f, trackH * (viewH / (viewH + panelMaxScroll_)));
-        const float thumbY = headerBottom + 8.f + (trackH - thumbH) * (panelScroll_ / panelMaxScroll_);
-        fill(ui_, {panelX + pw - 4.f, thumbY, 3.f, thumbH}, 1.5f, fade(P.colorOnSurfaceVariant, 0.4f));
     }
 }
 
@@ -2288,8 +1936,16 @@ std::vector<App::MenuEntry> App::menuEntries() {
         }
         menuItems.push_back({"menu/open", "Open", "open_in_new", "↵"});
         if (!f.isDir) {
-            menuItems.push_back({"menu/openwith", "Open with…", "apps", ""});
-            addFileActionEntries(menuItems, menuPathsFor(f.path));  // plugins' entries ("Edit")
+            if (!f.stackKey.empty()) {  // an app's stack: another app edits a copy (stacks_ui.cpp)
+                if (!f.editing) menuItems.push_back({"menu/stack/edit", "Edit with…", "edit", ""});
+                else {
+                    menuItems.push_back({"menu/stack/editdone", "Done editing", "check", ""});
+                    menuItems.push_back({"menu/stack/editdiscard", "Discard the changes…", "undo", ""});
+                }
+            } else if (f.path.rfind("/proc/", 0) != 0) {  // an app's storage: no other app can open it there
+                menuItems.push_back({"menu/openwith", "Open with…", "apps", ""});
+            }
+            if (f.path.rfind("/proc/", 0) != 0) addFileActionEntries(menuItems, menuPathsFor(f.path));  // plugins' entries ("Edit")
         }
         if (!f.isDir && !inArchive() && !inTrashView()) {
             // A Windows program (windows_apps.hpp): its runner's way, or the other's, or to Lutris
@@ -2331,21 +1987,14 @@ std::vector<App::MenuEntry> App::menuEntries() {
             }
         }
         if (f.isDir) {
-            // Where a new window goes: a plain one opens on this workspace below the spawn limit, on a
-            // new one from the limit up to the workspace maximum, and never on a full workspace.
-            // Shift picks the other of the two while there is a choice.
+            // Where a new window goes: on this workspace while it has room, else on a new one. The
+            // menu offers the new one.
             if (monoMs() - menuRoomAt_ > 2000) { menuRoom_ = queryWorkspaceRoom(); menuRoomAt_ = monoMs(); }
             const auto &room = menuRoom_;
             if (!room.known) {
                 menuItems.push_back({"menu/foldernew/auto", "Open in new window", "open_in_new", ""});
-            } else if (room.count >= room.max) {
-                menuItems.push_back({"menu/foldernew/new", "Open in new workspace", "open_in_new", ""});
-            } else if (room.count < room.spawnLimit) {
-                menuItems.push_back({"menu/foldernew/new", "Open in new workspace", "open_in_new", ""});
-            } else if (input_.mods() & 1) {
-                menuItems.push_back({"menu/foldernew/here", "Open in this workspace", "open_in_new", "⇧"});
             } else {
-                menuItems.push_back({"menu/foldernew/auto", "Open in new window", "open_in_new", ""});
+                menuItems.push_back({"menu/foldernew/new", "Open in new workspace", "open_in_new", ""});
             }
             menuItems.push_back({"menu/terminal", "Open in terminal", "terminal", ""});
             if (fsModel_.isBookmarked(f.path)) {
@@ -2382,6 +2031,9 @@ std::vector<App::MenuEntry> App::menuEntries() {
                 }
             } else if (Archives::isArchive(f.path)) {
                 menuItems.push_back({"menu/extract", menuPathsFor(f.path).size() > 1 ? "Extract archives…" : "Extract…", "unarchive", ""});
+                if (archiveWasm_.supports(f.path)) {
+                    menuItems.push_back({"menu/verifyarchive", "Verify integrity", "verified_user", ""});
+                }
             }
             if (!f.isDir && !inArchive() && (stillwater::appimage::hasAppImageName(f.path) || f.mime.find("appimage") != std::string::npos)) {
                 if (AppInstaller::isInApplications(f.path)) {
@@ -2394,15 +2046,17 @@ std::vector<App::MenuEntry> App::menuEntries() {
             }
             if (!inArchive() && !fsModel_.isRecent() && !fsModel_.isStack()) menuItems.push_back({"menu/compress", "Compress to zip", "archive", ""});
             menuItems.push_back({"", "", "", "", false, true});
-            menuItems.push_back({"menu/cut", "Cut", "content_cut", "Ctrl X"});
+            const bool readOnly = inAppStack();  // the app's to change
+            if (!readOnly) menuItems.push_back({"menu/cut", "Cut", "content_cut", "Ctrl X"});
             menuItems.push_back({"menu/copy", "Copy", "content_copy", "Ctrl C"});
             menuItems.push_back({"menu/copypath", "Copy path", "link", ""});
-            menuItems.push_back({"menu/rename", "Rename…", "edit", "F2"});
-            menuItems.push_back({"", "", "", "", false, true}); // separator
-            menuItems.push_back(trashOrDelete());
+            if (!readOnly) {
+                menuItems.push_back({"menu/rename", "Rename…", "edit", "F2"});
+                menuItems.push_back({"", "", "", "", false, true}); // separator
+                menuItems.push_back(trashOrDelete());
+            }
         }
         if (!panelAutoHidden()) {
-            menuItems.push_back({"menu/details", panelOpen_ ? "Hide details" : "Show details", "info", "Ctrl I"});
         }
     } else if (menuTargetItem_ == -2) {
         // More menu for multi-selection
@@ -2410,7 +2064,7 @@ std::vector<App::MenuEntry> App::menuEntries() {
         addFileActionEntries(menuItems, getSelectedPaths());  // plugins' entries ("Edit 3 images")
         if (menuItems.size() > before) menuItems.push_back({"", "", "", "", false, true});
         menuItems.push_back({"menu/copy", "Copy", "content_copy", "Ctrl C"});
-        menuItems.push_back({"menu/cut", "Cut", "content_cut", "Ctrl X"});
+        if (!inAppStack()) menuItems.push_back({"menu/cut", "Cut", "content_cut", "Ctrl X"});
         menuItems.push_back({"menu/copypath", "Copy paths", "link", ""});
         menuItems.push_back({"", "", "", "", false, true}); // separator
         menuItems.push_back({"menu/selectall", "Select all", "select_all", "Ctrl A"});
@@ -2427,7 +2081,7 @@ std::vector<App::MenuEntry> App::menuEntries() {
         } else {
             if (allArchives(getSelectedPaths())) menuItems.push_back({"menu/extract", "Extract archives…", "unarchive", ""});
             if (!inArchive() && !fsModel_.isRecent() && !fsModel_.isStack()) menuItems.push_back({"menu/compress", "Compress to zip", "archive", ""});
-            menuItems.push_back(trashOrDelete());
+            if (!inAppStack()) menuItems.push_back(trashOrDelete());
         }
         if (inTrashView()) menuItems.push_back({"menu/delete", "Delete permanently…", "delete_forever", "⇧ Del", true});
     } else {
@@ -2484,7 +2138,6 @@ std::vector<App::MenuEntry> App::menuEntries() {
                                  sidebarOpen_ ? "left_panel_close" : "left_panel_open", "F9"});
         }
         if (!panelAutoHidden()) {
-            menuItems.push_back({"menu/details", panelOpen_ ? "Hide details" : "Show details", "info", "Ctrl I"});
         }
     }
 
@@ -2508,6 +2161,7 @@ std::vector<App::MenuEntry> App::menuEntries() {
 }
 
 void App::contextMenu() {
+    const Ui::Group told(ui_, "menu", kit::Role::Menu, "Menu");
     const auto &P = ui_.pal();
     const float rowH = 34.f;
     const float menuW = 224.f;
@@ -2670,6 +2324,7 @@ void App::contextMenu() {
 }
 
 void App::openWithDialog() {
+    const Ui::Group told(ui_, "openWithDialog", kit::Role::Dialog);
     const Palette &P = ui_.pal();
     const float winW = float(wl_.width);
     const float winH = float(wl_.height);
@@ -2717,7 +2372,10 @@ void App::openWithDialog() {
         std::string fn = openWithTargetPaths_[0];
         size_t s = fn.rfind('/');
         if (s != std::string::npos) fn = fn.substr(s + 1);
-        title = "Open “" + fn + "” with";
+        if (!openWithStackKey_.empty())  // an app's stack: by the name shown there
+            for (const auto &it : fsModel_.items())
+                if (it.path == openWithTargetPaths_[0]) fn = it.name;
+        title = (openWithStackKey_.empty() ? "Open “" : "Edit “") + fn + "” with";
     } else {
         title = "Open " + std::to_string(openWithTargetPaths_.size()) + " items with";
     }
@@ -2788,6 +2446,9 @@ void App::openWithDialog() {
         if (!openWithTargetPaths_.empty()) {
             const Box chkBox{cardX + 24.f, curY, innerW, chkH};
             ui_.hit("openwith/make_default", chkBox, 0, kClick);
+            if (ui_.access())
+                ui_.describe("openwith/make_default", chkBox,
+                             {.role = kit::Role::CheckBox, .states = kit::kAccCheckable | kit::accIf(openWithMakeDefault_, kit::kAccChecked)});
 
             const Box indBox{cardX + 24.f, curY + 3.f, 18.f, 18.f};
             if (openWithMakeDefault_) {
@@ -2933,6 +2594,7 @@ void App::transferCards(float x, float W, float &y) {
 }
 
 void App::toasts() {
+    const Ui::Group told(ui_, "toasts", kit::Role::Status, "Messages");
     const auto jobs = transfers_.jobs();
     if (jobs.empty() && toasts_.empty()) return;
     const auto &P = ui_.pal();
@@ -2963,6 +2625,7 @@ void App::toasts() {
 
 // Rename / New folder (NameDialog.qml): a field, what's wrong with the name, Cancel / OK
 void App::nameDialog() {
+    const Ui::Group told(ui_, "nameDialog", kit::Role::Dialog);
     const auto &P = ui_.pal();
     const float winW = float(wl_.width), winH = float(wl_.height);
     const Box scrim{0.f, 0.f, winW, winH};
@@ -3011,6 +2674,7 @@ void App::nameDialog() {
 }
 
 void App::conflictDialog() {
+    const Ui::Group told(ui_, "conflictDialog", kit::Role::Dialog);
     if (conflictDlg_.index >= conflictDlg_.sources.size()) return;
     const auto &P = ui_.pal();
     const float winW = float(wl_.width), winH = float(wl_.height);
@@ -3079,6 +2743,7 @@ void App::conflictDialog() {
 // Extract (7-Zip's two): "Extract here" beside the archive, or "Extract to “name/”" (several
 // archives: each into a folder named after it, "“*/”")
 void App::extractDialog() {
+    const Ui::Group told(ui_, "extractDialog", kit::Role::Dialog);
     const auto &P = ui_.pal();
     const float winW = float(wl_.width), winH = float(wl_.height);
     const Box scrim{0.f, 0.f, winW, winH};
@@ -3111,6 +2776,8 @@ void App::extractDialog() {
         if (r.on) fill(ui_, rb, 12.f, P.secondaryContainer);
         stateLayer(ui_, r.id, rb, 12.f, r.on ? P.colorOnSecondaryContainer : P.colorOnSurface, {});
         ui_.hit(r.id, rb, 12.f, kClick);
+        if (ui_.access())
+            ui_.describe(r.id, rb, {.role = kit::Role::Radio, .name = r.label, .states = kit::kAccCheckable | kit::accIf(r.on, kit::kAccChecked)});
         // the radio
         const float cx = rb.x + 22.f, cy = rb.cy();
         stroke(ui_, {cx - 9.f, cy - 9.f, 18.f, 18.f}, 9.f, 2.f, r.on ? P.primary : P.outline);
@@ -3131,6 +2798,7 @@ void App::extractDialog() {
 
 // An archive's password (ArchivePasswordDialog.qml); kept in the keyring once it opens
 void App::passwordDialog() {
+    const Ui::Group told(ui_, "passwordDialog", kit::Role::Dialog);
     const auto &P = ui_.pal();
     const float winW = float(wl_.width), winH = float(wl_.height);
     const Box scrim{0.f, 0.f, winW, winH};
@@ -3167,6 +2835,7 @@ void App::passwordDialog() {
 
 // A question before something that can't be undone
 void App::confirmDialog() {
+    const Ui::Group told(ui_, "confirmDialog", kit::Role::Dialog);
     const auto &P = ui_.pal();
     const float winW = float(wl_.width), winH = float(wl_.height);
     const Box scrim{0.f, 0.f, winW, winH};
@@ -3198,6 +2867,7 @@ void App::confirmDialog() {
 
 // An error that needs an answer now: modal, one button
 void App::errorDialog() {
+    const Ui::Group told(ui_, "errorDialog", kit::Role::Dialog);
     const auto &P = ui_.pal();
     const float winW = float(wl_.width), winH = float(wl_.height);
     const Box scrim{0.f, 0.f, winW, winH};
@@ -3231,6 +2901,7 @@ void App::errorDialog() {
 }
 
 void App::settingsView() {
+    const Ui::Group told(ui_, "settings", kit::Role::Panel, "Settings");
     const auto &P = ui_.pal();
     const float left = contentLeft_;
     const float totalW = std::max(1.f, float(wl_.width) - left);
@@ -3280,9 +2951,6 @@ void App::settingsView() {
     }
 
     // Version footer at bottom of settings rail
-#ifndef FILES_NEO_VERSION
-#define FILES_NEO_VERSION "dev"
-#endif
     {
         const auto &plugins = registry_.plugins();
         const float lineH = 16.f;
@@ -3290,7 +2958,7 @@ void App::settingsView() {
         float fy = viewTop + totalH - footerH;
         if (fy > navY + 8.f) {
             fill(ui_, {left + pad, fy - 8.f, navW - pad * 2.f, 1.f}, 0, fade(P.outlineVariant, 0.35f));
-            label(ui_, std::string("Files ") + FILES_NEO_VERSION,
+            label(ui_, std::string("Files ") + version(),
                   {left + pad + 4.f, fy, navW - pad * 2.f - 8.f, lineH},
                   type::labelSmall, fade(P.colorOnSurfaceVariant, 0.85f));
             fy += lineH;

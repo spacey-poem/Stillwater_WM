@@ -35,10 +35,52 @@ void App::langRefresh() {
     stillwater::plugins::syncGlobalUiLanguage(langCfg_, pkgs_, pkgEnabled_);
 }
 
+// Each language once: the inputs' (the active one's, where a language has several), then those whose pack is gone but
+// whose words are still here.
+std::vector<std::pair<std::string, stillwater::plugins::ResolvedInputSource>> App::imeLanguages() {
+    namespace pl = stillwater::plugins;
+    std::vector<std::pair<std::string, pl::ResolvedInputSource>> out;
+    auto at = [&](const std::string &lang) {
+        return std::find_if(out.begin(), out.end(), [&](const auto &l) { return pl::wordLanguage(l.second.locale) == lang; });
+    };
+    for (const auto &s : langSources_) {
+        const std::string name = s.nativeName.substr(0, s.nativeName.find(" ("));
+        if (const auto it = at(pl::wordLanguage(s.locale)); it == out.end()) out.emplace_back(name.empty() ? s.locale : name, s);
+        else if (s.id == langCfg_.activeInput) it->second = s;
+    }
+    for (const std::string &lang : pl::PersonalWords::languages()) {
+        if (at(lang) != out.end()) continue;
+        pl::ResolvedInputSource s;
+        s.locale = lang;
+        if (pl::PersonalWords w; w.open(lang) && !w.words().empty()) out.emplace_back(lang, s);
+    }
+    return out;
+}
+
+void App::imeLanguageSync() {
+    namespace pl = stillwater::plugins;
+    const auto all = imeLanguages();
+    if (all.empty()) return;
+    const std::string active = pl::wordLanguage(pl::resolveInputSource(langCfg_.activeInput, langSources_).locale);
+    const auto *pick = &all.front().second;
+    for (const std::string &want : {active, imeLang_})
+        for (const auto &l : all)
+            if (pl::wordLanguage(l.second.locale) == want) pick = &l.second;
+    const std::string lang = pl::wordLanguage(pick->locale);
+    // (A read-only run makes no folder.)
+    if (const auto have = pl::PersonalWords::languages(); readOnly_ && std::find(have.begin(), have.end(), lang) == have.end()) return;
+    const std::string was = ime_.language();
+    if (ime_.setLanguage(*pick) && ime_.language() != was) {
+        imeNote_.clear();
+        imeChromeNote_.clear();
+    }
+}
+
 void App::ime(float x, float &y, float w) {
-    ime_.refresh();
     pkgRefresh(false);
     langRefresh();
+    imeLanguageSync();
+    ime_.refresh();
     const auto &P = ui_.pal();
 
     // ── Input & Autocorrect ── (keep top section anchored here)
@@ -115,15 +157,35 @@ void App::ime(float x, float &y, float w) {
         yy += 64;
 
         listRow(ui_, "ime/autoclose", {x + 4, yy, w - 8, 64},
-                {.icon = "code", .text = i18n::tr("settings.ime.autoclose", "Auto-close brackets & quotes"),
-                 .supportingText = i18n::tr("settings.ime.autoclose.desc", "Automatically inserts closing ), ], }, ', and \" as you type"),
+                {.icon = "code", .text = i18n::tr("settings.ime.autoclose", "Auto-close brackets"),
+                 .supportingText = i18n::tr("settings.ime.autoclose.desc", "Puts in the closing ), ] or } as you type the opening one"),
                  .zoomHover = true, .trailingWidth = 72.f, .flags = kClick});
         toggleSwitch(ui_, "ime/autoclose/sw", x + w - 64, yy + 18, ime_.autoclose(), true, false);
         y += 216;
     }
 
     // ── Suggested words ──
+    std::string whose;  // the language, where there are several
     section("suggestions", i18n::tr("settings.ime.suggestions", "Suggested words"), x, y, w);
+    // ── Whose words ── (each language has its own)
+    if (const auto all = imeLanguages(); all.size() > 1) {
+        for (const auto &[name, s] : all)
+            if (stillwater::plugins::wordLanguage(s.locale) == ime_.language()) whose = name + ". ";
+        label(ui_, i18n::tr("settings.ime.wordsFor", "Your words in"), {x + 4, y, w - 8, 20}, type::labelLarge, P.colorOnSurfaceVariant);
+        y += 26;
+        float px = x;
+        for (const auto &[name, s] : all) {
+            const std::string lang = stillwater::plugins::wordLanguage(s.locale);
+            const bool on = lang == ime_.language();
+            const PillSpec pill{.text = name, .variant = on ? PillVariant::Filled : PillVariant::Tonal, .compact = true, .zoomHover = true,
+                                .enabled = on || !ime_.languageBusy()};
+            const float pw = pillWidth(ui_, pill);
+            if (px > x && px + pw > x + w) px = x, y += 40;
+            pillButton(ui_, "ime/lang/" + lang, px, y, pill);
+            px += pw + 8;
+        }
+        y += 52;
+    }
     cliAgentCard(x, y, w);
     {
         const auto &sugs = ime_.suggestions();
@@ -188,9 +250,9 @@ void App::ime(float x, float &y, float w) {
     {
         const float pad = 16, inner = w - 2 * pad;
         const auto intro = wrap(ui_,
-                                "Words here are never autocorrected or underlined: in the shell, GTK apps, Chrome and Firefox. "
-                                "Words added with “Add to Dictionary” in any of them show up here too. "
-                                "Chrome and Firefox see changes after a restart.",
+                                whose + (ime_.shared()
+                                    ? i18n::tr("settings.ime.dictionary.shared", "Words here are never autocorrected. GTK apps have them too, and what you add to the dictionary there shows up here.")
+                                    : i18n::tr("settings.ime.dictionary.private", "Words here are never autocorrected. They are for autocorrect only.")),
                                 type::bodySmall, inner, 4);
 
         // The add box's verdict: the last add's outcome, else the live check.
@@ -209,8 +271,10 @@ void App::ime(float x, float &y, float w) {
         const auto results = searching ? ime_.search(imeSearch_.text, kMaxResults, total) : std::vector<std::string>{};
         const float listH = searching ? (results.empty() ? 28.f : 40.f * float(results.size())) + (total > results.size() ? 28.f : 0.f)
                                       : 28.f;
+        const bool hasTransferNote = !ime_.transferNote().empty();
+        const float transferH = 12.f + 36.f + (hasTransferNote ? 22.f : 0.f);
         const float introH = 16.f * float(intro.size());
-        const float h = pad + introH + 12 + 38 + 24 + 38 + 8 + listH + pad;
+        const float h = pad + introH + 12 + 38 + 24 + 38 + 8 + listH + transferH + pad;
         card({x, y, w, h});
         float yy = y + pad;
         lines(ui_, intro, x + pad, yy + 12, 16, type::bodySmall, P.colorOnSurfaceVariant);
@@ -250,11 +314,96 @@ void App::ime(float x, float &y, float w) {
                 iconButton(ui_, "ime/del/" + word, x + w - 48, yy + 2, {.icon = "delete", .size = 36, .zoomHover = true, .tip = "Remove"});
                 yy += 40;
             }
-            if (total > results.size())
+            if (total > results.size()) {
                 label(ui_, std::to_string(total - results.size()) + " more match — keep typing", {x + pad + 4, yy, inner, 28},
                       type::bodySmall, P.colorOnSurfaceVariant);
+                yy += 28;
+            }
+        }
+        if (!searching || results.empty()) yy += 28;
+
+        // Import / Export (host-side file chooser; import handles added words only, compatible with Chrome Custom Dictionary.txt)
+        yy += 12;
+        const bool busy = ime_.transferBusy();
+        const PillSpec importBtn{.text = i18n::tr("settings.ime.importWords", "Import…"), .icon = "upload",
+                                 .variant = PillVariant::Tonal, .compact = true, .zoomHover = true, .enabled = !busy && !readOnly_};
+        const PillSpec exportBtn{.text = i18n::tr("settings.ime.exportWords", "Export words…"), .icon = "download",
+                                 .variant = PillVariant::Tonal, .compact = true, .zoomHover = true, .enabled = !busy};
+        const PillSpec exportRemBtn{.text = i18n::tr("settings.ime.exportRemoved", "Export removed…"), .icon = "delete_sweep",
+                                    .variant = PillVariant::Text, .compact = true, .zoomHover = true,
+                                    .enabled = !busy && !ime_.removed().empty()};
+        float bx = x + pad;
+        pillButton(ui_, "ime/importWords", bx, yy, importBtn);
+        bx += pillWidth(ui_, importBtn) + 8;
+        pillButton(ui_, "ime/exportWords", bx, yy, exportBtn);
+        bx += pillWidth(ui_, exportBtn) + 8;
+        pillButton(ui_, "ime/exportRemoved", bx, yy, exportRemBtn);
+        yy += 36;
+        if (hasTransferNote) {
+            glyph(ui_, ime_.transferOk() ? "check_circle" : "info", x + pad + 10, yy + 10, 14,
+                  ime_.transferOk() ? P.primary : P.errorColor);
+            label(ui_, ime_.transferNote(), {x + pad + 22, yy, inner - 22, 20}, type::bodySmall,
+                  ime_.transferOk() ? P.primary : P.errorColor);
         }
         y += h + 16;
+    }
+    imeSharing(x, y, w);
+
+    // ── Google Chrome sync ──
+    {
+        ime_.refreshChromeDicts();
+        const auto &chromes = ime_.chromeDicts();
+        if (imeChromeIdx_ >= chromes.size()) imeChromeIdx_ = 0;
+        const float pad = 16, inner = w - 2 * pad;
+        if (chromes.empty()) {
+            card({x, y, w, 72});
+            listRow(ui_, "ime/chrome/none", {x + 4, y + 4, w - 8, 64},
+                    {.icon = "sync", .text = i18n::tr("settings.ime.chromeSync", "Google Chrome dictionary sync"),
+                     .supportingText = i18n::tr("settings.ime.chromeSync.none", "No Google Chrome profile found in ~/.config/google-chrome"),
+                     .flags = kNoHover});
+            y += 88;
+        } else {
+            const auto &ch = chromes[imeChromeIdx_];
+            const std::string sub = ch.running
+                ? ch.label + " · Close Chrome before pushing so it doesn't overwrite the file"
+                : ch.exists
+                      ? ch.label + " · Syncs added words directly (removed words stay local)"
+                      : ch.label + " · No custom dictionary yet — push creates one";
+            const bool hasNote = !imeChromeNote_.empty();
+            const float profH = chromes.size() > 1 ? 40.f : 0.f;
+            const float noteH = hasNote ? 24.f : 0.f;
+            const float chH = pad + 56.f + profH + 40.f + noteH + pad;
+            card({x, y, w, chH});
+            float yy = y + 4;
+            listRow(ui_, "ime/chrome/row", {x + 4, yy, w - 8, 56},
+                    {.icon = "sync", .text = i18n::tr("settings.ime.chromeSync", "Google Chrome dictionary sync"),
+                     .supportingText = sub, .flags = kNoHover});
+            yy += 60;
+            if (chromes.size() > 1) {
+                std::vector<Segment> segs;
+                for (size_t i = 0; i < chromes.size(); ++i) segs.push_back({.value = std::to_string(i), .label = chromes[i].label});
+                segmented(ui_, "ime/chromeProf", x + pad, yy, segs, std::to_string(imeChromeIdx_), true);
+                yy += 40;
+            }
+            const PillSpec pullBtn{.text = i18n::tr("settings.ime.chromePull", "Pull from Chrome"), .icon = "download",
+                                   .variant = PillVariant::Tonal, .compact = true, .zoomHover = true,
+                                   .enabled = ch.exists && !readOnly_};
+            const PillSpec pushBtn{.text = i18n::tr("settings.ime.chromePush", "Push to Chrome"), .icon = "upload",
+                                   .variant = PillVariant::Filled, .compact = true, .zoomHover = true,
+                                   .enabled = !ch.running};
+            float bx = x + pad;
+            pillButton(ui_, "ime/chromePull", bx, yy, pullBtn);
+            bx += pillWidth(ui_, pullBtn) + 8;
+            pillButton(ui_, "ime/chromePush", bx, yy, pushBtn);
+            yy += 40;
+            if (hasNote) {
+                glyph(ui_, imeChromeOk_ ? "check_circle" : "info", x + pad + 10, yy + 10, 14,
+                      imeChromeOk_ ? P.primary : P.errorColor);
+                label(ui_, imeChromeNote_, {x + pad + 22, yy, inner - 22, 20}, type::bodySmall,
+                      imeChromeOk_ ? P.primary : P.errorColor);
+            }
+            y += chH + 16;
+        }
     }
 
     // ── Vocabulary ──
@@ -271,6 +420,31 @@ void App::ime(float x, float &y, float w) {
         toggleSwitch(ui_, "ime/medical/sw", x + w - 64, y + 22, ime_.medical(), !ime_.medicalBusy(), false);
         y += 88;
     }
+}
+
+// Whether GTK apps' spell check has these words; and those it has from before they were private.
+void App::imeSharing(float x, float &y, float w) {
+    const size_t left = ime_.alsoInApps();
+    const bool can = !readOnly_ && !ime_.language().empty();
+    card({x, y, w, left ? 136.f : 72.f});
+    listRow(ui_, "ime/share", {x + 4, y + 4, w - 8, 64},
+            {.icon = ime_.shared() ? "share" : "lock", .text = i18n::tr("settings.ime.share", "Share with GTK apps"),
+             .supportingText = ime_.shared()
+                                   ? i18n::tr("settings.ime.share.on", "They are on those apps' spelling lists too. Turning this off takes them out again")
+                                   : i18n::tr("settings.ime.share.off", "Text editors and others stop underlining them. Off, the words are for autocorrect only"),
+             .zoomHover = true, .enabled = can, .trailingWidth = 72.f, .flags = kClick});
+    toggleSwitch(ui_, "ime/share/sw", x + w - 64, y + 22, ime_.shared(), can, false);
+    if (left) {
+        const PillSpec out{.text = i18n::tr("settings.ime.takeOut", "Take out"), .variant = PillVariant::Tonal, .compact = true, .zoomHover = true,
+                           .enabled = can};
+        const float pw = pillWidth(ui_, out);
+        listRow(ui_, "ime/leftRow", {x + 4, y + 68, w - 8, 64},
+                {.icon = "history", .text = i18n::trn("settings.ime.leftInApps", "{n} of these words is on GTK apps' list", "{n} of these words are on GTK apps' list", int64_t(left)),
+                 .supportingText = i18n::tr("settings.ime.leftInApps.desc", "Shared before, or added there. Taken out, they stay in your dictionary here"),
+                 .trailingWidth = pw + 12.f, .flags = kNoHover});
+        pillButton(ui_, "ime/takeOut", x + w - 16 - pw, y + 84, out);
+    }
+    y += left ? 152.f : 88.f;
 }
 
 bool App::imeEvent(const Event &e) {
@@ -294,7 +468,47 @@ bool App::imeEvent(const Event &e) {
         focus(5);
     } else if (e.is("ime/add/clear")) { imeAdd_.clear(monoMs()); imeNote_.clear(); focus(5); }
     else if (e.is("ime/search/clear")) { imeSearch_.clear(monoMs()); focus(4); }
-    else if (e.under("ime/del/", &tail)) ime_.remove(tail);
+    else if (e.is("ime/importWords")) ime_.startTransfer(ImeStore::TransferKind::ImportWords);
+    else if (e.is("ime/exportWords")) ime_.startTransfer(ImeStore::TransferKind::ExportWords);
+    else if (e.is("ime/exportRemoved")) ime_.startTransfer(ImeStore::TransferKind::ExportRemoved);
+    else if (e.under("ime/chromeProf/", &tail)) {
+        const size_t idx = size_t(std::strtoul(tail.c_str(), nullptr, 10));
+        if (idx < ime_.chromeDicts().size()) imeChromeIdx_ = idx;
+    } else if (e.is("ime/chromePull")) {
+        const auto rep = ime_.pullFromChrome(imeChromeIdx_);
+        imeChromeOk_ = rep.ok;
+        if (!rep.ok) {
+            imeChromeNote_ = "Pull failed: " + rep.error;
+        } else {
+            imeChromeNote_ = "Pulled " + std::to_string(rep.added) + (rep.added == 1 ? " word" : " words") + " from Chrome";
+            std::vector<std::string> skipped;
+            if (rep.duplicates) skipped.push_back(std::to_string(rep.duplicates) + " already known");
+            if (rep.skippedRemoved) skipped.push_back(std::to_string(rep.skippedRemoved) + " previously removed");
+            if (rep.invalid) skipped.push_back(std::to_string(rep.invalid) + " invalid");
+            if (!skipped.empty()) {
+                imeChromeNote_ += " (skipped ";
+                for (size_t i = 0; i < skipped.size(); ++i) imeChromeNote_ += (i ? ", " : "") + skipped[i];
+                imeChromeNote_ += ")";
+            }
+            imeChromeNote_ += ".";
+        }
+    } else if (e.is("ime/chromePush")) {
+        const auto rep = ime_.pushToChrome(imeChromeIdx_);
+        imeChromeOk_ = rep.ok;
+        imeChromeNote_ = !rep.ok ? "Push failed: " + rep.error
+                       : rep.added == 0 ? "Chrome is already up to date (" + std::to_string(rep.total) + " words)."
+                                        : "Pushed " + std::to_string(rep.added) + (rep.added == 1 ? " word" : " words") +
+                                              " to Chrome (" + std::to_string(rep.total) + " total).";
+    }
+    else if (e.under("ime/del/", &tail)) {
+        if (const std::string err = ime_.remove(tail); !err.empty()) notify({Notice::Error, err});
+    } else if (e.under("ime/lang/", &tail)) {
+        if (!ime_.languageBusy()) imeLang_ = tail;
+    } else if (e.is("ime/share") || e.is("ime/share/sw")) {
+        if (const std::string err = readOnly_ ? std::string() : ime_.setShared(!ime_.shared()); !err.empty()) notify({Notice::Error, err});
+    } else if (e.is("ime/takeOut")) {
+        if (const std::string err = readOnly_ ? std::string() : ime_.takeOutOfApps(); !err.empty()) notify({Notice::Error, err});
+    }
     else if (e.is("ime/medical") || e.is("ime/medical/sw")) { if (!ime_.medicalBusy()) ime_.setMedical(!ime_.medical()); }
     else if (e.under("ime/mode/", &tail)) {
         if (readOnly_) {

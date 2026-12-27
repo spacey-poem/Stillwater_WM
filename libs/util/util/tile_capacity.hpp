@@ -11,9 +11,9 @@ namespace stillwater::tiles {
 
 inline constexpr int kCellW = 640, kCellH = 480;  // logical px, gap included
 // A tile may be squeezed to 90% of the cell before it no longer counts (a
-// 1280 px monitor less a dock and margins still fits two columns).
+// 1280 px monitor less a dock and margins still fits two columns); no tile is
+// ever smaller, by hand or otherwise (roles/lanes.hpp's Rules::least).
 inline constexpr int kFitW = kCellW * 9 / 10, kFitH = kCellH * 9 / 10;
-inline constexpr int kFloorW = 400, kFloorH = 300;  // the narrowest a drag squeezes a tile
 inline constexpr int kMostTiles = 16;
 
 struct Capacity {

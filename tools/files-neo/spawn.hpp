@@ -26,6 +26,12 @@ bool spawnDetached(const std::vector<std::string> &argv, const std::string &cwd,
 // false when it couldn't be started.
 bool spawnDetachedReading(const std::vector<std::string> &argv, std::string &out, int timeoutMs);
 
+// spawnDetached, and once the program and everything it started have ended, `then` is run. What
+// waits is this program again (runThen, first in main), so none of this window's files stay open.
+bool spawnDetachedThen(const std::vector<std::string> &argv, const std::vector<std::string> &then);
+// main's part of it: "--then <n> THEN... PROGRAM...". false: not such a start.
+bool runThen(int argc, char **argv);
+
 // The exit code (0..255), or -1 when it couldn't run or was killed. out takes
 // stdout; in is written to stdin (keep it small: it is written before stdout
 // is read). stderr goes to errOut when given, else /dev/null.

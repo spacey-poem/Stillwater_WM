@@ -62,11 +62,11 @@ Stillwater WM exposes both standard Wayland protocols (via Smithay) and custom c
 
 ## 3. Picture-in-Picture (PiP) Player
 
-Stillwater has first-class PiP support implemented in `plugin/stillwater/roles/pip.cpp` and `plugin/stillwater/glue/video_glue.cpp`:
+Stillwater has first-class PiP support implemented in `plugin/stillwater/roles/pip.cpp`:
 
 - **Two PiP Modes**:
   1. **Window-based PiP (`roles/pip.cpp`)**: Any window with `app_id == "myshell-pip"`, any window belonging to `myshell-player`, or browser windows titled `"Picture-in-Picture"` / `"Picture in picture"` automatically leave tiling and float on every workspace at PiP z-level (`1.5`, above normal windows and chrome, below popouts).
-  2. **In-compositor `libmpv` PiP (`glue/video_glue.cpp` + `libs/video/`)**: Renders `libmpv` (`vo=libmpv`) directly into a compositor `MS_NODE_CANVAS` with Skia overlay controls (`ui/video_controls.hpp`), surviving plugin hot-reloads via `video::Handoff`.
+  2. **The system's video player (`packages/player` + `tools/app-host/player.*`)**: a process of its own that D-Bus starts when an app calls `org.myshell.Player.Open`. `libmpv` runs there, the system package draws the picture and the controls, and the PiP role places its window. It goes on through interface reloads.
 - **Overlay Controls Pairing**: A companion window with `app_id == "<video-app-id>-overlay"` from the same PID is automatically pinned to the exact rect and corner radius of its parent video window.
 - **Persistence & Geometry**:
   - Defaults to `30%` of screen width (`16:9`) in the bottom-right usable corner (`24 px` margin).
@@ -74,9 +74,109 @@ Stillwater has first-class PiP support implemented in `plugin/stillwater/roles/p
   - Automatically folds away into its center while the workspace overview is open.
 - **CLI / IPC Control**:
   ```bash
-  stillwater-core msg plugin video play <file|url> [start_sec]
-  stillwater-core msg plugin video pause | resume | seek <sec> | volume <0-100> | stop | status
+  stillwater-core msg plugin pip     # what is in the PiP layer, and where
+  # what plays is steered over D-Bus: org.myshell.Player, or org.mpris.MediaPlayer2.stillwater_video
   ```
+
+---
+
+## 4. Context-Aware App Menus (`myshell-wm.sock`)
+
+Native and internal Stillwater apps can publish live, context-aware menus directly to the compositor's **menu pill** and the command palette's **`This App`** group over `myshell-wm.sock`.
+
+When a helper connection is active for the focused window's PID:
+- The menu pill and `This App` display the app's live menu tree directly (no AT-SPI walk needed).
+- AT-SPI fallback controls, `Scan Menu Shortcuts…`, and `Generate Menu with AI…` are automatically suppressed.
+- Searching inside `This App` matches every published control, and apps with `filter.supported = true` can receive live filter queries.
+- Security: the plugin verifies the socket peer PID (`peerPid`/`pid`), so a connection can only publish menus for its own window PID. Disconnecting clears the menu automatically.
+
+### Wire Protocol (single-line messages on `myshell-wm.sock`)
+
+| Direction | Message | Meaning |
+|---|---|---|
+| App → WM | `HELLO internal_menu <pid>` | Identifies the helper connection |
+| App → WM | `APP_MENU_STATE <json>` | Replaces the window's live menu & filter state (compact single-line JSON) |
+| App → WM | `APP_MENU_CLEAR` | Withdraws the connection's menu |
+| WM → App | `EVENT:APP_MENU_ACTION <id>` | User picked a menu item |
+| WM → App | `EVENT:APP_MENU_FILTER <query>` | Filter query updated (or cleared with empty `<query>`) |
+
+### Payload Schema (`APP_MENU_STATE`)
+
+```json
+{
+  "pid": 12345,
+  "app": "my-app",
+  "context": "folder",
+  "title": "Downloads",
+  "filter": {
+    "supported": true,
+    "value": "",
+    "placeholder": "Filter Downloads…"
+  },
+  "menus": [
+    {
+      "title": "File",
+      "items": [
+        { "id": "menu/new", "label": "New…", "icon": "add", "shortcut": "Ctrl+N", "enabled": true },
+        { "type": "separator" },
+        { "id": "menu/hidden", "label": "Show hidden", "icon": "visibility", "checked": 1 },
+        { "id": "menu/delete", "label": "Delete…", "icon": "delete", "destructive": true }
+      ]
+    }
+  ]
+}
+```
+
+- `id`, `label`: required for non-separator items.
+- `icon`, `shortcut`: optional display hints.
+- `enabled`: optional bool (defaults to `true`).
+- `destructive`: optional bool (defaults to `false`).
+- `checked`: optional integer (`-1` none, `0` unchecked, `1` checked).
+- `type`: `"separator"` for a divider row.
+
+### Using `InternalMenuClient` (`sw::services`)
+
+Link `sw::services` and include `services/internal_menu_client.hpp` (`libs/services/services/internal_menu_client.hpp`):
+
+```cpp
+#include "services/internal_menu_client.hpp"
+
+stillwater::svc::InternalMenuClient wmMenu_;
+
+// In constructor:
+wmMenu_.setCallbacks(
+    [this](const std::string &actionId) { handleMenuAction(actionId); },
+    [this](const std::string &query)    { setFilterQuery(query); });
+
+// In your poll() loop (0 extra threads; publish() deduplicates unchanged state):
+wmMenu_.ensureConnected(nowMs);
+wmMenu_.publish(buildInternalMenuState());
+pollfd fds[] = { /* ..., */ {wmMenu_.fd(), POLLIN, 0} };
+// After poll():
+if (fds[menuIdx].revents & (POLLIN | POLLERR | POLLHUP)) {
+    wmMenu_.pump();
+    dirty_ = true;
+}
+```
+
+- `ensureConnected()` retries at most once every 2 seconds if the socket is unavailable.
+- `publish()` compares the compact serialized JSON against the last sent payload and sends nothing when unchanged.
+- `isInternalMenuApp(appId)` (`libs/services/services/internal_menu.hpp`) marks built-in apps in `Settings > Automation > App menus` so they show as live built-in menus instead of custom-menu targets.
+
+### Reference Implementations
+
+- **`tools/files-neo/`** (`app.cpp`, `wm_menu.hpp`): switches live between `folder` (`Folder`, `Edit`, `View` + live filter), `context` (right-click popup entries), `page` (item page actions + folder/project/wine extras), and `viewer` (`MediaViewer` controls, `filter.supported = false`).
+- **`tools/settings/`** (`app.cpp`): publishes one menu group per `settings::Group` (including dynamically registered plugin pages) with the active page checked, plus `View` and live search filtering into `query_`.
+
+### Testing & Inspection
+
+```bash
+stillwater-core msg plugin appmenu config          # shows mode=internal, context, filter, indexed count
+stillwater-core msg plugin appmenu search <query>  # searches the published controls
+stillwater-core msg plugin appmenu filter <query>  # sends EVENT:APP_MENU_FILTER to the focused app
+```
+
+*(External apps without a helper connection use canonical `dbusmenu` when exported, or data-driven curated JSON configs in `$XDG_CONFIG_HOME/stillwater/app-menus/<app-id>.json` managed under `Settings > Automation > App menus`.)*
 
 ---
 

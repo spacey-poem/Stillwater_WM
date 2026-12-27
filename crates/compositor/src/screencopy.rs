@@ -88,6 +88,13 @@ pub struct Screencopy {
     pub recordings: Vec<crate::record::Recording>,
     /// What each grant-only process may capture (capture_grant).
     pub grants: std::collections::HashMap<u32, std::collections::HashSet<Grant>>,
+    /// Windows hidden from captures (Wm::capture_hidden, kept in step): a
+    /// window source of one is gray. In an output they are redacted before
+    /// serve() sees the frame (render::compose_redacted).
+    pub hidden: std::collections::HashSet<u64>,
+    /// Outputs whose captures take the next frame even if the screen didn't
+    /// change: what is hidden did.
+    force: std::collections::HashSet<String>,
     /// ext-image-copy-capture (image_capture.rs).
     pub ext: crate::image_capture::ImageCapture,
     /// The account on screen (wm.owner, kept in step by State): others get gray.
@@ -135,9 +142,25 @@ impl Screencopy {
         });
     }
 
+    /// The hidden windows changed: every capture gets a new picture.
+    pub fn set_hidden<'a>(&mut self, hidden: &std::collections::HashSet<u64>, outputs: impl Iterator<Item = &'a Output>) {
+        self.hidden.clone_from(hidden);
+        self.force.extend(outputs.map(|o| o.name()));
+    }
+
+    /// Whether serve() would read `output`'s frame back now.
+    pub fn wants(&self, output: &Output, damaged: bool, now: std::time::Duration) -> bool {
+        let damaged = damaged || self.force.contains(&output.name());
+        self.pending.iter().any(|p| &p.info.output == output && (damaged || !p.with_damage))
+            || self.plugin_pending.iter().any(|p| &p.output == output)
+            || self.recordings.iter().any(|r| &r.output == output && !r.ended() && (damaged || r.owed || r.first_pending()) && r.due(now))
+            || self.ext.waits_on(output)
+    }
+
     /// An output went away: the copies waiting on its next frame fail.
     pub fn output_gone(&mut self, output: &Output) {
         self.ext.output_gone(output);
+        self.force.remove(&output.name());
         self.pending.retain(|p| {
             let gone = &p.info.output == output;
             if gone && p.frame.is_alive() {
@@ -159,6 +182,7 @@ impl Screencopy {
     /// changed anything): serves the copies waiting on it. `now` is the
     /// frame's time (the ready event's timestamp).
     pub fn serve(&mut self, renderer: &mut GlesRenderer, output: &Output, elements: &[OutputElement], damaged: bool, now: std::time::Duration) {
+        let damaged = self.force.remove(&output.name()) || damaged;
         self.serve_plugin(renderer, output, elements, damaged, now);
         self.serve_ext(renderer, output, elements, damaged, now);
         if self.pending.is_empty() {
@@ -199,7 +223,8 @@ impl Screencopy {
 
 impl Screencopy {
     /// The plugin's captures of `output`: any frame serves them (no damage
-    /// wait, never blanked: the compositor's own capture).
+    /// wait, never blanked: the compositor's own capture; hidden windows are
+    /// redacted in it like in any other).
     fn serve_plugin(&mut self, renderer: &mut GlesRenderer, output: &Output, elements: &[OutputElement], damaged: bool, now: std::time::Duration) {
         for r in self.recordings.iter_mut().filter(|r| &r.output == output && !r.ended()) {
             // Nothing changed: the writer repeats the last frame. Too soon: owed, read back
@@ -235,6 +260,11 @@ impl Screencopy {
             };
             self.plugin_done.push((p.handle, cap));
         }
+    }
+
+    /// The interface that asked leaves the screen: what isn't served by now failed.
+    pub fn plugin_leave(&mut self) {
+        self.plugin_done.extend(self.plugin_pending.drain(..).map(|p| (p.handle, None)));
     }
 
     /// The plugin unloaded: its requests go with it (served ones' fds closed).

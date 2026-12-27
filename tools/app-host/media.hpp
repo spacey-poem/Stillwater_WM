@@ -30,6 +30,8 @@
 
 namespace swapp {
 
+class Outside;
+
 struct Tags {
     std::string path, title, artist, album, albumArtist, genre, composer, codec;
     uint32_t year = 0, track = 0, disc = 0, durationMs = 0, bitrate = 0, sampleRate = 0;
@@ -62,7 +64,7 @@ public:
         std::function<void()> raise;  // MPRIS Raise: show the app (activate again)
         std::function<void()> quit;   // MPRIS Quit
     };
-    Media(Folders &folders, const stillwater::plugins::Manifest &m, std::vector<stillwater::plugins::NetRule> netRules, Hooks hooks);
+    Media(Folders &folders, const stillwater::plugins::Manifest &m, Outside &outside, Hooks hooks);
     ~Media();
 
     // One media call (swr_media_op).
@@ -126,7 +128,7 @@ private:
     struct Impl;
     std::unique_ptr<Impl> d;
     Folders &folders_;
-    std::vector<stillwater::plugins::NetRule> netRules_;
+    Outside &outside_;  // where streams may come from, and mpv's way there
     Hooks hooks_;
     std::string identity_, desktop_;
     std::vector<Item> items_;

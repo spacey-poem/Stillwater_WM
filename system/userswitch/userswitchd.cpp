@@ -19,7 +19,21 @@
 //                              directly, as themselves. Then starts their
 //                              session (myshell-user-session.sh: their own
 //                              shell) if it isn't running
-//   LAUNCH <user> <argv...>    run a program in <user>'s user manager
+//   PERSON <user> <token>      for a core that is the display manager (`display` in the
+//                              config; nobody else may): <user>'s whole session as a process
+//                              of their own (stillwater-session --person), started inside the
+//                              logind session UNLOCK opened, and the socket the core talks to it
+//                              over, passed back (SCM_RIGHTS). "ERR elsewhere": they have a desktop
+//                              in another session (GDM's)
+//   AGAIN                      from such a process itself, whose core is gone: a new socket (SCM_RIGHTS), whose
+//                              other end waits here for the next core. That gets it by PERSON, as if the session
+//                              were started then: after the password, always. Only from the very process this
+//                              daemon started, and only once the core it was given to has ended.
+//                              "ERR enough": two cores in ten minutes went that way (what is kept may be why),
+//                              or no other came within 30 s
+//   RESTARTING                 from root, who ends the display's core next (stillwater-system-setup display restart):
+//                              not one of those two
+//   LAUNCH <user> <token> <argv...>  run a program in <user>'s user manager
 //                              (argv separated by \x1f)
 //   GRANT <user>               <user>'s apps may reach the primary user's
 //                              audio server (its PipeWire and Pulse sockets
@@ -40,7 +54,7 @@
 //                              (the compositor's own, phase 7): /etc/gdm/
 //                              custom.conf [daemon] AutomaticLoginEnable and
 //                              AutomaticLogin. "?" answers "OK on" or "OK off".
-//                              The compositor asks only for an administrator
+//                              Changing it is root's alone
 //   USERBUS <user>             a connection to <user>'s session bus, passed back (SCM_RIGHTS):
 //                              the compositor's MPRIS (and whatever else reads the person's
 //                              bus) follows whoever is on screen. Connected as <user> (as
@@ -51,6 +65,8 @@
 //                              (49-myshell-on-screen.rules) gives that person what an active local
 //                              session gets: their session has no seat, so polkit sees it as
 //                              neither, and asked a password for a Wi-Fi scan or an SD card
+//   ONSCREEN <user> <token>    <user>, who has a PERSON session, came on screen: the same for them, and the
+//                              sound cards, cameras and gamepads are theirs now (devices.hpp)
 //   POWER suspend|reboot|off   the greeter's power menu (phase 7): systemctl as root, so
 //                              people signed in behind the greeter don't turn it into an
 //                              administrator's question nobody at the greeter can answer
@@ -61,6 +77,18 @@
 //                              UNLOCK; logind stops their user manager once
 //                              no session of theirs is left
 //
+// Being the primary account isn't enough to act as someone else: every program of that person's
+// is. A right UNLOCK answers "OK <token>", random and the same until that session ends, and START,
+// PERSON, LAUNCH, GRANT, SETTINGSD and USERBUS want it after the name (LAUNCH <user> <token> <argv...>).
+// AUTOLOGIN on|off is root's alone: `stillwater-system-setup autologin` runs
+// `myshell-userswitchd --autologin on|off`, through pkexec from Settings.
+//
+//   PIN <user> ?               the lock PIN of a switchable user or the asking account (root keeps
+//                              them, pin_store.hpp): "OK <digits, 0: none> <tries left>"
+//   PIN <user> SET <pin> <password>, PIN <user> CLEAR
+//   PIN <user> CHECK <pin>     OK | ERR auth | ERR password (no tries left: the password first)
+//   PIN <user> ALLOW <password>  the password was typed: the tries start over
+//
 // Wrong passwords are throttled per account: after 3 in a row, UNLOCK answers
 // "ERR wait <seconds>" without asking PAM until the wait is over (5 s,
 // doubling to 5 min); a right one resets it. Every UNLOCK, LOGOUT and refusal
@@ -68,6 +96,10 @@
 //
 // One request per connection, answered with "OK ..." or "ERR <reason>".
 // Who may switch to whom is /etc/myshell/user-switch.conf.
+
+#include "../common/serve.hpp"
+#include "devices.hpp"
+#include "pin_store.hpp"
 
 #include <security/pam_appl.h>
 
@@ -86,25 +118,40 @@
 #include <poll.h>
 #include <pwd.h>
 #include <random>
+#include <deque>
 #include <signal.h>
+extern "C" {  // (glibc before 2.39 forgets to say so)
+#if __has_include(<sys/pidfd.h>)
+#include <sys/pidfd.h>
+#else
+// glibc before 2.36 (EL9, which the release builds on): the system call itself.
+#include <sys/syscall.h>
+#include <unistd.h>
+static int pidfd_open(pid_t pid, unsigned int flags) { return static_cast<int>(::syscall(SYS_pidfd_open, pid, flags)); }
+#endif
+}
 #include <sstream>
 #include <string>
 #include <sys/mount.h>
+#include <sys/random.h>
+#include <sys/signalfd.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include <utility>
 #include <vector>
 
 namespace {
 
 constexpr const char *kConfigPath = "/etc/myshell/user-switch.conf";
 constexpr const char *kPamService = "myshell-switch";
-// PAM_RHOST during pam_authenticate only. Sign-in and unlocking take a typed password: with
-// fingerprint on (pam_fprintd in common-auth / system-auth) the module would wait for a finger
-// first, and a finger can't unlock the keyring or the app storage. pam_fprintd skips any request
-// whose host isn't local; nothing else in a stock auth stack acts on it beyond logging it.
+// PAM_RHOST during pam_authenticate only. Sign-in and unlocking take a typed password, as a finger
+// or a face can't unlock the keyring or the app storage. What makes sure of it is the service:
+// myshell-switch asks stillwater-password, which has no other module. This is for one written
+// before that, on the system's own stack: pam_fprintd skips a request whose host isn't local
+// (pam_visage doesn't look).
 constexpr const char *kPasswordOnlyHost = "stillwater-password-only";
 // The Wayland socket START makes, inside the target's XDG_RUNTIME_DIR.
 constexpr const char *kWaylandSocket = "wayland-myshell";
@@ -117,6 +164,8 @@ constexpr const char *kIpcSocket = "myshell-wm.sock";
 #endif
 constexpr const char *kUserSession = STILLWATER_BINDIR "/myshell-user-session.sh";
 constexpr const char *kUserSessionUnit = "myshell-user-session.service";
+// A person's session on a core that is the display manager (PERSON; docs/split-plan.md, section 15).
+constexpr const char *kPersonSession = STILLWATER_BINDIR "/stillwater-session";
 // Only when not socket-activated (a manual run while developing).
 constexpr const char *kFallbackListen = "/run/myshell/user-switch.sock";
 constexpr int kRequestTimeoutMs = 5000;
@@ -159,7 +208,27 @@ struct Config {
     // An account that isn't on screen is muted (the compositor runs
     // myshell-audio-focus) — or keeps playing.
     bool muteBackground = true;
+    // `display = stillwater`: the account of a core that is the display manager. It signs in `people`
+    // (none named: every person's account), each into a session of their own; `primary` and `users`
+    // are for a compositor that is somebody's session, and stay as they are beside it.
+    std::string displayCore;
+    std::vector<std::string> people;
+    bool asDisplay = false;  // it is the one asking
 };
+
+// Every account a person signs in to: from 1000 on, with a shell.
+std::vector<std::string> everyPerson(const std::string &but) {
+    std::vector<std::string> out;
+    setpwent();
+    while (const struct passwd *pw = getpwent()) {
+        const std::string shell = pw->pw_shell ? pw->pw_shell : "";
+        const std::string prog = shell.substr(shell.rfind('/') + 1);
+        if (pw->pw_uid < 1000 || pw->pw_uid >= 60000 || prog == "nologin" || prog == "false" || pw->pw_name == but) continue;
+        out.push_back(pw->pw_name);
+    }
+    endpwent();
+    return out;
+}
 
 Config loadConfig() {
     Config c;
@@ -181,6 +250,13 @@ Config loadConfig() {
             std::istringstream words(value);
             std::string w;
             while (words >> w) c.users.push_back(w);
+        } else if (key == "display") {
+            c.displayCore = value;
+        } else if (key == "people") {
+            std::replace(value.begin(), value.end(), ',', ' ');
+            std::istringstream words(value);
+            std::string w;
+            while (words >> w) c.people.push_back(w);
         } else if (key == "remember") {
             c.remember = value == "true" || value == "yes" || value == "1";
         } else if (key == "background_audio") {
@@ -189,6 +265,10 @@ Config loadConfig() {
     }
     if (!c.primaries.empty()) c.display = c.primary = c.primaries.front();
     if (std::find(c.primaries.begin(), c.primaries.end(), g_requester) != c.primaries.end()) c.primary = g_requester;
+    if (!c.displayCore.empty()) {
+        if (c.people.empty()) c.people = everyPerson(c.displayCore);
+        if (g_requester == c.displayCore) c.asDisplay = true, c.primary = c.displayCore, c.users = c.people;
+    }
     return c;
 }
 
@@ -236,17 +316,195 @@ struct Session {
     pid_t pid = -1;     // the process holding the PAM session open
     uid_t uid = 0;
     gid_t gid = 0;
+    std::string token;  // what acting as this account takes (UNLOCK's answer)
+    int control = -1;   // to the holder: a descriptor sent starts their session on it (PERSON)
+    bool started = false, person = false;  // what is theirs to end: START's sockets and units, PERSON's session
+    pid_t personPid = -1;                  // PERSON's process,
+    int life = -1;                         // and a pidfd of it
+    int waiting = -1;                      // the next core's end of its socket (AGAIN)
+    bool enough = false;                   // it isn't kept another time
 };
 std::map<std::string, Session> g_sessions;
 
-void waitForSignal() {
+void drop(int &fd) {
+    if (fd >= 0) close(fd);
+    fd = -1;
+}
+// By a pidfd; none: ended.
+bool ended(int pidfd, int waitMs = 0) {
+    struct pollfd p = { pidfd, POLLIN, 0 };
+    return pidfd < 0 || poll(&p, 1, waitMs) > 0;
+}
+void forget(std::map<std::string, Session>::iterator it) {
+    for (int *fd : { &it->second.control, &it->second.life, &it->second.waiting }) drop(*fd);
+    g_sessions.erase(it);
+}
+
+// The display's cores: the one that has people, and whatever of that account asked lately (the core and its login
+// screen): while one lives, somebody can still type a password.
+int g_core = -1;
+bool g_coreCounted = false;       // its end is in g_coresGone
+std::deque<time_t> g_coresGone;   // when
+std::map<pid_t, int> g_display;   // pidfds
+time_t g_displayAt = 0;           // when one lived last
+constexpr int kAgainWithin = 600;
+time_t g_restarting = 0;          // RESTARTING: the core that ends until then was meant to
+bool g_goneOnPurpose = false;     // as the last one was
+
+time_t now() {
+    timespec t{};
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return t.tv_sec;
+}
+void displaySeen(pid_t pid) {
+    std::erase_if(g_display, [](auto &d) { return ended(d.second) && (drop(d.second), true); });
+    if (!g_display.count(pid) && g_display.size() < 64)
+        if (const int fd = pidfd_open(pid, 0); fd >= 0) g_display[pid] = fd;
+}
+int againSeconds() {  // (the variable: for tests)
+    const char *e = getenv("MYSHELL_AGAIN_SECONDS");
+    return e && atoi(e) > 0 ? atoi(e) : 30;
+}
+// Those that wait for a core that doesn't come.
+void waitingTick() {
+    const bool any = std::any_of(g_sessions.begin(), g_sessions.end(), [](const auto &s) { return s.second.waiting >= 0; });
+    if (!any) return;
+    if (std::any_of(g_display.begin(), g_display.end(), [](const auto &d) { return !ended(d.second); })) return void(g_displayAt = now());
+    if (now() - g_displayAt < againSeconds()) return;
+    for (auto &[name, s] : g_sessions) {
+        if (s.waiting < 0) continue;
+        logf("%s's session: no core came for it", name.c_str());
+        s.enough = true;
+        drop(s.waiting);
+    }
+}
+
+// 128 random bits in hex; "" if the kernel gives none.
+std::string newToken() {
+    unsigned char b[16];
+    if (getrandom(b, sizeof b, 0) != ssize_t(sizeof b)) return {};
+    std::string out;
+    for (unsigned char c : b) out += "0123456789abcdef"[c >> 4], out += "0123456789abcdef"[c & 15];
+    return out;
+}
+
+bool sameToken(const std::string &a, const std::string &b) {
+    if (a.empty() || a.size() != b.size()) return false;
+    unsigned char d = 0;
+    for (size_t i = 0; i < a.size(); ++i) d |= static_cast<unsigned char>(a[i] ^ b[i]);
+    return d == 0;
+}
+
+bool sendFd(int to, int fd) {
+    char byte = 'p';
+    struct iovec iov = { &byte, 1 };
+    alignas(struct cmsghdr) char control[CMSG_SPACE(sizeof(int))] = {};
+    struct msghdr mh = {};
+    mh.msg_iov = &iov, mh.msg_iovlen = 1, mh.msg_control = control, mh.msg_controllen = sizeof control;
+    struct cmsghdr *cm = CMSG_FIRSTHDR(&mh);
+    cm->cmsg_level = SOL_SOCKET, cm->cmsg_type = SCM_RIGHTS, cm->cmsg_len = CMSG_LEN(sizeof(int));
+    memcpy(CMSG_DATA(cm), &fd, sizeof fd);
+    return sendmsg(to, &mh, MSG_NOSIGNAL) == 1;
+}
+// -1: the other end is gone; -2: nothing that reads.
+int takeFd(int from) {
+    char byte;
+    struct iovec iov = { &byte, 1 };
+    alignas(struct cmsghdr) char control[CMSG_SPACE(sizeof(int))];
+    struct msghdr mh = {};
+    mh.msg_iov = &iov, mh.msg_iovlen = 1, mh.msg_control = control, mh.msg_controllen = sizeof control;
+    if (recvmsg(from, &mh, MSG_CMSG_CLOEXEC) <= 0) return -1;
+    struct cmsghdr *cm = CMSG_FIRSTHDR(&mh);
+    if (!cm || cm->cmsg_level != SOL_SOCKET || cm->cmsg_type != SCM_RIGHTS) return -2;
+    int fd;
+    memcpy(&fd, CMSG_DATA(cm), sizeof fd);
+    return fd;
+}
+
+// The person's session (stillwater-session --person), as them, `sock` at 3: from inside their PAM
+// session, with what that says for an environment and nothing of this daemon's.
+pid_t startPerson(pam_handle_t *h, const std::string &user, int sock) {
+    const struct passwd *pw = getpwnam(user.c_str());
+    if (!pw) return -1;
+    std::vector<std::string> env;
+    char **list = pam_getenvlist(h);
+    auto has = [&](const char *name) {
+        const size_t n = strlen(name);
+        return std::any_of(env.begin(), env.end(), [&](const std::string &e) { return e.compare(0, n, name) == 0 && e[n] == '='; });
+    };
+    for (char **e = list; e && *e; ++e) env.push_back(*e), free(*e);
+    free(list);
+    for (const auto &[name, value] : std::initializer_list<std::pair<const char *, std::string>>{
+             { "HOME", pw->pw_dir }, { "USER", user }, { "LOGNAME", user }, { "SHELL", pw->pw_shell && *pw->pw_shell ? pw->pw_shell : "/bin/sh" },
+             { "PATH", "/usr/local/bin:/usr/bin:/bin:/usr/local/sbin:/usr/sbin:/sbin" }, { "XDG_RUNTIME_DIR", "/run/user/" + std::to_string(pw->pw_uid) } })
+        if (!has(name)) env.push_back(std::string(name) + "=" + value);
+    const pid_t pid = fork();
+    if (pid != 0) return pid;
+    setsid();
+    sigset_t none;
+    sigemptyset(&none);
+    sigprocmask(SIG_SETMASK, &none, nullptr);
+    // (The socket first out of the way of 0, as this has no stdin.)
+    const int s = fcntl(sock, F_DUPFD, 10), null = open("/dev/null", O_RDONLY);
+    if (s < 0 || dup2(null, 0) < 0 || dup2(s, 3) < 0) _exit(126);
+    close_range(4, ~0U, 0);
+    if (initgroups(pw->pw_name, pw->pw_gid) != 0 || setgid(pw->pw_gid) != 0 || setuid(pw->pw_uid) != 0) _exit(126);
+    if (chdir(pw->pw_dir) != 0 && chdir("/") != 0) _exit(126);
+    umask(022);
+    std::vector<char *> envp;
+    for (auto &e : env) envp.push_back(e.data());
+    envp.push_back(nullptr);
+    char *const argv[] = { const_cast<char *>(kPersonSession), const_cast<char *>("--person"), nullptr };
+    execve(kPersonSession, argv, envp.data());
+    logf("%s: %s", kPersonSession, strerror(errno));
+    _exit(127);
+}
+
+void endPerson(pid_t &pid) {
+    if (pid <= 0) return;
+    kill(pid, SIGTERM);  // stillwater-person ends what it started
+    for (int i = 0; i < 40; ++i) {
+        if (waitpid(pid, nullptr, WNOHANG) != 0) return void(pid = -1);
+        usleep(100 * 1000);
+    }
+    kill(pid, SIGKILL);
+    waitpid(pid, nullptr, 0);
+    pid = -1;
+}
+
+// What a session's holder does all its life: starts the person's session when the daemon sends the
+// socket for it, and goes on SIGTERM (the daemon's, or logind's: `loginctl terminate-session`).
+void holdSession(pam_handle_t *h, const std::string &user, int control) {
     sigset_t set;
     sigemptyset(&set);
-    sigaddset(&set, SIGTERM);
-    sigaddset(&set, SIGINT);
-    sigaddset(&set, SIGHUP);
-    int sig = 0;
-    sigwait(&set, &sig);
+    for (int s : { SIGTERM, SIGINT, SIGHUP, SIGCHLD }) sigaddset(&set, s);
+    sigprocmask(SIG_BLOCK, &set, nullptr);
+    const int signals = signalfd(-1, &set, SFD_CLOEXEC);
+    pid_t person = -1;
+    for (;;) {
+        struct pollfd p[] = { { signals, POLLIN, 0 }, { control, POLLIN, 0 } };
+        if (poll(p, 2, -1) < 0 && errno != EINTR) break;
+        if (p[0].revents) {
+            struct signalfd_siginfo si;
+            if (read(signals, &si, sizeof si) != ssize_t(sizeof si)) break;
+            if (si.ssi_signo != SIGCHLD) break;
+            for (pid_t c; (c = waitpid(-1, nullptr, WNOHANG)) > 0;)
+                if (c == person) person = -1;
+        }
+        if (!p[1].revents) continue;
+        const int sock = takeFd(control);
+        if (sock == -1) {  // the daemon went; the session stays
+            close(control);
+            control = -1;
+            continue;
+        }
+        if (sock < 0) continue;
+        endPerson(person);  // one left from a core that is gone
+        person = startPerson(h, user, sock);
+        close(sock);
+        (void)!send(control, &person, sizeof person, MSG_NOSIGNAL);  // (-1: it couldn't)
+    }
+    endPerson(person);
 }
 
 // Forks the process that owns user's session for as long as it lasts — the
@@ -254,9 +512,14 @@ void waitForSignal() {
 // (pam_systemd registers it with logind and moves this process into its
 // scope, which starts user@UID.service), then waits, still root, to close it
 // again on SIGTERM. Returns '\0' on success, else the step that failed.
-char openSession(const std::string &user, std::string &password, pid_t *outPid) {
+char openSession(const std::string &user, std::string &password, bool display, pid_t *outPid, int *outControl) {
     int pipeFd[2];
     if (pipe2(pipeFd, O_CLOEXEC) != 0) return 'P';
+    int controlFd[2];
+    if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, controlFd) != 0) {
+        close(pipeFd[0]), close(pipeFd[1]);
+        return 'P';
+    }
 
     sigset_t block, old;
     sigemptyset(&block);
@@ -270,15 +533,17 @@ char openSession(const std::string &user, std::string &password, pid_t *outPid) 
         sigprocmask(SIG_SETMASK, &old, nullptr);
         close(pipeFd[0]);
         close(pipeFd[1]);
+        close(controlFd[0]), close(controlFd[1]);
         wipe(password);
         return 'F';
     }
     if (pid == 0) {
         // Nothing of the daemon's: no listening or client sockets kept open
         // for the session's lifetime.
-        if (dup2(pipeFd[1], 3) < 0) _exit(1);
-        close_range(4, ~0U, 0);
-        const int report = 3;
+        const int up = fcntl(pipeFd[1], F_DUPFD_CLOEXEC, 10), down = fcntl(controlFd[1], F_DUPFD_CLOEXEC, 10);
+        const int report = 3, control = 4;
+        if (dup3(up, report, O_CLOEXEC) < 0 || dup3(down, control, O_CLOEXEC) < 0) _exit(1);
+        close_range(5, ~0U, 0);
         signal(SIGCHLD, SIG_DFL);
         signal(SIGPIPE, SIG_DFL);
         auto fail = [report](char step) {
@@ -293,6 +558,9 @@ char openSession(const std::string &user, std::string &password, pid_t *outPid) 
         pam_putenv(h, "XDG_SESSION_TYPE=wayland");
         pam_putenv(h, "XDG_SESSION_CLASS=user");
         pam_putenv(h, "XDG_SESSION_DESKTOP=MyShell");
+        // Where nobody else has a session on the seat: the GPU, from logind, for as long as the session lasts
+        // (systemd 260 or newer). Sound, cameras and gamepads go to who is on screen: devices.hpp.
+        if (display) pam_putenv(h, "XDG_SESSION_EXTRA_DEVICE_ACCESS=render");
         // The password, not a finger: the keyring and the app storage need it (kPasswordOnlyHost).
         // Cleared again before the session, which pam_systemd would otherwise mark remote.
         pam_set_item(h, PAM_RHOST, kPasswordOnlyHost);
@@ -319,7 +587,7 @@ char openSession(const std::string &user, std::string &password, pid_t *outPid) 
         // alone leaves logind keeping it, "closing", for as long as that runs.
         const char *sessionId = pam_getenv(h, "XDG_SESSION_ID");
         const std::string id = sessionId ? sessionId : "";
-        waitForSignal();
+        holdSession(h, user, control);
         pam_close_session(h, 0);
         pam_setcred(h, PAM_DELETE_CRED);
         pam_end(h, PAM_SUCCESS);
@@ -354,6 +622,7 @@ char openSession(const std::string &user, std::string &password, pid_t *outPid) 
 
     sigprocmask(SIG_SETMASK, &old, nullptr);
     close(pipeFd[1]);
+    close(controlFd[1]);
     wipe(password);
 
     char result = 'T';
@@ -366,8 +635,10 @@ char openSession(const std::string &user, std::string &password, pid_t *outPid) 
     if (result != '\0') {
         kill(pid, SIGKILL);
         waitpid(pid, nullptr, 0);
+        close(controlFd[0]);
         return result;
     }
+    *outControl = controlFd[0];
     *outPid = pid;
     return '\0';
 }
@@ -378,7 +649,7 @@ void reapSessions() {
     for (auto it = g_sessions.begin(); it != g_sessions.end();) {
         if (waitpid(it->second.pid, nullptr, WNOHANG) == it->second.pid) {
             logf("session of %s ended", it->first.c_str());
-            it = g_sessions.erase(it);
+            forget(it++);
         } else {
             ++it;
         }
@@ -398,13 +669,28 @@ void setOnScreen(const std::string &user) {
     }
 }
 
+// Who is signed in on the display, for the devices.
+std::vector<devices::Person> displayPeople() {
+    std::vector<devices::Person> out;
+    for (const auto &[name, s] : g_sessions)
+        if (s.person) out.push_back({ name, s.uid });
+    return out;
+}
+
 void closeSession(const std::string &user) {
     auto it = g_sessions.find(user);
     if (it == g_sessions.end()) return;
+    if (it->second.person && devices::has(it->second.uid)) {
+        it->second.person = false;  // (their sound ends with their session)
+        devices::give(nullptr, displayPeople());
+    }
     const pid_t pid = it->second.pid;
     const std::string dir = "/run/user/" + std::to_string(it->second.uid) + "/";
-    unlink((dir + kWaylandSocket).c_str());
-    unlink((dir + kIpcSocket).c_str());
+    if (it->second.started) {  // (another session of theirs may have its own there)
+        unlink((dir + kWaylandSocket).c_str());
+        unlink((dir + kIpcSocket).c_str());
+    }
+    for (int *fd : { &it->second.control, &it->second.life, &it->second.waiting }) drop(*fd);
     kill(pid, SIGTERM);
     // The holder waits for logind to drop the session (up to 10 s, see openSession).
     for (int i = 0; i < 120; ++i) {
@@ -438,6 +724,49 @@ int run(const std::vector<std::string> &argv) {
     int status = 0;
     while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
     return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+}
+
+// What argv prints.
+std::string output(const std::vector<std::string> &argv) {
+    int p[2];
+    if (pipe2(p, O_CLOEXEC) != 0) return {};
+    const pid_t pid = fork();
+    if (pid == 0) {
+        dup2(p[1], 1);
+        const int null = open("/dev/null", O_RDWR);
+        if (null >= 0) dup2(null, 0), dup2(null, 2);
+        close_range(3, ~0U, 0);
+        std::vector<char *> args;
+        for (const auto &a : argv) args.push_back(const_cast<char *>(a.c_str()));
+        args.push_back(nullptr);
+        execvp(args[0], args.data());
+        _exit(127);
+    }
+    close(p[1]);
+    std::string out;
+    char b[4096];
+    for (ssize_t n; pid > 0 && ((n = read(p[0], b, sizeof b)) > 0 || (n < 0 && errno == EINTR));)
+        if (n > 0) out.append(b, size_t(n));
+    close(p[0]);
+    while (pid > 0 && waitpid(pid, nullptr, 0) < 0 && errno == EINTR) {}
+    return out;
+}
+
+// Whether they have a desktop already that isn't ours: two in one account would share a runtime
+// dir, a user manager and a D-Bus, and end each other.
+bool desktopElsewhere(const std::string &user, pid_t ours) {
+    std::istringstream ids(output({ "loginctl", "show-user", user, "--property=Sessions", "--value" }));
+    for (std::string id; ids >> id;) {
+        std::istringstream lines(output({ "loginctl", "show-session", id, "--property=Type", "--property=State", "--property=Leader" }));
+        std::string type, state, leader;
+        for (std::string l; std::getline(lines, l);) {
+            if (l.rfind("Type=", 0) == 0) type = l.substr(5);
+            else if (l.rfind("State=", 0) == 0) state = l.substr(6);
+            else if (l.rfind("Leader=", 0) == 0) leader = l.substr(7);
+        }
+        if ((type == "wayland" || type == "x11" || type == "mir") && state != "closing" && leader != std::to_string(ours)) return true;
+    }
+    return false;
 }
 
 std::vector<std::string> userManager(const std::string &user) {
@@ -517,33 +846,6 @@ bool setUserEnvironment(const std::string &user) {
     return false;
 }
 
-// A listening Wayland socket at /run/user/UID/wayland-myshell that only uid
-// can connect to; the compositor accepts on the fd.
-int makeUserSocket(uid_t uid, gid_t gid, const char *name) {
-    const std::string dir = "/run/user/" + std::to_string(uid);
-    struct stat st;
-    for (int i = 0; i < 40 && stat(dir.c_str(), &st) != 0; ++i) usleep(250 * 1000);
-    if (stat(dir.c_str(), &st) != 0 || st.st_uid != uid) return -1;
-
-    const std::string path = dir + "/" + name;
-    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
-    if (fd < 0) return -1;
-    struct sockaddr_un addr = {};
-    addr.sun_family = AF_UNIX;
-    snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", path.c_str());
-    unlink(path.c_str());
-    const mode_t oldMask = umask(0077);
-    const bool bound = bind(fd, reinterpret_cast<struct sockaddr *>(&addr), sizeof(addr)) == 0;
-    umask(oldMask);
-    if (!bound || chown(path.c_str(), uid, gid) != 0 || chmod(path.c_str(), 0700) != 0 || listen(fd, 128) != 0) {
-        logf("wayland socket %s: %s", path.c_str(), strerror(errno));
-        close(fd);
-        unlink(path.c_str());
-        return -1;
-    }
-    return fd;
-}
-
 // --- Requests ----------------------------------------------------------------
 
 void reply(int fd, const std::string &line, const std::vector<int> &passFds = {}) {
@@ -566,11 +868,11 @@ void reply(int fd, const std::string &line, const std::vector<int> &passFds = {}
     while (sendmsg(fd, &mh, MSG_NOSIGNAL) < 0 && errno == EINTR) {}
 }
 
-// Connects to `path` as `pw` (a child drops to its uid and gids) and returns the connected
-// socket, or -1. The peer the daemon sees is that account, not root.
-
-int connectAs(const struct passwd &pw, const std::string &path) {
-    if (path.size() >= sizeof(sockaddr_un::sun_path)) return -1;
+// A descriptor `make` opened as `pw`: in a child that drops to its uid and gids for good first, so
+// a link planted in that account's own folder reaches nothing they couldn't reach themselves. -1:
+// none.
+template <class Make>
+int fdAs(const struct passwd &pw, Make make) {
     int sp[2];
     if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sp) != 0) return -1;
     const pid_t child = fork();
@@ -581,11 +883,8 @@ int connectAs(const struct passwd &pw, const std::string &path) {
     if (child == 0) {
         close(sp[0]);
         if (initgroups(pw.pw_name, pw.pw_gid) != 0 || setgid(pw.pw_gid) != 0 || setuid(pw.pw_uid) != 0) _exit(1);
-        const int s = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
-        sockaddr_un addr{};
-        addr.sun_family = AF_UNIX;
-        memcpy(addr.sun_path, path.c_str(), path.size());
-        if (s < 0 || connect(s, reinterpret_cast<sockaddr *>(&addr), sizeof addr) != 0) _exit(1);
+        const int s = make();
+        if (s < 0) _exit(1);
         reply(sp[1], "OK", { s });
         _exit(0);
     }
@@ -608,9 +907,47 @@ int connectAs(const struct passwd &pw, const std::string &path) {
     return got;
 }
 
+bool unixAddress(const std::string &path, sockaddr_un &addr) {
+    addr = {};
+    addr.sun_family = AF_UNIX;
+    if (path.size() >= sizeof addr.sun_path) return false;
+    memcpy(addr.sun_path, path.c_str(), path.size());
+    return true;
+}
+
+// Connects to `path` as `pw`: the peer the daemon sees is that account, not root.
+int connectAs(const struct passwd &pw, const std::string &path) {
+    sockaddr_un addr;
+    if (!unixAddress(path, addr)) return -1;
+    return fdAs(pw, [&] {
+        const int s = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        return s >= 0 && connect(s, reinterpret_cast<sockaddr *>(&addr), sizeof addr) == 0 ? s : -1;
+    });
+}
+
+// A listening socket <dir>/<name> that only `pw` can connect to; the compositor accepts on the
+// fd. Bound as `pw`, whose folder it is: root changing the owner or mode of a path in there could
+// be led to any file by a link swapped in between.
+int makeUserSocket(const struct passwd &pw, const std::string &dir, const char *name) {
+    struct stat st;
+    for (int i = 0; i < 40 && stat(dir.c_str(), &st) != 0; ++i) usleep(250 * 1000);
+    if (stat(dir.c_str(), &st) != 0 || st.st_uid != pw.pw_uid) return -1;
+    const std::string path = dir + "/" + name;
+    sockaddr_un addr;
+    if (!unixAddress(path, addr)) return -1;
+    const int fd = fdAs(pw, [&] {
+        const int s = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        unlink(path.c_str());
+        umask(0077);
+        return s >= 0 && bind(s, reinterpret_cast<const sockaddr *>(&addr), sizeof addr) == 0 && listen(s, 128) == 0 ? s : -1;
+    });
+    if (fd < 0) logf("socket %s: couldn't be made as %s", path.c_str(), pw.pw_name);
+    return fd;
+}
+
 // GDM's custom.conf: whether it logs `user` in at boot, and setting it. Other keys and
 // sections are kept as they are.
-constexpr const char *kGdmConf = "/etc/gdm/custom.conf";
+const char *const kGdmConf = access("/etc/gdm3", F_OK) == 0 ? "/etc/gdm3/custom.conf" : "/etc/gdm/custom.conf";  // (Debian's and Ubuntu's: gdm3)
 
 bool gdmAutologin(const std::string &user) {
     std::ifstream in(kGdmConf);
@@ -655,7 +992,7 @@ bool setGdmAutologin(const std::string &user, bool on) {
         out.push_back("[daemon]");
         out.insert(out.end(), ours.begin(), ours.end());
     }
-    mkdir("/etc/gdm", 0755);
+    mkdir(std::string(kGdmConf).substr(0, std::string(kGdmConf).rfind('/')).c_str(), 0755);
     const std::string tmp = std::string(kGdmConf) + ".myshell-tmp";
     {
         std::ofstream f(tmp, std::ios::trunc);
@@ -713,16 +1050,118 @@ void throttleResult(const std::string &user, bool ok) {
     logf("%d wrong passwords for %s in a row: next try in %d s", t.fails, user.c_str(), std::min(wait, kMaxWait));
 }
 
+std::map<std::string, int> g_pinWrong;  // wrong PINs in a row, per account
+
+void handlePin(int fd, const Config &cfg, const std::string &user, std::string &rest) {
+    struct passwd pw;
+    std::string display;
+    if (!(switchable(cfg, user) || (!user.empty() && user == g_requester)) || !lookup(user, pw, display)) return reply(fd, "ERR unknown-user");
+    const size_t sp = rest.find(' ');
+    const std::string verb = rest.substr(0, sp);
+    std::string arg = sp == std::string::npos ? std::string() : rest.substr(sp + 1);
+    const auto w = g_pinWrong.find(user);
+    const int left = pinstore::kTries - (w == g_pinWrong.end() ? 0 : w->second);
+
+    if (verb == "?") return reply(fd, "OK " + std::to_string(pinstore::length(pw.pw_uid)) + " " + std::to_string(std::max(0, left)));
+    if (verb == "CLEAR") return reply(fd, pinstore::clear(pw.pw_uid) ? "OK" : "ERR write");
+    if (verb == "CHECK") {
+        if (left <= 0 || !pinstore::length(pw.pw_uid)) {
+            wipe(arg);
+            return reply(fd, "ERR password");
+        }
+        const bool ok = pinstore::check(pw.pw_uid, arg);
+        wipe(arg);
+        if (ok) g_pinWrong.erase(user);
+        else if (++g_pinWrong[user] >= pinstore::kTries) logf("%d wrong PINs for %s in a row: the password next", pinstore::kTries, user.c_str());
+        return reply(fd, ok ? "OK" : "ERR auth");
+    }
+    if (verb == "SET" || verb == "ALLOW") {
+        std::string pin;
+        if (verb == "SET") {
+            const size_t end = arg.find(' ');
+            pin = arg.substr(0, end);
+            std::string password = end == std::string::npos ? std::string() : arg.substr(end + 1);
+            wipe(arg);
+            arg.swap(password);
+            if (!pinstore::valid(pin)) {
+                wipe(pin);
+                wipe(arg);
+                return reply(fd, "ERR usage");
+            }
+        } else if (left == pinstore::kTries) {  // nothing to start over
+            wipe(arg);
+            return reply(fd, "OK");
+        }
+        if (const int wait = throttleLeft(user)) {
+            wipe(pin);
+            wipe(arg);
+            return reply(fd, "ERR wait " + std::to_string(wait));
+        }
+        const bool ok = !arg.empty() && pamCheck(user, arg);
+        wipe(arg);
+        throttleResult(user, ok);
+        const bool kept = ok && (verb == "ALLOW" || pinstore::store(pw.pw_uid, pin));
+        wipe(pin);
+        if (kept) g_pinWrong.erase(user);
+        return reply(fd, kept ? "OK" : ok ? "ERR write" : "ERR auth");
+    }
+    reply(fd, "ERR usage");
+}
+
+// A person's process, whose core is gone.
+void handleAgain(int fd, const struct ucred &cred) {
+    const auto it = std::find_if(g_sessions.begin(), g_sessions.end(), [&](const auto &s) {
+        return s.second.person && s.second.uid == cred.uid && s.second.personPid == cred.pid && !ended(s.second.life);
+    });
+    if (it == g_sessions.end()) {
+        logf("refused AGAIN from uid %u (pid %d): not a session's process", cred.uid, cred.pid);
+        return reply(fd, "ERR denied");
+    }
+    Session &s = it->second;
+    const char *name = it->first.c_str();
+    if (s.enough) return reply(fd, "ERR enough");
+    // (Its sockets close a moment before it has ended.) A core that lives let go of them itself: signed out.
+    if (!ended(g_core, 2000)) return reply(fd, "ERR core");
+    if (!std::exchange(g_coreCounted, true)) {
+        setOnScreen("");
+        while (!g_coresGone.empty() && now() - g_coresGone.front() > kAgainWithin) g_coresGone.pop_front();
+        g_goneOnPurpose = now() <= std::exchange(g_restarting, 0);
+        if (!g_goneOnPurpose) g_coresGone.push_back(now());
+        logf("the display's core is gone (%s%zu in ten minutes)", g_goneOnPurpose ? "it was asked to; crashed: " : "", g_coresGone.size());
+    }
+    if (!g_goneOnPurpose && g_coresGone.size() >= 2) {
+        logf("%s's session isn't kept again", name);
+        s.enough = true;
+        return reply(fd, "ERR enough");
+    }
+    int pair[2];
+    if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, pair) != 0) return reply(fd, "ERR session");
+    drop(s.waiting);
+    s.waiting = pair[0];
+    g_displayAt = now();
+    logf("%s's session waits for the next core", name);
+    reply(fd, "OK", { pair[1] });
+    close(pair[1]);
+}
+
 void handleRequest(int fd, std::string &line) {
     struct ucred cred = {};
     socklen_t len = sizeof(cred);
     const bool gotCred = getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &cred, &len) == 0;
+    if (gotCred && line == "AGAIN") return handleAgain(fd, cred);
     // Which compositor account asks (any of `primary`'s): the rest of the request is for it.
     g_requester.clear();
     if (gotCred && cred.uid != 0)
         if (struct passwd *pw = getpwuid(cred.uid)) g_requester = pw->pw_name;
-    const Config cfg = loadConfig();
-    if (!gotCred || !(cred.uid == 0 || (!g_requester.empty() && g_requester == cfg.primary))) {
+    Config cfg = loadConfig();
+    // Somebody the display's core signed in: their own lock's PIN, and no more.
+    const bool person = gotCred && cred.uid != 0 && g_requester != cfg.primary && !cfg.displayCore.empty() &&
+                        std::find(cfg.people.begin(), cfg.people.end(), g_requester) != cfg.people.end();
+    if (gotCred && cred.uid == 0)  // (root may ask about either's)
+        for (const auto &u : cfg.people)
+            if (std::find(cfg.users.begin(), cfg.users.end(), u) == cfg.users.end()) cfg.users.push_back(u);
+    if (person) cfg.users.clear();
+    if (!gotCred || !(cred.uid == 0 || (!g_requester.empty() && g_requester == cfg.primary) || (person && (line.rfind("PIN ", 0) == 0 || line == "LIST")))) {
         logf("refused a request from uid %u (pid %d): not root or the primary account", cred.uid, cred.pid);
         wipe(line);
         reply(fd, "ERR denied");
@@ -730,6 +1169,7 @@ void handleRequest(int fd, std::string &line) {
     }
 
     reapSessions();
+    if (cfg.asDisplay && cred.uid != 0) displaySeen(cred.pid);
 
     const size_t sp1 = line.find(' ');
     const std::string cmd = line.substr(0, sp1);
@@ -741,8 +1181,7 @@ void handleRequest(int fd, std::string &line) {
     }
     wipe(line);
 
-    if (cmd == "ONSCREEN") {
-        if (user != "-") return reply(fd, "ERR usage");
+    if (cmd == "ONSCREEN" && user == "-") {  // (the devices stay whose they are, until somebody else comes)
         setOnScreen("");
         reply(fd, "OK");
         return;
@@ -759,9 +1198,22 @@ void handleRequest(int fd, std::string &line) {
         if (cfg.primary.empty()) return reply(fd, "ERR no-primary");
         if (user == "?") return reply(fd, std::string("OK ") + (gdmAutologin(cfg.display) ? "on" : "off"));
         if (user != "on" && user != "off") return reply(fd, "ERR usage");
+        if (cred.uid != 0) {
+            logf("refused AUTOLOGIN %s from uid %u (pid %d): root only", user.c_str(), cred.uid, cred.pid);
+            return reply(fd, "ERR denied");
+        }
         const bool ok = setGdmAutologin(cfg.display, user == "on");
-        logf("AUTOLOGIN %s for %s%s", user.c_str(), cfg.display.c_str(), ok ? "" : ": couldn't write /etc/gdm/custom.conf");
+        logf("AUTOLOGIN %s for %s%s", user.c_str(), cfg.display.c_str(), ok ? "" : ": couldn't write GDM's custom.conf");
         return reply(fd, ok ? "OK" : "ERR write");
+    }
+
+    if (cmd == "RESTARTING") {
+        if (cred.uid != 0) {
+            logf("refused RESTARTING from uid %u (pid %d): root only", cred.uid, cred.pid);
+            return reply(fd, "ERR denied");
+        }
+        g_restarting = now() + 10;
+        return reply(fd, "OK");
     }
 
     if (cmd == "LIST") {
@@ -773,9 +1225,15 @@ void handleRequest(int fd, std::string &line) {
             std::string display;
             if (!switchable(cfg, u) || !lookup(u, pw, display)) continue;
             reply(fd, "USER " + u + " " + std::to_string(pw.pw_uid) + " " +
-                      (g_sessions.count(u) ? "1" : "0") + " " + display);
+                      (g_sessions.count(u) && !g_sessions[u].enough ? "1" : "0") + " " + display);
         }
         reply(fd, "END");
+        return;
+    }
+
+    if (cmd == "PIN") {
+        handlePin(fd, cfg, user, rest);
+        wipe(rest);
         return;
     }
 
@@ -797,18 +1255,26 @@ void handleRequest(int fd, std::string &line) {
             const bool ok = pamCheck(user, rest);
             wipe(rest);
             throttleResult(user, ok);
+            if (ok) g_pinWrong.erase(user);
             if (!ok) logf("UNLOCK %s: wrong password", user.c_str());
-            reply(fd, ok ? "OK" : "ERR auth");
+            reply(fd, ok ? "OK " + g_sessions[user].token : "ERR auth");
             return;
         }
+        const std::string token = newToken();
+        if (token.empty()) {
+            wipe(rest);
+            return reply(fd, "ERR session");
+        }
         pid_t pid = -1;
-        const char failed = openSession(user, rest, &pid);
+        int control = -1;
+        const char failed = openSession(user, rest, cfg.asDisplay, &pid, &control);
         if (failed == 'A') throttleResult(user, false);
         if (failed == '\0') {
             throttleResult(user, true);
-            g_sessions[user] = Session{ pid, pw.pw_uid, pw.pw_gid };
+            g_pinWrong.erase(user);
+            g_sessions[user] = Session{ pid, pw.pw_uid, pw.pw_gid, token, control };
             logf("opened session for %s (holder %d)", user.c_str(), pid);
-            reply(fd, "OK");
+            reply(fd, "OK " + token);
         } else {
             logf("UNLOCK %s failed at step %c", user.c_str(), failed);
             reply(fd, failed == 'A' || failed == 'C' ? "ERR auth" : "ERR session");
@@ -820,7 +1286,7 @@ void handleRequest(int fd, std::string &line) {
     if (cmd == "LOGOUT") {
         // Their session unit first (agent or shell, and what it started), while the user
         // manager is still reachable; then the PAM session.
-        if (it != g_sessions.end()) {
+        if (it != g_sessions.end() && (it->second.started || it->second.person)) {
             std::vector<std::string> stop = userManager(user);
             stop.insert(stop.end(), { "stop", kUserSessionUnit, "myshell-session.target" });
             if (run(stop) != 0) logf("LOGOUT %s: stopping their session unit failed", user.c_str());
@@ -853,6 +1319,24 @@ void handleRequest(int fd, std::string &line) {
         reply(fd, "ERR locked");
         return;
     }
+    // From here on it's done as <user>: only for who gave their password.
+    const std::string given = rest.substr(0, rest.find(' '));
+    rest = rest.find(' ') == std::string::npos ? std::string() : rest.substr(rest.find(' ') + 1);
+    if (cred.uid != 0 && !sameToken(it->second.token, given)) {
+        logf("refused %s %s from pid %d: no token of that session's", cmd.c_str(), user.c_str(), cred.pid);
+        reply(fd, "ERR token");
+        return;
+    }
+
+    if (cmd == "ONSCREEN") {
+        // The display's core, on every switch: polkit's answers and the devices are theirs now.
+        if (!cfg.asDisplay || !it->second.person) return reply(fd, "ERR denied");
+        setOnScreen(user);
+        const devices::Person them{ user, pw.pw_uid };
+        devices::give(&them, displayPeople());
+        reply(fd, "OK");
+        return;
+    }
 
     if (cmd == "GRANT") {
         setOnScreen(user);  // sent on every switch to <user>: they're on screen now
@@ -879,14 +1363,63 @@ void handleRequest(int fd, std::string &line) {
         return;
     }
 
+    if (cmd == "PERSON") {
+        // The display's core: their whole session is a process of their own, which it talks to over
+        // the socket this answers with (plugin/split/person.cpp).
+        if (!cfg.asDisplay) return reply(fd, "ERR denied");
+        const auto theirs = [&](int sock) {
+            // Whose end will be the core's (handleAgain). Of all who are signed in: it is one core.
+            drop(g_core);
+            g_core = cred.uid ? pidfd_open(cred.pid, 0) : -1;
+            g_coreCounted = false;
+            it->second.person = true;
+            setOnScreen(user);
+            const devices::Person them{ user, pw.pw_uid };
+            devices::give(&them, displayPeople());
+            reply(fd, "OK", { sock });
+        };
+        if (it->second.waiting >= 0 && !ended(it->second.life)) {
+            theirs(it->second.waiting);
+            drop(it->second.waiting);
+            logf("%s's session goes on with a new core", user.c_str());
+            return;
+        }
+        drop(it->second.waiting);
+        if (desktopElsewhere(user, it->second.pid)) {
+            logf("PERSON %s: they have a desktop in another session", user.c_str());
+            closeSession(user);
+            return reply(fd, "ERR elsewhere");
+        }
+        int pair[2];
+        if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, pair) != 0) return reply(fd, "ERR session");
+        const bool sent = sendFd(it->second.control, pair[1]);
+        close(pair[1]);
+        struct pollfd pfd = { it->second.control, POLLIN, 0 };
+        pid_t started = -1;
+        if (!sent || poll(&pfd, 1, 10000) <= 0 || recv(it->second.control, &started, sizeof started, 0) != ssize_t(sizeof started) || started <= 0) {
+            close(pair[0]);
+            logf("PERSON %s: their session couldn't be started", user.c_str());
+            return reply(fd, "ERR session");
+        }
+        it->second.personPid = started, it->second.enough = false;
+        drop(it->second.life);
+        it->second.life = pidfd_open(started, 0);
+        logf("started %s's session", user.c_str());
+        theirs(pair[0]);
+        close(pair[0]);
+        return;
+    }
+
     if (cmd == "START") {
+        it->second.started = true;
         grantAudio(pw);
         if (!setUserEnvironment(user)) {
             reply(fd, "ERR user-manager");
             return;
         }
-        const int wayland = makeUserSocket(pw.pw_uid, pw.pw_gid, kWaylandSocket);
-        const int ipc = wayland >= 0 ? makeUserSocket(pw.pw_uid, pw.pw_gid, kIpcSocket) : -1;
+        const std::string dir = "/run/user/" + std::to_string(pw.pw_uid);
+        const int wayland = makeUserSocket(pw, dir, kWaylandSocket);
+        const int ipc = wayland >= 0 ? makeUserSocket(pw, dir, kIpcSocket) : -1;
         if (wayland < 0 || ipc < 0) {
             if (wayland >= 0) close(wayland);
             reply(fd, "ERR socket");
@@ -956,29 +1489,14 @@ void handleRequest(int fd, std::string &line) {
     reply(fd, "ERR unknown-command");
 }
 
-// Reads one request line (bounded, with a timeout) and answers it.
-void serveConnection(int fd) {
-    std::string buf;
-    buf.reserve(4096);
-    const time_t deadline = time(nullptr) + kRequestTimeoutMs / 1000;
-    while (buf.find('\n') == std::string::npos && buf.size() < kMaxRequest) {
-        struct pollfd pfd = { fd, POLLIN, 0 };
-        const int left = static_cast<int>(deadline - time(nullptr)) * 1000;
-        if (left <= 0 || poll(&pfd, 1, left) <= 0) break;
-        char chunk[4096];
-        const ssize_t n = read(fd, chunk, sizeof(chunk));
-        if (n <= 0) break;
-        buf.append(chunk, n);
-        explicit_bzero(chunk, sizeof(chunk));
-    }
-    const size_t nl = buf.find('\n');
-    if (nl != std::string::npos) {
-        std::string line = buf.substr(0, nl);
-        if (!line.empty() && line.back() == '\r') line.pop_back();
-        wipe(buf);
-        handleRequest(fd, line);
-    }
-    wipe(buf);
+// One request (its first line), "" from someone who may ask nothing.
+void serveRequest(int fd, std::string &in) {
+    const size_t nl = in.find('\n');
+    if (nl == std::string::npos && !in.empty()) return reply(fd, "ERR too-long");
+    std::string line = in.substr(0, nl);
+    wipe(in);
+    if (!line.empty() && line.back() == '\r') line.pop_back();
+    handleRequest(fd, line);
 }
 
 int listeningSocket() {
@@ -1008,11 +1526,36 @@ void onQuit(int) { g_quit = 1; }
 
 } // namespace
 
-int main() {
+// Said to the daemon that runs. 0: it understood.
+int tell(const char *what) {
+    const int s = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    struct sockaddr_un a = {};
+    a.sun_family = AF_UNIX;
+    snprintf(a.sun_path, sizeof(a.sun_path), "%s", kFallbackListen);
+    const struct timeval t = { 5, 0 };
+    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &t, sizeof(t));
+    const std::string line = std::string(what) + "\n";
+    char b[3] = {};
+    const bool ok = connect(s, reinterpret_cast<sockaddr *>(&a), sizeof(a)) == 0 && send(s, line.data(), line.size(), MSG_NOSIGNAL) == ssize_t(line.size()) &&
+                    recv(s, b, 2, MSG_WAITALL) == 2 && !strcmp(b, "OK");
+    close(s);
+    return ok ? 0 : 1;
+}
+
+int main(int argc, char **argv) {
     if (geteuid() != 0) {
         logf("myshell-userswitchd must run as root");
         return 1;
     }
+    // stillwater-system-setup autologin on|off|status
+    if (argc == 3 && !strcmp(argv[1], "--autologin")) {
+        const std::string what = argv[2], who = loadConfig().display;
+        if (who.empty() || (what != "on" && what != "off" && what != "status")) return 2;
+        if (what == "status") return puts(gdmAutologin(who) ? "on" : "off") < 0;
+        return setGdmAutologin(who, what == "on") ? 0 : 1;
+    }
+    if (argc == 2 && !strcmp(argv[1], "--restarting")) return tell("RESTARTING");  // stillwater-system-setup display restart
+    if (argc == 3 && !strcmp(argv[1], "--device")) return devices::plugged(argv[2]);  // from udev
     signal(SIGPIPE, SIG_IGN);
     struct sigaction sa = {};
     sa.sa_handler = onQuit;
@@ -1021,18 +1564,26 @@ int main() {
 
     const int listenFd = listeningSocket();
     if (listenFd < 0) return 1;
+    devices::give(nullptr, {});  // nobody is signed in: an earlier daemon's word, if it was killed
 
-    while (!g_quit) {
-        struct pollfd pfd = { listenFd, POLLIN, 0 };
-        // Wakes now and then to notice session holders that went away.
-        const int n = poll(&pfd, 1, 5000);
-        reapSessions();
-        if (n <= 0) continue;
-        const int client = accept4(listenFd, nullptr, nullptr, SOCK_CLOEXEC);
-        if (client < 0) continue;
-        serveConnection(client);
-        close(client);
-    }
+    serve::Limits limits;
+    limits.maxBytes = kMaxRequest;
+    limits.readMs = kRequestTimeoutMs;
+    serve::loop(
+        listenFd, g_quit, limits,
+        [](uid_t uid) {  // the rest are refused at once (handleRequest says so)
+            if (uid == 0) return true;
+            const struct passwd *pw = getpwuid(uid);
+            const std::string name = pw ? pw->pw_name : "";
+            const Config cfg = loadConfig();
+            const auto in = [&](const std::vector<std::string> &l) { return std::find(l.begin(), l.end(), name) != l.end(); };
+            return !name.empty() && (in(cfg.primaries) || (!cfg.displayCore.empty() && (name == cfg.displayCore || in(cfg.people))));
+        },
+        serveRequest,
+        [] {  // now and then: session holders that went away, and who waits in vain
+            reapSessions();
+            waitingTick();
+        });
 
     // Stopping the daemon logs the switched-to users out rather than leaving
     // sessions nothing tracks any more.

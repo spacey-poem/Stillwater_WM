@@ -245,6 +245,8 @@ struct AudioStream {
     uint32_t index = 0;     // commands take it
     std::string app, title, icon;
     uint32_t pid = 0;
+    uint32_t node = 0;      // PipeWire's number for it, 0: not known
+    int channels = 0;
     std::string scope;      // the app-*.scope its process runs in (launcher::appScopeOf): one app's streams share it
     int volume = 0;
     bool muted = false, corked = false;
@@ -420,6 +422,10 @@ public:
     // the handoff: readable when take() has something new.
     bool start();
     void stop();
+    // Before start(): what was last known (a version before this one read it), in the place of
+    // "nothing there" until each part's first reading. Otherwise the audio thread's first news
+    // would come with an empty battery, network and so on.
+    void seed(const Status &last) { std::lock_guard lock(mu_); shared_ = last; }
     int fd() const { return notify_; }
 
     // On the compositor thread, when fd() is readable: drains it and copies

@@ -47,6 +47,7 @@ libpam.so.0
 # Desktop libraries with long-stable sonames
 libz.so.1
 libpulse.so.0
+libpipewire-0.3.so.0
 libcurl.so.4
 libglib-2.0.so.0
 libgobject-2.0.so.0

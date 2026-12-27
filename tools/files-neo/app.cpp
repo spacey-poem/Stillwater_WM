@@ -1,3 +1,4 @@
+#include "util/config.hpp"
 #include "app.hpp"
 #include "ui/kit/menu_motion.hpp"
 #include "fsguard.hpp"
@@ -105,7 +106,9 @@ App::App(bool debug, StartOptions opts)
     registry_.setWakeCallback(wakeFn());
     registry_.setNavigateCallback([this](const std::string &path) { navigateTo(path); });
     fsModel_.setWakeCallback(wakeFn());
+    navTree_ = std::make_unique<NavTree>(wakeFn());
     fsModel_.setPluginRegistry(&registry_);
+    fsModel_.setArchiveWasm(&archiveWasm_);
     fsModel_.setStacks(&stacks_);
     auto initialPages = registry_.allSettingsPages();
     if (!initialPages.empty()) activeSettingsPage_ = initialPages[0].second.id;
@@ -123,7 +126,7 @@ App::App(bool debug, StartOptions opts)
     navigateTo(start);
     if (pick_ && currentPath_.empty()) navigateTo(FsModel::getHomeDir());
     if (!opts.select.empty()) selectPaths(opts.select);
-    if (opts.details) { panelOpen_ = true; paneTab_ = "details"; }
+    if (opts.details && selectedItem_ >= 0) openPage(selectedItem_, false);  // its page holds what it is
     if (pick_) setupPicker();
 
     wl_.changed = [this] {
@@ -143,6 +146,14 @@ App::App(bool debug, StartOptions opts)
     mediaViewer_.setIdleInhibitCallback([this](bool on) {
         wl_.inhibitIdle(on);
     });
+    wmMenu_.setCallbacks(
+        [this](const std::string &id) { runInternalMenuAction(id); },
+        [this](const std::string &query) {
+            filterEdit_.text = query;
+            filterEdit_.cursor = query.size();
+            filterEdit_.all = false;
+            dirty_ = true;
+        });
 
     input_.motion = [this](double x, double y) {
         const double prevPx = px_;
@@ -256,7 +267,7 @@ App::App(bool debug, StartOptions opts)
             dirty_ = true;
         }
 
-        if (page_.open) mediaPointer(x, y);
+        if (page_.open && !(sidebarHover_ && px_ < sidebarW_)) mediaPointer(x, y);
 
         if (focus_ == 10 && page_.open && ui_.pressed("page/doc/note")) {
             const kit::Box nb = page_.docUi.noteBox;
@@ -303,7 +314,7 @@ App::App(bool debug, StartOptions opts)
         dropTarget_ = {};
         if (sidebarHover_) sidebarHover_ = false;
         dirty_ = true;
-        performDrop(t, std::move(paths), action == wl::Dnd::kMove);
+        return performDrop(t, std::move(paths), action == wl::Dnd::kMove);
     };
     dnd_.sourceEnded = [this] {
         dragOut_ = false;
@@ -328,7 +339,10 @@ App::App(bool debug, StartOptions opts)
         dirty_ = true;
     };
 
-    input_.button = [this](uint32_t b, bool down, uint32_t serial) { onButton(b, down, serial); };
+    input_.button = [this](uint32_t b, bool down, uint32_t serial) {
+        if (down) kbPointer();
+        onButton(b, down, serial);
+    };
     input_.scroll = [this](double dx, double dy, int vx, int vy, uint32_t src, bool stop) {
         scroll(dx, dy, vx, vy, src, stop);
     };
@@ -432,7 +446,6 @@ Prefs App::currentPrefs() const {
     default: p.groupBy = "none"; break;
     }
     p.detailsPane = panelOpen_;
-    p.paneTab = paneTab_;
     p.paneWidth = panelTargetW_;
     p.sidebar = sidebarOpen_;
     p.toggleSelect = toggleSelect_;
@@ -455,7 +468,6 @@ void App::applyPrefs() {
     groupMode_ = p.groupBy == "modified" ? GroupMode::Modified : p.groupBy == "size" ? GroupMode::Size
                : p.groupBy == "type" ? GroupMode::Type : GroupMode::None;
     panelOpen_ = p.detailsPane;
-    paneTab_ = p.paneTab;
     panelW_ = panelTargetW_ = p.paneWidth;
     sidebarOpen_ = p.sidebar;
     extractToFolder_ = p.extractToFolder;
@@ -520,6 +532,13 @@ bool App::allArchives(const std::vector<std::string> &paths) const {
 }
 
 void App::browseArchive(const std::string &archive, const std::string &inner) {
+    if (archiveWasm_.supports(archive)) {
+        std::string cleanInner = inner;
+        while (!cleanInner.empty() && cleanInner.front() == '/') cleanInner.erase(0, 1);
+        pendingOpens_[archive] = {PendingOpen::Browse, cleanInner, true};
+        archiveWasm_.open(archive, {ArchiveWasmHost::PendingAction::Browse, cleanInner, true, {}});
+        return;
+    }
     if (!Archives::available()) {
         toastError("Archives need myshell-archive (install.sh, with libfuse3) and 7-Zip (the 7zip package).");
         return;
@@ -529,11 +548,21 @@ void App::browseArchive(const std::string &archive, const std::string &inner) {
 }
 
 void App::extractArchives(const std::vector<std::string> &archives, bool toFolder, const std::string &dest) {
+    bool anyFallback = false;
+    for (const auto &a : archives) {
+        if (archiveWasm_.supports(a)) {
+            archiveWasm_.extract(a, "", dest, toFolder);
+            continue;
+        }
+        anyFallback = true;
+    }
+    if (!anyFallback) return;
     if (!Archives::available()) {
         toastError("Extracting needs myshell-archive (install.sh, with libfuse3) and 7-Zip (the 7zip package).");
         return;
     }
     for (const auto &a : archives) {
+        if (archiveWasm_.supports(a)) continue;
         pendingOpens_[a] = {PendingOpen::Extract, {}, toFolder, dest};
         archives_.open(a);
     }
@@ -641,7 +670,101 @@ void App::closePasswordDialog(bool cancelled) {
     }
 }
 
+void App::adoptWasmArchives() {
+    for (auto &r : archiveWasm_.poll()) {
+        const std::string name = std::filesystem::path(r.archive).filename().string();
+        switch (r.kind) {
+        case ArchiveWasmHost::Result::Opened: {
+            auto it = pendingOpens_.find(r.archive);
+            if (it == pendingOpens_.end()) break;
+            const PendingOpen po = it->second;
+            pendingOpens_.erase(it);
+            if (po.what == PendingOpen::Browse) navigateTo(r.uri);
+            break;
+        }
+        case ArchiveWasmHost::Result::Listed:
+            if (pendingWasmListUri_ == r.uri) {
+                pendingWasmListUri_.clear();
+                navigateTo(r.uri);
+            } else if (currentPath_ == r.uri) {
+                fsModel_.load(r.uri, showHidden_);
+                dirty_ = true;
+            }
+            break;
+        case ArchiveWasmHost::Result::Peeked: {
+            const std::string tmpPath = r.bytes;
+            if (tmpPath.empty()) break;
+            const std::string k = MediaViewer::detectViewerKind(tmpPath);
+            if (MediaViewer::isSupported(k)) {
+                mediaViewer_.open(tmpPath, {}, {}, false);
+                dirty_ = true;
+            } else {
+                FsModel::openWithDefault(tmpPath);
+            }
+            break;
+        }
+        case ArchiveWasmHost::Result::Extracted:
+            if (!r.ok) {
+                toastError(r.message.empty() ? ("Couldn’t extract “" + name + "”.") : r.message);
+            } else {
+                const std::string parent = std::filesystem::path(r.bytes).parent_path().string();
+                if (r.bytes == currentPath_ || parent == currentPath_) fsModel_.refresh();
+                std::string note = "Extracted “" + name + "”";
+                if (!r.skipped.empty()) note += " (" + std::to_string(r.skipped.size()) + " skipped)";
+                toastInfo(note);
+            }
+            break;
+        case ArchiveWasmHost::Result::Fallback: {
+            // Transparent fallback to myshell-archive (encrypted, unsupported codec, trap, etc.)
+            if (!Archives::available()) {
+                pendingOpens_.erase(r.archive);
+                toastError("“" + name + "” needs myshell-archive and 7-Zip (" + r.message + ").");
+                break;
+            }
+            if (r.action.kind == ArchiveWasmHost::PendingAction::Browse) {
+                const std::string inner = r.action.inner.empty() ? std::string() : ("/" + r.action.inner);
+                pendingOpens_[r.archive] = {PendingOpen::Browse, inner, true};
+                archives_.open(r.archive);
+            } else {
+                pendingOpens_[r.archive] = {PendingOpen::Extract, {}, r.action.toFolder, r.action.dest};
+                archives_.open(r.archive);
+            }
+            break;
+        }
+        case ArchiveWasmHost::Result::Error:
+            pendingOpens_.erase(r.archive);
+            toastError(r.message.empty() ? ("Couldn’t read “" + name + "”.") : r.message);
+            break;
+        case ArchiveWasmHost::Result::Toast:
+            if (r.severity >= 3) toastError(r.message);
+            else toastInfo(r.message);
+            break;
+        case ArchiveWasmHost::Result::Verified:
+            if (r.ok) toastInfo(r.message);
+            else toastError(r.message);
+            break;
+        case ArchiveWasmHost::Result::Inspected:
+            dirty_ = true;
+            break;
+        }
+        dirty_ = true;
+    }
+}
+
 void App::closeArchive() {
+    if (ArchiveWasmHost::isUri(currentPath_)) {
+        uint32_t h = 0;
+        std::string inner;
+        if (ArchiveWasmHost::parseUri(currentPath_, &h, &inner)) {
+            const std::string source = archiveWasm_.sourcePathFor(h);
+            archiveWasm_.close(h);
+            if (!source.empty()) {
+                navigateTo(std::filesystem::path(source).parent_path().string());
+                selectPaths({source});
+                return;
+            }
+        }
+    }
     const std::string root = Archives::rootFor(currentPath_);
     const std::string source = Archives::sourceFor(root);
     if (root.empty() || source.empty()) return;
@@ -704,7 +827,10 @@ void App::drainMounts() {
 void App::refreshPlacesIfChanged() {
     const auto before = fsModel_.places();
     fsModel_.refreshPlaces();
-    if (fsModel_.places() != before) dirty_ = true;
+    if (fsModel_.places() != before) {
+        navTree_->changedAll();  // a mount came or went: folders read before may hold other things
+        dirty_ = true;
+    }
 }
 
 void App::startEject(const std::string &path) {
@@ -776,7 +902,6 @@ void App::drainInotify() {
             timer(inotifyDebounceFd_, int(std::max<uint64_t>(250, next > now ? next - now : 0)));
         } else {
             fsModel_.refresh();
-            invalidateTreeCache();
             dirty_ = true;
         }
     }
@@ -792,17 +917,6 @@ bool treeIsUnderOrEqual(const std::string &path, const std::string &root) {
 
 bool treeSameBranch(const std::string &a, const std::string &b) {
     return treeIsUnderOrEqual(a, b) || treeIsUnderOrEqual(b, a);
-}
-
-bool treeCompareNames(const std::string &a, const std::string &b) {
-    auto itA = a.begin(), itB = b.begin();
-    while (itA != a.end() && itB != b.end()) {
-        const char ca = char(std::tolower(static_cast<unsigned char>(*itA)));
-        const char cb = char(std::tolower(static_cast<unsigned char>(*itB)));
-        if (ca != cb) return ca < cb;
-        ++itA; ++itB;
-    }
-    return a.size() < b.size();
 }
 }  // namespace
 
@@ -831,6 +945,7 @@ void App::onTreeNavigate(const std::string &newPath) {
             treeActiveBranch_ = newPath;
         }
     }
+    navTree_->changed(newPath);  // its arrow and folders may be older than what is about to be shown
     treeRevealCurrent_ = true;
 }
 
@@ -875,72 +990,26 @@ bool App::isTreeNodeOpen(const std::string &dirPath, bool isComputerRoot) const 
         if (NamedRoot nr; registry_.namedRootFor(branch, &nr)) {
             if (!treeIsUnderOrEqual(dirPath, nr.path)) return false;
         }
-        // A branch on a network or cloud mount opens that mount's own root, not Home or Computer
-        if (const PlaceItem *nm = fsModel_.networkMountFor(branch)) {
-            if (!treeIsUnderOrEqual(dirPath, nm->path)) return false;
+        // A branch on a removable, network or cloud mount opens that mount's own root, not Home or Computer
+        if (const std::string root = fsModel_.treeRootFor(branch); !root.empty()) {
+            if (!treeIsUnderOrEqual(dirPath, root)) return false;
         }
         return treeIsUnderOrEqual(branch, dirPath);
     };
     return branchAllows(treeActiveBranch_) || branchAllows(treePinnedBranch_);
 }
 
-const std::vector<App::TreeDirEntry> &App::treeChildren(const std::string &dirPath) {
-    auto it = treeCache_.find(dirPath);
-    if (it != treeCache_.end()) return it->second;
+bool App::treeShows(const NavTree::Entry &e) const {
+    return showHidden_ || e.name[0] != '.' || treeIsUnderOrEqual(currentPath_, e.path) ||
+           treeIsUnderOrEqual(treeActiveBranch_, e.path) || treeIsUnderOrEqual(treePinnedBranch_, e.path);
+}
 
-    static const std::vector<TreeDirEntry> kEmpty;
-    if (fsguard::stuck(dirPath)) return kEmpty;
-
-    const bool slow = fsguard::slowReads(dirPath);
-    const bool showHidden = showHidden_;
-    const std::string curPath = currentPath_;
-    const std::string activeBranch = treeActiveBranch_;
-    const std::string pinnedBranch = treePinnedBranch_;
-
-    auto res = fsguard::call<std::shared_ptr<std::vector<TreeDirEntry>>>(dirPath, nullptr,
-        [dirPath, slow, showHidden, curPath, activeBranch, pinnedBranch] {
-            auto out = std::make_shared<std::vector<TreeDirEntry>>();
-            std::error_code ec;
-            const auto opts = std::filesystem::directory_options::skip_permission_denied;
-            for (std::filesystem::directory_iterator dit(dirPath, opts, ec); !ec && dit != std::filesystem::directory_iterator(); dit.increment(ec)) {
-                std::error_code iec;
-                if (!dit->is_directory(iec) && !std::filesystem::is_directory(dit->path(), iec)) continue;
-                const std::string name = dit->path().filename().string();
-                if (name.empty()) continue;
-                const std::string childPath = dit->path().string();
-                const bool isHidden = (name[0] == '.');
-                if (isHidden && !showHidden && !treeIsUnderOrEqual(curPath, childPath) &&
-                    !treeIsUnderOrEqual(activeBranch, childPath) &&
-                    !treeIsUnderOrEqual(pinnedBranch, childPath)) {
-                    continue;
-                }
-                // On slow/network mounts (Drive, vaults, archives), don't synchronously list every subfolder
-                // just to paint disclosure arrows: show the arrow and load children lazily on expand.
-                bool hasSub = slow;
-                if (!slow) {
-                    std::error_code sec;
-                    for (std::filesystem::directory_iterator sit(childPath, opts, sec); !sec && sit != std::filesystem::directory_iterator(); sit.increment(sec)) {
-                        std::error_code siec;
-                        if (sit->is_directory(siec) || std::filesystem::is_directory(sit->path(), siec)) {
-                            const std::string sname = sit->path().filename().string();
-                            if (!sname.empty() && (showHidden || sname[0] != '.' ||
-                                treeIsUnderOrEqual(curPath, sit->path().string()))) {
-                                hasSub = true;
-                                break;
-                            }
-                        }
-                    }
-                }
-                out->push_back({name, childPath, hasSub});
-            }
-            std::sort(out->begin(), out->end(), [](const TreeDirEntry &a, const TreeDirEntry &b) {
-                return treeCompareNames(a.name, b.name);
-            });
-            return out;
-        }, 1500);
-    if (!res) return kEmpty;
-    auto [inserted, _] = treeCache_.emplace(dirPath, std::move(*res));
-    return inserted->second;
+bool App::treeHasArrow(const NavTree::Entry &e) const {
+    if (!e.known) return NavTree::slow(e.path);  // not looked for there: every folder has one
+    if (e.visibleSubs || (showHidden_ && e.hiddenSubs)) return true;
+    // A hidden folder on the way to what is open shows, so its parent has something to unfold
+    return e.hiddenSubs && (currentPath_.rfind(e.path + "/.", 0) == 0 || treeActiveBranch_.rfind(e.path + "/.", 0) == 0 ||
+                            treePinnedBranch_.rfind(e.path + "/.", 0) == 0);
 }
 
 float App::navAnimStep() {
@@ -966,6 +1035,16 @@ void App::navigateTo(const std::string &path, bool pushHistory) {
     const auto leftTiles = tileRects_;
     const auto leftIcons = folderIcons_;  // last painted frame's tiles of the folder being left
     if (!fsModel_.load(path, showHidden_)) {
+        // Subfolder inside a WASM-opened archive not cached yet: ask worker thread, navigate on Listed.
+        if (ArchiveWasmHost::isUri(path)) {
+            uint32_t h = 0;
+            std::string inner;
+            if (ArchiveWasmHost::parseUri(path, &h, &inner)) {
+                pendingWasmListUri_ = ArchiveWasmHost::makeUri(h, inner);
+                archiveWasm_.listDir(h, inner, showHidden_);
+                return;
+            }
+        }
         // "~/photos.zip/2019" typed or asked for: the archive on the way opens, then its folder
         std::string archive, inner;
         if (Archives::split(FsModel::expandHome(path), &archive, &inner)) { browseArchive(archive, inner); return; }
@@ -979,7 +1058,16 @@ void App::navigateTo(const std::string &path, bool pushHistory) {
     if (const auto *st = stacks_.forUri(currentPath_); st && fsModel_.isStack()) shownStackId_ = currentStack_ = st->id;
     if (currentPath_ == AppInstaller::applicationsDir()) installer_.sync();
     crumbs_ = fsModel_.crumbs();
-    pathEdit_.set(FsModel::collapseHome(Archives::displayPath(currentPath_)), monoMs());
+    std::string shownPath = Archives::displayPath(currentPath_);
+    if (ArchiveWasmHost::isUri(currentPath_)) {
+        uint32_t h = 0;
+        std::string inner;
+        if (ArchiveWasmHost::parseUri(currentPath_, &h, &inner)) {
+            const std::string src = archiveWasm_.sourcePathFor(h);
+            if (!src.empty()) shownPath = inner.empty() ? src : (src + "/" + inner);
+        }
+    }
+    pathEdit_.set(FsModel::collapseHome(shownPath), monoMs());
     setFolderScrollImmediate(0.f);
     clearSelection();
     lastItemClick_ = 0;
@@ -1082,10 +1170,16 @@ void App::openItem(int itemIndex) {
     const auto &item = items[itemIndex];
     if (item.isDir) {
         navigateTo(item.path);
+    } else if (ArchiveWasmHost::isUri(item.path)) {
+        uint32_t h = 0;
+        std::string inner;
+        if (ArchiveWasmHost::parseUri(item.path, &h, &inner)) {
+            archiveWasm_.peekToTemp(h, inner, item.name);
+        }
     } else if (isSwPackage(item.path) && !inArchive() && !inTrashView()) {
         openSwPackage(item.path, true);  // installed: its app (or its Settings page); else offered to install
-    } else if (Archives::isArchive(item.path) && Archives::available()) {
-        browseArchive(item.path);  // an archive opens as a folder
+    } else if (Archives::isArchive(item.path) && (archiveWasm_.supports(item.path) || Archives::available())) {
+        browseArchive(item.path);  // an archive opens as a folder (WASM plugin first, myshell-archive fallback)
     } else if (AppInstaller::isAppImage(item.path)) {
         openAppImage(item.path, true);  // installed: runs; else offered to install (or updates)
     } else if (Packages::formatOf(item.path) != Packages::Format::None && !inArchive() && !inTrashView()) {
@@ -1103,7 +1197,8 @@ void App::openItem(int itemIndex) {
             dirty_ = true;
             return;
         }
-        FsModel::openWithDefault(item.path);
+        if (!item.stackKey.empty() && !item.editing) askEditStackItem(item);
+        else FsModel::openWithDefault(item.path);
     }
 }
 
@@ -1216,7 +1311,7 @@ void App::openSelected() {
             openSwPackage(paths[0], true);
             return;
         }
-        if (Archives::isArchive(paths[0]) && Archives::available()) {
+        if (Archives::isArchive(paths[0]) && (archiveWasm_.supports(paths[0]) || Archives::available())) {
             browseArchive(paths[0]);
             return;
         }
@@ -1279,6 +1374,7 @@ void App::copySelected(bool isCut) {
 // On the seat's clipboard, so a paste in Nautilus, Dolphin or the original Files takes them too
 void App::copyPaths(const std::vector<std::string> &paths, bool cut) {
     if (paths.empty()) return;
+    if (inAppStack()) cut = false;
     clipboardPaths_ = paths;
     clipboardIsCut_ = cut;
     dnd_.setClipboard(paths, cut, input_.serial());
@@ -1313,7 +1409,7 @@ void App::trashSelected() {
 }
 
 void App::trashPaths(const std::vector<std::string> &paths) {
-    if (paths.empty()) return;
+    if (paths.empty() || inAppStack()) return;  // an app's stack is the app's: what isn't in it any more is said there
     // Already in a trash: the only way on is deleting them for good (asked first)
     if (ops::isTrashItem(paths[0])) { deletePaths(paths); return; }
     std::vector<std::string> errors;
@@ -1365,7 +1461,7 @@ App::DropTarget App::dropTargetAt(float x, float y) const {
     auto isProtectedRoot = [&](const std::string &p) {
         if (p.empty() || p == "/") return true;
         for (const auto &pl : fsModel_.places()) {
-            if ((pl.section == "Cloud" || pl.section == "Vaults" || pl.section == "Protected" || pl.id == "computer") && pl.path == p)
+            if ((pl.section == "Cloud" || pl.section == "Vaults" || pl.id == "computer") && pl.path == p)
                 return true;
         }
         for (const auto &nr : registry_.namedRoots()) {
@@ -1376,7 +1472,7 @@ App::DropTarget App::dropTargetAt(float x, float y) const {
     if (x < sidebarW_ && y >= kTitlebarH) {
         if (const auto *pl = placeAt(x, y)) {
             if (pl->id == "trash") return {DropTarget::Trash, pl->path};
-            if (pl->id == "recent" || pl->id == "computer" || pl->section == "Cloud" || pl->section == "Vaults" || pl->section == "Protected")
+            if (pl->id == "recent" || pl->id == "computer" || pl->section == "Cloud" || pl->section == "Vaults")
                 return {};
             if (!pl->path.empty() && pl->path[0] == '/' && pl->path != "/" && ::access(pl->path.c_str(), W_OK) == 0)
                 return {DropTarget::Place, pl->path};
@@ -1384,6 +1480,14 @@ App::DropTarget App::dropTargetAt(float x, float y) const {
         }
         if (allDirs && shortcutsZone_.w > 0.f && shortcutsZone_.contains(x, y)) return {DropTarget::Bookmark, ""};
         return {};
+    }
+    // The navigation tree's folders. Whether they take files is asked at the drop (performDrop)
+    for (const auto &[box, path] : treeRects_) {
+        if (!box.contains(x, y)) continue;
+        if (ops::isTrashFolder(path)) return {DropTarget::Trash, path};
+        if (isProtectedRoot(path) && path != "/") return {};
+        if (inDrag(path)) return {};
+        return {DropTarget::Tree, path};
     }
     // The status bar's stacks button: into the last stack, else a new one
     if (!pick_ && stackBtnBox_.w > 0.f && stackBtnBox_.inset(-4.f, -4.f).contains(x, y)) return {DropTarget::Stack, ""};
@@ -1479,28 +1583,40 @@ void App::startDrag() {
     }
 }
 
-void App::performDrop(const DropTarget &t, std::vector<std::string> paths, bool move) {
-    if (t.kind == DropTarget::None || paths.empty()) return;
+bool App::performDrop(const DropTarget &t, std::vector<std::string> paths, bool move) {
+    if (t.kind == DropTarget::None || paths.empty()) return false;
     if (t.kind == DropTarget::Stack) {
         std::erase_if(paths, [](const std::string &p) { return p.empty() || p[0] != '/'; });
-        if (paths.empty()) return;
+        if (paths.empty()) return false;
         if (const auto *st = t.path.empty() ? lastStack() : stacks_.forUri(t.path)) addToStack(st->id, paths);
         else makeStack(paths);
-        return;
+        return true;
     }
     if (t.kind == DropTarget::Bookmark) {
         for (const auto &p : paths) {
             if (itemOrFsIsDir(fsModel_.items(), p)) fsModel_.addBookmark(p);
         }
         dirty_ = true;
-        return;
+        return true;
     }
     // Onto the Trash place, or into the open Trash folder: trashed (with their records), not copied in
     if (t.kind == DropTarget::Trash || ops::isTrashFolder(t.path)) {
         if (!paths.empty() && !ops::isTrashItem(paths[0])) trashPaths(paths);
-        return;
+        return true;
+    }
+    // Permissions and read-only mounts; a mount that doesn't answer counts as not writable
+    const std::string dest = t.path;
+    const bool writable = fsguard::call<bool>(dest, false, [dest] {
+        struct stat st{};
+        return ::stat(dest.c_str(), &st) == 0 && S_ISDIR(st.st_mode) && ::access(dest.c_str(), W_OK | X_OK) == 0;
+    }, 1500);
+    if (!writable) {
+        std::string name = std::filesystem::path(dest).filename().string();
+        toastError("Can’t " + std::string(move ? "move" : "copy") + " here: “" + (name.empty() ? dest : name) + "” isn’t writable");
+        return false;
     }
     startTransfer(std::move(paths), t.path, move);
+    return true;
 }
 
 bool App::canPasteHere() const {
@@ -1609,6 +1725,8 @@ void App::collectTransfers() {
     for (const auto &v : transfers_.tick(monoMs())) {
         reload = true;
         xferEnded_[v.id] = monoMs();
+        // Watched folders tell the tree themselves; this is for arrows and mounts without events
+        navTree_->changed(v.dest);
         // What the job made here is selected, as after a paste anywhere
         if (v.dest == currentPath_ && (v.state == Transfers::State::Done || v.state == Transfers::State::Partial))
             pendingSelect_ = v.created;
@@ -1676,7 +1794,7 @@ void App::undoLast() {
 // ── Rename / New folder ──
 void App::openRename(const std::string &path) {
     // A trashed item keeps its name: its .trashinfo is found by it
-    if (path.empty() || path[0] != '/' || ops::isTrashItem(path)) return;
+    if (path.empty() || path[0] != '/' || ops::isTrashItem(path) || inAppStack()) return;
     nameDlg_ = {};
     nameDlg_.open = true;
     nameDlg_.mode = NameDialog::Rename;
@@ -2011,7 +2129,7 @@ void App::adoptOps() {
 
 // ── The trash ──
 void App::deletePaths(const std::vector<std::string> &paths) {
-    if (paths.empty()) return;
+    if (paths.empty() || inAppStack()) return;
     askConfirm("Delete " + ops::names(paths) + " permanently?",
                "This can’t be undone.", "Delete", [this, paths] {
         for (const auto &p : paths) selectedPaths_.erase(p);
@@ -2067,8 +2185,18 @@ void App::dropOverlay() {
         }
         break;
     }
+    case DropTarget::Tree:
+        for (const auto &[box, path] : treeRects_)
+            if (path == dropTarget_.path) { ring(box, radiusSm); break; }
+        break;
     case DropTarget::Place:
     case DropTarget::Trash: {
+        // The trash folder's row in the navigation tree
+        if (dropTarget_.kind == DropTarget::Trash && px_ >= sidebarW_) {
+            for (const auto &[box, path] : treeRects_)
+                if (path == dropTarget_.path) { ring(box, radiusSm); break; }
+            break;
+        }
         auto it = placeRects_.find(dropTarget_.kind == DropTarget::Trash ? std::string("trash:") : dropTarget_.path);
         if (it == placeRects_.end() && dropTarget_.kind == DropTarget::Trash) {
             for (const auto &pl : fsModel_.places()) if (pl.id == "trash") { it = placeRects_.find(pl.path); break; }
@@ -2512,6 +2640,7 @@ void App::focus(int f) {
         commitComment();
     }
     if (focus_ == 10 && f != 10) docCommitNote();
+    if (f) kb_.key.clear();  // a field has the keyboard now, not a control
     focus_ = f;
     if (focus_) timer(caretFd_, 500, true);
     else timer(caretFd_, 0);
@@ -2585,10 +2714,11 @@ void App::loadThemeConfig() {
     const std::string home = std::getenv("HOME") ? std::getenv("HOME") : "";
     const std::string xdg = std::getenv("XDG_CONFIG_HOME") ? std::getenv("XDG_CONFIG_HOME") : (home + "/.config");
     parseJsonFile(xdg + "/myshell/theme.json");
-    parseJsonFile(xdg + "/myshell/app_theme.json");
+    parseJsonFile(stillwater::iface::accountConfigPath("app_theme.json"));
 }
 
 int App::run() {
+    accessStart();
     while (wl_.running) {
         stall::tick();
         mediaViewer_.update();
@@ -2643,7 +2773,11 @@ int App::run() {
                 archives_.closeIdle({currentPath_}, transfers_.running());
             }
         }
-        if (dirty_ && wl_.configured && wl_.ready) paint();
+        if (dirty_ && wl_.configured && wl_.ready) {
+            paint();
+            kbPainted();
+        }
+        access_->window(pick_ && !pick_->title.empty() ? pick_->title : "Files", wl_.width, wl_.height, wl_.activated);
         while (wl_display_prepare_read(wl_.display) != 0)
             if (wl_display_dispatch_pending(wl_.display) < 0) return 1;
         const int flushed = wl_display_flush(wl_.display);
@@ -2651,6 +2785,8 @@ int App::run() {
 
         int mpvFd = mediaViewer_.eventFd();
         const int pageMpvFd = pageVideoFd();
+        wmMenu_.ensureConnected(monoMs());
+        wmMenu_.publish(buildInternalMenuState());
         pollfd fds[] = {
             {wl_display_get_fd(wl_.display), short(POLLIN | (flushed < 0 ? POLLOUT : 0)), 0},
             {input_.repeatFd(), POLLIN, 0},
@@ -2661,6 +2797,9 @@ int App::run() {
             {inotifyDebounceFd_, POLLIN, 0},
             {mountsFd_, POLLPRI, 0},
             {pageMpvFd, POLLIN, 0},
+            {wmMenu_.fd(), POLLIN, 0},
+            {access_->fd(), POLLIN, 0},
+            {navTree_->watchFd(), POLLIN, 0},
         };
         uint64_t deadline = nextTheme_;
         if (toastExpiry_ && toastExpiry_ < deadline) deadline = toastExpiry_;
@@ -2669,12 +2808,15 @@ int App::run() {
         int wait = int(std::min(uint64_t(1000), deadline > beforePoll ? deadline - beforePoll : 0));
         if (prefsDue_ && prefsDue_ > beforePoll) wait = std::min(wait, int(prefsDue_ - beforePoll) + 1);
         if (dirty_ || mediaViewer_.isOpen()) wait = 16;
-        const int result = poll(fds, 9, wait);
+        const int result = poll(fds, std::size(fds), wait);
         if (result < 0) { wl_display_cancel_read(wl_.display); if (errno == EINTR) continue; return 1; }
         if (fds[0].revents & POLLIN) { if (wl_display_read_events(wl_.display) < 0) return 1; }
         else wl_display_cancel_read(wl_.display);
         if (fds[0].revents & (POLLERR | POLLHUP)) return 1;
         if (fds[1].revents & POLLIN) input_.repeat();
+        if (fds[10].revents & POLLIN && access_->take()) dirty_ = true;
+        if (fds[11].revents & POLLIN) navTree_->drainWatches();
+        if (navTree_->take()) dirty_ = true;
         if (fds[2].revents & POLLIN) { drain(caretFd_); if (focus_) dirty_ = true; }
         if (fds[3].revents & POLLIN) { drainInotify(); }
         if (fds[4].revents & POLLIN) {
@@ -2686,6 +2828,16 @@ int App::run() {
             adoptOffers();
             adoptOps();
             adoptArchives();
+            adoptWasmArchives();
+            for (ArchiveWasmHost *host : {&pkgInspectorWasm_, &winInspectorWasm_, &folderCardsWasm_, &docCardsWasm_, &mediaCardsWasm_}) {
+                for (auto &r : host->poll()) {
+                    if (r.kind == ArchiveWasmHost::Result::Inspected || r.kind == ArchiveWasmHost::Result::Fallback) dirty_ = true;
+                    else if (r.kind == ArchiveWasmHost::Result::Toast) {
+                        if (r.severity >= 3) toastError(r.message);
+                        else toastInfo(r.message);
+                    }
+                }
+            }
             adoptInstaller();
             adoptPackages();
         }
@@ -2697,7 +2849,7 @@ int App::run() {
             lastInotifyReload_ = monoMs();
             if (currentPath_ == AppInstaller::applicationsDir()) installer_.sync();  // added, trashed, deleted
             fsModel_.refresh();
-            invalidateTreeCache();
+            if (NavTree::slow(currentPath_)) navTree_->changed(currentPath_);
             details_.invalidate();  // the folder's totals, an item's times
             dirty_ = true;
         }
@@ -2705,6 +2857,10 @@ int App::run() {
         if (fds[7].revents & (POLLPRI | POLLERR)) {
             drainMounts();
             refreshPlacesIfChanged();
+        }
+        if (fds[9].revents & (POLLIN | POLLERR | POLLHUP)) {
+            wmMenu_.pump();
+            dirty_ = true;
         }
         if (toastExpiry_ && monoMs() >= toastExpiry_) dirty_ = true;
     }
@@ -2716,6 +2872,7 @@ void App::paint() {
     double tViewer = tP0, tEnd = tP0;
     thumbCache_.frame(32);
     dirty_ = false;
+    kbSync();
     collectTransfers();
     {
         const uint64_t nowMs = monoMs();
@@ -2772,6 +2929,8 @@ void App::paint() {
         panelW_ = ui_.ease("panel/width", panelEffectiveOpen ? panelTargetW_ : 0.f, "emphasized", true);
     }
 
+    const bool shadeOverPage = sidebarW_ > contentLeft_ + 0.5f && !wl_.fullscreen;
+    bool pageDrawn = false;
     // Fully under the viewer nothing below is visible: don't record or replay it every frame.
     if (mediaViewer_.isOpen() && !mediaViewer_.covering() && viewerSnap_) {
         recCanvas->save();
@@ -2784,12 +2943,19 @@ void App::paint() {
             settingsView();
             t1 = t2 = traceNow();
         } else {
-            folderView();
+            {
+                // Under an open page the folder isn't there to press
+                std::optional<kit::Ui::Quiet> under;
+                if (page_.open) under.emplace(ui_);
+                folderView();
+            }
             t1 = traceNow();
             // Under an open page the details pane isn't seen (and the page asks Details itself)
             if (panelW_ > 1.f && page_.shownPath.empty()) panel();
             t2 = traceNow();
         }
+        // The narrow window's shade (wider than the content's left edge) lies over the item page too
+        if (shadeOverPage && !settingsOpen_) { itemPage(); pageDrawn = true; }
         if (sidebarW_ > 0.5f) sidebar();
         t3 = traceNow();
         titlebar();
@@ -2811,11 +2977,16 @@ void App::paint() {
             if (menuX_ == menuAnchorForX_ && menuY_ == menuAnchorForY_) ox = menuAnchorX_, oy = menuAnchorY_;
             const auto motion = kit::beginMenuMotion(ui_, kit::MenuMotion::Reveal, {menuBoxX_, menuBoxY_, menuBoxW_, menuBoxH_},
                                                      radiusMd, {ox, oy}, mt, menuBoxValid_);
-            contextMenu();
+            {
+                // Closed, it isn't there any more to read or to Tab past, nor over what it covers
+                std::optional<kit::Ui::Quiet> gone;
+                if (!contextMenuOpen_) gone.emplace(ui_);
+                contextMenu();
+            }
             kit::endMenuMotion(ui_, motion);
         }
     }
-    if (!settingsOpen_ && !mediaViewer_.covering()) itemPage();
+    if (!settingsOpen_ && !mediaViewer_.covering() && !pageDrawn) itemPage();
     if (openWithDialogOpen_) openWithDialog();
     toasts();
     if (errDialogOpen_) errorDialog();
@@ -2825,17 +2996,22 @@ void App::paint() {
     if (extractDlg_.open) extractDialog();
     if (pwDlg_.open) passwordDialog();
     if (!registry_.empty() && registry_.hasOverlay()) {
+        const kit::Ui::Group told(ui_, "pluginDialog", kit::Role::Dialog);
         registry_.renderOverlay(ui_, float(wl_.width), float(wl_.height));
     }
 
     const double tV0 = traceNow();
     if (mediaViewer_.isVisible()) {
+        std::optional<kit::Ui::Quiet> gone;
+        if (!mediaViewer_.isOpen()) gone.emplace(ui_);
+        const kit::Ui::Group told(ui_, "viewer", kit::Role::Panel, "Viewer");
         mediaViewer_.paint(recCanvas, ui_, theme_, wl_.scale, wl_.width, wl_.height, now, egl_.gpu());
     }
     tViewer = traceNow() - tV0;
     const double tRec = tV0 - tP0;
 
     ui_.end();
+    access_->painted(ui_.moving(), now);
     if (ui_.moving()) dirty_ = true;
 
     // Transparency: shelf (sidebar) and titlebar gain transparency via bounds.
@@ -2912,7 +3088,10 @@ void App::paint() {
         frameDamage_.paint(surface, damageRects);
         tG1 = traceNow();
         wl_.frame();
-        egl_.swap(surface, damageRects);
+        if (!egl_.swap(surface, damageRects)) {
+            frameDamage_.invalidate();
+            dirty_ = true;
+        }
         tS1 = traceNow();
     }
     cursor();
@@ -2927,6 +3106,10 @@ uint32_t App::edges() const {
 }
 
 void App::cursor() {
+    if (mediaViewer_.pointerHidden()) {
+        input_.hideCursor();
+        return;
+    }
     uint32_t e = edges();
     if (panelDragging_) {
         input_.cursor(WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_EW_RESIZE);
@@ -3214,7 +3397,7 @@ void App::onButton(uint32_t b, bool down, uint32_t serial) {
         }
 
         {
-            const float left = contentLeft_;
+            const float left = std::max(contentLeft_, sidebarW_);  // not under the shade
             const float pw = folderPanelW();
             const float panelX = float(wl_.width) - pw;
             const float statusH = statusBarH();
@@ -3360,455 +3543,8 @@ void App::onButton(uint32_t b, bool down, uint32_t serial) {
     }
     if (e.kind == Event::Click) {
         std::string tail;
-        if (e.is("menu/open")) {
-            if (menuTargetItem_ >= 0) openItem(menuTargetItem_);
-            else if (menuTargetItem_ == -5) {
-                if (!contextMenuPlacePath_.empty()) navigateTo(contextMenuPlacePath_);
-            } else if (menuTargetItem_ == -2) openSelected();
-            contextMenuOpen_ = false; dirty_ = true;
-        }
-        // INTENTIONAL DESIGN / UX CONTRACT:
-        // Right-clicking and selecting "View" intentionally opens across all visible items
-        // (passing empty activeSelection), matching the double-click browse behavior.
-        else if (e.is("menu/view")) {
-            std::string targetPath;
-            if (menuTargetItem_ >= 0 && size_t(menuTargetItem_) < fsModel_.items().size()) {
-                targetPath = fsModel_.items()[size_t(menuTargetItem_)].path;
-            } else if (selectedItem_ >= 0 && size_t(selectedItem_) < fsModel_.items().size()) {
-                targetPath = fsModel_.items()[size_t(selectedItem_)].path;
-            }
-            if (!targetPath.empty()) {
-                mediaViewer_.open(targetPath, visibleItems(), {}, true);
-            }
-            contextMenuOpen_ = false; dirty_ = true;
-        }
-        else if (e.is("menu/openwith")) {
-            contextMenuOpen_ = false;
-            std::vector<std::string> paths;
-            if (menuTargetItem_ >= 0 && size_t(menuTargetItem_) < fsModel_.items().size()) {
-                paths = {fsModel_.items()[size_t(menuTargetItem_)].path};
-            } else if (menuTargetItem_ == -2 || selectionCount() > 0) {
-                paths = getSelectedPaths();
-            }
-            if (!paths.empty()) {
-                openOpenWith(paths);
-            }
-            dirty_ = true;
-        }
-        else if (e.under("device/eject/", &tail) || e.is("menu/device/eject")) {
-            std::string ejectPath;
-            if (e.is("menu/device/eject")) {
-                ejectPath = contextMenuPlacePath_;
-            } else {
-                for (const auto &pl : fsModel_.places()) {
-                    if (pl.id == tail) {
-                        ejectPath = pl.path;
-                        break;
-                    }
-                }
-            }
-            if (!ejectPath.empty()) {
-                // The folder is left once the eject went through (adoptEjects), not before
-                startEject(ejectPath);
-                dirty_ = true;
-            }
-            contextMenuOpen_ = false;
-        }
-        else if (e.is("menu/bookmark/remove")) {
-            if (!contextMenuPlacePath_.empty()) {
-                fsModel_.removeBookmark(contextMenuPlacePath_);
-                dirty_ = true;
-            }
-            contextMenuOpen_ = false;
-        }
-        else if (e.is("menu/bookmark/remove_item")) {
-            const auto &items = fsModel_.items();
-            if (menuTargetItem_ >= 0 && size_t(menuTargetItem_) < items.size()) {
-                fsModel_.removeBookmark(items[size_t(menuTargetItem_)].path);
-                dirty_ = true;
-            }
-            contextMenuOpen_ = false;
-        }
-        else if (e.is("menu/bookmark/add_item")) {
-            const auto &items = fsModel_.items();
-            if (menuTargetItem_ >= 0 && size_t(menuTargetItem_) < items.size()) {
-                fsModel_.addBookmark(items[size_t(menuTargetItem_)].path);
-                dirty_ = true;
-            }
-            contextMenuOpen_ = false;
-        }
-        else if (e.is("menu/bookmark/remove_curr")) {
-            fsModel_.removeBookmark(currentPath_);
-            dirty_ = true;
-            contextMenuOpen_ = false;
-        }
-        else if (e.is("menu/bookmark/add_curr")) {
-            fsModel_.addBookmark(currentPath_);
-            dirty_ = true;
-            contextMenuOpen_ = false;
-        }
-        else if (e.is("details/act/open")) {
-            const auto &items = fsModel_.items();
-            if (selectionCount() == 1) {
-                auto sel = getSelectedPaths();
-                if (!sel.empty()) FsModel::openWithDefault(sel[0]);
-            } else if (selectedItem_ >= 0 && selectedItem_ < int(items.size())) {
-                FsModel::openWithDefault(items[selectedItem_].path);
-            }
-        }
-        else if (e.is("details/act/openwith")) {
-            std::vector<std::string> paths = getSelectedPaths();
-            if (paths.empty() && selectedItem_ >= 0 && selectedItem_ < int(fsModel_.items().size())) {
-                paths = {fsModel_.items()[selectedItem_].path};
-            }
-            if (!paths.empty()) {
-                openOpenWith(paths);
-            }
-        }
-        else if (e.is("menu/terminal")) {
-            const auto &items = fsModel_.items();
-            std::string dir = currentPath_;
-            if (menuTargetItem_ >= 0 && menuTargetItem_ < int(items.size())) {
-                const auto &it = items[size_t(menuTargetItem_)];
-                if (it.isDir) dir = it.path;
-            }
-            if (!openTerminal(dir)) toastError("No terminal is installed (set $TERMINAL to choose one)");
-            contextMenuOpen_ = false; dirty_ = true;
-        }
-        else if (e.is("menu/reveal")) {
-            const auto &items = fsModel_.items();
-            if (menuTargetItem_ >= 0 && menuTargetItem_ < int(items.size())) {
-                const auto &it = items[size_t(menuTargetItem_)];
-                std::string targetPath = it.path;
-                std::string parentDir = std::filesystem::path(targetPath).parent_path().string();
-                if (parentDir.empty()) parentDir = "/";
-                if (std::filesystem::exists(parentDir)) {
-                    navigateTo(parentDir);
-                    selectedPaths_.insert(targetPath);
-                    const auto &newItems = fsModel_.items();
-                    for (size_t i = 0; i < newItems.size(); ++i) {
-                        if (newItems[i].path == targetPath) {
-                            selectedItem_ = int(i);
-                            selectAnchor_ = int(i);
-                            lastToggledItem_ = int(i);
-                            break;
-                        }
-                    }
-                }
-            }
-            contextMenuOpen_ = false; dirty_ = true;
-        }
-        else if (e.is("menu/copy") || e.is("menu/cut")) {
-            const bool cut = e.is("menu/cut");
-            const auto &items = fsModel_.items();
-            if (menuTargetItem_ >= 0 && menuTargetItem_ < int(items.size())) {
-                // The right-clicked item, with the rest of the selection when it is part of it
-                const std::string p = items[size_t(menuTargetItem_)].path;
-                copyPaths(menuPathsFor(p), cut);
-            } else if (menuTargetItem_ == -2) {
-                copySelected(cut);
-            }
-            contextMenuOpen_ = false; dirty_ = true;
-        }
-        else if (e.is("menu/copypath")) {
-            std::string toCopy;
-            const auto &items = fsModel_.items();
-            if (menuTargetItem_ >= 0 && menuTargetItem_ < int(items.size())) {
-                toCopy = items[size_t(menuTargetItem_)].path;
-            } else if (menuTargetItem_ == -5) {
-                toCopy = contextMenuPlacePath_;
-            } else if (menuTargetItem_ == -2) {
-                const auto paths = getSelectedPaths();
-                for (size_t i = 0; i < paths.size(); ++i) {
-                    if (i > 0) toCopy += "\n";
-                    toCopy += paths[i];
-                }
-            } else {
-                toCopy = currentPath_;
-            }
-            if (!toCopy.empty()) copyText(toCopy);
-            contextMenuOpen_ = false; dirty_ = true;
-        }
-        else if (e.is("menu/paste")) {
-            pasteClipboard();
-            contextMenuOpen_ = false; dirty_ = true;
-        }
-        else if (e.is("menu/selectall")) {
-            selectAll();
-            contextMenuOpen_ = false; dirty_ = true;
-        }
-        else if (e.is("menu/clearselection")) {
-            clearSelection();
-            contextMenuOpen_ = false; dirty_ = true;
-        }
-        else if (e.is("menu/rename")) {
-            const auto &items = fsModel_.items();
-            std::string target;
-            if (menuTargetItem_ >= 0 && menuTargetItem_ < int(items.size())) target = items[size_t(menuTargetItem_)].path;
-            else if (selectionCount() == 1) target = getSelectedPaths()[0];
-            contextMenuOpen_ = false; dirty_ = true;
-            if (!target.empty()) openRename(target);
-        }
-        else if (e.is("menu/delete")) {
-            const auto &items = fsModel_.items();
-            std::vector<std::string> paths;
-            if (menuTargetItem_ >= 0 && menuTargetItem_ < int(items.size())) paths = {items[size_t(menuTargetItem_)].path};
-            else paths = getSelectedPaths();
-            contextMenuOpen_ = false; dirty_ = true;
-            deletePaths(paths);
-        }
-        else if (e.is("menu/restore")) {
-            const auto &items = fsModel_.items();
-            std::vector<std::string> paths;
-            if (menuTargetItem_ >= 0 && menuTargetItem_ < int(items.size())) paths = {items[size_t(menuTargetItem_)].path};
-            else paths = getSelectedPaths();
-            contextMenuOpen_ = false; dirty_ = true;
-            restorePaths(paths);
-        }
-        else if (e.is("menu/emptytrash")) {
-            contextMenuOpen_ = false; dirty_ = true;
-            askEmptyTrash();
-        }
-        else if (e.is("menu/extract") || e.is("selection/act/extract")) {
-            const auto &items = fsModel_.items();
-            std::vector<std::string> paths;
-            if (e.is("menu/extract") && menuTargetItem_ >= 0 && menuTargetItem_ < int(items.size())) {
-                const std::string p = items[size_t(menuTargetItem_)].path;
-                paths = menuPathsFor(p);
-            } else {
-                paths = getSelectedPaths();
-            }
-            std::erase_if(paths, [](const std::string &p) { return !Archives::isArchive(p); });
-            contextMenuOpen_ = false; dirty_ = true;
-            openExtractDialog(paths);
-        }
-        else if (e.is("menu/appimage/install") || e.is("menu/appimage/run") || e.is("menu/appimage/uninstall")) {
-            const auto &items = fsModel_.items();
-            contextMenuOpen_ = false; dirty_ = true;
-            if (menuTargetItem_ >= 0 && menuTargetItem_ < int(items.size())) {
-                const std::string p = items[size_t(menuTargetItem_)].path;
-                if (e.is("menu/appimage/install")) openAppImage(p, false);
-                else if (e.is("menu/appimage/run")) runAppImage(p);
-                else uninstallAppImage(p);
-            }
-        }
-        else if (e.under("menu/fileaction/", &tail)) {
-            runFileAction(size_t(std::atoi(tail.c_str())));
-            contextMenuOpen_ = false; dirty_ = true;
-        }
-        else if (e.is("menu/swpkg/install") || e.is("menu/swpkg/open") || e.is("menu/swpkg/uninstall")) {
-            const auto &items = fsModel_.items();
-            contextMenuOpen_ = false; dirty_ = true;
-            if (menuTargetItem_ >= 0 && menuTargetItem_ < int(items.size())) {
-                const std::string p = items[size_t(menuTargetItem_)].path;
-                if (e.is("menu/swpkg/install")) openSwPackage(p, false);
-                else if (e.is("menu/swpkg/open")) openSwPackage(p, true);
-                else uninstallSwPackage(p);
-            }
-        }
-        else if (e.under("menu/win/")) {
-            const auto &items = fsModel_.items();
-            contextMenuOpen_ = false; dirty_ = true;
-            if (menuTargetItem_ >= 0 && menuTargetItem_ < int(items.size())) {
-                const std::string p = items[size_t(menuTargetItem_)].path;
-                if (e.is("menu/win/run")) runWindowsProgram(p);
-                else if (e.is("menu/win/wine")) runWindowsProgram(p, "wine");
-                else if (e.is("menu/win/proton")) runWindowsProgram(p, "proton");
-                else if (e.is("menu/win/shared")) runWindowsProgram(p, {}, true);
-                else if (e.is("menu/win/isolated")) runWindowsProgram(p, "wine", false, true);
-                else if (e.is("menu/win/lutris")) addToLutris(p);
-                else if (e.is("menu/win/prefix")) {
-                    winapps::Plan pl;
-                    if (winapps::plan(p, windowsRunner_, false, false, &pl)) {
-                        std::error_code ec;
-                        std::filesystem::create_directories(pl.prefix + "/drive_c", ec);
-                        navigateTo(pl.prefix + "/drive_c");
-                    }
-                }
-            }
-        }
-        else if (e.is("menu/exec/run") || e.is("menu/exec/terminal")) {
-            const auto &items = fsModel_.items();
-            contextMenuOpen_ = false; dirty_ = true;
-            if (menuTargetItem_ >= 0 && menuTargetItem_ < int(items.size())) {
-                const FileItem it = items[size_t(menuTargetItem_)];
-                if (const auto pk = programKind(it); pk != programs::Kind::None) runProgram(it.path, pk, e.is("menu/exec/terminal"));
-            }
-        }
-        else if (e.under("menu/pkg/")) {
-            const auto &items = fsModel_.items();
-            contextMenuOpen_ = false; dirty_ = true;
-            if (menuTargetItem_ >= 0 && menuTargetItem_ < int(items.size())) {
-                const std::string p = items[size_t(menuTargetItem_)].path;
-                if (e.is("menu/pkg/install")) packageRun(p, false);
-                else if (e.is("menu/pkg/remove")) packageRun(p, true);
-                else if (e.is("menu/pkg/open")) {
-                    if (const auto *pi = packages_.info(p)) {
-                        const bool ok = Packages::isFlatpak(pi->format) ? Packages::launchFlatpak(pi->id)
-                                                                         : !pi->apps.empty() && Packages::launchApp(pi->apps.front());
-                        if (!ok) toastError("Couldn’t start “" + pi->name + "”");
-                    }
-                }
-            }
-        }
-        else if (e.is("menu/compress")) {
-            const auto &items = fsModel_.items();
-            std::vector<std::string> paths;
-            if (menuTargetItem_ >= 0 && menuTargetItem_ < int(items.size())) {
-                const std::string p = items[size_t(menuTargetItem_)].path;
-                paths = menuPathsFor(p);
-            } else {
-                paths = getSelectedPaths();
-            }
-            contextMenuOpen_ = false; dirty_ = true;
-            compressPaths(paths);
-        }
-        else if (e.is("menu/closearchive")) { contextMenuOpen_ = false; dirty_ = true; closeArchive(); }
-        else if (e.is("menu/forgetpassword")) {
-            contextMenuOpen_ = false; dirty_ = true;
-            const std::string source = Archives::sourceFor(Archives::rootFor(currentPath_));
-            if (!source.empty()) { archives_.forgetPassword(source); toastInfo("The password of “" + std::filesystem::path(source).filename().string() + "” is forgotten"); }
-        }
-        else if (e.is("menu/zoomin")) { contextMenuOpen_ = false; zoomBy(0.2f); }
-        else if (e.is("menu/zoomout")) { contextMenuOpen_ = false; zoomBy(-0.2f); }
-        else if (e.is("menu/zoomreset")) { contextMenuOpen_ = false; zoomBy(1.f - zoom_); }
-        else if (e.under("menu/foldernew/", &tail)) {
-            contextMenuOpen_ = false; dirty_ = true;
-            const auto &items = fsModel_.items();
-            if (menuTargetItem_ >= 0 && menuTargetItem_ < int(items.size()) && items[size_t(menuTargetItem_)].isDir)
-                openFolderWindow(items[size_t(menuTargetItem_)].path, tail == "here" ? "here" : tail == "new" ? "new" : "auto");
-        }
-        else if (e.is("menu/newwindow")) { contextMenuOpen_ = false; dirty_ = true; newWindow(); }
-        else if (e.is("menu/fullscreen")) { contextMenuOpen_ = false; toggleFullscreen(); }
-        else if (e.is("menu/undo")) {
-            contextMenuOpen_ = false; dirty_ = true;
-            undoLast();
-        }
-        else if (e.is("menu/trash")) {
-            const auto &items = fsModel_.items();
-            if (menuTargetItem_ >= 0 && menuTargetItem_ < int(items.size())) {
-                // The path is taken before anything reloads the list (an index into it goes stale)
-                const std::string target = items[size_t(menuTargetItem_)].path;
-                trashPaths({target});
-            } else if (menuTargetItem_ == -2) {
-                trashSelected();
-            }
-            contextMenuOpen_ = false; dirty_ = true;
-        }
-        else if (e.is("menu/details")) {
-            if (!panelAutoHidden()) {
-                panelOpen_ = !panelOpen_;
-            }
-            contextMenuOpen_ = false; dirty_ = true;
-        }
-        else if (e.is("menu/newfolder")) {
-            contextMenuOpen_ = false; dirty_ = true;
-            openNewFolder();
-        }
-        else if (e.is("menu/viewmode")) {
-            toggleViewMode();
-            contextMenuOpen_ = false; dirty_ = true;
-        }
-        else if (e.is("menu/sort") || e.is("menu/sort/reversed")) {
-            fsModel_.toggleSortOrder();
-            contextMenuOpen_ = false; dirty_ = true;
-        }
-        else if (e.is("menu/sort/name")) {
-            fsModel_.setSort(FsModel::SortKey::Name, fsModel_.sortKey() == FsModel::SortKey::Name ? !fsModel_.isDescending() : false);
-            contextMenuOpen_ = false; dirty_ = true;
-        }
-        else if (e.is("menu/sort/modified")) {
-            fsModel_.setSort(FsModel::SortKey::Modified, fsModel_.sortKey() == FsModel::SortKey::Modified ? !fsModel_.isDescending() : false);
-            contextMenuOpen_ = false; dirty_ = true;
-        }
-        else if (e.is("menu/sort/size")) {
-            fsModel_.setSort(FsModel::SortKey::Size, fsModel_.sortKey() == FsModel::SortKey::Size ? !fsModel_.isDescending() : false);
-            contextMenuOpen_ = false; dirty_ = true;
-        }
-        else if (e.is("menu/sort/kind")) {
-            fsModel_.setSort(FsModel::SortKey::Kind, fsModel_.sortKey() == FsModel::SortKey::Kind ? !fsModel_.isDescending() : false);
-            contextMenuOpen_ = false; dirty_ = true;
-        }
-        else if (e.is("menu/sort/hidden")) {
-            showHidden_ = !showHidden_;
-            invalidateTreeCache();
-            fsModel_.load(currentPath_, showHidden_);
-            contextMenuOpen_ = false; dirty_ = true;
-        }
-        else if (e.is("menu/group/none")) {
-            groupMode_ = GroupMode::None;
-            contextMenuOpen_ = false; dirty_ = true;
-        }
-        else if (e.is("menu/group/modified")) {
-            groupMode_ = GroupMode::Modified;
-            contextMenuOpen_ = false; dirty_ = true;
-        }
-        else if (e.is("menu/group/size")) {
-            groupMode_ = GroupMode::Size;
-            contextMenuOpen_ = false; dirty_ = true;
-        }
-        else if (e.is("menu/group/type")) {
-            groupMode_ = GroupMode::Type;
-            contextMenuOpen_ = false; dirty_ = true;
-        }
-        else if (e.is("menu/groupmenu")) {
-            menuTargetItem_ = -4;
-            dirty_ = true;
-        }
-        else if (e.is("menu/hidden")) {
-            showHidden_ = !showHidden_;
-            invalidateTreeCache();
-            fsModel_.load(currentPath_, showHidden_);
-            contextMenuOpen_ = false; dirty_ = true;
-        }
-        else if (e.is("menu/sidebar")) {
-            if (!sidebarAutoCollapsed()) {
-                sidebarOpen_ = !sidebarOpen_;
-            }
-            contextMenuOpen_ = false; dirty_ = true;
-        }
-        else if (std::string id; e.under("menu/stack/open/", &id)) {
-            contextMenuOpen_ = false;
-            openStack(id);
-        }
-        else if (std::string id; e.under("menu/stack/addto/", &id)) {
-            contextMenuOpen_ = false;
-            if (!stackAddPaths_.empty()) addToStack(id, stackAddPaths_);
-            stackAddPaths_.clear();
-            dirty_ = true;
-        }
-        else if (e.is("menu/stack/new")) {
-            contextMenuOpen_ = false;
-            auto paths = menuTargetItem_ == -9 ? stackAddPaths_ : getSelectedPaths();
-            stackAddPaths_.clear();
-            makeStack(paths);
-        }
-        else if (e.is("menu/stack/addlast")) {
-            contextMenuOpen_ = false;
-            if (const auto *st = lastStack()) addToStack(st->id, getSelectedPaths());
-            dirty_ = true;
-        }
-        else if (e.is("menu/stack/add")) {
-            const auto paths = stackActionPaths();
-            contextMenuOpen_ = false;
-            openAddToStackMenu(paths);
-        }
-        else if (e.is("menu/stack/remove")) {
-            const auto paths = stackActionPaths();
-            contextMenuOpen_ = false;
-            if (const auto *st = shownStack()) removeFromStack(st->id, paths);
-        }
-        else if (contextMenuOpen_ && !registry_.empty()) {
-            std::vector<std::string> paths;
-            if (menuTargetItem_ >= 0 && size_t(menuTargetItem_) < fsModel_.items().size()) {
-                paths = {fsModel_.items()[size_t(menuTargetItem_)].path};
-            } else if (selectionCount() > 0) {
-                paths = getSelectedPaths();
-            }
-            if (registry_.executeAction(e.id, paths, currentPath_)) {
-                contextMenuOpen_ = false;
-                dirty_ = true;
-            }
+        if (handleMenuClick(e)) {
+            // handled via shared menu action dispatcher
         }
         else if (e.is("minimize")) xdg_toplevel_set_minimized(wl_.toplevel);
         else if (e.is("maximize")) wl_.maximize();
@@ -3830,6 +3566,7 @@ void App::onButton(uint32_t b, bool down, uint32_t serial) {
         else if (e.is("panel/toggle") || e.is("panel/info")) {
             if (!panelAutoHidden()) {
                 panelOpen_ = !panelOpen_;
+                if (panelOpen_) treeRevealCurrent_ = true;
                 dirty_ = true;
             }
         }
@@ -3900,6 +3637,10 @@ void App::onButton(uint32_t b, bool down, uint32_t serial) {
                 for (const auto &i : st->items) all.push_back(i.path);
                 removeFromStack(st->id, all);
             }
+        }
+        else if (e.is("stackbar/editdone") || e.is("stackbar/editdiscard")) {
+            endStackEdits(e.is("stackbar/editdiscard"));
+            dirty_ = true;
         }
         else if (e.is("stackbar/openapp")) {
             if (const auto *st = shownStack(); st && st->fromApp()) openStackApp(*st);
@@ -4067,14 +3808,7 @@ void App::onButton(uint32_t b, bool down, uint32_t serial) {
             contextMenuOpen_ = true;
             dirty_ = true;
         }
-        else if (e.under("pane/tab/", &tail)) {
-            if (!panelAutoHidden()) {
-                panelOpen_ = true;
-                paneTab_ = tail;
-                if (paneTab_ == "tree") treeRevealCurrent_ = true;
-                dirty_ = true;
-            }
-        }
+
         else if (e.under("tree/toggle/", &tail)) {
             toggleTreeBranch(tail);
             dirty_ = true;
@@ -4412,6 +4146,7 @@ void App::navigateHistory(int dir) {
 }
 
 void App::key(uint32_t sym, uint32_t mods, const std::string &utf8) {
+    if (kbKey(sym, mods, utf8)) return;
     if (mediaViewer_.isOpen()) {
         if (mediaViewer_.key(sym, mods, utf8)) {
             dirty_ = true;
@@ -4473,7 +4208,7 @@ void App::key(uint32_t sym, uint32_t mods, const std::string &utf8) {
     if (extractDlg_.open) {
         if (sym == XKB_KEY_Escape) { extractDlg_.open = false; dirty_ = true; }
         else if (sym == XKB_KEY_Return || sym == XKB_KEY_KP_Enter) confirmExtract();
-        else if (sym == XKB_KEY_Up || sym == XKB_KEY_Down || sym == XKB_KEY_Tab) { extractDlg_.toFolder = !extractDlg_.toFolder; dirty_ = true; }
+        else if (sym == XKB_KEY_Up || sym == XKB_KEY_Down) { extractDlg_.toFolder = !extractDlg_.toFolder; dirty_ = true; }
         return;
     }
     if (nameDlg_.open) {
@@ -4662,12 +4397,13 @@ void App::key(uint32_t sym, uint32_t mods, const std::string &utf8) {
     if ((mods & MS_MOD_CTRL) && (sym == XKB_KEY_w || sym == XKB_KEY_W)) { wl_.running = false; return; }
     if ((mods & MS_MOD_ALT) && (sym == XKB_KEY_Home || sym == XKB_KEY_KP_Home)) { navigateTo(FsModel::getHomeDir()); return; }
     if ((mods & MS_MOD_CTRL) && (mods & MS_MOD_SHIFT) && (sym == XKB_KEY_i || sym == XKB_KEY_I)) {
-        // The pane's Navigation tree tab
-        if (!panelAutoHidden()) { panelOpen_ = true; paneTab_ = "tree"; treeRevealCurrent_ = true; dirty_ = true; }
+        // The navigation tree, shown on the current folder
+        if (!panelAutoHidden()) { panelOpen_ = true; treeRevealCurrent_ = true; dirty_ = true; }
         return;
     }
     if ((mods & MS_MOD_ALT) && (sym == XKB_KEY_Return || sym == XKB_KEY_KP_Enter)) {
-        if (!panelAutoHidden()) { panelOpen_ = !panelOpen_; paneTab_ = "details"; dirty_ = true; }
+        // Properties: the item's page
+        if (!page_.open && selectedItem_ >= 0) openPage(selectedItem_, selectionCount() > 1);
         return;
     }
     if (!focus_ && (mods & MS_MOD_CTRL) && (sym == XKB_KEY_z || sym == XKB_KEY_Z)) {
@@ -4741,7 +4477,6 @@ void App::key(uint32_t sym, uint32_t mods, const std::string &utf8) {
     }
     if ((mods & MS_MOD_CTRL) && (sym == XKB_KEY_h || sym == XKB_KEY_H)) {
         showHidden_ = !showHidden_;
-        invalidateTreeCache();
         fsModel_.load(currentPath_, showHidden_);
         dirty_ = true;
         return;
@@ -5061,6 +4796,13 @@ void App::scroll(double dx, double dy, int v120x, int v120y, uint32_t source, bo
             return;
         }
     }
+    // The shade over the content takes the wheel itself
+    const bool overShade = sidebarHover_ && px_ < sidebarW_ && sidebarW_ > contentLeft_ + 0.5f;
+    if (overShade && !openWithDialogOpen_ && !settingsOpen_ && !contextMenuOpen_) {
+        if (sidebarMaxScroll_ > 0.f) sidebarScroll_ = std::clamp(sidebarScroll_ + float(dy), 0.f, sidebarMaxScroll_);
+        dirty_ = true;
+        return;
+    }
     if (page_.open && !openWithDialogOpen_ && !settingsOpen_ && v120x == 0 && pageTermWheel(dy, v120y, source)) return;
     if (page_.open && !openWithDialogOpen_ && !settingsOpen_ && v120x == 0 && pageDocWheel(dx, dy, v120y, source)) return;
     if (page_.open && !openWithDialogOpen_ && !settingsOpen_) {
@@ -5098,12 +4840,8 @@ void App::scroll(double dx, double dy, int v120x, int v120y, uint32_t source, bo
     } else if (px_ >= 0 && px_ < sidebarW_ && py_ >= kTitlebarH && sidebarMaxScroll_ > 0.f && !(input_.mods() & MS_MOD_CTRL)) {
         sidebarScroll_ = std::clamp(sidebarScroll_ + float(dy), 0.f, sidebarMaxScroll_);
     } else if (px_ >= float(wl_.width) - panelW_) {
-        if (paneTab_ == "tree") {
-            treeScroll_ = std::clamp(treeScroll_ + float(dy), 0.f, treeMaxScroll_);
-            treeRevealCurrent_ = false;
-        } else {
-            panelScroll_ = std::clamp(panelScroll_ + float(dy), 0.f, panelMaxScroll_);
-        }
+        treeScroll_ = std::clamp(treeScroll_ + float(dy), 0.f, treeMaxScroll_);
+        treeRevealCurrent_ = false;
     } else if (inStrip(px_, py_)) {
         // The New downloads row scrolls sideways, with either wheel axis.
         stripScroll_ = std::clamp(stripScroll_ + float(dx != 0.0 ? dx : dy), 0.f, stripMaxScroll_);
@@ -5180,9 +4918,693 @@ void App::confirmOpenWith() {
     if (openWithMakeDefault_ && !app.isDefault && !openWithTargetMime_.empty()) {
         DesktopApps::instance().setDefaultApp(openWithTargetMime_, app.id);
     }
-    DesktopApps::launch(app.desktopPath.empty() ? app.id : app.desktopPath, openWithTargetPaths_);
+    const std::string desktop = app.desktopPath.empty() ? app.id : app.desktopPath;
+    if (!openWithStackKey_.empty()) editStackItem(openWithTargetPaths_.front(), desktop);
+    else DesktopApps::launch(desktop, openWithTargetPaths_);
     openWithDialogOpen_ = false;
     dirty_ = true;
 }
 
+
+bool App::handleMenuClick(const kit::Event &e) {
+    std::string tail;
+    bool handled = true;
+    if (false) {
+    }
+else if (e.is("menu/open")) {
+        if (menuTargetItem_ >= 0) openItem(menuTargetItem_);
+        else if (menuTargetItem_ == -5) {
+            if (!contextMenuPlacePath_.empty()) navigateTo(contextMenuPlacePath_);
+        } else if (menuTargetItem_ == -2) openSelected();
+        contextMenuOpen_ = false; dirty_ = true;
+    }
+    // INTENTIONAL DESIGN / UX CONTRACT:
+    // Right-clicking and selecting "View" intentionally opens across all visible items
+    // (passing empty activeSelection), matching the double-click browse behavior.
+    else if (e.is("menu/view")) {
+        std::string targetPath;
+        if (menuTargetItem_ >= 0 && size_t(menuTargetItem_) < fsModel_.items().size()) {
+            targetPath = fsModel_.items()[size_t(menuTargetItem_)].path;
+        } else if (selectedItem_ >= 0 && size_t(selectedItem_) < fsModel_.items().size()) {
+            targetPath = fsModel_.items()[size_t(selectedItem_)].path;
+        }
+        if (!targetPath.empty()) {
+            mediaViewer_.open(targetPath, visibleItems(), {}, true);
+        }
+        contextMenuOpen_ = false; dirty_ = true;
+    }
+    else if (e.is("menu/stack/edit")) {
+        contextMenuOpen_ = false;
+        const auto &all = fsModel_.items();
+        if (menuTargetItem_ >= 0 && size_t(menuTargetItem_) < all.size()) askEditStackItem(all[size_t(menuTargetItem_)]);
+        dirty_ = true;
+    }
+    else if (e.is("menu/stack/editdone") || e.is("menu/stack/editdiscard")) {
+        const auto &all = fsModel_.items();
+        if (menuTargetItem_ >= 0 && size_t(menuTargetItem_) < all.size() && !isSelected(all[size_t(menuTargetItem_)].path)) {
+            selectedPaths_ = {all[size_t(menuTargetItem_)].path};
+            selectedItem_ = menuTargetItem_;
+        }
+        contextMenuOpen_ = false;
+        endStackEdits(e.is("menu/stack/editdiscard"));
+        dirty_ = true;
+    }
+    else if (e.is("menu/openwith")) {
+        contextMenuOpen_ = false;
+        openWithStackKey_.clear();
+        std::vector<std::string> paths;
+        if (menuTargetItem_ >= 0 && size_t(menuTargetItem_) < fsModel_.items().size()) {
+            paths = {fsModel_.items()[size_t(menuTargetItem_)].path};
+        } else if (menuTargetItem_ == -2 || selectionCount() > 0) {
+            paths = getSelectedPaths();
+        }
+        if (!paths.empty()) {
+            openOpenWith(paths);
+        }
+        dirty_ = true;
+    }
+    else if (e.under("device/eject/", &tail) || e.is("menu/device/eject")) {
+        std::string ejectPath;
+        if (e.is("menu/device/eject")) {
+            ejectPath = contextMenuPlacePath_;
+        } else {
+            for (const auto &pl : fsModel_.places()) {
+                if (pl.id == tail) {
+                    ejectPath = pl.path;
+                    break;
+                }
+            }
+        }
+        if (!ejectPath.empty()) {
+            // The folder is left once the eject went through (adoptEjects), not before
+            startEject(ejectPath);
+            dirty_ = true;
+        }
+        contextMenuOpen_ = false;
+    }
+    else if (e.is("menu/bookmark/remove")) {
+        if (!contextMenuPlacePath_.empty()) {
+            fsModel_.removeBookmark(contextMenuPlacePath_);
+            dirty_ = true;
+        }
+        contextMenuOpen_ = false;
+    }
+    else if (e.is("menu/bookmark/remove_item")) {
+        const auto &items = fsModel_.items();
+        if (menuTargetItem_ >= 0 && size_t(menuTargetItem_) < items.size()) {
+            fsModel_.removeBookmark(items[size_t(menuTargetItem_)].path);
+            dirty_ = true;
+        }
+        contextMenuOpen_ = false;
+    }
+    else if (e.is("menu/bookmark/add_item")) {
+        const auto &items = fsModel_.items();
+        if (menuTargetItem_ >= 0 && size_t(menuTargetItem_) < items.size()) {
+            fsModel_.addBookmark(items[size_t(menuTargetItem_)].path);
+            dirty_ = true;
+        }
+        contextMenuOpen_ = false;
+    }
+    else if (e.is("menu/bookmark/remove_curr")) {
+        fsModel_.removeBookmark(currentPath_);
+        dirty_ = true;
+        contextMenuOpen_ = false;
+    }
+    else if (e.is("menu/bookmark/add_curr")) {
+        fsModel_.addBookmark(currentPath_);
+        dirty_ = true;
+        contextMenuOpen_ = false;
+    }
+    else if (e.is("details/act/open")) {
+        const auto &items = fsModel_.items();
+        if (selectionCount() == 1) {
+            auto sel = getSelectedPaths();
+            if (!sel.empty()) FsModel::openWithDefault(sel[0]);
+        } else if (selectedItem_ >= 0 && selectedItem_ < int(items.size())) {
+            FsModel::openWithDefault(items[selectedItem_].path);
+        }
+    }
+    else if (e.is("details/act/openwith")) {
+        std::vector<std::string> paths = getSelectedPaths();
+        if (paths.empty() && selectedItem_ >= 0 && selectedItem_ < int(fsModel_.items().size())) {
+            paths = {fsModel_.items()[selectedItem_].path};
+        }
+        if (!paths.empty()) {
+            openWithStackKey_.clear();
+            openOpenWith(paths);
+        }
+    }
+    else if (e.is("menu/terminal")) {
+        const auto &items = fsModel_.items();
+        std::string dir = currentPath_;
+        if (menuTargetItem_ >= 0 && menuTargetItem_ < int(items.size())) {
+            const auto &it = items[size_t(menuTargetItem_)];
+            if (it.isDir) dir = it.path;
+        }
+        if (!openTerminal(dir)) toastError("No terminal is installed (set $TERMINAL to choose one)");
+        contextMenuOpen_ = false; dirty_ = true;
+    }
+    else if (e.is("menu/reveal")) {
+        const auto &items = fsModel_.items();
+        if (menuTargetItem_ >= 0 && menuTargetItem_ < int(items.size())) {
+            const auto &it = items[size_t(menuTargetItem_)];
+            std::string targetPath = it.path;
+            std::string parentDir = std::filesystem::path(targetPath).parent_path().string();
+            if (parentDir.empty()) parentDir = "/";
+            if (std::filesystem::exists(parentDir)) {
+                navigateTo(parentDir);
+                selectedPaths_.insert(targetPath);
+                const auto &newItems = fsModel_.items();
+                for (size_t i = 0; i < newItems.size(); ++i) {
+                    if (newItems[i].path == targetPath) {
+                        selectedItem_ = int(i);
+                        selectAnchor_ = int(i);
+                        lastToggledItem_ = int(i);
+                        break;
+                    }
+                }
+            }
+        }
+        contextMenuOpen_ = false; dirty_ = true;
+    }
+    else if (e.is("menu/copy") || e.is("menu/cut")) {
+        const bool cut = e.is("menu/cut");
+        const auto &items = fsModel_.items();
+        if (menuTargetItem_ >= 0 && menuTargetItem_ < int(items.size())) {
+            // The right-clicked item, with the rest of the selection when it is part of it
+            const std::string p = items[size_t(menuTargetItem_)].path;
+            copyPaths(menuPathsFor(p), cut);
+        } else if (menuTargetItem_ == -2) {
+            copySelected(cut);
+        }
+        contextMenuOpen_ = false; dirty_ = true;
+    }
+    else if (e.is("menu/copypath")) {
+        std::string toCopy;
+        const auto &items = fsModel_.items();
+        if (menuTargetItem_ >= 0 && menuTargetItem_ < int(items.size())) {
+            toCopy = items[size_t(menuTargetItem_)].path;
+        } else if (menuTargetItem_ == -5) {
+            toCopy = contextMenuPlacePath_;
+        } else if (menuTargetItem_ == -2) {
+            const auto paths = getSelectedPaths();
+            for (size_t i = 0; i < paths.size(); ++i) {
+                if (i > 0) toCopy += "\n";
+                toCopy += paths[i];
+            }
+        } else {
+            toCopy = currentPath_;
+        }
+        if (!toCopy.empty()) copyText(toCopy);
+        contextMenuOpen_ = false; dirty_ = true;
+    }
+    else if (e.is("menu/paste")) {
+        pasteClipboard();
+        contextMenuOpen_ = false; dirty_ = true;
+    }
+    else if (e.is("menu/selectall")) {
+        selectAll();
+        contextMenuOpen_ = false; dirty_ = true;
+    }
+    else if (e.is("menu/clearselection")) {
+        clearSelection();
+        contextMenuOpen_ = false; dirty_ = true;
+    }
+    else if (e.is("menu/rename")) {
+        const auto &items = fsModel_.items();
+        std::string target;
+        if (menuTargetItem_ >= 0 && menuTargetItem_ < int(items.size())) target = items[size_t(menuTargetItem_)].path;
+        else if (selectionCount() == 1) target = getSelectedPaths()[0];
+        contextMenuOpen_ = false; dirty_ = true;
+        if (!target.empty()) openRename(target);
+    }
+    else if (e.is("menu/delete")) {
+        const auto &items = fsModel_.items();
+        std::vector<std::string> paths;
+        if (menuTargetItem_ >= 0 && menuTargetItem_ < int(items.size())) paths = {items[size_t(menuTargetItem_)].path};
+        else paths = getSelectedPaths();
+        contextMenuOpen_ = false; dirty_ = true;
+        deletePaths(paths);
+    }
+    else if (e.is("menu/restore")) {
+        const auto &items = fsModel_.items();
+        std::vector<std::string> paths;
+        if (menuTargetItem_ >= 0 && menuTargetItem_ < int(items.size())) paths = {items[size_t(menuTargetItem_)].path};
+        else paths = getSelectedPaths();
+        contextMenuOpen_ = false; dirty_ = true;
+        restorePaths(paths);
+    }
+    else if (e.is("menu/emptytrash")) {
+        contextMenuOpen_ = false; dirty_ = true;
+        askEmptyTrash();
+    }
+    else if (e.is("menu/extract") || e.is("selection/act/extract")) {
+        const auto &items = fsModel_.items();
+        std::vector<std::string> paths;
+        if (e.is("menu/extract") && menuTargetItem_ >= 0 && menuTargetItem_ < int(items.size())) {
+            const std::string p = items[size_t(menuTargetItem_)].path;
+            paths = menuPathsFor(p);
+        } else {
+            paths = getSelectedPaths();
+        }
+        std::erase_if(paths, [](const std::string &p) { return !Archives::isArchive(p); });
+        contextMenuOpen_ = false; dirty_ = true;
+        openExtractDialog(paths);
+    }
+    else if (e.is("menu/appimage/install") || e.is("menu/appimage/run") || e.is("menu/appimage/uninstall")) {
+        const auto &items = fsModel_.items();
+        contextMenuOpen_ = false; dirty_ = true;
+        if (menuTargetItem_ >= 0 && menuTargetItem_ < int(items.size())) {
+            const std::string p = items[size_t(menuTargetItem_)].path;
+            if (e.is("menu/appimage/install")) openAppImage(p, false);
+            else if (e.is("menu/appimage/run")) runAppImage(p);
+            else uninstallAppImage(p);
+        }
+    }
+    else if (e.under("menu/fileaction/", &tail)) {
+        runFileAction(size_t(std::atoi(tail.c_str())));
+        contextMenuOpen_ = false; dirty_ = true;
+    }
+    else if (e.is("menu/swpkg/install") || e.is("menu/swpkg/open") || e.is("menu/swpkg/uninstall")) {
+        const auto &items = fsModel_.items();
+        contextMenuOpen_ = false; dirty_ = true;
+        if (menuTargetItem_ >= 0 && menuTargetItem_ < int(items.size())) {
+            const std::string p = items[size_t(menuTargetItem_)].path;
+            if (e.is("menu/swpkg/install")) openSwPackage(p, false);
+            else if (e.is("menu/swpkg/open")) openSwPackage(p, true);
+            else uninstallSwPackage(p);
+        }
+    }
+    else if (e.under("menu/win/")) {
+        const auto &items = fsModel_.items();
+        contextMenuOpen_ = false; dirty_ = true;
+        if (menuTargetItem_ >= 0 && menuTargetItem_ < int(items.size())) {
+            const std::string p = items[size_t(menuTargetItem_)].path;
+            if (e.is("menu/win/run")) runWindowsProgram(p);
+            else if (e.is("menu/win/wine")) runWindowsProgram(p, "wine");
+            else if (e.is("menu/win/proton")) runWindowsProgram(p, "proton");
+            else if (e.is("menu/win/shared")) runWindowsProgram(p, {}, true);
+            else if (e.is("menu/win/isolated")) runWindowsProgram(p, "wine", false, true);
+            else if (e.is("menu/win/lutris")) addToLutris(p);
+            else if (e.is("menu/win/prefix")) {
+                winapps::Plan pl;
+                if (winapps::plan(p, windowsRunner_, false, false, &pl)) {
+                    std::error_code ec;
+                    std::filesystem::create_directories(pl.prefix + "/drive_c", ec);
+                    navigateTo(pl.prefix + "/drive_c");
+                }
+            }
+        }
+    }
+    else if (e.is("menu/exec/run") || e.is("menu/exec/terminal")) {
+        const auto &items = fsModel_.items();
+        contextMenuOpen_ = false; dirty_ = true;
+        if (menuTargetItem_ >= 0 && menuTargetItem_ < int(items.size())) {
+            const FileItem it = items[size_t(menuTargetItem_)];
+            if (const auto pk = programKind(it); pk != programs::Kind::None) runProgram(it.path, pk, e.is("menu/exec/terminal"));
+        }
+    }
+    else if (e.under("menu/pkg/")) {
+        const auto &items = fsModel_.items();
+        contextMenuOpen_ = false; dirty_ = true;
+        if (menuTargetItem_ >= 0 && menuTargetItem_ < int(items.size())) {
+            const std::string p = items[size_t(menuTargetItem_)].path;
+            if (e.is("menu/pkg/install")) packageRun(p, false);
+            else if (e.is("menu/pkg/remove")) packageRun(p, true);
+            else if (e.is("menu/pkg/open")) {
+                if (const auto *pi = packages_.info(p)) {
+                    const bool ok = Packages::isFlatpak(pi->format) ? Packages::launchFlatpak(pi->id)
+                                                                     : !pi->apps.empty() && Packages::launchApp(pi->apps.front());
+                    if (!ok) toastError("Couldn’t start “" + pi->name + "”");
+                }
+            }
+        }
+    }
+    else if (e.is("menu/compress")) {
+        const auto &items = fsModel_.items();
+        std::vector<std::string> paths;
+        if (menuTargetItem_ >= 0 && menuTargetItem_ < int(items.size())) {
+            const std::string p = items[size_t(menuTargetItem_)].path;
+            paths = menuPathsFor(p);
+        } else {
+            paths = getSelectedPaths();
+        }
+        contextMenuOpen_ = false; dirty_ = true;
+        compressPaths(paths);
+    }
+    else if (e.is("menu/verifyarchive")) {
+        contextMenuOpen_ = false;
+        const auto &items = fsModel_.items();
+        if (menuTargetItem_ >= 0 && menuTargetItem_ < int(items.size())) {
+            archiveWasm_.verify(items[size_t(menuTargetItem_)].path);
+            toastInfo("Verifying “" + items[size_t(menuTargetItem_)].name + "”…");
+        }
+        dirty_ = true;
+    }
+    else if (e.is("menu/closearchive")) { contextMenuOpen_ = false; dirty_ = true; closeArchive(); }
+    else if (e.is("menu/forgetpassword")) {
+        contextMenuOpen_ = false; dirty_ = true;
+        const std::string source = Archives::sourceFor(Archives::rootFor(currentPath_));
+        if (!source.empty()) { archives_.forgetPassword(source); toastInfo("The password of “" + std::filesystem::path(source).filename().string() + "” is forgotten"); }
+    }
+    else if (e.is("menu/zoomin")) { contextMenuOpen_ = false; zoomBy(0.2f); }
+    else if (e.is("menu/zoomout")) { contextMenuOpen_ = false; zoomBy(-0.2f); }
+    else if (e.is("menu/zoomreset")) { contextMenuOpen_ = false; zoomBy(1.f - zoom_); }
+    else if (e.under("menu/foldernew/", &tail)) {
+        contextMenuOpen_ = false; dirty_ = true;
+        const auto &items = fsModel_.items();
+        if (menuTargetItem_ >= 0 && menuTargetItem_ < int(items.size()) && items[size_t(menuTargetItem_)].isDir)
+            openFolderWindow(items[size_t(menuTargetItem_)].path, tail == "here" ? "here" : tail == "new" ? "new" : "auto");
+    }
+    else if (e.is("menu/newwindow")) { contextMenuOpen_ = false; dirty_ = true; newWindow(); }
+    else if (e.is("menu/fullscreen")) { contextMenuOpen_ = false; toggleFullscreen(); }
+    else if (e.is("menu/undo")) {
+        contextMenuOpen_ = false; dirty_ = true;
+        undoLast();
+    }
+    else if (e.is("menu/trash")) {
+        const auto &items = fsModel_.items();
+        if (menuTargetItem_ >= 0 && menuTargetItem_ < int(items.size())) {
+            // The path is taken before anything reloads the list (an index into it goes stale)
+            const std::string target = items[size_t(menuTargetItem_)].path;
+            trashPaths({target});
+        } else if (menuTargetItem_ == -2) {
+            trashSelected();
+        }
+        contextMenuOpen_ = false; dirty_ = true;
+    }
+    else if (e.is("menu/newfolder")) {
+        contextMenuOpen_ = false; dirty_ = true;
+        openNewFolder();
+    }
+    else if (e.is("menu/viewmode")) {
+        toggleViewMode();
+        contextMenuOpen_ = false; dirty_ = true;
+    }
+    else if (e.is("menu/sort") || e.is("menu/sort/reversed")) {
+        fsModel_.toggleSortOrder();
+        contextMenuOpen_ = false; dirty_ = true;
+    }
+    else if (e.is("menu/sort/name")) {
+        fsModel_.setSort(FsModel::SortKey::Name, fsModel_.sortKey() == FsModel::SortKey::Name ? !fsModel_.isDescending() : false);
+        contextMenuOpen_ = false; dirty_ = true;
+    }
+    else if (e.is("menu/sort/modified")) {
+        fsModel_.setSort(FsModel::SortKey::Modified, fsModel_.sortKey() == FsModel::SortKey::Modified ? !fsModel_.isDescending() : false);
+        contextMenuOpen_ = false; dirty_ = true;
+    }
+    else if (e.is("menu/sort/size")) {
+        fsModel_.setSort(FsModel::SortKey::Size, fsModel_.sortKey() == FsModel::SortKey::Size ? !fsModel_.isDescending() : false);
+        contextMenuOpen_ = false; dirty_ = true;
+    }
+    else if (e.is("menu/sort/kind")) {
+        fsModel_.setSort(FsModel::SortKey::Kind, fsModel_.sortKey() == FsModel::SortKey::Kind ? !fsModel_.isDescending() : false);
+        contextMenuOpen_ = false; dirty_ = true;
+    }
+    else if (e.is("menu/sort/hidden")) {
+        showHidden_ = !showHidden_;
+        fsModel_.load(currentPath_, showHidden_);
+        contextMenuOpen_ = false; dirty_ = true;
+    }
+    else if (e.is("menu/group/none")) {
+        groupMode_ = GroupMode::None;
+        contextMenuOpen_ = false; dirty_ = true;
+    }
+    else if (e.is("menu/group/modified")) {
+        groupMode_ = GroupMode::Modified;
+        contextMenuOpen_ = false; dirty_ = true;
+    }
+    else if (e.is("menu/group/size")) {
+        groupMode_ = GroupMode::Size;
+        contextMenuOpen_ = false; dirty_ = true;
+    }
+    else if (e.is("menu/group/type")) {
+        groupMode_ = GroupMode::Type;
+        contextMenuOpen_ = false; dirty_ = true;
+    }
+    else if (e.is("menu/groupmenu")) {
+        menuTargetItem_ = -4;
+        dirty_ = true;
+    }
+    else if (e.is("menu/hidden")) {
+        showHidden_ = !showHidden_;
+        fsModel_.load(currentPath_, showHidden_);
+        contextMenuOpen_ = false; dirty_ = true;
+    }
+    else if (e.is("menu/sidebar")) {
+        if (!sidebarAutoCollapsed()) {
+            sidebarOpen_ = !sidebarOpen_;
+        }
+        contextMenuOpen_ = false; dirty_ = true;
+    }
+    else if (std::string id; e.under("menu/stack/open/", &id)) {
+        contextMenuOpen_ = false;
+        openStack(id);
+    }
+    else if (std::string id; e.under("menu/stack/addto/", &id)) {
+        contextMenuOpen_ = false;
+        if (!stackAddPaths_.empty()) addToStack(id, stackAddPaths_);
+        stackAddPaths_.clear();
+        dirty_ = true;
+    }
+    else if (e.is("menu/stack/new")) {
+        contextMenuOpen_ = false;
+        auto paths = menuTargetItem_ == -9 ? stackAddPaths_ : getSelectedPaths();
+        stackAddPaths_.clear();
+        makeStack(paths);
+    }
+    else if (e.is("menu/stack/addlast")) {
+        contextMenuOpen_ = false;
+        if (const auto *st = lastStack()) addToStack(st->id, getSelectedPaths());
+        dirty_ = true;
+    }
+    else if (e.is("menu/stack/add")) {
+        const auto paths = stackActionPaths();
+        contextMenuOpen_ = false;
+        openAddToStackMenu(paths);
+    }
+    else if (e.is("menu/stack/remove")) {
+        const auto paths = stackActionPaths();
+        contextMenuOpen_ = false;
+        if (const auto *st = shownStack()) removeFromStack(st->id, paths);
+    }
+    else if (contextMenuOpen_ && !registry_.empty()) {
+        std::vector<std::string> paths;
+        if (menuTargetItem_ >= 0 && size_t(menuTargetItem_) < fsModel_.items().size()) {
+            paths = {fsModel_.items()[size_t(menuTargetItem_)].path};
+        } else if (selectionCount() > 0) {
+            paths = getSelectedPaths();
+        }
+        if (registry_.executeAction(e.id, paths, currentPath_)) {
+            contextMenuOpen_ = false;
+            dirty_ = true;
+        }
+    }
+    else {
+        handled = false;
+    }
+    return handled;
+}
+
+stillwater::svc::InternalMenuState App::buildInternalMenuState() {
+    using stillwater::svc::InternalMenuAction;
+    using stillwater::svc::InternalMenuGroup;
+    using stillwater::svc::InternalMenuState;
+    InternalMenuState st;
+    st.pid = uint32_t(::getpid());
+    st.app = "stillwater-files-neo";
+
+    const auto pushEntries = [](InternalMenuGroup &g, const std::vector<MenuEntry> &entries) {
+        for (const MenuEntry &me : entries) {
+            if (me.separator) {
+                if (!g.items.empty() && !g.items.back().separator) {
+                    InternalMenuAction sep;
+                    sep.separator = true;
+                    g.items.push_back(std::move(sep));
+                }
+                continue;
+            }
+            if (me.label.empty()) continue;
+            InternalMenuAction a;
+            a.id = me.id;
+            a.label = me.label;
+            a.icon = me.icon;
+            a.shortcut = me.shortcut;
+            a.destructive = me.destructive;
+            a.toggleState = me.checked ? 1 : -1;
+            a.enabled = !me.id.empty();
+            g.items.push_back(std::move(a));
+        }
+        while (!g.items.empty() && g.items.back().separator) g.items.pop_back();
+    };
+
+    if (mediaViewer_.isOpen()) {
+        st.context = "viewer";
+        st.title = std::filesystem::path(mediaViewer_.currentPath()).filename().string();
+        st.filter.supported = false;
+        InternalMenuGroup g;
+        g.title = "Viewer";
+        g.items.push_back({"viewer/prev", "Previous", "chevron_left", "Left"});
+        g.items.push_back({"viewer/next", "Next", "chevron_right", "Right"});
+        g.items.push_back({"viewer/first", "First", "first_page", "Home"});
+        g.items.push_back({"viewer/last", "Last", "last_page", "End"});
+        g.items.push_back({.separator = true});
+        g.items.push_back({"viewer/fullscreen", wl_.fullscreen ? "Leave full screen" : "Full screen",
+                           wl_.fullscreen ? "fullscreen_exit" : "fullscreen", "F11", true, false, false,
+                           wl_.fullscreen ? 1 : 0});
+        g.items.push_back({"viewer/trash", "Move to trash", "delete", "Del", true, true});
+        g.items.push_back({.separator = true});
+        g.items.push_back({"viewer/close", "Close viewer", "close", "Esc"});
+        st.menus.push_back(std::move(g));
+        return st;
+    }
+
+    st.filter.supported = true;
+    st.filter.value = filterEdit_.text;
+    const std::string folderName = currentPath_.empty() ? std::string("folder") : std::filesystem::path(currentPath_).filename().string();
+    st.filter.placeholder = "Filter " + (folderName.empty() ? std::string("files") : folderName) + "…";
+    st.title = folderName.empty() ? currentPath_ : folderName;
+
+    if (page_.open) {
+        // Right-click item page (or selection's page): expose the page's own item actions plus
+        // any additional functions the page provides (look, git, wine, tidy, pool nav, fullscreen).
+        st.context = "page";
+        const int idx = page_.selection ? -1 : pageIndex();
+        const auto &items = fsModel_.items();
+        const bool isDir = !page_.selection && idx >= 0 && size_t(idx) < items.size() && items[size_t(idx)].isDir;
+        std::string itemTitle = page_.selection ? ("Selection (" + std::to_string(selectionCount()) + ")")
+                              : (!page_.path.empty() ? std::filesystem::path(page_.path).filename().string() : std::string("Item"));
+        if (itemTitle.empty()) itemTitle = "Item";
+        st.title = itemTitle;
+        st.filter.supported = false;
+
+        const int savedTarget = menuTargetItem_;
+        menuTargetItem_ = page_.selection ? -2 : idx;
+        InternalMenuGroup itemGroup;
+        itemGroup.title = itemTitle;
+        pushEntries(itemGroup, menuEntries());
+        menuTargetItem_ = savedTarget;
+        if (!itemGroup.items.empty()) st.menus.push_back(std::move(itemGroup));
+
+        InternalMenuGroup pageGroup;
+        pageGroup.title = "Page";
+        if (pageNeighbour(-1) >= 0) pageGroup.items.push_back({"page/prev", "Previous", "chevron_left", "Left"});
+        if (pageNeighbour(1) >= 0) pageGroup.items.push_back({"page/next", "Next", "chevron_right", "Right"});
+        if (pagePooled()) {
+            pageGroup.items.push_back({"page/selonly", "Selected only", "filter_list", "", true, false, false,
+                                       page_.selectedOnly ? 1 : 0});
+        }
+        if (isDir) {
+            if (!pageGroup.items.empty() && !pageGroup.items.back().separator) pageGroup.items.push_back({.separator = true});
+            pageGroup.items.push_back({"page/look", "Folder look…", "palette", ""});
+            const std::string &dirPath = items[size_t(idx)].path;
+            if (!dirPath.empty() && dirPath[0] == '/') pageGroup.items.push_back({"page/tidy/go", "Tidy folder", "auto_fix_high", ""});
+            bool hasProj = false, hasGit = false;
+            if (page_.project) {
+                std::lock_guard<std::mutex> lk(page_.project->mu);
+                hasProj = page_.project->have;
+                hasGit = hasProj && page_.project->info.git.repo;
+            }
+            if (hasGit) {
+                pageGroup.items.push_back({"page/git/status", "Git status", "terminal", ""});
+                pageGroup.items.push_back({"page/git/refresh", "Refresh git status", "refresh", ""});
+            }
+            bool hasWine = false;
+            if (page_.wine) {
+                std::lock_guard<std::mutex> lk(page_.wine->mu);
+                hasWine = page_.wine->have;
+            }
+            if (hasWine) {
+                pageGroup.items.push_back({"page/wine/drive", "Open drive_c", "folder_open", ""});
+            }
+        }
+        if (!pageGroup.items.empty() && !pageGroup.items.back().separator) pageGroup.items.push_back({.separator = true});
+        pageGroup.items.push_back({"page/fullscreen", wl_.fullscreen ? "Leave full screen" : "Full screen",
+                                   wl_.fullscreen ? "fullscreen_exit" : "fullscreen", "F11", true, false, false,
+                                   wl_.fullscreen ? 1 : 0});
+        pageGroup.items.push_back({"page/close", "Back to folder", "arrow_back", "Esc"});
+        st.menus.push_back(std::move(pageGroup));
+        return st;
+    }
+
+    if (contextMenuOpen_) {
+        st.context = "context";
+        InternalMenuGroup g;
+        g.title = "Context";
+        pushEntries(g, menuEntries());
+        if (!g.items.empty()) st.menus.push_back(std::move(g));
+        return st;
+    }
+
+    st.context = "folder";
+    const int savedTarget = menuTargetItem_;
+    // Folder + Edit + View derived directly from live menuEntries().
+    menuTargetItem_ = -1;
+    const auto bg = menuEntries();
+    menuTargetItem_ = savedTarget;
+
+    InternalMenuGroup folder, edit, view;
+    folder.title = "Folder";
+    edit.title = "Edit";
+    view.title = "View";
+
+    for (const MenuEntry &me : bg) {
+        if (me.separator || me.label.empty()) continue;
+        InternalMenuAction a;
+        a.id = me.id;
+        a.label = me.label;
+        a.icon = me.icon;
+        a.shortcut = me.shortcut;
+        a.destructive = me.destructive;
+        a.toggleState = me.checked ? 1 : -1;
+        if (me.id == "menu/selectall" || me.id == "menu/clearselection" || me.id == "menu/paste" || me.id == "menu/undo") {
+            edit.items.push_back(std::move(a));
+        } else if (me.id == "menu/viewmode" || me.id == "menu/sort" || me.id == "menu/zoomin" || me.id == "menu/zoomout" ||
+                   me.id == "menu/zoomreset" || me.id == "menu/groupmenu" || me.id == "menu/hidden" ||
+                   me.id == "menu/fullscreen" || me.id == "menu/sidebar") {
+            view.items.push_back(std::move(a));
+        } else {
+            folder.items.push_back(std::move(a));
+        }
+    }
+    edit.items.push_back({"filter/focus", "Filter…", "search", "Ctrl+F"});
+    if (!filterEdit_.text.empty()) {
+        edit.items.push_back({"filter/clear", "Clear filter", "filter_alt_off", ""});
+    }
+    if (!folder.items.empty()) st.menus.push_back(std::move(folder));
+    if (!edit.items.empty()) st.menus.push_back(std::move(edit));
+    if (!view.items.empty()) st.menus.push_back(std::move(view));
+    return st;
+}
+
+void App::runInternalMenuAction(const std::string &id) {
+    if (id == "viewer/prev") { mediaViewer_.step(-1); dirty_ = true; return; }
+    if (id == "viewer/next") { mediaViewer_.step(1); dirty_ = true; return; }
+    if (id == "viewer/first") { mediaViewer_.firstFile(false); dirty_ = true; return; }
+    if (id == "viewer/last") { mediaViewer_.firstFile(true); dirty_ = true; return; }
+    if (id == "viewer/fullscreen") { mediaViewer_.toggleFullscreen(); dirty_ = true; return; }
+    if (id == "viewer/trash") { mediaViewer_.trashCurrent(); dirty_ = true; return; }
+    if (id == "viewer/close") { mediaViewer_.close(); dirty_ = true; return; }
+    if (id == "filter/focus") { focus(1); filterEdit_.all = true; dirty_ = true; return; }
+    if (id == "filter/clear") { filterEdit_.clear(monoMs()); dirty_ = true; return; }
+    if (id.rfind("page/", 0) == 0 && page_.open) {
+        kit::Event pe;
+        pe.kind = kit::Event::Click;
+        pe.id = id;
+        pageButton(pe, kit::Ui::kLeftButton, true);
+        dirty_ = true;
+        return;
+    }
+
+    const int savedTarget = menuTargetItem_;
+    if (!contextMenuOpen_) {
+        menuTargetItem_ = selectionCount() > 0 ? -2 : -1;
+    }
+    kit::Event fake;
+    fake.kind = kit::Event::Click;
+    fake.id = id;
+    handleMenuClick(fake);
+    if (!contextMenuOpen_) menuTargetItem_ = savedTarget;
+    dirty_ = true;
+}
 }  // namespace files

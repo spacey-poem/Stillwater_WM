@@ -2,7 +2,9 @@
 //! - floats `probe-float` windows (a manifest rule) and counts the windows it sees open;
 //! - draws a desktop card: a greeting (the `greeting` setting), the counts, a button and a toggle;
 //! - shows a bar widget whose face carries the count, and a popout with a text field;
-//! - has commands: float (the focused window, Super+Alt+H), count, status, notify.
+//! - has commands: float (the focused window, Super+Alt+H), count, status.
+//! It asks for `desktop.read`, so it is confined: no notifications, links or network (docs/plugins.md
+//! "Connected and confined packages"). Tidegauge (../bar-feed) is the connected counterpart.
 //! The count survives reloads through the stash.
 
 use std::cell::RefCell;
@@ -18,7 +20,7 @@ use stillwater::plugin::draw::{Align, Canvas, Paint, Radii, TextStyle, Weight};
 use stillwater::plugin::input_types::{ControlValue, KeyEvent, PointerEvent};
 use stillwater::plugin::surface::Surface;
 use stillwater::plugin::types::{Point, Rect, Severity, Value};
-use stillwater::plugin::{bar_widget_host, controls, host, notify, settings, theme, wm};
+use stillwater::plugin::{bar_widget_host, controls, host, settings, theme, wm};
 
 #[derive(Default)]
 struct State {
@@ -155,7 +157,6 @@ impl plugin::Guest for Guest {
                 format!("count={} opened={} focused={:?} accent={} note={:?}", s.count, s.opened, s.focused, s.accent, s.note)
             })),
             "trap" => panic!("asked to trap (the fallback test)"),
-            "notify" => Ok(format!("notification {}", notify::send(&greeting(), "From the Hello plugin.", Some("waving_hand")))),
             _ => Err(format!("unknown command {id}")),
         }
     }

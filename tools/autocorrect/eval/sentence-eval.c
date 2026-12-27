@@ -19,6 +19,7 @@
 #include "../corrector.h"
 #include "../dict.h"
 #include "../fixes.h"
+#include "../rules.h"
 
 #include <ctype.h>
 #include <stdio.h>
@@ -432,6 +433,8 @@ int main(int argc, char **argv) {
     }
 
     char path[1100], wordList[1100];
+    snprintf(path, sizeof(path), "%s/rules.json", lexiconDir);
+    rulesLoad(path);
     snprintf(path, sizeof(path), "%s/en_US.freq", lexiconDir);
     const char *wordLists[2] = { NULL, NULL };
     if (userDir) {

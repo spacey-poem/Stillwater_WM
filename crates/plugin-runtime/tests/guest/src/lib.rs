@@ -86,6 +86,10 @@ impl plugin::Guest for Guest {
                 storage::remove("a/../../b");
                 Ok(format!("{} {:?} {}", String::from_utf8_lossy(&got), keys, storage::get("a/../../b").is_none()))
             }
+            "storage-keep" => {
+                storage::set("secret", b"plain-secret-value")?;
+                Ok("kept".into())
+            }
             "quota" => storage::set("big", &vec![0u8; 2 << 20]).map(|_| "stored".into()),
             "asset" => Ok(format!(
                 "{} {}",

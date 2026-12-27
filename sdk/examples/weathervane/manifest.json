@@ -1,0 +1,30 @@
+{
+  "id": "dev.example.weathervane",
+  "name": "Weathervane",
+  "version": "1.0.0",
+  "sdk": "1",
+  "author": "Example Dev",
+  "description": "Fetches the weather every half hour, with no window open, and publishes it for bars and lock screens.",
+  "parts": { "app": "app.wasm" },
+  "permissions": ["net", "background"],
+  "net": ["https://api.open-meteo.com"],
+  "publishes": ["weather"],
+  "background": { "run": "interval", "everyMinutes": 30 },
+  "contributes": {
+    "apps": [
+      { "id": "weathervane", "title": "Weathervane", "icon": "partly_cloudy_day",
+        "windows": [ { "id": "main", "title": "Weathervane", "kind": "window", "size": [360, 200], "minSize": [280, 160] } ] }
+    ],
+    "settingsPages": [
+      { "id": "main", "group": "accounts", "title": "Weathervane", "icon": "partly_cloudy_day", "from": "schema" }
+    ]
+  },
+  "settings": [
+    { "key": "place", "type": "text", "default": "Berlin", "title": "Place" },
+    { "key": "latitude", "type": "text", "default": "52.52", "title": "Latitude" },
+    { "key": "longitude", "type": "text", "default": "13.41", "title": "Longitude" },
+    { "key": "server", "type": "text", "default": "https://api.open-meteo.com", "title": "Server" },
+    { "key": "every-seconds", "type": "integer", "default": 900, "min": 1, "max": 86400, "unit": "s",
+      "title": "Seconds between readings, when \"background\" is \"always\"" }
+  ]
+}

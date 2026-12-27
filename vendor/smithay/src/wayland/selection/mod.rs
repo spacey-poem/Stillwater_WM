@@ -13,6 +13,8 @@
 
 use std::os::unix::io::OwnedFd;
 
+use wayland_server::Client;
+
 use crate::input::{Seat, SeatHandler};
 
 pub mod data_device;
@@ -49,6 +51,13 @@ pub trait SelectionHandler: Sized + SeatHandler {
         seat: Seat<Self>,
         user_data: &Self::SelectionUserData,
     ) {
+    }
+
+    /// Whether a data control client may see and set the selections now (Stillwater: not one whose account
+    /// isn't on screen).
+    #[allow(unused_variables)]
+    fn data_control_allowed(client: &Client) -> bool {
+        true
     }
 }
 

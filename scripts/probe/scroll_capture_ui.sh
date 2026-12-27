@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Scroll capture's UI, headless (ui/scroll_capture.*, the screenshot menu's third row):
+# Scroll capture's UI, headless (shell_ui/capture/scroll_capture.*, the screenshot menu's third row):
 #   a  the menu (long press on the screenshot button: `shot menu`) has Scrolling capture; a click on it
 #      opens the picker, which outlines the window under the pointer; a click on the probe's panel
 #      captures it into the screenshot editor, open at once with its tools off (Save refused) while
@@ -33,9 +33,10 @@ shot() { sleep 0.6; touch \$run/shots/shot; sleep 1.2; mv \$run/shots/*.png "\$r
 waitcap() { for i in \$(seq 1 150); do case "\$(cap status)" in idle*) return;; esac; sleep 0.2; done; }
 num() { echo "\$1" | grep -oE "\$2 [0-9-]+,[0-9-]+ [0-9]+x[0-9]+" | head -1 | sed -E 's/.* ([0-9-]+),([0-9-]+) ([0-9]+)x([0-9]+)/\1 \2 \3 \4/'; }
 probe() { local name=\$1; shift; env "\$@" PROBE_DUMP=\$run/\$name.ppm "$probe" 60 >\$run/\$name.log 2>&1 & sleep 2.5; }
-done_probe() { pkill -f "$probe"; sleep 1; }
+done_probe() { kill \$! 2>/dev/null; sleep 1; }
 ed() { "\$M" msg plugin shot "\$@"; }
-sleep 14
+for i in \$(seq 120); do ed 2>/dev/null | grep -q "^editor" && break; sleep 0.25; done  # the bar is up
+sleep 2
 {
 echo "--- a. menu, pick, capture"
 probe a PROBE_CONTENT=2400
@@ -98,8 +99,9 @@ cap status | tee \$run/d.txt
 check d-cancelled 'grep -q "nothing kept" \$run/d.txt && ed | grep -q "editor closed"'
 done_probe
 } >\$run/answers.txt 2>&1
+"\$M" msg quit
 EOS2
 chmod +x "$seed/drive.sh"
-MYSHELL_CORE_TEST_INPUT=1 MYSHELL_CORE_HEADLESS_SHOTS=/tmp/msc-scroll-capture-ui/shots "$root/scripts/headless-shell.sh" -t 130 -s true -p "$plugin" -n scroll-capture-ui -C "$seed" -- "mkdir -p /tmp/msc-scroll-capture-ui/shots; bash $seed/drive.sh" || true
+MYSHELL_NO_SHELL=1 MYSHELL_CORE_TEST_INPUT=1 MYSHELL_CORE_HEADLESS_SHOTS=/tmp/msc-scroll-capture-ui/shots "$root/scripts/headless-shell.sh" -t 130 -s true -p "$plugin" -n scroll-capture-ui -C "$seed" -- "mkdir -p /tmp/msc-scroll-capture-ui/shots; bash $seed/drive.sh" || true
 echo "answers: /tmp/msc-scroll-capture-ui/answers.txt"
 grep -E "^(PASS|FAIL)" /tmp/msc-scroll-capture-ui/answers.txt 2>/dev/null || true

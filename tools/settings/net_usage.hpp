@@ -1,4 +1,6 @@
 #pragma once
+#include "net/client.hpp"
+
 #include <atomic>
 #include <cstdint>
 #include <map>
@@ -83,6 +85,7 @@ private:
     int connectSocket();
     void readSocket(int &sock, std::string &buf, std::vector<Delta> &pending);
     void onSwept(const std::vector<Delta> &deltas, int intervalMs);
+    void count(const Owner &o, double rx, double tx, std::map<std::string, std::pair<double, double>> &moved);
     void loadJsonIfChanged(bool force = false);
     void writeClearedJson();
     void indexDesktops();
@@ -109,6 +112,10 @@ private:
     std::string sessionDay_;
     std::map<std::string, NetActiveApp> active_;
     std::unordered_map<int, PidCache> pids_;
+    // What went through Stillwater's own network: the broker says whose it was; to the counter it is all the broker's.
+    stillwater::net::Watch broker_;
+    std::vector<stillwater::net::Watch::Moved> brokered_;
+    std::map<std::string, Owner> brokeredBy_;
     std::unordered_map<std::string, DesktopHint> desktopByExe_;
     std::unordered_map<std::string, std::string> iconPathCache_;
     bool desktopsIndexed_ = false;

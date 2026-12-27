@@ -1,0 +1,147 @@
+package stillwater:plugin@1.0.0;
+
+/// Host capability broker for `world files-archive` (run by stillwater-files-neo on a dedicated
+/// worker thread). The plugin has NO ambient filesystem, network, mount, or UI access: it only
+/// reads byte ranges from file handles the host explicitly opened O_RDONLY, and writes extracted
+/// files strictly beneath a user-chosen destination directory via openat2(RESOLVE_BENEATH).
+interface files-archive-host {
+    use types.{severity};
+
+    /// Opaque handle issued by the host when opening/inspecting/extracting an archive.
+    type file-handle = u32;
+    /// Opaque extraction/verification job id issued by the host.
+    type job-id = u32;
+
+    record file-stat {
+        size: u64,
+        mtime-sec: s64,
+        name: string,
+    }
+
+    /// Stat the archive file bound to `h`.
+    handle-stat: func(h: file-handle) -> result<file-stat, string>;
+    /// Random-access read from `h` starting at `offset`, at most `len` bytes (host caps at 4 MiB).
+    handle-read: func(h: file-handle, offset: u64, len: u32) -> result<list<u8>, string>;
+
+    /// Create a relative directory beneath the destination folder of `job` (`..` and absolute paths refused).
+    extract-mkdir: func(job: job-id, rel-path: string) -> result<_, string>;
+    /// Write bytes to a relative file beneath the destination folder of `job` (`..`, absolute paths,
+    /// and symlinks escaping the folder are refused). At most 4 MiB per call.
+    extract-write: func(job: job-id, rel-path: string, offset: u64, data: list<u8>, truncate: bool) -> result<_, string>;
+    /// Report progress for `job`.
+    extract-progress: func(job: job-id, done-bytes: u64, total-bytes: u64, current: string);
+
+    /// Show a non-blocking status toast in Files.
+    toast: func(level: severity, message: string);
+
+    record dir-entry {
+        name: string,
+        is-dir: bool,
+        size: u64,
+    }
+
+    /// List direct children of `rel-path` ("" for root) beneath a directory handle `h`
+    /// (`..`, absolute paths, and escaping symlinks refused via openat2 RESOLVE_BENEATH).
+    dir-list: func(h: file-handle, rel-path: string) -> result<list<dir-entry>, string>;
+    /// Read up to `len` bytes (capped at 4 MiB) from regular file `rel-path` beneath directory handle `h`.
+    dir-read: func(h: file-handle, rel-path: string, offset: u64, len: u32) -> result<list<u8>, string>;
+}
+
+/// Exported by `archive.wasm` (`world files-archive`), run lazily on a worker thread by Files.
+interface archive-provider {
+    use files-archive-host.{file-handle, job-id};
+
+    record archive-meta {
+        /// Display format name, e.g. "ZIP archive", "tar, gzip".
+        format: string,
+        /// Compression method summary, e.g. "Deflate", "Stored".
+        method: string,
+        file-count: u64,
+        folder-count: u64,
+        unpacked-bytes: u64,
+        /// True when any entry requires a password.
+        encrypted: bool,
+        /// True if any entry path would escape the extraction root.
+        has-unsafe-paths: bool,
+        /// True if all entries live inside one top-level folder.
+        one-folder: string,
+    }
+
+    record archive-entry {
+        name: string,
+        /// Relative path inside the archive ("a/b.txt", no leading slash).
+        path: string,
+        is-dir: bool,
+        is-hidden: bool,
+        size-bytes: u64,
+        packed-bytes: u64,
+        mtime-sec: s64,
+        encrypted: bool,
+    }
+
+    record job-result {
+        ok: bool,
+        created: list<string>,
+        skipped: list<string>,
+        /// Human-readable error or summary. Prefix "fallback:" asks Files to use myshell-archive.
+        message: string,
+    }
+
+    /// Lowercase suffixes handled by this plugin (e.g. [".zip", ".cbz", ".tar", ".tar.gz", ".tgz"]).
+    extensions: func() -> list<string>;
+
+    /// Parse/index the archive bound to `h`. Errors prefixed with "fallback:" (e.g. encrypted or
+    /// unsupported compression) tell Files to fall back transparently to myshell-archive.
+    open-archive: func(h: file-handle, archive-name: string, password: option<string>) -> result<archive-meta, string>;
+    close-archive: func(h: file-handle);
+
+    /// List direct children of `inner-path` ("" for root, "a/b" for subfolder).
+    list-dir: func(h: file-handle, inner-path: string, show-hidden: bool) -> result<list<archive-entry>, string>;
+
+    /// Extract a single small entry into memory (capped at `max-bytes`) for quick previewing.
+    peek-entry: func(h: file-handle, inner-path: string, max-bytes: u32) -> result<list<u8>, string>;
+
+    /// Extract `inner-path` ("" for entire archive) into the host-managed destination of `job`.
+    extract: func(h: file-handle, inner-path: string, job: job-id) -> job-result;
+
+    /// Integrity-check every entry in `h` (e.g. CRC-32 / stream decode).
+    verify: func(h: file-handle, job: job-id) -> job-result;
+
+    // ── Declarative right-click inspector page model (reusable across file-type plugins) ──
+    record inspector-stat {
+        label: string,
+        value: string,
+    }
+    record inspector-row {
+        label: string,
+        value: string,
+        /// "normal" | "ok" | "warn" | "error"
+        tone: string,
+    }
+    record inspector-action {
+        id: string,
+        label: string,
+        icon: string,
+        primary: bool,
+    }
+    record inspector-card {
+        title: string,
+        icon: string,
+        /// "normal" | "ok" | "warn" | "error"
+        tone: string,
+        body: string,
+        rows: list<inspector-row>,
+        actions: list<inspector-action>,
+    }
+    record inspector-doc {
+        format: string,
+        subtitle: string,
+        stats: list<inspector-stat>,
+        cards: list<inspector-card>,
+        actions: list<inspector-action>,
+    }
+
+    /// Build the declarative right-click page model for `h`. Errors prefixed with "fallback:"
+    /// tell Files to render its built-in archive page instead.
+    inspect: func(h: file-handle) -> result<inspector-doc, string>;
+}

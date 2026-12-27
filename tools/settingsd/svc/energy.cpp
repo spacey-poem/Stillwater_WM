@@ -115,6 +115,7 @@ class Sampler {
 public:
     struct Inputs {
         WindowApps windows;
+        WmClient::CoreGpu coreGpu;
         bool tracking = true, powerSaver = false;
         std::deque<std::vector<std::string>> commands;
     };
@@ -155,7 +156,7 @@ public:
         uncoreW_ = std::min(uncore, pkg);
         available_ = true;
         status_.clear();
-        attribute(procs, dt, in.windows);
+        attribute(procs, dt, in.windows, in.coreGpu);
         return kPollMs;
     }
 
@@ -396,8 +397,9 @@ private:
         return busy;
     }
 
-    void attribute(const std::vector<Sample> &procs, double dt, const WindowApps &windows) {
-        const auto gpuBusy = sampleGpuBusy(dt);
+    void attribute(const std::vector<Sample> &procs, double dt, const WindowApps &windows, const WmClient::CoreGpu &core) {
+        auto gpuBusy = sampleGpuBusy(dt);
+        if (core.pid > 0 && !gpuBusy.count(core.pid)) gpuBusy[core.pid] = core.busy;
         std::map<std::string, Agg> byOwner;
         std::map<int, int> ppids;
         double totalCpu = 0, totalGpu = 0;
@@ -645,7 +647,10 @@ private:
     void feedWindows() {
         if (!d_.wm) return;
         WindowApps w = d_.wm->windowApps();
-        post([&](Sampler::Inputs &in) { in.windows = std::move(w); });
+        post([&, gpu = d_.wm->coreGpu()](Sampler::Inputs &in) {
+            in.windows = std::move(w);
+            in.coreGpu = gpu;
+        });
     }
 
     void watchPowerProfile() {

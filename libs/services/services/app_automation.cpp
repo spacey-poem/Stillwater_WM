@@ -4,8 +4,11 @@
 
 #include <algorithm>
 #include <cctype>
+#include <filesystem>
 #include <fstream>
 #include <sys/stat.h>
+#include <unistd.h>
+#include <vector>
 
 namespace stillwater::svc {
 
@@ -112,11 +115,77 @@ AppAutomationMode AppAutomationConfig::rawModeFor(std::string_view appId) const 
 AppAutomationMode AppAutomationConfig::modeFor(std::string_view appId) const {
     const AppAutomationMode raw = rawModeFor(appId);
     if (raw != AppAutomationMode::Auto) return raw;
-    // Prototype default: browsers (Chrome/Chromium/Brave, excluding PWAs) use
-    // constrained AT-SPI2 (plus D-Bus menus when available) so dynamic UI-chrome
-    // actions like "Bookmark this tab" are exposed in This App.
-    if (BrowserTabs::isBrowser(appId)) return AppAutomationMode::AtspiScoped;
-    return AppAutomationMode::DbusMenu;
+    // Its menus where it has any, and its controls: read only as the palette opens.
+    return AppAutomationMode::AtspiScoped;
+}
+
+bool AppAutomationConfig::mayWake(std::string_view appId) const {
+    const AppAutomationMode raw = rawModeFor(appId);
+    return raw == AppAutomationMode::AtspiScoped || (raw == AppAutomationMode::Auto && BrowserTabs::isBrowser(appId));
+}
+
+bool AppAutomationConfig::save(std::string_view appId, AppAutomationMode mode) {
+    const std::string norm = normalizeAppId(appId);
+    if (iniPath_.empty() || norm.empty() || norm[0] == '[' || norm[0] == ';' || norm[0] == '#' ||
+        norm.find_first_of("=\r\n") != std::string::npos)
+        return false;
+    stamp_ = -1;
+    refreshIfNeeded();
+    // An entry for the short tail ("chrome") would answer for "com.google.chrome" too: then auto has to be said.
+    bool say = mode != AppAutomationMode::Auto;
+    if (const size_t dot = norm.rfind('.'); !say && dot != std::string::npos) say = entries_.count(norm.substr(dot + 1)) > 0;
+    const std::string entry = norm + "=" + appAutomationModeName(mode);
+
+    std::vector<std::string> out;
+    size_t at = 0;  // where the entry goes: after the section's last line that isn't blank (0: no section yet)
+    {
+        std::ifstream in(iniPath_);
+        if (!in && ::access(iniPath_.c_str(), F_OK) == 0) return false;  // there, but not readable: never write over it
+        bool inside = false;
+        for (std::string line; std::getline(in, line);) {
+            const std::string t = lowerTrim(line);
+            if (!t.empty() && t[0] == '[') {
+                inside = line.substr(0, line.find(']') + 1) == "[AppAutomation]";
+            } else if (inside && !t.empty() && t[0] != ';' && t[0] != '#') {
+                const size_t eq = line.find('=');
+                if (eq != std::string::npos && normalizeAppId(line.substr(0, eq)) == norm) continue;
+            }
+            out.push_back(line);
+            if (inside && !t.empty()) at = out.size();
+        }
+        if (in.bad()) return false;
+    }
+    if (say) {
+        if (!at) {
+            if (!out.empty() && !out.back().empty()) out.emplace_back();
+            out.push_back("[AppAutomation]");
+            at = out.size();
+        }
+        out.insert(out.begin() + std::ptrdiff_t(at), entry);
+    }
+
+    std::error_code ec;
+    const std::filesystem::path path(iniPath_);
+    if (path.has_parent_path()) std::filesystem::create_directories(path.parent_path(), ec);
+    const std::string tmp = iniPath_ + ".tmp." + std::to_string(::getpid());
+    {
+        std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
+        for (const std::string &l : out) f << l << '\n';
+        f.close();
+        if (!f) {
+            std::filesystem::remove(tmp, ec);
+            return false;
+        }
+    }
+    std::filesystem::rename(tmp, path, ec);
+    if (ec) {
+        std::error_code gone;
+        std::filesystem::remove(tmp, gone);
+        return false;
+    }
+    stamp_ = -1;
+    refreshIfNeeded();
+    return true;
 }
 
 void AppAutomationConfig::setOverride(std::string_view appId, AppAutomationMode mode) {

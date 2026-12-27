@@ -15,6 +15,7 @@
 // page stays (copy, bookmark), moves on (trash: the next item) or closes. The neighbours are drawn
 // beside it while it's swiped, with "peek/" ids that do nothing.
 #include "app.hpp"
+#include "spawn.hpp"
 
 #include "ui/kit/controls.hpp"
 #include "ui/kit/paint.hpp"
@@ -132,6 +133,8 @@ void App::openPage(int itemIndex, bool selection) {
     contextMenuOpen_ = false;
     if (focus_) focus(0);
     page_.open = true;
+    termOpen_ = false;  // the terminal starts folded on every page
+    termFocus_ = false;
     page_.selection = selection && selectionCount() > 1;
     page_.path = page_.shownPath = path;
     page_.scroll = page_.maxScroll = 0.f;
@@ -191,6 +194,8 @@ void App::pageStep(int dir) {
     page_.swipe = 0.f;
     const auto &items = fsModel_.items();
     page_.path = page_.shownPath = items[size_t(n)].path;
+    termOpen_ = false;  // folded on each item's page
+    termFocus_ = false;
     page_.scroll = 0.f;
     page_.openWith = false;
     pageResetFolder();
@@ -288,12 +293,27 @@ bool App::pageButton(const kit::Event &e, uint32_t b, bool down) {
         if (px_ < A.x && py_ >= kTitlebarH) closePage();
         return false;
     }
+    // Declarative inspector plugin actions ("page/inspector/<action-id>").
+    if (e.kind == kit::Event::Click && e.under("page/inspector/")) {
+        const std::string aid = e.id.substr(std::strlen("page/inspector/"));
+        const int cur = pageIndex();
+        if (cur >= 0 && cur < int(fsModel_.items().size())) {
+            handleInspectorAction(aid, fsModel_.items()[size_t(cur)].path);
+        }
+        return true;
+    }
     // The terminal's own (its cells take presses, drags and releases)
     if (pageTermButton(e, b, down)) return true;
     // A press anywhere else on the page: the keyboard back to the page
     if (down && termFocus_ && !e.under("page/term/")) { termFocus_ = false; dirty_ = true; }
     // A document page's own (its fields take the keyboard on the press)
+    if (pagePermsButton(e)) return true;
     if (docPageButton(e, b, down, pageIndex())) return true;
+    if (e.kind == kit::Event::Click && e.is("page/doc/origin")) {  // a plain page's source card
+        const std::string &url = pageOriginUrl_;
+        if (url.rfind("http://", 0) == 0 || url.rfind("https://", 0) == 0) spawnDetached({"xdg-open", url});
+        return true;
+    }
     if (e.kind != Event::Click) return e.under("page/") || e.under("peek/");
     if (e.under("peek/")) return true;
     // The Look popover goes with any click that isn't in it
@@ -561,11 +581,14 @@ void App::itemPage() {
     }
 
     {
+    const Ui::Group told(ui_, "page", kit::Role::Panel, f->label());
     Ui::Scope scope(ui_, A);
     fill(ui_, A, 0, P.windowBody);
     if (page_.open) ui_.hit("page/bg", A, 0, kClick | kWheel | kNoHover);
 
     // ── The header: back, where it is, the neighbours, full screen ──
+    std::optional<Ui::Group> header;
+    header.emplace(ui_, "pageHeader", kit::Role::ToolBar, "Page");
     iconButton(ui_, page_.open ? "page/close" : "peek/close", A.x + 12.f, A.y + 10.f,
                {.icon = "arrow_back", .size = 36, .radius = ui_.shapeRadius(36), .zoomHover = true, .tip = "Back to the folder (Esc)"});
     // Right to left: full screen, close (full screen), next, previous, Selected only
@@ -645,6 +668,8 @@ void App::itemPage() {
         }
     }
     fill(ui_, {A.x, A.y + kHeaderH - 1.f, A.w, 1.f}, 0, fade(P.outlineVariant, 0.35f));
+
+    header.reset();
 
     // ── The body: this page, and while swiping the neighbour coming in; a folder's terminal docked under it ──
     Box B{A.x, A.y + kHeaderH, A.w, std::max(1.f, A.h - kHeaderH)};
@@ -740,6 +765,8 @@ float App::pageActions(const FileItem *f, int idx, bool sel, bool live, bool fro
         lead.push_back({"", "", "", "", false, true});
         entries.insert(entries.begin(), lead.begin(), lead.end());
     }
+    std::optional<Ui::Group> told;
+    told.emplace(ui_, "pageActions", kit::Role::ToolBar, "Actions");
     float bx = ix, by = iy;
     bool first = true, groupStart = true, icons = false;
     constexpr float kIconBtn = 36.f;
@@ -777,6 +804,7 @@ float App::pageActions(const FileItem *f, int idx, bool sel, bool live, bool fro
         first = false;
         groupStart = false;
     }
+    told.reset();
     iy = by + (icons ? kIconBtn : 32.f);
     if (front && !sel && !compact && (input_.mods() & 1) == 0 && !inTrashView()) {
         text(ui_, "Hold Shift to delete permanently", ix, iy + 22.f, type::bodySmall, fade(P.colorOnSurfaceVariant, 0.7f));
@@ -812,6 +840,185 @@ void App::pageScrollEnd(kit::Box area, float scroll, float y) {
     }
 }
 
+float App::drawInspectorCards(const InspectorDoc &doc, float colX, float y, float colW, bool live) {
+    const auto &P = ui_.pal();
+    const std::string pre = live ? "" : "peek/";
+    const bool wide = colW >= 780.f;
+    auto toneColor = [&](const std::string &tone) -> stillwater::ui::Rgba {
+        if (tone == "warn") return P.warningOrange;
+        if (tone == "error") return P.errorColor;
+        if (tone == "ok") return P.primary;
+        return P.colorOnSurface;
+    };
+
+    const float gap = 16.f;
+    const float cw = wide ? (colW - gap) * 0.5f : colW;
+    float cy[2] = {y, y};
+    int col = 0;
+    for (const auto &card : doc.cards) {
+        if (wide) col = cy[0] <= cy[1] ? 0 : 1;
+        else col = 0;
+        const float cx = colX + float(col) * (cw + gap);
+        float top = cy[col];
+        float ch = 18.f + 24.f;
+        if (!card.body.empty()) ch += 24.f;
+        ch += float(card.rows.size()) * 28.f;
+        if (!card.actions.empty()) ch += 42.f;
+        ch += 14.f;
+
+        const Box cb{cx, top, cw, ch};
+        const auto tint = card.tone == "warn" ? fade(P.warningOrange, P.dark ? 0.14f : 0.10f)
+                        : card.tone == "error" ? fade(P.errorColor, P.dark ? 0.14f : 0.10f)
+                        : (P.dark ? fade(P.surfaceContainer, 0.9f) : P.surfaceContainerLow);
+        fill(ui_, cb, 16.f, tint);
+        stroke(ui_, cb, 16.f, 1.f, fade(card.tone == "warn" ? P.warningOrange : card.tone == "error" ? P.errorColor : P.outlineVariant, 0.35f));
+
+        float ry = top + 14.f;
+        const float ix = cx + 16.f;
+        if (!card.icon.empty()) {
+            glyph(ui_, card.icon, ix + 9.f, ry + 11.f, 18.f, toneColor(card.tone));
+            label(ui_, card.title, {ix + 26.f, ry, cw - 58.f, 22.f}, type::titleSmall, toneColor(card.tone));
+        } else {
+            label(ui_, card.title, {ix, ry, cw - 32.f, 22.f}, type::titleSmall, toneColor(card.tone));
+        }
+        ry += 26.f;
+
+        if (!card.body.empty()) {
+            label(ui_, card.body, {ix, ry, cw - 32.f, 20.f}, type::bodySmall, P.colorOnSurfaceVariant);
+            ry += 24.f;
+        }
+        for (const auto &row : card.rows) {
+            const float vw = std::min(cw * 0.48f, textWidth(ui_, row.value, type::bodySmall) + 8.f);
+            label(ui_, row.label, {ix, ry + 3.f, cw - 32.f - vw - 8.f, 20.f}, type::bodySmall, P.colorOnSurfaceVariant);
+            label(ui_, row.value, {cx + cw - 16.f - vw, ry + 3.f, vw, 20.f}, type::bodySmall, toneColor(row.tone), Align::Right);
+            ry += 28.f;
+        }
+        if (!card.actions.empty()) {
+            float ax = ix;
+            for (const auto &a : card.actions) {
+                ax += pillButton(ui_, pre + "page/inspector/" + a.id, ax, ry + 4.f, {
+                    .text = a.label,
+                    .icon = a.icon,
+                    .variant = a.primary ? PillVariant::Filled : PillVariant::Tonal,
+                    .compact = true,
+                    .zoomHover = true,
+                }) + 8.f;
+            }
+        }
+        cy[col] = top + ch + gap;
+    }
+    return std::max(cy[0], cy[1]);
+}
+
+float App::drawInspectorPage(const FileItem *f, const InspectorDoc &doc, kit::Box area, float scroll, bool live) {
+    const auto &P = ui_.pal();
+    const std::string pre = live ? "" : "peek/";
+    const float pad = area.w < 640.f ? 20.f : 32.f;
+    const float colW = std::min(kMaxColW, area.w - pad * 2.f);
+    const float colX = area.x + (area.w - colW) * 0.5f;
+    float y = area.y + 24.f - scroll;
+
+    // Header card: icon, filename, format subtitle, and primary/secondary actions.
+    const float headPad = 20.f;
+    float hx = colX + headPad;
+    const Box iconBox{hx, y + headPad, 56.f, 56.f};
+    fill(ui_, iconBox, 16.f, fade(P.primary, P.dark ? 0.18f : 0.12f));
+    const std::string headerIcon = (doc.format.find("RPM") != std::string::npos ||
+                                    doc.format.find("Debian") != std::string::npos ||
+                                    doc.format.find("Flatpak") != std::string::npos ||
+                                    doc.format == "Package")
+                                   ? "package_2"
+                                   : (doc.format.find("Windows") != std::string::npos)
+                                   ? "window"
+                                   : "folder_zip";
+    glyph(ui_, headerIcon, iconBox.cx(), iconBox.cy(), 28.f, P.primary);
+
+    const float tx = iconBox.right() + 16.f;
+    const float tw = colW - headPad * 2.f - 72.f;
+    label(ui_, f->label(), {tx, y + headPad, tw, 28.f}, type::headlineSmall, P.colorOnSurface);
+    const std::string sub = doc.subtitle.empty() ? doc.format : (doc.format + " · " + doc.subtitle);
+    label(ui_, sub, {tx, y + headPad + 30.f, tw, 20.f}, type::bodyMedium, P.colorOnSurfaceVariant);
+
+    float actY = y + headPad + 72.f;
+    if (!doc.actions.empty()) {
+        float ax = colX + headPad;
+        for (const auto &a : doc.actions) {
+            const float bw = pillButton(ui_, pre + "page/inspector/" + a.id, ax, actY, {
+                .text = a.label,
+                .icon = a.icon,
+                .variant = a.primary ? PillVariant::Filled : PillVariant::Tonal,
+                .zoomHover = true,
+            });
+            ax += bw + 10.f;
+            if (ax > colX + colW - 140.f) {
+                ax = colX + headPad;
+                actY += 42.f;
+            }
+        }
+        actY += 46.f;
+    }
+
+    const float headH = actY - y + 8.f;
+    fill(ui_, {colX, y, colW, headH}, 20.f, P.dark ? fade(P.surfaceContainerHigh, 0.85f) : P.surfaceContainer);
+    stroke(ui_, {colX, y, colW, headH}, 20.f, 1.f, fade(P.outlineVariant, 0.35f));
+    y += headH + 16.f;
+
+    // Stats strip
+    if (!doc.stats.empty()) {
+        const float gap = 12.f;
+        const float sw = (colW - gap * float(doc.stats.size() - 1)) / float(doc.stats.size());
+        const float sh = 62.f;
+        for (size_t i = 0; i < doc.stats.size(); ++i) {
+            const Box sb{colX + float(i) * (sw + gap), y, sw, sh};
+            fill(ui_, sb, 14.f, P.dark ? fade(P.surfaceContainer, 0.9f) : P.surfaceContainerLow);
+            stroke(ui_, sb, 14.f, 1.f, fade(P.outlineVariant, 0.3f));
+            label(ui_, doc.stats[i].value, {sb.x + 14.f, sb.y + 10.f, sb.w - 28.f, 24.f}, type::titleMedium, P.colorOnSurface);
+            label(ui_, doc.stats[i].label, {sb.x + 14.f, sb.y + 34.f, sb.w - 28.f, 18.f}, type::labelSmall, P.colorOnSurfaceVariant);
+        }
+        y += sh + 16.f;
+    }
+
+    return drawInspectorCards(doc, colX, y, colW, live) + 24.f;
+}
+
+bool App::handleInspectorAction(const std::string &actionId, const std::string &path) {
+    if (actionId.rfind("run:", 0) == 0) {
+        pageTermRun(actionId.substr(4));
+        return true;
+    }
+    if (actionId.rfind("open-url:", 0) == 0) {
+        const std::string url = actionId.substr(9);
+        if (url.rfind("https://", 0) == 0 || url.rfind("http://", 0) == 0) spawnDetached({"xdg-open", url});
+        return true;
+    }
+    if (actionId == "native-page") {
+        for (ArchiveWasmHost *h : {&archiveWasm_, &pkgInspectorWasm_, &winInspectorWasm_}) {
+            if (h->supports(path)) h->forceFallback(path);
+        }
+        dirty_ = true;
+        return true;
+    }
+    if (actionId == "browse") {
+        closePage();
+        browseArchive(path);
+        return true;
+    }
+    if (actionId == "extract-folder") {
+        extractArchives({path}, true);
+        return true;
+    }
+    if (actionId == "extract-here") {
+        extractArchives({path}, false);
+        return true;
+    }
+    if (actionId == "verify") {
+        archiveWasm_.verify(path);
+        toastInfo("Verifying “" + std::filesystem::path(path).filename().string() + "”…");
+        return true;
+    }
+    return false;
+}
+
 void App::drawPage(const FileItem *f, kit::Box area, float scroll, bool live, bool front) {
     const auto &P = ui_.pal();
     const auto &items = fsModel_.items();
@@ -829,6 +1036,32 @@ void App::drawPage(const FileItem *f, kit::Box area, float scroll, bool live, bo
         const float bottom = drawFolderPage(f, idx, area, scroll, live, front);
         if (front) pageScrollEnd(area, scroll, bottom);
         return;
+    }
+    if (!sel && !f->isDir && !inArchive() && !inTrashView()) {
+        ArchiveWasmHost *insp = nullptr;
+        for (ArchiveWasmHost *h : {&archiveWasm_, &pkgInspectorWasm_, &winInspectorWasm_}) {
+            if (h->supports(f->path)) { insp = h; break; }
+        }
+        if (insp) {
+            bool fellBack = false;
+            const auto doc = insp->inspectorFor(f->path, &fellBack);
+            if (!fellBack) {
+                if (doc) {
+                    const float bottom = drawInspectorPage(f, *doc, area, scroll, live);
+                    if (front) pageScrollEnd(area, scroll, bottom);
+                    return;
+                }
+                if (front) insp->inspect(f->path);
+                InspectorDoc loading;
+                loading.format = insp == &pkgInspectorWasm_ ? "Package"
+                               : insp == &winInspectorWasm_ ? "Windows program"
+                               : "Archive";
+                loading.subtitle = "Reading metadata…";
+                const float bottom = drawInspectorPage(f, loading, area, scroll, live);
+                if (front) pageScrollEnd(area, scroll, bottom);
+                return;
+            }
+        }
     }
     if (!sel && pageDocKind(*f) != doc::Kind::None) {
         // A document has a page of its own (doc_page.cpp)
@@ -999,7 +1232,6 @@ void App::drawPage(const FileItem *f, kit::Box area, float scroll, bool live, bo
             if (f->isDir) ghost("Contains", 150.f);
             if (kind == "image") ghost("Dimensions", 80.f);
             ghost("Created", 120.f);
-            ghost("Owner", 60.f);
         } else if (f->isDir && readable && !info.counting && !info.counted) {
             ghost("Contains", 150.f);  // the count starts after the rest is in
         } else if (f->isDir && (info.counting || info.counted)) {
@@ -1009,7 +1241,6 @@ void App::drawPage(const FileItem *f, kit::Box area, float scroll, bool live, bo
         }
         fact("Dimensions", info.dims);
         fact("Created", info.created);
-        fact("Owner", info.owner);
         if (f->isLink) fact("Points to", info.linkTarget + (info.linkBroken ? " (missing)" : ""));
         fact("Comment", info.comment);
         fact("From", info.trashFrom);
@@ -1027,6 +1258,19 @@ void App::drawPage(const FileItem *f, kit::Box area, float scroll, bool live, bo
         text(ui_, name, colX, y + 18.f, type::titleMedium, P.colorOnSurface);
         y += 38.f;
     };
+
+    // Owner and permissions (page_perms.cpp), with when it was last opened
+    if (!sel && front && !f->path.empty() && f->path[0] == '/') {
+        const Details::Info di = details_.get({f->path}, f->mime, f->mtimeSec * 1000003 + f->sizeBytes);
+        const float h = pagePermsCard(f->path, di, colX, y, std::min(colW, 520.f), live, live && pageHasTerminal(*f));
+        if (h > 0.f) y += h + 20.f;
+    }
+
+    // Where it came from: the app that downloaded or saved it, and the link (doc_page.cpp)
+    if (!sel && !f->isDir && !f->path.empty() && f->path[0] == '/' && !inTrashView()) {
+        const float h = pageSourceCard(f->path, {}, {}, colX, y, std::min(colW, 520.f), live);
+        if (h > 0.f) y += h + 20.f;
+    }
 
     // A program: what kind, and whether it can run as it is
     if (!sel && !f->isDir && !inArchive() && !inTrashView()) {

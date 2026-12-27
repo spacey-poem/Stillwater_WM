@@ -1,0 +1,23 @@
+{
+  "id": "dev.stillwater.player",
+  "name": "Video player",
+  "version": "1.0.0",
+  "sdk": "1",
+  "description": "Plays what apps open as video: a small window that stays over everything and keeps the film's shape, or the whole screen. Turned off, no app's videos play.",
+  "icon": "smart_display",
+  "preview": [
+    { "box": [0, 0, 100, 100], "fill": ["primaryContainer", "tertiaryContainer"] },
+    { "box": [12, 22, 76, 52], "fill": "onPrimaryContainer", "opacity": 0.9 },
+    { "icon": "play_arrow", "at": [50, 44, 34], "fill": "primaryContainer" },
+    { "box": [20, 64, 60, 4], "fill": "primaryContainer", "opacity": 0.35, "round": "full" },
+    { "box": [20, 64, 26, 4], "fill": "primary", "round": "full" }
+  ],
+  "enabledByDefault": true,
+  "parts": { "app": "app.wasm" },
+  "contributes": {
+    "apps": [
+      { "id": "player", "title": "Video player", "icon": "smart_display",
+        "windows": [ { "id": "main", "title": "Video", "kind": "window", "layer": "video", "size": [576, 324], "minSize": [200, 113] } ] }
+    ]
+  }
+}

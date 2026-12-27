@@ -137,6 +137,13 @@ FpPam fpPamProbe(const std::string &root) {
     return p;
 }
 
+std::string systemSetupPath(const std::string &root) {
+    // Where system/install.sh puts it: off the PATH.
+    for (const char *p : {"/usr/local/libexec/stillwater/stillwater-system-setup", "/usr/libexec/stillwater/stillwater-system-setup"})
+        if (isExec(root + p)) return p;
+    return which(root, "stillwater-system-setup");
+}
+
 std::vector<std::string> fpPamCommand(const FpPam &p, bool on) {
     switch (p.tool) {
     case FpPam::Tool::Setup:

@@ -1,6 +1,7 @@
 #include "plugins/wasm_plugin.hpp"
 
 #include "net.hpp"
+#include "plugins/storage_client.hpp"
 #include "spawn.hpp"
 #include "ui/kit/controls.hpp"
 #include "util/json.hpp"
@@ -197,9 +198,24 @@ WasmFilesPlugin::WasmFilesPlugin(plugins::Package pkg,
     settings_->load();
     if (!netRules_.empty()) {
         std::string cacheDir = plugins::dataDir(pkg_.manifest.id) + "/http-cache";
-        net_ = std::make_unique<swapp::Net>(netRules_, cacheDir);
+        net_ = std::make_unique<swapp::Net>(netRules_, pkg_.manifest.id, cacheDir);
     }
     initHostCallbacks();
+    {
+        plugins::EnabledList enabled;
+        enabled.load();
+        if (enabled.classChanged(pkg_)) {
+            const std::string was = enabled.pluginClass(pkg_.manifest.id);
+            const std::string now = plugins::packageClass(pkg_.manifest, pkg_.system);
+            loadError_ = "class changed (" + was + " -> " + now + "): open Settings > Plugins to wipe its storage and continue, or remove it and preserve its storage";
+            std::fprintf(stderr, "files-neo: refused WASM plugin %s: %s\n", pkg_.manifest.id.c_str(), loadError_.c_str());
+            return;
+        }
+        if (enabled.pluginClass(pkg_.manifest.id).empty()) {
+            const std::string cls = plugins::packageClass(pkg_.manifest, pkg_.system);
+            if (!cls.empty()) enabled.setPluginClass(pkg_.manifest.id, cls), enabled.save();
+        }
+    }
     loadWasm();
 }
 
@@ -222,6 +238,8 @@ WasmFilesPlugin::~WasmFilesPlugin() {
         plugin_ = nullptr;
         draw::Owner::p = nullptr;
     }
+    ::explicit_bzero(kvKey_, sizeof kvKey_);
+    haveKvKey_ = false;
 }
 
 void WasmFilesPlugin::initHostCallbacks() {
@@ -293,6 +311,23 @@ void WasmFilesPlugin::initHostCallbacks() {
         }
         swr_out_str(err, S("unsupported clipboard operation"));
         return -1;
+    };
+    host_.storage_key = [](void *ctx, uint8_t *out) -> int32_t {
+        if (!out) return 0;
+        auto *self = ownerFrom(ctx);
+        if (!self->haveKvKey_) {
+            const uint64_t now = uint64_t(std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now().time_since_epoch()).count());
+            if (now < self->kvRetryAt_) return 0;
+            std::string why;
+            if (!stillwater::storage::kvKey(self->pkg_.manifest.id, false, self->kvKey_, why)) {
+                self->kvRetryAt_ = now + 10000;
+                return 0;
+            }
+            self->haveKvKey_ = true;
+        }
+        std::memcpy(out, self->kvKey_, sizeof self->kvKey_);
+        return 1;
     };
 }
 

@@ -8,6 +8,7 @@
 #   kbd-backlight sync                 sync remembered level(s) from hardware (unless rolled down)
 #   kbd-backlight roll-down            roll lit devices smoothly to 0 (not remembered)
 #   kbd-backlight roll-up              roll each device back to its own remembered level
+#   kbd-backlight leave                the same, as somebody else takes the screen
 #   kbd-backlight roll-to 40%          roll target device(s) to N% (not remembered)
 #   kbd-backlight get                  level now in percent (0..100) of target device
 #
@@ -151,6 +152,20 @@ fi
     exit 1
 }
 
+# Several people signed in on one screen (docs/split-plan.md, section 16): the light is whose the screen is.
+mine() {
+    [ -z "${STILLWATER_PERSON:-}" ] || [ ! -e "${MYSHELL_ON_SCREEN_FILE:-/run/myshell/on-screen}" ] || [ "$(cat "${MYSHELL_ON_SCREEN_FILE:-/run/myshell/on-screen}" 2>/dev/null)" = "$(id -un)" ]
+}
+# logind lets the session with the seat set it: ours, or the core's, which does it for us then.
+through_logind() {  # SUBSYSTEM NAME RAW
+    if [ -n "${STILLWATER_PERSON:-}" ]; then
+        stillwater-core msg backlight "$1" "$2" "$3" >/dev/null
+    else
+        busctl call --quiet org.freedesktop.login1 /org/freedesktop/login1/session/auto \
+            org.freedesktop.login1.Session SetBrightness ssu "$1" "$2" "$3"
+    fi
+}
+
 TARGET_DEV=""
 TARGET_ALL=0
 SCREEN_OFF=0
@@ -252,8 +267,7 @@ write_raw_at() {
     elif [ -w "$file" ]; then
         printf '%s' "$v" > "$file"
     else
-        busctl call --quiet org.freedesktop.login1 /org/freedesktop/login1/session/auto \
-            org.freedesktop.login1.Session SetBrightness ssu leds "$name" "$v"
+        through_logind leds "$name" "$v"
     fi
 }
 
@@ -367,6 +381,7 @@ roll_one() {
 }
 
 cmd=${1:-}
+case "$cmd" in set | roll-down | roll-up | roll-to) mine || exit 0 ;; esac
 case "$cmd" in
     list)
         for i in "${!FILES[@]}"; do
@@ -379,7 +394,10 @@ case "$cmd" in
         bump_gen
         for i in "${RESOLVED[@]}"; do
             rm -f "$(rolled_file_for "$i")"
-            if has_remembered_at "$i"; then
+            # One of several people here: lit by who was before is lit, for a new account too.
+            if [ -n "${STILLWATER_PERSON:-}" ] && [ "$(current_at "$i")" -gt 0 ]; then
+                remember_pct_at "$i" "$(raw_to_pct "$(current_at "$i")" "${MAXS[$i]}")"
+            elif has_remembered_at "$i"; then
                 set_persistent_raw_at "$i" "$(pct_to_raw "$(remembered_pct_at "$i")" "${MAXS[$i]}")"
             else
                 remember_pct_at "$i" "$(raw_to_pct "$(current_at "$i")" "${MAXS[$i]}")"
@@ -430,7 +448,7 @@ case "$cmd" in
         done
         for pid in "${pids[@]}"; do wait "$pid" || rc=$?; done
         exit "$rc" ;;
-    roll-up)
+    roll-up | leave)  # (leave: before somebody else has the screen)
         resolve_indices all || exit $?
         bump_gen
         pids=(); rc=0
@@ -461,5 +479,5 @@ case "$cmd" in
         i=${RESOLVED[0]}
         raw_to_pct "$(current_at "$i")" "${MAXS[$i]}" ;;
     *)
-        sed -n '2,19p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2 ;;
+        sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2 ;;
 esac

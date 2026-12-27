@@ -8,6 +8,8 @@
 //   <config home>/stillwater/plugins/<id>.json  its settings
 #pragma once
 
+#include "plugins/net_rule.hpp"
+
 #include <cstdint>
 #include <map>
 #include <optional>
@@ -19,7 +21,7 @@ namespace stillwater::plugins {
 
 // The same bits as SWR_PERM_* (crates/plugin-runtime/include/stillwater/swr.h).
 enum Perm : uint32_t {
-    PermWmRead = 1u << 0,
+    PermWmRead = 1u << 0,  // "desktop.read" ("wm.read" is its older name): windows, titles, workspaces, focus
     PermWmManage = 1u << 1,
     PermWmRules = 1u << 2,
     PermNotify = 1u << 3,
@@ -28,9 +30,32 @@ enum Perm : uint32_t {
     PermNet = 1u << 6,    // the hosts the manifest lists (manifest "net"), approved on the consent card
     PermMedia = 1u << 7,  // playback and audio tags (sdk/wit/media.wit): the system's media player under its name
     PermMounts = 1u << 8,  // a files part's cloud accounts: browser sign-in, and our mount helper (sdk/wit/files-provider.wit)
-    PermLast = PermMounts,
+    PermFeedsRead = 1u << 9,  // other packages' published feeds (sdk/wit/feeds.wit); confines, as desktop.read does
+    PermBackground = 1u << 10,  // its app part runs without a window (manifest "background")
+    PermSystemRead = 1u << 11,    // the system's state in detail (sdk/wit/system.wit): sound, networks, devices, battery
+    PermMediaRead = 1u << 12,     // what plays, with its cover
+    PermCalendarRead = 1u << 13,  // the calendars' events
+    PermSystemControl = 1u << 14, // the system panels' own actions, only as the answer to a click or a key
+    PermAppsRead = 1u << 15,      // the installed apps: names, icons, what is pinned, launched often, running
+    PermAppsControl = 1u << 16,   // open an app, its and a tray icon's menu: only as the answer to a click or a key
+    PermNotesRead = 1u << 17,     // the notifications in the list, with what they say
+    PermWindowsAnimate = 1u << 18,  // draw a window on its way into the bar and back, with its picture (which it can't read)
+    PermMenusRead = 1u << 19,       // the focused app's menu titles (bar-layout.menus), not what is in them
+    PermMenusControl = 1u << 20,    // what is in those menus, drawn by the bar, and picking from them: only as the answer to a click or a key
+    PermSockets = 1u << 21,         // connections of its own protocol, to the manifest's "endpoints" (an app part only)
+    PermLast = PermSockets,
 };
-// "wm.read" -> PermWmRead; 0 for an unknown name.
+// Connected and confined packages (docs/plugins.md): what lets a package observe the desktop, and what
+// lets it send something out. A third party's may ask for one side only (classConflict).
+constexpr uint32_t kPermObserve = PermWmRead | PermFeedsRead | PermSystemRead | PermMediaRead | PermCalendarRead | PermSystemControl |
+                                   PermAppsRead | PermAppsControl | PermNotesRead | PermWindowsAnimate | PermMenusRead | PermMenusControl;
+constexpr uint32_t kPermExits = PermNotify | PermLaunch | PermFiles | PermNet | PermMedia | PermMounts | PermSockets;
+// What a bar style needs to draw the system's popout `kind`, and what a system part needs (0: no such one).
+uint32_t popoutNeeds(std::string_view kind);
+uint32_t systemPartNeeds(std::string_view part);
+// Whether system.act's `action` is one a lock screen has, and `perms` holds what it needs. The lock has the last word.
+bool lockActionAllowed(uint32_t perms, std::string_view action);
+// "desktop.read" or "wm.read" -> PermWmRead; 0 for an unknown name.
 uint32_t permFromName(std::string_view name);
 std::vector<std::string> permNames(uint32_t perms);
 
@@ -68,9 +93,13 @@ struct BarWidgetDecl {
     // "status" (default): drawn with the bar's status icons. "shortcut" (an opener only): not drawn
     // there; the bar's shortcut and the control centre's tile that the system binds to it open it.
     std::string slot = "status";
-    // It may publish snapshots for offline bars (bar-widget-host.publish; docs/plugins.md "Bar widgets
-    // in an offline bar"). Off: whatever it publishes is dropped.
+    // It may publish snapshots for confined bars (bar-widget-host.publish; docs/plugins.md "Bar widgets
+    // in a confined bar"). Off: whatever it publishes is dropped.
     bool shareWithBars = false;
+    // How its popout, or the app window it opens, comes out of its button and goes back: "bar" (default:
+    // the bar in force's popoutMotion, else the host's), "host" (always the host's own) or "none" (at once:
+    // it animates its own content).
+    std::string motion = "bar";
 };
 
 // Standalone apps (parts.app, run by stillwater-app in a process of its own; sdk/wit/app.wit).
@@ -104,7 +133,8 @@ struct AppWindowDecl {
     bool resizable = true;
     // Only the app's first window: "normal" (a floating window on its workspace) or "pip" (the
     // picture-in-picture layer: fixed to the screen on every workspace, over the windows, folding
-    // away with the overview).
+    // away with the overview). "video" is a system package's only, the system's video player's (tools/app-host/player.hpp):
+    // where browsers' picture-in-picture videos go, in the film's shape.
     std::string layer = "normal";
     // Only the app's first window: "opener" (beside the bar button that started it, each time) or
     // "last" (where it was when it last closed; beside its opener the first time).
@@ -117,6 +147,9 @@ struct AppDecl {
     const AppWindowDecl *window(std::string_view id) const;
 };
 
+// The window of these that is the video player's (nullptr: they have none). It is one only in a system package.
+const AppWindowDecl *videoWindow(const std::vector<AppDecl> &apps);
+
 struct DesktopWidgetDecl {
     std::string id, title, icon;
     int cellsW = 3, cellsH = 2, minW = 2, minH = 2;
@@ -127,6 +160,9 @@ struct BarStyleDecl {
     bool horizontalWorkspaces = true;
     bool mirrorable = false;  // left / right: the bar follows Settings' bar edge
     float thickness = 32;
+    // The page parts.settings draws about it, in Settings > Desktop while it is in use (page-new's page-id; "": Settings'
+    // own rows, its height and hints.settings).
+    std::string settingsPage;
     // A sealed bar (docs/plugins.md "Sealed bars"): the plugin draws only the bar's look; the host
     // lays out and draws the start button, the apps, the status icons, shortcuts, clock and
     // notifications over it. Every third party's style is sealed; a system package's when it says
@@ -142,6 +178,32 @@ struct BarStyleDecl {
         // The plugin places the host's content itself (sdk/wit/bar.wit "bar-layout"): any edge, its own
         // geometry, direction and scrolling; the host still draws what is in each slot.
         bool layout = false;
+        // A second part of the same bar along the screen's top, this high (0: none): a laid-out bottom bar's. The bar's
+        // surface is then strip + thickness high: its first `strip` px show at the top, the rest at the bottom.
+        int strip = 0;
+        // Room over the dock its icons may grow into, this high (0: none), with strip: part of the bar's surface, between the
+        // strip and the dock, that keeps no room and takes no clicks but where a slot is placed.
+        int headroom = 0;
+        // Settings of the package shown with the bar's own in Settings > Desktop (a switch, or a slider for one with a range).
+        std::vector<std::string> settings;
+        // The person may let it float: it keeps no room, and comes out when it is wanted (Settings; bar_style.hpp).
+        bool floats = false;
+        // It has buttons for what plays: status slots "media-previous", "media-play", "media-next" beside "media".
+        bool mediaButtons = false;
+        // It draws what is in the slots too (bar-layout.looks, draw-slot): with "layout", while desktop.read is granted.
+        bool drawsContent = false;
+        // The system's popouts it draws itself (bar-widget.popout, sdk/wit/system.wit), with drawsContent:
+        // "control", "calendar", "media", "launcher", "notifications", "menu" (an app's or a tray icon's) -> width x height. Each only while what popoutNeeds() says is granted.
+        std::map<std::string, std::pair<float, float>> popouts;
+        // A menu is as high as its items, up to its height: a header, a strip if there are window actions, rows.
+        float menuHeader = 64, menuStrip = 64, menuRow = 40;
+        uint32_t menuGlideMs = 0;  // "app-menu": its card moves on to the next title's in this long (0: at once)
+        // It draws windows on their way into the bar and back (window-motion), with drawsContent and
+        // PermWindowsAnimate: how long each takes, ms (0: the host's own).
+        uint32_t minimizeMs = 0, restoreMs = 0;
+        // The popouts out of the bar and back in the same way ("popoutMotion", with drawsContent): no window of
+        // anyone's is in it, so no permission.
+        uint32_t popoutOpenMs = 0, popoutCloseMs = 0;
         // Frames it paints too (bar-layout.painting): "launcher", "popout", "card".
         bool frameLauncher = false, framePopout = false, frameCard = false;
         // An icon pack for the status icons and the notifications bell, never the shortcuts: the
@@ -151,6 +213,12 @@ struct BarStyleDecl {
         struct Pair { std::string light, dark; };
         std::map<std::string, Pair> statusIcons;
     } hints;
+};
+
+// contributes.lockScreens: a look for the lock screen (parts.lock, run by stillwater-lock-view while the
+// screen is locked; sdk/wit/lock.wit, docs/plugins.md "Lock screens").
+struct LockScreenDecl {
+    std::string id, title, description;
 };
 
 struct CommandDecl {
@@ -211,10 +279,13 @@ struct LanguageAutocorrectDecl {
     std::string aff, dic;                // relative paths to Hunspell .aff and .dic
     std::string fixes;                   // relative path to fixes table (.txt)
     std::string keyboard;                // relative path to adjacency/sound-alike JSON
+    std::string rules;                   // relative path to the language's rules JSON (tools/autocorrect/rules.h)
+    std::string corrector;               // kind "wasm": the pack's own corrector, a .wasm file ("" ours)
+    bool context = false;                // ... which is told the sentence in front of the word
     std::vector<std::string> extraDicts; // relative paths to extra .dic word lists
     std::string wordChars;               // optional script preset ("latin", "cyrillic", ...) or UTF-8 chars
     bool any() const {
-        return !freq.empty() || !dic.empty() || !fixes.empty() || !keyboard.empty() || !extraDicts.empty();
+        return !freq.empty() || !dic.empty() || !fixes.empty() || !keyboard.empty() || !extraDicts.empty() || !rules.empty() || !corrector.empty();
     }
 };
 
@@ -244,58 +315,86 @@ struct FolderDecl {
     std::string suggest;  // an XDG user directory the picker starts in ("MUSIC", "PICTURES", ...); "" home
 };
 
+// A server the app connects to in its own protocol (manifest "endpoints", with the sockets permission; WIT sdk/wit/sockets.wit):
+//   {"id": "cloud", "address": "mqtt.example.com:8883", "tls": true}      known: approved as the package is turned on
+//   {"id": "broker", "title": "MQTT broker", "ask": true, "port": 1883}   the person's own: a card asks for its address
+//     "find": "_mqtt._tcp"   ... and lists those of that type that say on the local network that they are there (mDNS), to pick from
+// The host doesn't know the protocol. It decides where to, and does the TLS where "tls" says so.
+struct EndpointDecl {
+    std::string id;       // a local id
+    std::string title;    // what it is ("MQTT broker"), shown on the card and in Settings
+    std::string address;  // "host:port", or "lan:host:port" (NetRule's lan); "": the person gives it
+    uint16_t port = 0;    // where the person's address has none (0: they must give one)
+    bool tls = false;
+    std::vector<std::string> find;  // the types the card looks for; {}: it doesn't
+};
+// What consent shows for it: "mqtt.example.com:8883 (encrypted)", "MQTT broker: you give its address".
+std::string endpointLabel(const EndpointDecl &d);
+// An approved one (plugins.json "endpoints"). With another address (a known one) or `tls` in the manifest now it is no longer it.
+struct EndpointGrant {
+    std::string address;
+    bool tls = false;
+    bool operator==(const EndpointGrant &) const = default;
+};
+
 // A granted folder (plugins.json "folders").
 struct FolderGrant {
     std::string path;  // absolute, canonical
     bool write = false;
 };
 
-// A host the plugin may reach (manifest "net"): "api.example.com", "*.cdn.example.com" (its
-// subdomains, not itself), "http://nas.local:8080" (plain HTTP: local hosts only), "lan:music.example.com"
-// (a public name that may resolve to a local-network address: split DNS, Tailscale). Without a port
-// only the scheme's own (443, 80) is allowed.
-//
-// Where a host may land (checked before connecting, Net in stillwater-app):
-//   public address                      any rule
-//   local network (10/8, 172.16/12, 192.168/16, 100.64/10, fc00::/7)
-//                                       a local rule (by name or address) or a lan: rule
-//   this machine (127/8, ::1, 0/8, ::) or link local (169.254/16, fe80::/10)
-//                                       a local rule only
-// A plain-HTTP lan: rule must land on the local network (never sends in clear over the internet).
-struct NetRule {
-    std::string text;      // as written in the manifest (the grant's key)
-    bool https = true;     // false: plain HTTP
-    bool wildcard = false; // "*.": subdomains of host
-    bool lan = false;      // "lan:": may resolve to a local-network address
-    std::string host;      // lower case; an IPv6 literal without its brackets
-    uint16_t port = 0;     // 0: the scheme's default
-    bool local = false;    // a local host by its name or address (localhost, *.local, *.lan,
-                           // *.home.arpa, *.internal, a private or loopback address)
+// "downloads": files a corrector or an input method works better with, which the package doesn't ship (a dictionary under
+// another licence). Settings fetches them when the person asks it to, never the package (plugins/downloads.hpp).
+inline constexpr uint64_t kMaxDownloadBytes = 64ull << 20;  // of a file, as sent and as taken out of a zip
+struct DownloadFile {
+    std::string url;     // https
+    std::string sha256;  // of what the server sends, hex
+    uint64_t size = 0;   // its bytes, exactly
+    std::string as;      // the name the package reads it by: "downloads/<id>/<as>"
+    std::string member;  // the file inside the zip the url leads to ("" the file itself)
 };
-// Parses one "net" entry; false (and why) if it is not one.
-bool parseNetRule(std::string_view text, NetRule &out, std::string &why);
-// What the consent card shows for it ("music.example.com (may be on your network)").
-std::string netRuleLabel(const NetRule &r);
-// The rule that allows a request (scheme "https" or "http", host lower case, port), or nullptr. With
-// both "x" and "lan:x" listed, the lan: one.
-const NetRule *netAllowed(const std::vector<NetRule> &rules, std::string_view scheme, std::string_view host, uint16_t port);
-// A host name that is local by its name or an address in a private, loopback or link-local range.
-bool hostIsLocal(std::string_view host);
-enum class AddressKind { Public, Network, Machine };  // Machine: loopback, unspecified, link local
-AddressKind addressKind(std::string_view ip);         // a numeric IPv4 or IPv6 address (else Public)
-// addressKind(ip) != Public.
-bool addressIsLocal(std::string_view ip);
-// Whether rule `r` may connect to an address of kind `k` (the table above); else why not, into why.
-bool netAddressAllowed(const NetRule &r, AddressKind k, std::string &why);
+struct DownloadDecl {
+    std::string id, title;
+    std::string description;             // what it is good for, and what goes without it
+    std::vector<DownloadFile> files;
+    std::string source;                  // the page of who made it (https; "" none)
+    std::string license, licenseUrl;     // its name; its text (https; "" none)
+};
+
+// "background": the app part runs with no window (docs/plugins.md "Background apps"), with the background
+// permission: kept running, or started every so often.
+struct BackgroundDecl {
+    bool always = false;
+    uint32_t everyMinutes = 30;  // 5 to 1440
+};
+// What the consent says of it ("" none).
+std::string backgroundLine(const std::optional<BackgroundDecl> &b);
+
+// One shape of a package's square picture (the manifest's "preview": docs/plugins.md "Icon and preview"), on a square of
+// 100 units: a box (x, y, w, h), a circle (as a box, a pill), a path in SVG's words, or a kit glyph (its middle, its size).
+struct PreviewShape {
+    enum Kind { Box, Path, Icon } kind = Box;
+    float at[4] = {0, 0, 0, 0};
+    std::string text;          // the path, the glyph's name
+    std::string fill, fillTo;  // the theme's roles; the second: down to it
+    float opacity = 1;
+    float round = 1;           // of the theme's roundness for its own size, 0 to 3; -1: a pill
+    float stroke = 0;          // a line this wide, not filled
+};
+// The colours a shape may have (each but the containers' own with its "on..." too).
+bool previewRole(std::string_view name);
 
 struct Manifest {
     std::string id, name, version, sdk, author, description;
-    std::string shellPart, settingsPart, appPart, imePart, filesPart;  // file names in the package; "" none
+    std::string icon;                     // a kit glyph, or "assets/<file>"; "" : see preview::icon
+    std::vector<PreviewShape> preview;    // its square picture; empty: its icon on a tile
+    std::string shellPart, settingsPart, appPart, imePart, filesPart, lockPart, correctorPart, archivePart;  // file names in the package; "" none
     uint32_t permissions = 0;             // Perm bits asked for
     uint32_t events = 0;                  // Event bits
     std::vector<BarWidgetDecl> barWidgets;
     std::vector<DesktopWidgetDecl> desktopWidgets;
     std::vector<BarStyleDecl> barStyles;
+    std::vector<LockScreenDecl> lockScreens;
     std::vector<CommandDecl> commands;
     std::vector<RuleDecl> windowRules;
     std::vector<PageDecl> settingsPages;
@@ -305,7 +404,11 @@ struct Manifest {
     std::vector<FolderDecl> folders;     // with the files permission
     std::vector<FileActionDecl> fileActions;  // entries in Files' menu (need an app part)
     std::vector<NetRule> net;            // with the net permission
+    std::vector<EndpointDecl> endpoints; // with the sockets permission
     std::vector<LanguageDecl> languages; // contributes.languages
+    std::vector<DownloadDecl> downloads; // with a corrector or an input method
+    std::vector<std::string> publishes;  // feed kinds its shell or app part may publish (plugins/feeds.hpp)
+    std::optional<BackgroundDecl> background;
     bool enabledByDefault = false;       // honoured for system packages only (EnabledList::adoptDefaults)
     uint32_t callMs = 0;                 // an app's longest call (limits.callMs, at most 10000); 0: 1 s
     uint32_t memoryMiB = 0;              // 0: the runtime's default (64); shell parts get at most 256, an app at most 4096
@@ -317,6 +420,7 @@ struct Manifest {
     const CommandDecl *command(std::string_view id) const;
     const AppDecl *app(std::string_view id) const;
     const FolderDecl *folder(std::string_view id) const;
+    const EndpointDecl *endpoint(std::string_view id) const;
     const FileActionDecl *fileAction(std::string_view id) const;
     const LanguageDecl *language(std::string_view locale) const;
     std::pair<const LanguageDecl *, const LanguageInputDecl *> inputSource(std::string_view inputId) const;
@@ -361,10 +465,30 @@ std::vector<Package> discover();
 // The folders discover() reads, the user's first (for watching): the user's, the system's, the preinstalled.
 std::vector<std::string> packageRoots();
 std::vector<std::string> systemRoots();        // trusted packages (STILLWATER_SYSTEM_PLUGINS in dev builds first)
-// The offline tier (docs/plugins.md "Offline bars"): a third party's package that is only a shell part
-// with a laid-out bar style and asks no permission but wm-read. It is shown what the bar shows (app
-// ids, titles, the real theme) because it has no way to send any of it out.
-bool offlineBar(const Package &pkg);
+// The lock screen in use, this account's (<config home>/stillwater/lock_screen.conf, "screen=<package>/<id>").
+struct LockChoice {
+    std::string package, screen;  // "" the built-in one
+    bool operator==(const LockChoice &) const = default;
+};
+std::string lockChoicePath();
+LockChoice lockChoice();
+bool setLockChoice(const LockChoice &c);
+// Why a third party's manifest asks for both sides ("" it doesn't): an observing scope, and a way out (a
+// permission in kPermExits, any part but the shell's, a widget that shares with bars, a published feed). Such a package is
+// neither installed nor run (discover()'s error, image::pack/claim/install). The system's own are exempt.
+// A lock screen (parts.lock) may be told what is typed on it: whatever it asks for it is confined, and its
+// package holds no other part (it has no storage either). An input method (parts.ime or an input with
+// ime.kind == "wasm") likewise receives what you type: it is confined and holds no other code part or exits.
+bool hasImePart(const Manifest &m);
+// A corrector (parts.corrector or an input with autocorrect.kind == "wasm") receives the words typed: the same goes for it.
+// `context`: whether one asks for the sentence too.
+bool hasCorrector(const Manifest &m, bool *context = nullptr);
+std::string classConflict(const Manifest &m);
+// Confined: a third party's usable package that asks for an observing scope, is a lock screen, or is an input method.
+// As it can have no way out, it is shown what its scopes name and the real theme. From the manifest, not from what was granted.
+bool confined(const Package &pkg);
+// "confined" or "connected" for third-party usable packages ("" for system or invalid packages).
+std::string packageClass(const Manifest &m, bool isSystem = false);
 std::vector<std::string> preinstalledRoots();  // preinstalled ones (STILLWATER_PREINSTALLED_PLUGINS in dev builds first)
 // The shipped preinstalled folder of `id` ("" none) and its publisher ("" unsigned).
 std::string preinstalledDir(const std::string &id, std::string *publisher = nullptr, std::string *version = nullptr);
@@ -398,6 +522,9 @@ uint64_t dataSize(const std::string &id);
 // A permission bit (one Perm*) in words: its title ("Play audio"), what it allows, a glyph name.
 const char *permTitle(uint32_t bit);
 const char *permDetail(uint32_t bit);
+// The same for one package: on a lock screen a permission gives less (lockActionAllowed, stillwater-lock-view).
+const char *permTitle(uint32_t bit, const Manifest &m);
+const char *permDetail(uint32_t bit, const Manifest &m);
 const char *permIcon(uint32_t bit);
 
 class EnabledList {
@@ -409,9 +536,16 @@ public:
     void enable(const std::string &id, uint32_t perms) { granted_[id] = perms; }
     // With the manifest's hosts approved too (each NetRule::text); none unless perms has PermNet.
     void enable(const std::string &id, uint32_t perms, const std::vector<NetRule> &hosts);
-    void disable(const std::string &id) { granted_.erase(id), folders_.erase(id), hosts_.erase(id), actions_.erase(id); }
+    // With the manifest's hosts and known endpoints: what a consent card showed. Addresses the person gave stay.
+    void enable(const Manifest &m, uint32_t perms);
+    void disable(const std::string &id) { granted_.erase(id), folders_.erase(id), hosts_.erase(id), endpoints_.erase(id), actions_.erase(id); }
     // The manifest's hosts that plugin `id` may reach: listed in `m` AND approved (and PermNet granted).
     std::vector<NetRule> hosts(const Manifest &m) const;
+    // The address endpoint `e` of `m` may connect to now ("" none: not granted, not approved, not given yet), and as a rule.
+    std::string endpoint(const Manifest &m, const std::string &e) const;
+    std::optional<NetRule> endpointRule(const Manifest &m, const std::string &e) const;
+    // The person's address for one that asks ("host:port", parseAddress); "" takes it back.
+    void setEndpoint(const Manifest &m, const std::string &e, const std::string &address);
     // A folder the person granted to plugin `id` (only while it is enabled).
     const FolderGrant *folder(const std::string &id, const std::string &folder) const;
     void setFolder(const std::string &id, const std::string &folder, const FolderGrant &g);
@@ -427,6 +561,12 @@ public:
     std::string publisher(const std::string &id) const;
     void setPublisher(const std::string &id, const std::string &key) { publishers_[id] = key; }
     bool forgetPublisher(const std::string &id) { return publishers_.erase(id) != 0; }
+    // The package's pinned class ("confined" or "connected"), kept across disable and remove-preserving-storage
+    // so a same-publisher update cannot silently switch class and inherit old storage.
+    std::string pluginClass(const std::string &id) const;
+    void setPluginClass(const std::string &id, const std::string &cls);
+    bool forgetPluginClass(const std::string &id) { return classes_.erase(id) != 0; }
+    bool classChanged(const Package &pkg) const;
     const std::map<std::string, uint32_t> &all() const { return granted_; }
     // System packages that ask to be on by default (manifest enabledByDefault: the system's own,
     // such as the scratchpad) are enabled once, with what they ask, the first time they are seen;
@@ -437,8 +577,10 @@ private:
     std::map<std::string, uint32_t> granted_;
     std::map<std::string, std::map<std::string, FolderGrant>> folders_;  // plugin id -> folder id -> grant
     std::map<std::string, std::vector<std::string>> hosts_;              // plugin id -> approved NetRule::text
+    std::map<std::string, std::map<std::string, EndpointGrant>> endpoints_;  // plugin id -> endpoint id -> address
     std::map<std::string, std::vector<std::string>> actions_;            // plugin id -> approved file action ids
     std::map<std::string, std::string> publishers_;                      // plugin id -> key
+    std::map<std::string, std::string> classes_;                         // plugin id -> "confined"|"connected"
     std::vector<std::string> seen_;  // system packages adoptDefaults has looked at
 };
 

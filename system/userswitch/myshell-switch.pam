@@ -4,13 +4,17 @@
 # Written to /etc/pam.d/myshell-switch by stillwater-system-setup, which fills in
 # the distribution's stacks: password-auth (+ postlogin) on Fedora and RHEL,
 # common-auth/-account/-session on Debian, Ubuntu and openSUSE, system-login on Arch.
-auth        substack      @AUTH@
+# The password, never a face or a finger (stillwater-password says why).
+auth        substack      stillwater-password
 # Hands the password to the user's keyring, unlocked when the session opens:
 # oo7 (Fedora 45+), else gnome-keyring. A missing module is skipped ("-");
 # only one of the two is expected to be installed.
 -auth       optional      pam_oo7.so
 -auth       optional      pam_gnome_keyring.so
 @POST@auth        include       postlogin
+# The apps' storage takes the password here where there's no postlogin to do it (its session line
+# is in the distribution's stack once storage's PAM is on; without that this does nothing).
+@NOPOST@-auth       optional      @PAM_MODULE@
 
 account     required      pam_nologin.so
 account     include       @ACCOUNT@

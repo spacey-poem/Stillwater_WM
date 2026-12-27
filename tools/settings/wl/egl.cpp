@@ -1,4 +1,5 @@
 #include "wl/egl.hpp"
+#include "ui/kit/egl_back.hpp"
 #include <GLES2/gl2.h>
 #include <cmath>
 #include <cstring>
@@ -38,29 +39,31 @@ int Egl::bufferAge() const {
     if (w != w_ || h != h_) return 0;
     EGLint age = 0;
     if (!eglQuerySurface(display_, surface_, EGL_BUFFER_AGE_EXT, &age)) return 0;
-    return std::max(0, static_cast<int>(age));
+    return stillwater::ui::kit::backHasSize(display_, surface_, w_, h_) ? std::max(0, static_cast<int>(age)) : 0;
 }
 SkSurface *Egl::begin() {
     const int w = std::max(1, int(std::ceil(wl_.width * wl_.scale)));
     const int h = std::max(1, int(std::ceil(wl_.height * wl_.scale)));
-    const bool fresh = w != w_ || h != h_;
+    const bool fresh = resized_ = w != w_ || h != h_;
     if (fresh) { w_ = w; h_ = h; wl_egl_window_resize(window_, w, h, 0, 0); }
     glViewport(0, 0, w_, h_);
     auto *s = gpu_->begin(1, 0, 0x8058, w_, h_, fresh, true);
     if (!s) throw std::runtime_error("Skia cannot wrap the default framebuffer");
     return s;
 }
-void Egl::swap(SkSurface *s, const std::vector<EGLint> &damageRects) {
-    if (!s) return;
+bool Egl::swap(SkSurface *s, const std::vector<EGLint> &damageRects) {
+    if (!s) return true;
     gpu_->end(s);
+    const bool right = !resized_ || stillwater::ui::kit::backHasSize(display_, surface_, w_, h_);
     if (!damage_ || damageRects.empty()) {
         if (!eglSwapBuffers(display_, surface_))
             throw std::runtime_error("EGL swap failed");
-        return;
+        return right;
     }
     const int count = int(damageRects.size() / 4);
     if (!damage_(display_, surface_, const_cast<EGLint *>(damageRects.data()), count))
         throw std::runtime_error("EGL swap failed");
+    return right;
 }
 Egl::~Egl() {
     gpu_.reset();

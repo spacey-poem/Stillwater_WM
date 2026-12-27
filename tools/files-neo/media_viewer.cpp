@@ -18,8 +18,11 @@
 #include "include/encode/SkPngEncoder.h"
 
 #include "ui/draw_util.hpp"
+#include "ui/glass_panel.hpp"
+#include "media_info.hpp"
 #include "ui/kit/controls.hpp"
 #include "ui/kit/glyphs.hpp"
+#include "ui/kit/menu.hpp"
 #include "ui/kit/paint.hpp"
 #include "ui/skia_gpu.hpp"
 #include "ui/thumbnail.hpp"
@@ -48,6 +51,7 @@ namespace files {
 using namespace kit;
 using stillwater::ui::ThumbnailCache;
 using stillwater::ui::Rgba;
+using stillwater::ui::drawGlassPanel;
 
 namespace {
 
@@ -559,8 +563,42 @@ void MediaViewer::beginVideoLoad() {
     // From an item's page: on from where the page had it
     const double at = (!startAtPath_.empty() && startAtPath_ == currentPath_) ? startAt_ : 0.0;
     startAtPath_.clear();
+    // Subtitle files beside it (movie.srt, movie.en.srt, ...) load with it: mpv's sub-files list
+    // (':'-separated, so a path with ':' is left out).
+    std::string subFiles;
+    sideSubs_ = 0;
+    if (kind_ == "video") {
+        for (const auto &t : media::sideSubtitles(currentPath_, 1)) {
+            if (t.file.empty() || t.file.find(':') != std::string::npos) continue;
+            if (!subFiles.empty()) subFiles += ':';
+            subFiles += t.file;
+            ++sideSubs_;
+        }
+    }
+    player_->setProperty("sub-files", subFiles);
+    subSid_ = subsOn_ ? "auto" : "no";
+    aid_ = 0;
+    trackMenu_ = 0;
+    player_->setProperty("sid", subSid_);
+    player_->setProperty("aid", "auto");
+    probe_.reset();
+    if (kind_ == "video") {
+        auto box = std::make_shared<TrackProbe>();
+        box->path = currentPath_;
+        probe_ = box;
+        std::thread([box, wake = wakeFn_] {
+            media::Video v = media::readVideo(box->path);
+            {
+                std::lock_guard lk(box->mu);
+                box->v = std::move(v);
+                box->done = true;
+            }
+            if (wake) wake();
+        }).detach();
+    }
     player_->load(currentPath_, at, false);
     player_->setVolume(volume_ * 100.0f);
+    player_->setSpeed(videoSpeed_);
     syncInhibitors();
 }
 
@@ -1403,6 +1441,54 @@ void MediaViewer::step(int dir) {
     }
 }
 
+std::vector<media::Track> MediaViewer::subTracks() const {
+    std::vector<media::Track> out;
+    if (!probe_) return out;
+    std::lock_guard lk(probe_->mu);
+    if (!probe_->done || probe_->path != currentPath_) return out;
+    for (const auto &t : probe_->v.subs)
+        if (t.file.find(':') == std::string::npos) out.push_back(t);  // a file with ':' isn't loaded (sub-files)
+    return out;
+}
+
+std::vector<media::Track> MediaViewer::audioTracks() const {
+    if (!probe_) return {};
+    std::lock_guard lk(probe_->mu);
+    if (!probe_->done || probe_->path != currentPath_) return {};
+    return probe_->v.audio;
+}
+
+namespace {
+std::string viewerTrackName(const media::Track &t, const char *noun) {
+    std::string n = media::languageName(t.lang);
+    if (!t.title.empty() && t.title != n) n = n.empty() ? t.title : n + " · " + t.title;
+    if (n.empty() && !t.file.empty()) n = std::filesystem::path(t.file).filename().string();
+    if (n.empty()) n = std::string(noun) + " " + std::to_string(t.id);
+    if (!t.file.empty() && n.find('.') == std::string::npos) {
+        const std::string ext = std::filesystem::path(t.file).extension().string();
+        if (!ext.empty()) n += " (" + ext.substr(1) + ")";
+    }
+    if (t.channels > 0 && t.file.empty()) n += " · " + media::channelsText(t.channels);
+    return n;
+}
+}  // namespace
+
+bool MediaViewer::pointerHidden() const {
+    return open_ && fullscreen_ && kind_ == "video" && player_ && !player_->state().paused && !chromeVisible_;
+}
+
+void MediaViewer::stepVideo(int dir) {
+    for (int i = navIndex_ + dir; i >= 0 && i < int(navList_.size()); i += dir) {
+        if (detectViewerKind(navList_[size_t(i)]) != "video") continue;
+        navIndex_ = i;
+        currentPath_ = navList_[size_t(i)];
+        loadCurrentFile();
+        return;
+    }
+    // No other video that way: the start (left) or stay put (right)
+    if (dir < 0 && player_) player_->seek(0, true);
+}
+
 void MediaViewer::firstFile(bool last) {
     if (navList_.empty()) return;
     navIndex_ = last ? int(navList_.size() - 1) : 0;
@@ -1581,6 +1667,14 @@ bool MediaViewer::key(uint32_t sym, uint32_t mods, const std::string &utf8) {
         } else if (isDocument(kind_)) {
             stepDocFile(-1);
             return true;
+        } else if (kind_ == "video" && player_) {
+            // Within 3 s of the start: the previous video; within 10 s: the start again; else back 10 s
+            const double pos = player_->state().position;
+            if (pos <= 3.0) stepVideo(-1);
+            else if (pos <= 10.0) player_->seek(0, true);
+            else player_->seek(-10.0, false);
+            wakeChrome();
+            return true;
         }
         step(-1);
         return true;
@@ -1594,6 +1688,13 @@ bool MediaViewer::key(uint32_t sym, uint32_t mods, const std::string &utf8) {
             return true;
         } else if (isDocument(kind_)) {
             stepDocFile(1);
+            return true;
+        } else if (kind_ == "video" && player_) {
+            // Within 10 s of the end: the next video; else on 10 s
+            const auto &st = player_->state();
+            if (st.duration > 0.0 && st.position >= st.duration - 10.0) stepVideo(1);
+            else player_->seek(10.0, false);
+            wakeChrome();
             return true;
         }
         step(1);
@@ -1679,6 +1780,12 @@ bool MediaViewer::key(uint32_t sym, uint32_t mods, const std::string &utf8) {
         firstFile(true);
         return true;
     case XKB_KEY_Escape:
+        if (speedMenuOpen_ || trackMenu_) {
+            speedMenuOpen_ = false;
+            trackMenu_ = 0;
+            if (wakeFn_) wakeFn_();
+            return true;
+        }
         if (ocrSelecting_ || ocrPanelOpen_) {
             ocrSelecting_ = false;
             ocrPanelOpen_ = false;
@@ -1934,6 +2041,57 @@ bool MediaViewer::handleUiEvent(const kit::Event &e) {
         } catch (...) {}
         return true;
     }
+    if (e.is("viewer/tb/fill")) {
+        videoFill_ = !videoFill_;
+        if (wakeFn_) wakeFn_();
+        return true;
+    }
+    if (e.is("viewer/tb/subs")) {
+        if (subTracks().size() > 1 || sideSubs_ > 1) {
+            trackMenu_ = trackMenu_ == 1 ? 0 : 1;
+            speedMenuOpen_ = false;
+        } else {
+            subsOn_ = !subsOn_;
+            subSid_ = subsOn_ ? "auto" : "no";
+            if (player_) player_->setSubtitle(subSid_);
+        }
+        if (wakeFn_) wakeFn_();
+        return true;
+    }
+    if (e.is("viewer/tb/audio")) {
+        trackMenu_ = trackMenu_ == 2 ? 0 : 2;
+        speedMenuOpen_ = false;
+        if (wakeFn_) wakeFn_();
+        return true;
+    }
+    if (e.id.rfind("viewer/sid/", 0) == 0) {
+        subSid_ = e.id.substr(11);
+        subsOn_ = subSid_ != "no";
+        if (player_) player_->setSubtitle(subSid_);
+        trackMenu_ = 0;
+        if (wakeFn_) wakeFn_();
+        return true;
+    }
+    if (e.id.rfind("viewer/aid/", 0) == 0) {
+        aid_ = std::atoi(e.id.c_str() + 11);
+        if (player_) player_->setProperty("aid", std::to_string(aid_));
+        trackMenu_ = 0;
+        if (wakeFn_) wakeFn_();
+        return true;
+    }
+    if (e.is("viewer/transport/speed")) {
+        speedMenuOpen_ = !speedMenuOpen_;
+        trackMenu_ = 0;
+        if (wakeFn_) wakeFn_();
+        return true;
+    }
+    if (e.id.rfind("viewer/speed/", 0) == 0) {
+        videoSpeed_ = std::clamp(std::atof(e.id.c_str() + 13), 0.25, 4.0);
+        if (player_) player_->setSpeed(videoSpeed_);
+        speedMenuOpen_ = false;
+        if (wakeFn_) wakeFn_();
+        return true;
+    }
     if (e.is("viewer/tb/fs")) {
         toggleFullscreen();
         return true;
@@ -2002,6 +2160,18 @@ bool MediaViewer::handleUiEvent(const kit::Event &e) {
 bool MediaViewer::button(uint32_t b, bool down, uint32_t serial) {
     if (!open_) return false;
     wakeChrome();
+
+    // A press outside the speed menu (and its pill) only closes it
+    if (trackMenu_ && down && !trackMenuBox_.contains(float(px_), float(py_)) && !trackBtnBox_.contains(float(px_), float(py_))) {
+        trackMenu_ = 0;
+        if (wakeFn_) wakeFn_();
+        return true;
+    }
+    if (speedMenuOpen_ && down && !speedMenuBox_.contains(float(px_), float(py_)) && !speedPillBox_.contains(float(px_), float(py_))) {
+        speedMenuOpen_ = false;
+        if (wakeFn_) wakeFn_();
+        return true;
+    }
 
     if (b == 0x110) { // BTN_LEFT
         if (down) {
@@ -2292,7 +2462,7 @@ void MediaViewer::update() {
 
     // Auto-hide chrome after 2.5s of inactivity
     const uint64_t now = monoMs();
-    bool shouldAutoHide = fullscreen_ || ((kind_ == "video" || kind_ == "audio") && player_ && !player_->state().paused);
+    bool shouldAutoHide = !speedMenuOpen_ && !trackMenu_ && (fullscreen_ || ((kind_ == "video" || kind_ == "audio") && player_ && !player_->state().paused));
     if (shouldAutoHide) {
         if (chromeVisible_ && now - lastPointerMoveMs_ > 2500) {
             chromeVisible_ = false;
@@ -2516,7 +2686,12 @@ void MediaViewer::paintContent(SkCanvas *canvas, kit::Ui &ui, const stillwater::
                     float aspect = float(vidW) / float(vidH);
                     float stageAspect = stageRect.width() / stageRect.height();
                     SkRect dst = stageRect;
-                    if (aspect > stageAspect) {
+                    if (videoFill_ && !heroing) {
+                        // Cover the stage, cropped (clipped below)
+                        const float sc = std::max(stageRect.width() / float(vidW), stageRect.height() / float(vidH));
+                        const float w = float(vidW) * sc, h = float(vidH) * sc;
+                        dst = SkRect::MakeXYWH(stageRect.centerX() - w / 2.0f, stageRect.centerY() - h / 2.0f, w, h);
+                    } else if (aspect > stageAspect) {
                         float h = stageRect.width() / aspect;
                         dst.fTop = stageRect.centerY() - h / 2.0f;
                         dst.fBottom = dst.fTop + h;
@@ -2535,7 +2710,10 @@ void MediaViewer::paintContent(SkCanvas *canvas, kit::Ui &ui, const stillwater::
                         canvas->drawImageRect(vidImg, dst, SkSamplingOptions(SkFilterMode::kLinear), &p);
                         canvas->restore();
                     } else {
+                        canvas->save();
+                        canvas->clipRect(stageRect);
                         canvas->drawImageRect(vidImg, dst, SkSamplingOptions(SkFilterMode::kLinear), &p);
+                        canvas->restore();
                     }
                 }
             }
@@ -2675,6 +2853,9 @@ void MediaViewer::paintContent(SkCanvas *canvas, kit::Ui &ui, const stillwater::
         }
     }
 
+    // The glass panels' ink: black on light glass, white on dark
+    const Rgba ink = theme.dark ? Rgba{1.f, 1.f, 1.f, 1.f} : Rgba{0.f, 0.f, 0.f, 1.f};
+    const U8CPU inkC = theme.dark ? 255 : 0;
     // 5. Overlaid Transport Bar (Video & Audio) - slides off screen to bottom
     if ((kind_ == "video" || kind_ == "audio") && chromeT > 0.001f) {
         const float barH = 56.0f;
@@ -2685,26 +2866,8 @@ void MediaViewer::paintContent(SkCanvas *canvas, kit::Ui &ui, const stillwater::
         const float transRadius = std::min(ui.windowRadius(), barH / 2.0f);
         SkRRect rbar = SkRRect::MakeRectXY(transRect, transRadius, transRadius);
 
-        // Skia backdrop blur with high transparency
-        canvas->save();
-        canvas->clipRRect(rbar, true);
-        auto transBlur = SkImageFilters::Blur(18.0f, 18.0f, SkTileMode::kClamp, nullptr);
-        SkCanvas::SaveLayerRec transSlr(&transRect, nullptr, transBlur.get(), 0);
-        canvas->saveLayer(transSlr);
-
-        SkPaint transBg;
-        transBg.setColor(SkColorSetARGB(uint8_t(130.0f * chromeT), 20, 20, 24));
-        transBg.setAntiAlias(true);
-        canvas->drawPaint(transBg);
-        canvas->restore();
-
-        SkPaint transStroke;
-        transStroke.setStyle(SkPaint::kStroke_Style);
-        transStroke.setStrokeWidth(1.0f);
-        transStroke.setColor(SkColorSetARGB(uint8_t(40.0f * chromeT), 255, 255, 255));
-        transStroke.setAntiAlias(true);
-        canvas->drawRRect(rbar, transStroke);
-        canvas->restore();
+        // The system's glass, with the theme's lens (ui/glass_panel.hpp).
+        drawGlassPanel(canvas, rbar, theme, {.opacity = chromeT, .tint = 0.35f});
 
         const double curPos = player_ ? player_->state().position : 0.0;
         const double dur = player_ ? player_->state().duration : 0.0;
@@ -2723,24 +2886,25 @@ void MediaViewer::paintContent(SkCanvas *canvas, kit::Ui &ui, const stillwater::
         const float playY = transRect.centerY() - 18.0f;
         iconButton(ui, "viewer/transport/play", playX, playY,
                    {.icon = "", .size = 36, .radius = 18.0f,
-                    .iconColor = Rgba{1.f, 1.f, 1.f, 0.95f}, .zoomHover = true,
+                    .iconColor = Rgba{ink.r, ink.g, ink.b, 0.95f}, .zoomHover = true,
                     .tip = playing ? "Pause (Space)" : "Play (Space)"});
 
         const float ppProg = ui.ease("viewer/transport/pp", playing ? 1.0f : 0.0f, "emphasized", true);
         const float ppGlyphSize = 20.0f;
         const Box ppBox{playX + (36.0f - ppGlyphSize) / 2.0f, playY + (36.0f - ppGlyphSize) / 2.0f, ppGlyphSize, ppGlyphSize};
-        drawPlayPause(ui, ppBox, ppProg, false, Rgba{1.f, 1.f, 1.f, 0.95f});
+        drawPlayPause(ui, ppBox, ppProg, false, Rgba{ink.r, ink.g, ink.b, 0.95f});
 
         // Current time
         std::string curTimeStr = formatTime(curPos);
         const float timeBaseline = midBaseline(ui, type::labelMedium.tnum(), transRect.fTop, transRect.height());
-        text(ui, curTimeStr, transRect.fLeft + 56.0f, timeBaseline, type::labelMedium.tnum(), Rgba{1.f, 1.f, 1.f, 0.95f});
+        text(ui, curTimeStr, transRect.fLeft + 56.0f, timeBaseline, type::labelMedium.tnum(), Rgba{ink.r, ink.g, ink.b, 0.95f});
 
         // Seekbar track
         const float timeW = (dur >= 3600.0) ? 65.0f : 45.0f;
         const float durW = (dur >= 3600.0) ? 65.0f : 45.0f;
         const float seekX = transRect.fLeft + 56.0f + timeW + 12.0f;
-        const float seekRight = transRect.fRight - 60.0f - durW;
+        const bool speedPill = kind_ == "video";
+        const float seekRight = transRect.fRight - 60.0f - durW - (speedPill ? 52.0f : 0.0f);
         const float seekW = std::max(20.0f, seekRight - seekX);
         const float seekY = transRect.centerY() - 8.0f;
 
@@ -2749,7 +2913,7 @@ void MediaViewer::paintContent(SkCanvas *canvas, kit::Ui &ui, const stillwater::
 
         thinSlider(ui, "viewer/transport/seek", {seekX, seekY, seekW, 16.0f},
                    {.value = progressFraction, .color = P.primary,
-                    .trackColor = Rgba{1.f, 1.f, 1.f, 0.20f}});
+                    .trackColor = Rgba{ink.r, ink.g, ink.b, 0.20f}});
 
         // Handle interaction with seekbar hover
         if (py_ >= transRect.fTop && py_ <= transRect.fBottom && px_ >= seekX && px_ <= seekRight) {
@@ -2801,7 +2965,21 @@ void MediaViewer::paintContent(SkCanvas *canvas, kit::Ui &ui, const stillwater::
 
         // Duration string
         std::string durStr = formatTime(dur);
-        text(ui, durStr, seekRight + 12.0f, timeBaseline, type::labelMedium.tnum(), Rgba{1.f, 1.f, 1.f, 0.75f});
+        text(ui, durStr, seekRight + 12.0f, timeBaseline, type::labelMedium.tnum(), Rgba{ink.r, ink.g, ink.b, 0.75f});
+
+        // Speed, just left of the volume button
+        if (speedPill) {
+            char sp[16];
+            std::snprintf(sp, sizeof sp, "%g×", videoSpeed_);
+            // A small text pill (44 x 32) that ends 4 px short of the volume button
+            const float pillW = 44.0f, pillX = transRect.fRight - 44.0f - 4.0f - pillW;
+            speedPillBox_ = SkRect::MakeXYWH(pillX, transRect.centerY() - 16.0f, pillW, 32.0f);
+            pillButton(ui, "viewer/transport/speed", pillX, transRect.centerY() - 16.0f,
+                       {.text = sp, .variant = speedMenuOpen_ ? PillVariant::Tonal : PillVariant::Text, .compact = true, .width = pillW});
+            if (!speedMenuOpen_) ui.tip("viewer/transport/speed", "Playback speed");
+        } else {
+            speedMenuOpen_ = false;
+        }
 
         // Volume button with animated MuteUnmute & VolumeLevel glyph morphs played in succession at 2x speed
         const bool isMuted = audioOutputMuted_ || volume_ <= 0.001f;
@@ -2809,7 +2987,7 @@ void MediaViewer::paintContent(SkCanvas *canvas, kit::Ui &ui, const stillwater::
         const float volY = transRect.centerY() - 18.0f;
         iconButton(ui, "viewer/transport/vol", volX, volY,
                    {.icon = "", .size = 36, .radius = 18.0f,
-                    .iconColor = Rgba{1.f, 1.f, 1.f, 0.95f}, .zoomHover = true,
+                    .iconColor = Rgba{ink.r, ink.g, ink.b, 0.95f}, .zoomHover = true,
                     .tip = isMuted ? "Unmute" : "Mute"});
 
         // Since unmute has two levels displayed, play both VolumeMute and VolumeLevel in succession at twice the speed
@@ -2817,7 +2995,7 @@ void MediaViewer::paintContent(SkCanvas *canvas, kit::Ui &ui, const stillwater::
         const float muteT = ui.ease("viewer/transport/vol_mute_t", isMuted ? 0.0f : 1.0f, "emphasized", true);
         const float volGlyphSize = 20.0f;
         const Box volBox{volX + (36.0f - volGlyphSize) / 2.0f, volY + (36.0f - volGlyphSize) / 2.0f, volGlyphSize, volGlyphSize};
-        const Rgba volColor{1.f, 1.f, 1.f, 0.95f};
+        const Rgba volColor{ink.r, ink.g, ink.b, 0.95f};
 
         if (muteT < 0.5f) {
             // First stage at twice the speed: 0.0 to 0.5 maps to progress 0.0 to 1.0 of MuteUnmute
@@ -2827,6 +3005,26 @@ void MediaViewer::paintContent(SkCanvas *canvas, kit::Ui &ui, const stillwater::
             // Second stage at twice the speed: 0.5 to 1.0 maps to progress 0.0 to 1.0 of VolumeLevel
             const float p2 = std::clamp((muteT - 0.5f) * 2.0f, 0.0f, 1.0f);
             drawMorph(ui, Morph::VolumeLevel, volBox, p2, volColor);
+        }
+
+        // The speed menu, above its pill
+        if (speedMenuOpen_ && speedPill) {
+            static constexpr double kSpeeds[] = {0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 3.0, 4.0};
+            const float rowH = 36.0f, menuW = 120.0f, pad = 6.0f;
+            const float menuH = rowH * float(std::size(kSpeeds)) + 2.0f * pad;
+            const float mx = std::min(speedPillBox_.centerX() - menuW / 2.0f, transRect.fRight - menuW);
+            const float my = transRect.fTop - 8.0f - menuH;
+            speedMenuBox_ = SkRect::MakeXYWH(mx, my, menuW, menuH);
+            menuCard(ui, "viewer/speed_menu", {mx, my, menuW, menuH}, radiusMd);
+            for (size_t i = 0; i < std::size(kSpeeds); ++i) {
+                char id[40], label[16];
+                std::snprintf(id, sizeof id, "viewer/speed/%g", kSpeeds[i]);
+                std::snprintf(label, sizeof label, kSpeeds[i] == 1.0 ? "Normal" : "%g×", kSpeeds[i]);
+                menuRow(ui, {mx + pad, my + pad + rowH * float(i), menuW - 2.0f * pad, rowH},
+                        {.id = id, .label = label, .checked = std::abs(kSpeeds[i] - videoSpeed_) < 1e-6});
+            }
+        } else {
+            speedMenuBox_.setEmpty();
         }
     }
 
@@ -2841,31 +3039,13 @@ void MediaViewer::paintContent(SkCanvas *canvas, kit::Ui &ui, const stillwater::
         const float barRadius = std::min(ui.windowRadius(), tbH / 2.0f);
         SkRRect rtb = SkRRect::MakeRectXY(tbRect, barRadius, barRadius);
 
-        // Skia backdrop blur with high transparency
-        canvas->save();
-        canvas->clipRRect(rtb, true);
-        auto tbBlur = SkImageFilters::Blur(18.0f, 18.0f, SkTileMode::kClamp, nullptr);
-        SkCanvas::SaveLayerRec tbSlr(&tbRect, nullptr, tbBlur.get(), 0);
-        canvas->saveLayer(tbSlr);
-
-        SkPaint tbBg;
-        tbBg.setColor(SkColorSetARGB(uint8_t(130.0f * chromeT), 20, 20, 24));
-        tbBg.setAntiAlias(true);
-        canvas->drawPaint(tbBg);
-        canvas->restore();
-
-        SkPaint tbStroke;
-        tbStroke.setStyle(SkPaint::kStroke_Style);
-        tbStroke.setStrokeWidth(1.0f);
-        tbStroke.setColor(SkColorSetARGB(uint8_t(40.0f * chromeT), 255, 255, 255));
-        tbStroke.setAntiAlias(true);
-        canvas->drawRRect(rtb, tbStroke);
-        canvas->restore();
+        // The system's glass, with the theme's lens (ui/glass_panel.hpp).
+        drawGlassPanel(canvas, rtb, theme, {.opacity = chromeT, .tint = 0.35f});
 
         // Back button
         iconButton(ui, "viewer/tb/back", tbRect.fLeft + 8.0f, tbRect.centerY() - 18.0f,
                    {.icon = "arrow_back", .size = 36, .radius = 18.0f,
-                    .iconColor = Rgba{1.f, 1.f, 1.f, 0.95f}, .zoomHover = true, .tip = "Back (Esc)"});
+                    .iconColor = Rgba{ink.r, ink.g, ink.b, 0.95f}, .zoomHover = true, .tip = "Back (Esc)"});
 
         // Left / right buttons to navigate previous or next PDF document (when viewing PDF)
         float leftOffset = 52.0f;
@@ -2881,12 +3061,12 @@ void MediaViewer::paintContent(SkCanvas *canvas, kit::Ui &ui, const stillwater::
 
             iconButton(ui, "viewer/tb/prev_pdf", tbRect.fLeft + 48.0f, tbRect.centerY() - 18.0f,
                        {.icon = "chevron_left", .size = 36, .radius = 18.0f,
-                        .iconColor = (prevPdfIdx >= 0) ? Rgba{1.f, 1.f, 1.f, 0.95f} : Rgba{1.f, 1.f, 1.f, 0.30f},
+                        .iconColor = (prevPdfIdx >= 0) ? Rgba{ink.r, ink.g, ink.b, 0.95f} : Rgba{ink.r, ink.g, ink.b, 0.30f},
                         .zoomHover = (prevPdfIdx >= 0), .tip = (prevPdfIdx >= 0) ? "Previous PDF ([)" : "No previous PDF"});
 
             iconButton(ui, "viewer/tb/next_pdf", tbRect.fLeft + 88.0f, tbRect.centerY() - 18.0f,
                        {.icon = "chevron_right", .size = 36, .radius = 18.0f,
-                        .iconColor = (nextPdfIdx >= 0) ? Rgba{1.f, 1.f, 1.f, 0.95f} : Rgba{1.f, 1.f, 1.f, 0.30f},
+                        .iconColor = (nextPdfIdx >= 0) ? Rgba{ink.r, ink.g, ink.b, 0.95f} : Rgba{ink.r, ink.g, ink.b, 0.30f},
                         .zoomHover = (nextPdfIdx >= 0), .tip = (nextPdfIdx >= 0) ? "Next PDF (])" : "No next PDF"});
             leftOffset = 132.0f;
         } else if (isDocument(kind_)) {
@@ -2901,12 +3081,12 @@ void MediaViewer::paintContent(SkCanvas *canvas, kit::Ui &ui, const stillwater::
 
             iconButton(ui, "viewer/tb/prev_doc", tbRect.fLeft + 48.0f, tbRect.centerY() - 18.0f,
                        {.icon = "chevron_left", .size = 36, .radius = 18.0f,
-                        .iconColor = (prevDocIdx >= 0) ? Rgba{1.f, 1.f, 1.f, 0.95f} : Rgba{1.f, 1.f, 1.f, 0.30f},
+                        .iconColor = (prevDocIdx >= 0) ? Rgba{ink.r, ink.g, ink.b, 0.95f} : Rgba{ink.r, ink.g, ink.b, 0.30f},
                         .zoomHover = (prevDocIdx >= 0), .tip = (prevDocIdx >= 0) ? "Previous Document ([)" : "No previous document"});
 
             iconButton(ui, "viewer/tb/next_doc", tbRect.fLeft + 88.0f, tbRect.centerY() - 18.0f,
                        {.icon = "chevron_right", .size = 36, .radius = 18.0f,
-                        .iconColor = (nextDocIdx >= 0) ? Rgba{1.f, 1.f, 1.f, 0.95f} : Rgba{1.f, 1.f, 1.f, 0.30f},
+                        .iconColor = (nextDocIdx >= 0) ? Rgba{ink.r, ink.g, ink.b, 0.95f} : Rgba{ink.r, ink.g, ink.b, 0.30f},
                         .zoomHover = (nextDocIdx >= 0), .tip = (nextDocIdx >= 0) ? "Next Document (])" : "No next document"});
             leftOffset = 132.0f;
         }
@@ -2930,11 +3110,11 @@ void MediaViewer::paintContent(SkCanvas *canvas, kit::Ui &ui, const stillwater::
             counterStr = std::to_string(navIndex_ + 1) + " of " + std::to_string(navList_.size());
         }
         const float titleBase = midBaseline(ui, type::titleSmall, tbRect.fTop + 6.0f, 20.0f);
-        text(ui, fname, tbRect.fLeft + leftOffset, titleBase, type::titleSmall, Rgba{1.f, 1.f, 1.f, 0.95f});
+        text(ui, fname, tbRect.fLeft + leftOffset, titleBase, type::titleSmall, Rgba{ink.r, ink.g, ink.b, 0.95f});
 
         if (!counterStr.empty()) {
             const float counterBase = midBaseline(ui, type::labelSmall, tbRect.fTop + 26.0f, 16.0f);
-            text(ui, counterStr, tbRect.fLeft + leftOffset, counterBase, type::labelSmall, Rgba{1.f, 1.f, 1.f, 0.65f});
+            text(ui, counterStr, tbRect.fLeft + leftOffset, counterBase, type::labelSmall, Rgba{ink.r, ink.g, ink.b, 0.65f});
         }
 
         // Center tools (Zoom & Rotate & OCR for image)
@@ -2942,7 +3122,7 @@ void MediaViewer::paintContent(SkCanvas *canvas, kit::Ui &ui, const stillwater::
             float toolX = tbRect.centerX() - 110.0f;
             iconButton(ui, "viewer/tb/zoom_out", toolX, tbRect.centerY() - 18.0f,
                        {.icon = "zoom_out", .size = 36, .radius = 18.0f,
-                        .iconColor = Rgba{1.f, 1.f, 1.f, 0.95f}, .zoomHover = true, .tip = "Zoom out (-)"});
+                        .iconColor = Rgba{ink.r, ink.g, ink.b, 0.95f}, .zoomHover = true, .tip = "Zoom out (-)"});
 
             std::string zoomStr = std::to_string(int(std::round(scale_ * 100.0f))) + "%";
             pillButton(ui, "viewer/tb/zoom_reset", toolX + 40.0f, tbRect.centerY() - 16.0f,
@@ -2950,15 +3130,15 @@ void MediaViewer::paintContent(SkCanvas *canvas, kit::Ui &ui, const stillwater::
 
             iconButton(ui, "viewer/tb/zoom_in", toolX + 104.0f, tbRect.centerY() - 18.0f,
                        {.icon = "zoom_in", .size = 36, .radius = 18.0f,
-                        .iconColor = Rgba{1.f, 1.f, 1.f, 0.95f}, .zoomHover = true, .tip = "Zoom in (+)"});
+                        .iconColor = Rgba{ink.r, ink.g, ink.b, 0.95f}, .zoomHover = true, .tip = "Zoom in (+)"});
 
             iconButton(ui, "viewer/tb/rotate", toolX + 144.0f, tbRect.centerY() - 18.0f,
                        {.icon = "rotate_right", .size = 36, .radius = 18.0f,
-                        .iconColor = Rgba{1.f, 1.f, 1.f, 0.95f}, .zoomHover = true, .tip = "Rotate (R)"});
+                        .iconColor = Rgba{ink.r, ink.g, ink.b, 0.95f}, .zoomHover = true, .tip = "Rotate (R)"});
 
             iconButton(ui, "viewer/tb/ocr", toolX + 184.0f, tbRect.centerY() - 18.0f,
                        {.icon = "document_scanner", .variant = ocrSelecting_ ? Variant::Filled : Variant::Standard,
-                        .size = 36, .radius = 18.0f, .iconColor = Rgba{1.f, 1.f, 1.f, 0.95f},
+                        .size = 36, .radius = 18.0f, .iconColor = Rgba{ink.r, ink.g, ink.b, 0.95f},
                         .zoomHover = true, .tip = "OCR Text (T)"});
         } else if (kind_ == "pdf") {
             const bool hasToc = !pdfToc_.empty();
@@ -2968,7 +3148,7 @@ void MediaViewer::paintContent(SkCanvas *canvas, kit::Ui &ui, const stillwater::
             // Page navigation
             iconButton(ui, "viewer/tb/page_prev", toolX, tbRect.centerY() - 18.0f,
                        {.icon = "keyboard_arrow_left", .size = 36, .radius = 18.0f,
-                        .iconColor = (pdfCurrentPage_ > 1) ? Rgba{1.f, 1.f, 1.f, 0.95f} : Rgba{1.f, 1.f, 1.f, 0.30f},
+                        .iconColor = (pdfCurrentPage_ > 1) ? Rgba{ink.r, ink.g, ink.b, 0.95f} : Rgba{ink.r, ink.g, ink.b, 0.30f},
                         .zoomHover = (pdfCurrentPage_ > 1), .tip = "Previous page (PgUp / Up)"});
             toolX += 40.0f;
 
@@ -2979,14 +3159,14 @@ void MediaViewer::paintContent(SkCanvas *canvas, kit::Ui &ui, const stillwater::
 
             iconButton(ui, "viewer/tb/page_next", toolX, tbRect.centerY() - 18.0f,
                        {.icon = "keyboard_arrow_right", .size = 36, .radius = 18.0f,
-                        .iconColor = (pdfCurrentPage_ < pdfPageCount_) ? Rgba{1.f, 1.f, 1.f, 0.95f} : Rgba{1.f, 1.f, 1.f, 0.30f},
+                        .iconColor = (pdfCurrentPage_ < pdfPageCount_) ? Rgba{ink.r, ink.g, ink.b, 0.95f} : Rgba{ink.r, ink.g, ink.b, 0.30f},
                         .zoomHover = (pdfCurrentPage_ < pdfPageCount_), .tip = "Next page (PgDn / Down)"});
             toolX += 44.0f;
 
             // Zoom out, Zoom pill, Zoom in
             iconButton(ui, "viewer/tb/zoom_out", toolX, tbRect.centerY() - 18.0f,
                        {.icon = "zoom_out", .size = 36, .radius = 18.0f,
-                        .iconColor = Rgba{1.f, 1.f, 1.f, 0.95f}, .zoomHover = true, .tip = "Zoom out (-)"});
+                        .iconColor = Rgba{ink.r, ink.g, ink.b, 0.95f}, .zoomHover = true, .tip = "Zoom out (-)"});
             toolX += 40.0f;
 
             std::string zoomStr = std::to_string(int(std::round(scale_ * 100.0f))) + "%";
@@ -2996,20 +3176,20 @@ void MediaViewer::paintContent(SkCanvas *canvas, kit::Ui &ui, const stillwater::
 
             iconButton(ui, "viewer/tb/zoom_in", toolX + 40.0f, tbRect.centerY() - 18.0f,
                        {.icon = "zoom_in", .size = 36, .radius = 18.0f,
-                        .iconColor = Rgba{1.f, 1.f, 1.f, 0.95f}, .zoomHover = true, .tip = "Zoom in (+)"});
+                        .iconColor = Rgba{ink.r, ink.g, ink.b, 0.95f}, .zoomHover = true, .tip = "Zoom in (+)"});
             toolX += 40.0f;
 
             // Rotate
             iconButton(ui, "viewer/tb/rotate", toolX + 40.0f, tbRect.centerY() - 18.0f,
                        {.icon = "rotate_right", .size = 36, .radius = 18.0f,
-                        .iconColor = Rgba{1.f, 1.f, 1.f, 0.95f}, .zoomHover = true, .tip = "Rotate (R)"});
+                        .iconColor = Rgba{ink.r, ink.g, ink.b, 0.95f}, .zoomHover = true, .tip = "Rotate (R)"});
             toolX += 40.0f;
 
             // Contents (if present)
             if (hasToc) {
                 iconButton(ui, "viewer/tb/contents", toolX + 40.0f, tbRect.centerY() - 18.0f,
                            {.icon = "menu_book", .variant = pdfTocOpen_ ? Variant::Filled : Variant::Standard,
-                            .size = 36, .radius = 18.0f, .iconColor = Rgba{1.f, 1.f, 1.f, 0.95f},
+                            .size = 36, .radius = 18.0f, .iconColor = Rgba{ink.r, ink.g, ink.b, 0.95f},
                             .zoomHover = true, .tip = "Table of Contents"});
                 toolX += 40.0f;
             }
@@ -3017,7 +3197,7 @@ void MediaViewer::paintContent(SkCanvas *canvas, kit::Ui &ui, const stillwater::
             // OCR
             iconButton(ui, "viewer/tb/ocr", toolX + 40.0f, tbRect.centerY() - 18.0f,
                        {.icon = "document_scanner", .variant = ocrSelecting_ ? Variant::Filled : Variant::Standard,
-                        .size = 36, .radius = 18.0f, .iconColor = Rgba{1.f, 1.f, 1.f, 0.95f},
+                        .size = 36, .radius = 18.0f, .iconColor = Rgba{ink.r, ink.g, ink.b, 0.95f},
                         .zoomHover = true, .tip = "OCR Text (T)"});
         } else if (isDocument(kind_)) {
             float toolsW = (kind_ == "markdown" ? 220.0f : 180.0f);
@@ -3027,7 +3207,7 @@ void MediaViewer::paintContent(SkCanvas *canvas, kit::Ui &ui, const stillwater::
                 iconButton(ui, "viewer/tb/md_view_mode", toolX, tbRect.centerY() - 18.0f,
                            {.icon = docMdFormatted_ ? "code" : "menu_book",
                             .variant = docMdFormatted_ ? Variant::Filled : Variant::Standard,
-                            .size = 36, .radius = 18.0f, .iconColor = Rgba{1.f, 1.f, 1.f, 0.95f},
+                            .size = 36, .radius = 18.0f, .iconColor = Rgba{ink.r, ink.g, ink.b, 0.95f},
                             .zoomHover = true,
                             .tip = docMdFormatted_ ? "View Raw Source (Ctrl+M)" : "View Formatted Markdown (Ctrl+M)"});
                 toolX += 40.0f;
@@ -3035,7 +3215,7 @@ void MediaViewer::paintContent(SkCanvas *canvas, kit::Ui &ui, const stillwater::
 
             iconButton(ui, "viewer/tb/doc_zoom_out", toolX, tbRect.centerY() - 18.0f,
                        {.icon = "zoom_out", .size = 36, .radius = 18.0f,
-                        .iconColor = Rgba{1.f, 1.f, 1.f, 0.95f}, .zoomHover = true, .tip = "Decrease font size (-)"});
+                        .iconColor = Rgba{ink.r, ink.g, ink.b, 0.95f}, .zoomHover = true, .tip = "Decrease font size (-)"});
             toolX += 40.0f;
 
             std::string fontPillStr = std::to_string(int(docFontSize_)) + " px";
@@ -3045,20 +3225,87 @@ void MediaViewer::paintContent(SkCanvas *canvas, kit::Ui &ui, const stillwater::
 
             iconButton(ui, "viewer/tb/doc_zoom_in", toolX, tbRect.centerY() - 18.0f,
                        {.icon = "zoom_in", .size = 36, .radius = 18.0f,
-                        .iconColor = Rgba{1.f, 1.f, 1.f, 0.95f}, .zoomHover = true, .tip = "Increase font size (+)"});
+                        .iconColor = Rgba{ink.r, ink.g, ink.b, 0.95f}, .zoomHover = true, .tip = "Increase font size (+)"});
             toolX += 40.0f;
 
             iconButton(ui, "viewer/tb/doc_copy", toolX, tbRect.centerY() - 18.0f,
                        {.icon = "content_copy", .size = 36, .radius = 18.0f,
-                        .iconColor = Rgba{1.f, 1.f, 1.f, 0.95f}, .zoomHover = true,
+                        .iconColor = Rgba{ink.r, ink.g, ink.b, 0.95f}, .zoomHover = true,
                         .tip = "Copy text / selection (Ctrl+C)"});
         }
 
-        // Right tools: Fullscreen button
+        // Right tools: for a video, subtitles and fill; then full screen
+        SkRect subsBtn = SkRect::MakeEmpty(), audioBtn = SkRect::MakeEmpty();
+        std::vector<media::Track> subTracks, audTracks;
+        if (kind_ == "video") {
+            // From the right: full screen, fill, subtitles (its own or files beside it), sound tracks (2 or more)
+            subTracks = this->subTracks();
+            audTracks = audioTracks();
+            float bx = tbRect.fRight - 124.0f;
+            if (sideSubs_ > 0 || !subTracks.empty()) {
+                const std::string sid = player_ ? player_->state().sid : std::string();
+                const bool showing = subsOn_ && !sid.empty() && sid != "no" && sid != "false";
+                const bool menu = subTracks.size() > 1 || sideSubs_ > 1;
+                subsBtn = SkRect::MakeXYWH(bx, tbRect.centerY() - 18.0f, 36.0f, 36.0f);
+                iconButton(ui, "viewer/tb/subs", bx, tbRect.centerY() - 18.0f,
+                           {.icon = showing ? "subtitles" : "subtitles_off",
+                            .variant = (showing || trackMenu_ == 1) ? Variant::Filled : Variant::Standard, .size = 36, .radius = 18.0f,
+                            .iconColor = Rgba{ink.r, ink.g, ink.b, 0.95f}, .zoomHover = true,
+                            .tip = trackMenu_ == 1 ? "" : menu ? "Subtitles" : (subsOn_ ? "Hide subtitles" : "Show subtitles")});
+                bx -= 40.0f;
+            }
+            if (audTracks.size() > 1) {
+                audioBtn = SkRect::MakeXYWH(bx, tbRect.centerY() - 18.0f, 36.0f, 36.0f);
+                iconButton(ui, "viewer/tb/audio", bx, tbRect.centerY() - 18.0f,
+                           {.icon = "audiotrack", .variant = trackMenu_ == 2 ? Variant::Filled : Variant::Standard,
+                            .size = 36, .radius = 18.0f, .iconColor = Rgba{ink.r, ink.g, ink.b, 0.95f}, .zoomHover = true,
+                            .tip = trackMenu_ == 2 ? "" : "Sound track"});
+            }
+            trackBtnBox_ = trackMenu_ == 1 ? subsBtn : trackMenu_ == 2 ? audioBtn : SkRect::MakeEmpty();
+            if (trackMenu_ && trackBtnBox_.isEmpty()) trackMenu_ = 0;
+            iconButton(ui, "viewer/tb/fill", tbRect.fRight - 84.0f, tbRect.centerY() - 18.0f,
+                       {.icon = videoFill_ ? "fit_screen" : "aspect_ratio", .size = 36, .radius = 18.0f,
+                        .iconColor = Rgba{ink.r, ink.g, ink.b, 0.95f}, .zoomHover = true,
+                        .tip = videoFill_ ? "Fit the video" : "Fill the screen (crops)"});
+        }
+        // Fullscreen button
         iconButton(ui, "viewer/tb/fs", tbRect.fRight - 44.0f, tbRect.centerY() - 18.0f,
                    {.icon = fullscreen_ ? "fullscreen_exit" : "fullscreen", .size = 36, .radius = 18.0f,
-                    .iconColor = Rgba{1.f, 1.f, 1.f, 0.95f}, .zoomHover = true,
+                    .iconColor = Rgba{ink.r, ink.g, ink.b, 0.95f}, .zoomHover = true,
                     .tip = gallery_ ? "Leave full screen (Esc)" : fullscreen_ ? "Exit fullscreen (F)" : "Fullscreen (F)"});
+    }
+
+    // The subtitles / sound tracks menu, under its toolbar button
+    if (trackMenu_ && kind_ == "video" && chromeT > 0.001f && !trackBtnBox_.isEmpty()) {
+        struct Row { std::string id, label; bool checked; };
+        std::vector<Row> rows;
+        if (trackMenu_ == 1) {
+            const bool off = subSid_ == "no";
+            rows.push_back({"viewer/sid/no", "Off", off});
+            const auto subs = subTracks();
+            const std::string cur = player_ ? player_->state().sid : std::string();
+            for (size_t i = 0; i < subs.size(); ++i) {
+                const std::string sid = std::to_string(subs[i].id);
+                rows.push_back({"viewer/sid/" + sid, viewerTrackName(subs[i], "Subtitles"), !off && cur == sid});
+            }
+        } else {
+            const auto aud = audioTracks();
+            for (size_t i = 0; i < aud.size(); ++i) {
+                const bool cur = aid_ ? aud[i].id == aid_ : (i == 0);
+                rows.push_back({"viewer/aid/" + std::to_string(aud[i].id), viewerTrackName(aud[i], "Track"), cur});
+            }
+        }
+        const float rowH = 36.0f, menuW = 240.0f, pad = 6.0f;
+        const float menuH = rowH * float(rows.size()) + 2.0f * pad;
+        const float mx = std::clamp(trackBtnBox_.centerX() - menuW / 2.0f, 16.0f, float(winW) - 16.0f - menuW);
+        const float my = trackBtnBox_.fBottom + 16.0f;
+        trackMenuBox_ = SkRect::MakeXYWH(mx, my, menuW, menuH);
+        menuCard(ui, "viewer/track_menu", {mx, my, menuW, menuH}, radiusMd);
+        for (size_t i = 0; i < rows.size(); ++i)
+            menuRow(ui, {mx + pad, my + pad + rowH * float(i), menuW - 2.0f * pad, rowH},
+                    {.id = rows[i].id, .label = rows[i].label, .checked = rows[i].checked});
+    } else {
+        trackMenuBox_.setEmpty();
     }
 
     // 7. Table of Contents drawer for PDF (if open and TOC present)
@@ -3079,46 +3326,28 @@ void MediaViewer::paintContent(SkCanvas *canvas, kit::Ui &ui, const stillwater::
         const float tocRadius = std::min(ui.windowRadius(), 16.0f);
         SkRRect rtoc = SkRRect::MakeRectXY(tocRect, tocRadius, tocRadius);
 
-        // Skia backdrop blur with high transparency
-        canvas->save();
-        canvas->clipRRect(rtoc, true);
-        auto tocBlur = SkImageFilters::Blur(18.0f, 18.0f, SkTileMode::kClamp, nullptr);
-        SkCanvas::SaveLayerRec tocSlr(&tocRect, nullptr, tocBlur.get(), 0);
-        canvas->saveLayer(tocSlr);
-
-        SkPaint tocBg;
-        tocBg.setColor(SkColorSetARGB(uint8_t(165.0f * tocT), 20, 20, 24));
-        tocBg.setAntiAlias(true);
-        canvas->drawPaint(tocBg);
-        canvas->restore();
-
-        SkPaint tocStroke;
-        tocStroke.setStyle(SkPaint::kStroke_Style);
-        tocStroke.setStrokeWidth(1.0f);
-        tocStroke.setColor(SkColorSetARGB(uint8_t(45.0f * tocT), 255, 255, 255));
-        tocStroke.setAntiAlias(true);
-        canvas->drawRRect(rtoc, tocStroke);
-        canvas->restore();
+        // The system's glass, with the theme's lens (ui/glass_panel.hpp).
+        drawGlassPanel(canvas, rtoc, theme, {.opacity = tocT, .tint = 0.55f});
 
         // Header: "Contents" + count badge + close button
         const float hBase = midBaseline(ui, type::titleSmall, tocRect.fTop + 10.0f, 26.0f);
-        text(ui, "Contents", tocRect.fLeft + 16.0f, hBase, type::titleSmall, Rgba{1.f, 1.f, 1.f, 0.95f});
+        text(ui, "Contents", tocRect.fLeft + 16.0f, hBase, type::titleSmall, Rgba{ink.r, ink.g, ink.b, 0.95f});
 
         std::string countStr = std::to_string(pdfToc_.size()) + " sections";
         SkRect countPill = SkRect::MakeXYWH(tocRect.fLeft + 94.0f, tocRect.fTop + 13.0f, 78.0f, 20.0f);
         SkPaint countPillBg;
         countPillBg.setAntiAlias(true);
-        countPillBg.setColor(SkColorSetARGB(40, 255, 255, 255));
+        countPillBg.setColor(SkColorSetARGB(40, inkC, inkC, inkC));
         canvas->drawRoundRect(countPill, 10.0f, 10.0f, countPillBg);
         const float countBase = midBaseline(ui, type::labelSmall, countPill.fTop, countPill.height());
-        text(ui, countStr, countPill.centerX(), countBase, type::labelSmall, Rgba{1.f, 1.f, 1.f, 0.70f}, Align::Center);
+        text(ui, countStr, countPill.centerX(), countBase, type::labelSmall, Rgba{ink.r, ink.g, ink.b, 0.70f}, Align::Center);
 
         iconButton(ui, "viewer/toc/close", tocRect.fRight - 38.0f, tocRect.fTop + 8.0f,
-                   {.icon = "close", .size = 30, .radius = 15.0f, .iconColor = Rgba{1.f, 1.f, 1.f, 0.85f},
+                   {.icon = "close", .size = 30, .radius = 15.0f, .iconColor = Rgba{ink.r, ink.g, ink.b, 0.85f},
                     .zoomHover = true, .tip = "Close outline (Esc)"});
 
         SkPaint sepPaint;
-        sepPaint.setColor(SkColorSetARGB(30, 255, 255, 255));
+        sepPaint.setColor(SkColorSetARGB(30, inkC, inkC, inkC));
         canvas->drawLine(tocRect.fLeft + 14.0f, tocRect.fTop + 46.0f, tocRect.fRight - 14.0f, tocRect.fTop + 46.0f, sepPaint);
 
         SkRect listClip = SkRect::MakeLTRB(tocRect.fLeft, tocRect.fTop + 50.0f, tocRect.fRight, tocRect.fBottom - 10.0f);
@@ -3142,7 +3371,7 @@ void MediaViewer::paintContent(SkCanvas *canvas, kit::Ui &ui, const stillwater::
                     if (isCurrent) {
                         rowBg.setColor(SkColorSetARGB(60, 64, 150, 255));
                     } else {
-                        rowBg.setColor(SkColorSetARGB(30, 255, 255, 255));
+                        rowBg.setColor(SkColorSetARGB(30, inkC, inkC, inkC));
                     }
                     canvas->drawRRect(rrow, rowBg);
                 }
@@ -3160,13 +3389,13 @@ void MediaViewer::paintContent(SkCanvas *canvas, kit::Ui &ui, const stillwater::
                 SkRect badgeRect = SkRect::MakeXYWH(rowRect.fRight - 46.0f, rowRect.centerY() - 11.0f, 38.0f, 22.0f);
                 SkPaint badgeBg;
                 badgeBg.setAntiAlias(true);
-                badgeBg.setColor(isCurrent ? SkColorSetARGB(80, 64, 150, 255) : SkColorSetARGB(30, 255, 255, 255));
+                badgeBg.setColor(isCurrent ? SkColorSetARGB(80, 64, 150, 255) : SkColorSetARGB(30, inkC, inkC, inkC));
                 canvas->drawRoundRect(badgeRect, 6.0f, 6.0f, badgeBg);
 
                 const float badgeBase = midBaseline(ui, type::labelSmall.tnum(), badgeRect.fTop, badgeRect.height());
                 std::string pStr = std::to_string(item.page);
                 text(ui, pStr, badgeRect.centerX(), badgeBase, type::labelSmall.tnum(),
-                     isCurrent ? Rgba{0.45f, 0.75f, 1.0f, 1.0f} : Rgba{1.f, 1.f, 1.f, 0.80f}, Align::Center);
+                     isCurrent ? Rgba{0.45f, 0.75f, 1.0f, 1.0f} : Rgba{ink.r, ink.g, ink.b, 0.80f}, Align::Center);
 
                 // Section title with indentation and safe clipping so it never bleeds over page badge
                 float indent = std::clamp(float(item.level) * 14.0f, 0.0f, 42.0f);
@@ -3177,7 +3406,7 @@ void MediaViewer::paintContent(SkCanvas *canvas, kit::Ui &ui, const stillwater::
                     canvas->clipRect(titleClip);
                     const float textBase = midBaseline(ui, type::bodyMedium, rowRect.fTop, rowRect.height());
                     text(ui, item.title, titleX, textBase,
-                         type::bodyMedium, isCurrent ? Rgba{0.5f, 0.8f, 1.0f, 1.0f} : Rgba{1.f, 1.f, 1.f, 0.92f});
+                         type::bodyMedium, isCurrent ? Rgba{0.5f, 0.8f, 1.0f, 1.0f} : Rgba{ink.r, ink.g, ink.b, 0.92f});
                     canvas->restore();
                 }
             }
@@ -3194,7 +3423,7 @@ void MediaViewer::paintContent(SkCanvas *canvas, kit::Ui &ui, const stillwater::
             SkRect thumbRect = SkRect::MakeXYWH(tocRect.fRight - 6.0f, thumbY, 3.0f, thumbH);
             SkPaint thumbPaint;
             thumbPaint.setAntiAlias(true);
-            thumbPaint.setColor(SkColorSetARGB(80, 255, 255, 255));
+            thumbPaint.setColor(SkColorSetARGB(80, inkC, inkC, inkC));
             canvas->drawRoundRect(thumbRect, 1.5f, 1.5f, thumbPaint);
         }
 

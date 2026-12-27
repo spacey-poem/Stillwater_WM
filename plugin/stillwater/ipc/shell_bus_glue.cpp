@@ -242,7 +242,7 @@ void Interface::privacyResolve(const svc::PrivacyUse &u, svc::PrivacyEntry &e, s
     e.sandbox = svc::sandboxOf(u.pid, &sandboxApp);
     std::vector<const Window *> windows;
     int windowPid = 0;
-    for (int p = u.pid, depth = 0; p > 1 && p != ::getpid() && depth < 8 && windows.empty(); p = svc::parentPid(p), ++depth) {
+    for (int p = u.pid, depth = 0; p > 1 && p != int(host.corePid()) && depth < 8 && windows.empty(); p = svc::parentPid(p), ++depth) {
         for (auto &[id, w] : world.windows)
             if (int(w.pid) == p && w.mapped()) windows.push_back(&w);
         if (!windows.empty()) windowPid = p;

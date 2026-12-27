@@ -15,6 +15,7 @@
 
 #include <cmath>
 #include <cstring>
+#include <optional>
 
 namespace stillwater::ui::kit {
 
@@ -158,6 +159,49 @@ void hoverRipple(Ui &ui, const std::string &id, Box b, float radius, Rgba color,
     }
 }
 
+// ── What the components say to assistive technology ─────────────────────────────
+
+Access accessOf(const LineEdit &e, const std::string &name, bool focused, bool dots) {
+    Access a;
+    a.role = dots ? Role::Password : Role::Entry;
+    a.name = name;
+    a.states = accIf(focused, kAccFocused);
+    size_t caret = std::min(e.cursor, e.text.size());
+    if (dots) {
+        // Its length, as the dots on the screen tell it: never the text.
+        for (size_t i = 0; i < e.text.size(); ++i) {
+            if ((static_cast<unsigned char>(e.text[i]) & 0xC0) == 0x80) continue;
+            if (i < caret) a.caret += 3;
+            a.text += "•";
+        }
+    } else {
+        a.text = e.text, a.caret = caret;
+    }
+    if (e.all) a.selTo = a.text.size();
+    return a;
+}
+
+namespace {
+void describeButton(Ui &ui, const std::string &id, Box b, bool enabled, const std::string &name, bool checkable = false, bool checked = false) {
+    if (!ui.access()) return;
+    Access a;
+    a.role = checkable ? Role::Toggle : Role::Button;
+    a.name = name;
+    a.states = accIf(!enabled, kAccDisabled) | accIf(checkable, kAccCheckable) | accIf(checkable && checked, kAccChecked);
+    ui.describe(id, b, std::move(a));
+}
+
+void describeSlider(Ui &ui, const std::string &id, Box b, bool enabled, const AccessRange &r, std::string says = {}) {
+    if (!ui.access()) return;
+    Access a;
+    a.role = Role::Slider;
+    a.description = std::move(says);  // "2 h", where the number alone doesn't tell
+    a.states = accIf(!enabled, kAccDisabled);
+    a.range = r;
+    ui.describe(id, b, std::move(a));
+}
+}  // namespace
+
 // ── IconButton ──────────────────────────────────────────────────────────────────
 
 void iconButton(Ui &ui, const std::string &id, float x, float y, const IconButtonSpec &s) {
@@ -248,6 +292,7 @@ void iconButton(Ui &ui, const std::string &id, float x, float y, const IconButto
     }
     glyph(ui, face, b.cx(), b.cy(), iconSize, fade(ink, clamp01(opacity)), s.fill, 400, rot, scale);
     ui.tip(id, s.tip);
+    describeButton(ui, id, b, s.enabled, {}, s.checkable, s.checked);
 }
 
 // ── PillButton ──────────────────────────────────────────────────────────────────
@@ -311,6 +356,7 @@ float pillButton(Ui &ui, const std::string &id, float x, float y, const PillSpec
         cx += 18 + space2;
     }
     text(ui, s.text, cx, midBaseline(ui, f, b.y, h), f, content);
+    describeButton(ui, id, b, s.enabled, s.text);
     return w;
 }
 
@@ -332,6 +378,12 @@ void toggleSwitch(Ui &ui, const std::string &id, float x, float y, bool checked,
     const float wash = ui.ease(id + "#state", prs ? statePressed : hov ? stateHover : 0.f, "quick");
     if (wash > 0.001f) circle(ui, x + tx + tw / 2, b.cy(), 20, fade(checked ? P.primary : P.colorOnSurface, wash));
     circle(ui, x + tx + tw / 2, b.cy(), maxf(0, tw / 2), checked ? P.colorOnPrimary : P.outline);
+    if (ui.access()) {
+        Access a;
+        a.role = Role::Toggle;
+        a.states = kAccCheckable | accIf(checked, kAccChecked) | accIf(!enabled, kAccDisabled);
+        ui.describe(id, b, std::move(a), !takesPointer);
+    }
 }
 
 // ── Chip ────────────────────────────────────────────────────────────────────────
@@ -363,6 +415,7 @@ float chip(Ui &ui, const std::string &id, float x, float y, const ChipSpec &s) {
         cx += 18 + space2;
     }
     text(ui, s.text, cx, midBaseline(ui, type::labelLarge, y, 32), type::labelLarge, sel ? content : P.colorOnSurface);
+    describeButton(ui, id, b, s.enabled, s.text, s.checkable, s.selected);
     return w;
 }
 
@@ -389,6 +442,7 @@ void playButton(Ui &ui, const std::string &id, float x, float y, const PlaySpec 
     const Box iconBox{b.cx() - iconSize / 2.f, b.cy() - iconSize / 2.f, iconSize, iconSize};
     drawPlayPause(ui, iconBox, prog, s.loading, content);
     c->restore();
+    describeButton(ui, id, b, s.enabled, s.playing ? "Pause" : "Play");
 }
 
 // ── ThinSlider ──────────────────────────────────────────────────────────────────
@@ -405,6 +459,7 @@ void thinSlider(Ui &ui, const std::string &id, Box b, const ThinSliderSpec &s) {
     const Rgba trackColor = s.trackColor ? *s.trackColor : fade(P.colorOnSurface, 0.14f);
     // The MouseArea: 4 px past the line above and below.
     const bool hov = s.enabled && ui.hit(id, {b.x, b.y - 4, b.w, b.h + 8}, 0, kDrag);
+    describeSlider(ui, id, b, s.enabled, {.to = 1, .value = clamp01(s.value)});
     const bool prs = s.enabled && ui.pressed(id);
     const bool moving = s.enabled && ui.dragging(id);
     auto at = [&](float px) { return clamp01((px - b.x) / maxf(1, b.w)); };
@@ -491,6 +546,8 @@ void seekBar(Ui &ui, const std::string &id, Box b, const SeekBarSpec &s) {
     const Palette &P = ui.pal();
     const SliderRange &r = s.range;
     const bool hov = s.enabled && ui.hit(id, b, 0, kDrag);
+    describeSlider(ui, id, b, s.enabled, {r.from, r.to, r.step, r.value, kSliderPad + kHandle / 2},
+                   s.scaleText && ui.access() ? s.scaleText(r.value) : std::string());
     const bool prs = s.enabled && ui.pressed(id);
     const float availW = b.w - 2 * kSliderPad, left = b.x + kSliderPad;
     const float vp = visualPos(r);
@@ -587,6 +644,9 @@ void seekBar(Ui &ui, const std::string &id, Box b, const SeekBarSpec &s) {
     };
     const std::string hiTxt = formatTick(ticks.back());
     const float hiLeft = std::max(-kSliderPad, std::min(availW + kSliderPad - textWidth(ui, hiTxt, hiF), hiAtX - textWidth(ui, hiTxt, hiF) / 2));
+    // A scale that only shows under the pointer isn't read out.
+    std::optional<Ui::Quiet> quiet;
+    if (!(s.enabled && s.scaleAlways)) quiet.emplace(ui);
     float prevRight = -1e9f;
     for (size_t ti = 0; ti < ticks.size(); ++ti) {
         const float v = ticks[ti];
@@ -608,6 +668,7 @@ void seekBar(Ui &ui, const std::string &id, Box b, const SeekBarSpec &s) {
             const std::string tickId = id + "/tick/" + vbuf;
             const bool tickHov = ui.hit(tickId, {left + lx0 - 4.f, rowY - 2.f, tw0 + 8.f, 18.f}, 4.f, kClick);
             hovK = ui.ease(tickId + "#hov", tickHov ? 1.f : 0.f, "standard");
+            describeButton(ui, tickId, {left + lx0 - 4.f, rowY - 2.f, tw0 + 8.f, 18.f}, true, t);
         }
         const bool selected = !s.scaleMarks.empty() && std::fabs(r.value - v) <= selTol;
         const float selK = s.scaleMarks.empty() ? 0.f : ui.ease(id + "/tick#sel" + t, selected ? 1.f : 0.f, "standard");
@@ -635,6 +696,7 @@ void levelSlider(Ui &ui, const std::string &id, Box b, const LevelSliderSpec &s)
     const Palette &P = ui.pal();
     const SliderRange &r = s.range;
     const bool hov = s.enabled && ui.hit(id, b, 0, kDrag);
+    describeSlider(ui, id, b, s.enabled, {r.from, r.to, r.step, r.value, kSliderPad + kHandle / 2});
     const bool prs = s.enabled && ui.pressed(id);
     const bool dragged = prs && ui.dragging(id);
     const bool active = s.enabled && (hov || prs);
@@ -816,6 +878,7 @@ void searchField(Ui &ui, const std::string &id, Box b, const LineEdit &e, const 
     const float radius = ui.shapeRadius(b.h);
     // Hover darkens the outline (a field takes no state layer: it is for typing in).
     const bool hov = ui.hit(id, b, radius, kClick | kNoHover);
+    if (ui.access()) ui.describe(id, b, accessOf(e, s.placeholder, s.focused, false));
     const float hv = ui.ease(id + "#hover", hov && !s.focused ? 1.f : 0.f, "quick");
     const Rgba rest = fade(P.colorOnSurface, P.dark ? 0.06f : 0.10f);
     rect(ui, b, radius, P.dark ? P.surfaceContainerLow : P.surfaceContainerLowest, s.focused ? 2.f : 1.f,
@@ -881,6 +944,8 @@ void textField(Ui &ui, const std::string &id, Box b, const LineEdit &e, const Te
     constexpr Font f{15, 400};
     constexpr float kDot = 11, kRadius = 16;
     ui.hit(id, b, kRadius, kClick | kNoHover);
+    // Shown or not, a password is told as dots.
+    if (ui.access()) ui.describe(id, b, accessOf(e, s.placeholder, s.focused, s.password));
     fill(ui, b, kRadius, P.surfaceContainerLow);
     stroke(ui, b, kRadius, s.focused || s.error ? 2.f : 1.f, s.error ? P.errorColor : s.focused ? P.primary : P.outlineVariant);
     float x0 = b.x + 16;
@@ -913,6 +978,7 @@ void textField(Ui &ui, const std::string &id, Box b, const LineEdit &e, const Te
         const Box rb{b.right() - 8 - 28, b.cy() - 14, 28, 28};
         ui.hit(id + "/reveal", rb, 14, kClick | kNoHover);
         glyph(ui, ui.pressed(id + "/reveal") ? "visibility_off" : "visibility", rb.cx(), rb.cy(), 20, P.colorOnSurfaceVariant);
+        describeButton(ui, id + "/reveal", rb, true, "Show the password");
     }
 }
 
@@ -961,6 +1027,13 @@ float segmented(Ui &ui, const std::string &id, float x, float y, const std::vect
         layer.zoomHover = zoomHover;
         stateLayer(ui, sid, sb, sb.h / 2, fg, layer);
         ui.tip(sid, sg.tip);
+        if (ui.access()) {
+            Access a;
+            a.role = Role::Radio;
+            a.name = sg.label;
+            a.states = kAccCheckable | accIf(sel, kAccChecked);
+            ui.describe(sid, sb, std::move(a));
+        }
         float content = 0;
         const float lw = sg.label.empty() ? 0.f : textWidth(ui, sg.label, type::labelLarge);
         if (!sg.icon.empty()) content += 18;
@@ -1044,6 +1117,7 @@ float swapButton(Ui &ui, const std::string &id, float x, float y, const SwapSpec
         text(ui, txt, fx, midBaseline(ui, type::labelMedium, y, h), type::labelMedium, ink);
     }
     c->restore();
+    describeButton(ui, id, b, true, s.text);
     return w;
 }
 
@@ -1071,6 +1145,13 @@ Box listRow(Ui &ui, const std::string &id, Box b, const ListRowSpec &s) {
     layer.flags = s.flags;
     stateLayer(ui, id, b, s.radius, content, layer);
 
+    if (ui.access()) {
+        Access a;
+        a.role = Role::ListItem;
+        a.name = s.text;
+        a.states = accIf(!s.enabled, kAccDisabled) | accIf(s.selected || s.checked, kAccSelectable | kAccSelected);
+        ui.describe(id, b, std::move(a));
+    }
     Opacity op(ui, b, s.enabled ? 1.f : disabledContent);
     const bool rtl = isRtl();
     const float dirStart = rtl ? -1.f : 1.f;
@@ -1101,6 +1182,9 @@ Box listRow(Ui &ui, const std::string &id, Box b, const ListRowSpec &s) {
     if (s.image) {
         const float lx = place(startX, dirStart, 20.f);
         ui.canvas()->drawImageRect(s.image, SkRect::MakeXYWH(lx, b.cy() - 10, 20, 20), SkSamplingOptions(SkFilterMode::kLinear, SkMipmapMode::kLinear));
+        startX += dirStart * space3;
+    } else if (s.ownIcon) {
+        place(startX, dirStart, 20.f);
         startX += dirStart * space3;
     } else if (!s.icon.empty()) {
         const Rgba normalIcon = s.destructive ? P.errorColor : P.colorOnSurfaceVariant;
@@ -1257,6 +1341,15 @@ void scrollBar(Ui &ui, const std::string &id, Box b, const ScrollBarSpec &s) {
 
     const float hitR = (s.horizontal ? b.h : b.w) * 0.5f;
     const bool hov = s.enabled && ui.hit(id, b, hitR, kClick | kDrag | kNoHover);
+    if (ui.access()) {
+        Access a;
+        a.role = Role::ScrollBar;
+        a.name = s.horizontal ? "Scroll sideways" : "Scroll";
+        a.states = accIf(!s.enabled, kAccDisabled);
+        // Its press goes by the thumb: whoever owns it answers a new value (never a press).
+        a.range = {0, maxOff, s.viewport * 0.8f, off, 0, !s.horizontal};
+        ui.describe(id, b, std::move(a));
+    }
     const bool prs = s.enabled && ui.pressed(id);
     const float active = ui.ease(id + "#active", prs ? 1.f : hov ? 0.5f : 0.f, "quick");
 

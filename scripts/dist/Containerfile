@@ -17,7 +17,7 @@ RUN dnf -y install epel-release dnf-plugins-core \
         diffutils findutils which binutils \
         wayland-devel libxkbcommon-devel libinput-devel systemd-devel libseat-devel \
         mesa-libgbm-devel libdrm-devel mesa-libEGL-devel libglvnd-devel pixman-devel \
-        cairo-devel pango-devel pam-devel libxcrypt-devel pulseaudio-libs-devel libcurl-devel \
+        cairo-devel pango-devel pam-devel libxcrypt-devel pulseaudio-libs-devel pipewire-devel libcurl-devel \
         sqlite-devel libsecret-devel glib2-devel freetype-devel fontconfig-devel harfbuzz-devel \
         libpng-devel libwebp-devel zlib-devel expat-devel libbpf-devel openssl-devel \
  && dnf clean all
@@ -54,11 +54,12 @@ RUN curl -fsSL -o /tmp/wl.tar.xz https://gitlab.freedesktop.org/wayland/wayland/
 # run time, from whatever mpv the user's distribution has). mpv 0.41.0; a .pc for pkg_check_modules.
 ARG MPV_TAG=v0.41.0
 RUN mkdir -p /usr/local/include/mpv /usr/local/lib/pkgconfig && cd /usr/local/include/mpv \
- && for h in client.h render.h render_gl.h; do curl -fsSLO https://raw.githubusercontent.com/mpv-player/mpv/${MPV_TAG}/include/mpv/$h; done \
+ && for h in client.h render.h render_gl.h stream_cb.h; do curl -fsSLO https://raw.githubusercontent.com/mpv-player/mpv/${MPV_TAG}/include/mpv/$h; done \
  && printf '%s\n' \
       '3c073236a09cb456c6e80587d5523c8771c32fb22ca014e0f99cc3d43905b75c  client.h' \
       '192691941602052f00df0587f126246c48785a1cf21de68d22a92ea1908d1c55  render.h' \
-      '48662c0ed9872a14dd9e1684105c97f69f94a0414709c254c5d372adc41d2e69  render_gl.h' | sha256sum -c --quiet \
+      '48662c0ed9872a14dd9e1684105c97f69f94a0414709c254c5d372adc41d2e69  render_gl.h' \
+      '188e58b6d14383e15a5dffdc4ecebbdfbf2e412b9c099ff21b571f747a8ce32d  stream_cb.h' | sha256sum -c --quiet \
  && printf 'prefix=/usr/local\nincludedir=${prefix}/include\n\nName: mpv\nDescription: mpv client API (headers only)\nVersion: 2.5.0\nCflags: -I${includedir}\nLibs:\n' > /usr/local/lib/pkgconfig/mpv.pc
 
 # Rust, its wasm32 target (the system plugin packages) and wasm-tools.

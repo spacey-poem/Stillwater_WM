@@ -4,6 +4,7 @@
 //! live blurs, which need everything under them drawn first.
 
 pub mod blur;
+pub mod cover;
 pub mod drawstats;
 pub mod elements;
 pub mod gputime;
@@ -91,14 +92,14 @@ struct Slot {
     /// Over a slidebox crop: the screen-fixed part of the windows layer
     /// (a dock layer), blurred in screen space (`Fx::fixed`).
     backdrop_fixed: FxTexture,
+    /// Over both: what is in flight above the bars (`Fx::motion`).
+    backdrop_motion: FxTexture,
     /// Zoomed out: the blur of the room round the shrunken desktop, under
     /// the cached glass (`glass_room`), and its capture.
     backdrop_room: FxTexture,
     room: Option<blur::LiveBlur>,
-    /// What the glass was last frame, and the switch still fading in from
-    /// another source (the one it came from, when it began).
-    glass_last: Glass,
-    fade: Option<(Glass, Instant)>,
+    /// Which blurs the glass shows, and how far it is on its way to others.
+    glass_mix: Option<GlassMix>,
     live: Option<blur::LiveBlur>,
     /// Cached reflection-only bloom (`!transmits`) baked into an offscreen
     /// texture, reused across translations and alpha fades.
@@ -127,15 +128,56 @@ impl Default for Slot {
             backdrop_live: FxTexture::default().in_bucket(B::Glass),
             backdrop_far: FxTexture::default().in_bucket(B::Glass),
             backdrop_fixed: FxTexture::default().in_bucket(B::Glass),
+            backdrop_motion: FxTexture::default().in_bucket(B::Glass),
             backdrop_room: FxTexture::default().in_bucket(B::Glass),
             room: None,
-            glass_last: Glass::default(),
-            fade: None,
+            glass_mix: None,
             live: None,
             baked_bloom: None,
             compose: None,
         }
     }
+}
+
+/// A share on its way between 0 and 1. Turned round midway it goes back
+/// from where it is: `x` runs evenly in time, what is shown is eased.
+#[derive(Clone, Copy)]
+struct Share {
+    x0: f32,
+    to: f32,
+    since: Instant,
+}
+
+impl Share {
+    fn at(to: f32) -> Self {
+        Share { x0: to, to, since: Instant::now() }
+    }
+    fn x(&self) -> f32 {
+        let gone = self.since.elapsed().as_secs_f32() / GLASS_FADE.as_secs_f32();
+        if self.to >= self.x0 { (self.x0 + gone).min(self.to) } else { (self.x0 - gone).max(self.to) }
+    }
+    fn aim(&mut self, to: f32, animate: bool) {
+        if !animate {
+            *self = Share::at(to);
+        } else if to != self.to {
+            *self = Share { x0: self.x(), to, since: Instant::now() };
+        }
+    }
+    fn moving(&self) -> bool {
+        self.x() != self.to
+    }
+    fn shown(&self) -> f32 {
+        let x = self.x();
+        x * x * (3.0 - 2.0 * x)
+    }
+}
+
+/// What a glass is made of: the desktop picture, near or `far` (the popouts'
+/// blur), and over it how much of what else is under it (`live`).
+#[derive(Clone, Copy)]
+struct GlassMix {
+    far: Share,
+    live: Share,
 }
 
 /// Where the thing's glass comes from.
@@ -210,6 +252,14 @@ pub struct Fx {
     /// every glass it meets each frame. Its own tracker, screen space.
     pub fixed: blur::WindowPicture,
     pub fixed_damage: windows_damage::WindowsDamage,
+    /// The stand-ins of what is in flight (glass_view, MS_GLASS_ONLY: a
+    /// window's picture on its way into or out of the bar, blurred once by
+    /// the plugin and moved with it), laid together and never blurred here.
+    /// The bars' glass has them on top of the other two; the glass of what is
+    /// in flight over the bars doesn't: it would show the flight itself.
+    /// Screen space, its own tracker.
+    pub motion: blur::WindowPicture,
+    pub motion_damage: windows_damage::WindowsDamage,
     /// Draws that tracker's activity, and the blur boxes, over the screen
     /// (Settings > Experiments, `msg damage-overlay`, `msg blur-boxes`).
     pub damage_overlay: windows_damage::DamageOverlay,
@@ -268,10 +318,61 @@ pub struct Fx {
     /// front are the cursor's: a frame where only the pointer moved swaps
     /// those and reuses the rest (`FrameInput::cursor_only`).
     last_frame: HashMap<String, (Vec<OutputElement>, usize)>,
-    /// Shared half-res composite of DesktopPicture + WindowPicture (+ fixed)
-    /// for `slidebox && far` live blooms: (tex, combo_serial, (desktop, far), out_size, drawn_rects).
-    far_bloom_shared: Option<(GlesTexture, u64, (bool, bool), Size<i32, Physical>, Vec<Rectangle<i32, Physical>>)>,
+    /// Shared half-res composite of DesktopPicture + WindowPicture (+ fixed,
+    /// + motion) for `slidebox && far` live blooms, by (desktop, in flight):
+    /// (tex, combo_serial, out_size, drawn_rects).
+    far_bloom_shared: HashMap<(bool, bool), (GlesTexture, u64, Size<i32, Physical>, Vec<Rectangle<i32, Physical>>)>,
+    /// The full-screen window that covers each output, as last composed (cover.rs).
+    covers: HashMap<String, cover::Cover>,
+    /// Why one didn't, and in how many frames (Fx::note_miss).
+    misses: Vec<(String, u32)>,
+    /// Something covered is seen again (State::plugin_iteration asks for the frame that shows it anew).
+    pub uncovered: bool,
+    /// This composes frames for captures: hidden windows (Wm::capture_hidden)
+    /// are a plain fill, so nothing blurred over them shows them either.
+    redact: bool,
+    /// The effect state of those frames (compose_redacted), made with the
+    /// first one: its blurs must never be mixed with the screen's.
+    redacted: Option<Box<Fx>>,
 }
+
+/// How a desk looks: the interface's settings for the drawing, traded with it (desks.rs). The wallpaper as made
+/// already, so that it is there at once.
+pub struct Look {
+    pub gaps: i32,
+    pub radius: f32,
+    pub style: stillwater_common::motion::Style,
+    pub effects: stillwater_common::ipc::Effects,
+    pub tuning: stillwater_common::ipc::Tuning,
+    blur: BlurConfig,
+    shadow: ShadowConfig,
+    rim: RimConfig,
+    lens: LensConfig,
+    grain: [f32; 3],
+    wallpaper_path: String,
+    wallpapers: HashMap<(i32, i32), Option<wallpaper::Wallpaper>>,
+}
+
+impl Look {
+    pub fn new(cfg: &Config) -> Look {
+        Look {
+            gaps: cfg.gaps,
+            radius: cfg.corner_radius as f32,
+            style: cfg.motion_style,
+            effects: cfg.effects,
+            tuning: cfg.tuning(),
+            blur: cfg.blur.clone(),
+            shadow: cfg.shadow.clone(),
+            rim: cfg.rim.clone(),
+            lens: LensConfig::default(),
+            grain: NO_GRAIN,
+            wallpaper_path: cfg.wallpaper.clone(),
+            wallpapers: HashMap::new(),
+        }
+    }
+}
+
+const NO_GRAIN: [f32; 3] = [0.0, 1.0, 0.4];
 
 struct CachedScene {
     scene: Vec<Entry>,
@@ -296,6 +397,8 @@ impl Fx {
             windows_damage: windows_damage::WindowsDamage::default(),
             fixed: blur::WindowPicture::default(),
             fixed_damage: windows_damage::WindowsDamage::default(),
+            motion: blur::WindowPicture::plain(),
+            motion_damage: windows_damage::WindowsDamage::stand_ins(),
             damage_overlay: windows_damage::DamageOverlay::default(),
             blur_boxes: windows_damage::BlurBoxes::default(),
             desktop_elements: HashSet::new(),
@@ -303,7 +406,7 @@ impl Fx {
             shadow_cfg: cfg.shadow.clone(),
             rim_cfg: cfg.rim.clone(),
             lens_cfg: LensConfig::default(),
-            grain: [0.0, 1.0, 0.4],
+            grain: NO_GRAIN,
             desktop_remade: false,
             fading: false,
             slots: HashMap::new(),
@@ -324,7 +427,12 @@ impl Fx {
             uniform_scratch: Vec::with_capacity(48),
             scene_cache: HashMap::new(),
             last_frame: HashMap::new(),
-            far_bloom_shared: None,
+            far_bloom_shared: HashMap::new(),
+            covers: HashMap::new(),
+            misses: Vec::new(),
+            uncovered: false,
+            redact: false,
+            redacted: None,
         }
     }
 
@@ -348,35 +456,32 @@ impl Fx {
         self.slots.entry(key).or_default()
     }
 
-    /// The glass of `key` is `now` this frame: the source it is still
-    /// fading in from and how far (0..1) `now` has come, if it just
-    /// switched between the desktop picture and the live blur. To or from
-    /// no glass at all is instant, as is everything with animations off.
-    fn glass_fade(&mut self, key: u64, now: Glass, animate: bool) -> (Option<Glass>, f32) {
+    /// The glass of `key` is to be this far and this live: what it shows of
+    /// each this frame. A glass that wasn't there is at once what it is to be
+    /// (or goes on from another's: `glass_from`), as is any with animations off.
+    fn glass_mix(&mut self, key: u64, far: bool, live: bool, animate: bool) -> (f32, f32) {
+        // A capture is one frame: nothing has faded in for it.
+        let animate = animate && !self.redact;
+        let (far, live) = (far as u8 as f32, live as u8 as f32);
         let slot = self.slot(key);
-        let last = std::mem::replace(&mut slot.glass_last, now);
-        if animate && last != now && now != Glass::None {
-            let from = if last == Glass::None {
-                if now == Glass::Live { Some(Glass::Cached) } else { None }
-            } else {
-                Some(last)
-            };
-            if let Some(from) = from {
-                slot.fade = Some((from, Instant::now()));
-            } else {
-                slot.fade = None;
-            }
-        } else if !animate || now == Glass::None {
-            slot.fade = None;
-        }
-        let Some((from, t0)) = slot.fade else { return (None, 1.0) };
-        let t = t0.elapsed().as_secs_f32() / GLASS_FADE.as_secs_f32();
-        if t >= 1.0 {
-            slot.fade = None;
-            return (None, 1.0);
-        }
-        self.fading = true;
-        (Some(from), t * t * (3.0 - 2.0 * t))
+        let mix = slot.glass_mix.get_or_insert_with(|| GlassMix { far: Share::at(far), live: Share::at(live) });
+        mix.far.aim(far, animate);
+        mix.live.aim(live, animate);
+        let mix = *mix;
+        self.fading |= mix.far.moving() || mix.live.moving();
+        (mix.far.shown(), mix.live.shown())
+    }
+
+    /// `to`'s glass goes on from what `from`'s shows now (glass_from in
+    /// plugin.h: one thing drawn in another's place).
+    pub fn glass_from(&mut self, to: u64, from: u64) {
+        let Some(mix) = self.slots.get(&from).and_then(|s| s.glass_mix) else { return };
+        self.slots.entry(to).or_default().glass_mix = Some(mix);
+        // (Kept until the output that shows it has drawn it.)
+        match self.slot_owner.get(&from).copied() {
+            Some(o) => self.slot_owner.insert(to, o),
+            None => self.slot_owner.remove(&to),
+        };
     }
 
     /// The blur map a cached glass reads: the wallpaper picture for the
@@ -399,7 +504,25 @@ impl Fx {
         scene::z_of(&self.shadow_cfg, level::CHROME) - 1e-3
     }
 
+    /// The bars' and popouts' height: what is lower is what their live glass
+    /// is over, a window carried or on its way into a bar too (they fly
+    /// above CHROME, and under the bar).
+    fn ui_z(&self) -> f32 {
+        scene::z_of(&self.shadow_cfg, level::POPOUT) - 2e-2
+    }
+
     /// A new wallpaper path (the plugin's wallpaper_set): every size is made again. True if it changed.
+    pub fn swap_look(&mut self, l: &mut Look) {
+        use std::mem::swap;
+        swap(&mut self.blur_cfg, &mut l.blur);
+        swap(&mut self.shadow_cfg, &mut l.shadow);
+        swap(&mut self.rim_cfg, &mut l.rim);
+        swap(&mut self.lens_cfg, &mut l.lens);
+        swap(&mut self.grain, &mut l.grain);
+        swap(&mut self.wallpaper_path, &mut l.wallpaper_path);
+        swap(&mut self.wallpapers, &mut l.wallpapers);
+    }
+
     pub fn set_wallpaper(&mut self, path: &str) -> bool {
         if self.wallpaper_path == path {
             return false;
@@ -478,6 +601,7 @@ impl Fx {
 }
 
 /// What one output's frame is built from.
+#[derive(Clone, Copy)]
 pub struct FrameInput<'a> {
     pub output: &'a Output,
     pub output_geo: Rectangle<i32, Logical>,
@@ -729,6 +853,8 @@ struct GlassLook {
     bloom: Option<(f32, f32)>,
     /// On the desktop plane (samples wallpaper blur rather than the full desktop blur).
     desktop: bool,
+    /// At the bars' height (`Fx::ui_z`): its live glass crops the window picture.
+    ui: bool,
     /// High above the windows (`Fx::far_z`): its cached glass and bloom
     /// read the far desktop picture.
     far: bool,
@@ -766,6 +892,7 @@ impl GlassLook {
             bloom: None,
             desktop: false,
             far: false,
+            ui: false,
             spans: Vec::new(),
             edge: None,
         }
@@ -1078,8 +1205,8 @@ macro_rules! cast_hints {
     };
 }
 
-/// How long the glass takes to change source (desktop picture <-> live blur).
-const GLASS_FADE: Duration = Duration::from_millis(180);
+/// How long the glass takes from one blur to another, all the way (GlassMix).
+const GLASS_FADE: Duration = Duration::from_millis(360);
 
 struct Ctx<'a> {
     renderer: &'a mut GlesRenderer,
@@ -1101,13 +1228,19 @@ struct Ctx<'a> {
     compose_fn: Option<(crate::plugin::ComposeFn, *mut std::ffi::c_void)>,
     composes: Vec<Compose>,
     /// Where the windows layer starts and ends in `items` (after the
-    /// desktop picture's elements; before the first chrome-height entry):
+    /// desktop picture's elements; before the first entry at the bars' height):
     /// what the window picture holds. Set on the primary output only.
     desktop_end: Option<usize>,
     ui_start: Option<usize>,
     /// The windows layer's items that are fixed to the screen (unmoved by
     /// a slide): kept out of the camera's picture, in `Fx::fixed`.
     fixed: HashSet<usize>,
+    /// The items in flight over the bars (after `ui_start`, at a height below theirs).
+    motion: HashSet<usize>,
+    /// The windows layer's items the bars' glass is not to see (they have a
+    /// stand-in), and the stand-ins, which are drawn nowhere else.
+    unseen: HashSet<usize>,
+    stand_ins: Vec<OutputElement>,
     /// Whom each effect slot key is for (an app id, a layer's namespace),
     /// filled only while a blur trace records.
     names: HashMap<u64, String>,
@@ -1117,6 +1250,8 @@ struct Ctx<'a> {
     /// The declared outline of the entry being drawn (`entry`), for its
     /// content's programs.
     edge_now: Option<std::sync::Arc<scene::EdgeOutline>>,
+    /// The entry being drawn is the full-screen window that covers the output.
+    still: bool,
     cached_looks: Option<Vec<Vec<GlassLook>>>,
     new_looks: Vec<Vec<GlassLook>>,
 }
@@ -1341,30 +1476,30 @@ impl Ctx<'_> {
 
     fn glass(&mut self, g: &GlassLook) {
         let alpha = g.alpha * g.fx_alpha;
+        if g.glass == Glass::None {
+            if let Some(s) = self.fx.slots.get_mut(&g.key) {
+                s.glass_mix = None;
+            }
+        }
         if !self.wm.effects.blur || g.glass == Glass::None || g.opaque || alpha <= 0.01 {
             return;
         }
-        // The cached picture at its depth: near for windows, far above them.
-        let cached = if g.far { Glass::Far } else { Glass::Cached };
-        if g.glass != Glass::None {
-            self.glass_room(g, alpha);
+        self.glass_room(g, alpha);
+        // The desktop picture at its depth, near for windows, far above them,
+        // is always there; what else is under a live glass goes over it (the
+        // slidebox). As the item changes height or material each fades.
+        let (far, live) = self.fx.glass_mix(g.key, g.far, g.glass == Glass::Live, self.wm.effects.animations);
+        // Two layers that together cover exactly `alpha`, the far one's share
+        // of it `far`: drawn at `alpha` both, translucent glass got denser
+        // halfway through a fade.
+        if far < 1.0 {
+            self.glass_from(g, Glass::Cached, alpha * (1.0 - far) / (1.0 - alpha * far).max(1e-3));
         }
-        if g.glass == Glass::Live {
-            // Slidebox: desktop blur is always drawn underneath (crossfading
-            // between the depths as the item changes height).
-            let (from, mix) = self.fx.glass_fade(g.key, cached, self.wm.effects.animations);
-            if let Some(from) = from {
-                self.glass_from(g, from, alpha);
-            }
-            self.glass_from(g, cached, alpha * mix);
-            self.glass_from(g, Glass::Live, alpha);
-        } else {
-            let now = if g.glass == Glass::Cached { cached } else { g.glass };
-            let (from, mix) = self.fx.glass_fade(g.key, now, self.wm.effects.animations);
-            if let Some(from) = from {
-                self.glass_from(g, from, alpha);
-            }
-            self.glass_from(g, now, alpha * mix);
+        if far > 0.0 {
+            self.glass_from(g, Glass::Far, alpha * far);
+        }
+        if live > 0.0 {
+            self.glass_from(g, Glass::Live, alpha * live);
         }
     }
 
@@ -1471,7 +1606,7 @@ impl Ctx<'_> {
                     return;
                 }
                 let (edge, _) = self.edge_uniforms(g, (rect.loc.x as f32, rect.loc.y as f32));
-                self.items.push(Item::Live { key: g.key, rect, radius, alpha, shape, extent, edge, far: g.far });
+                self.items.push(Item::Live { key: g.key, rect, radius, alpha, shape, extent, edge, far: g.ui });
             }
             Glass::Cached | Glass::Far => {
                 let tone = self.fx.tone_uniforms();
@@ -1738,7 +1873,7 @@ fn bloom_subpixel_shift(baked: &[Uniform<'_>], now: &[Uniform<'_>], max_shift: f
             self.items.push(Item::LiveBloom {
                 key: g.key,
                 desktop: g.desktop,
-                far: g.far,
+                far: g.ui,
                 area,
                 alpha,
                 program,
@@ -1790,6 +1925,7 @@ fn bloom_subpixel_shift(baked: &[Uniform<'_>], now: &[Uniform<'_>], max_shift: f
                     let need = Size::<i32, Buffer>::from((area.size.w.max(1), area.size.h.max(1)));
                     let pooled = blur::bucket(need);
                     let tex_opt = match slot.baked_bloom.take() {
+                        _ if !blur::time_for(pooled) => None,
                         Some(b) if b.tex.size() == pooled => Some(b.tex),
                         Some(b) => {
                             fx.tex_pool.release(b.tex);
@@ -1898,6 +2034,13 @@ fn bloom_subpixel_shift(baked: &[Uniform<'_>], now: &[Uniform<'_>], max_shift: f
         clip: bool,
         outline: Option<Outline>,
     ) -> (Vec<OutputElement>, Vec<OutputElement>) {
+        if self.fx.redact {
+            if let Some(id) = self.wm.find_toplevel(surface).filter(|id| self.wm.capture_hidden.contains(id)) {
+                // Its pop-ups (menus, completions) are left out altogether.
+                let (r, rr) = if clip { (intersect(rect, clip_box), radius) } else { (rect, 0.0) };
+                return (self.redacted_box(id, r, rr, alpha), Vec::new());
+            }
+        }
         let scale = self.scale;
         // Cut to an outline: its bounds are the clip box, `clip_box` its box.
         let body = clip_box;
@@ -1917,7 +2060,8 @@ fn bloom_subpixel_shift(baked: &[Uniform<'_>], now: &[Uniform<'_>], max_shift: f
         // at its own size (Wm::land), where it is drawn 1:1 as before.
         let corner = Point::<f64, Physical>::from((rect[0] as f64 * scale, rect[1] as f64 * scale));
         let on_grid = (corner.x - corner.x.round()).abs() < 0.01 && (corner.y - corner.y.round()).abs() < 0.01;
-        let exact = (fx_subpixel() && !(on_grid && whole)).then_some(corner);
+        // (At rest over the whole screen, a smaller picture is only scaled up: the monitor may do that.)
+        let exact = (fx_subpixel() && !(on_grid && (whole || self.still))).then_some(corner);
         let (sx, sy) = if whole && exact.is_none() { (1.0, 1.0) } else { (sx, sy) };
         let origin = Point::<i32, Physical>::from((corner.x.round() as i32, corner.y.round() as i32));
         // Surface origin before the rescale: the geometry corner on `origin`.
@@ -2010,6 +2154,38 @@ fn bloom_subpixel_shift(baked: &[Uniform<'_>], now: &[Uniform<'_>], max_shift: f
         (out, popups)
     }
 
+    /// What a capture shows of a window hidden from it: a plain dark box.
+    fn redacted_box(&mut self, key: u64, r: [f32; 4], radius: f32, alpha: f32) -> Vec<OutputElement> {
+        let Some(program) = self.fx.shaders.as_ref().map(|s| s.rounded_rect.clone()) else { return Vec::new() };
+        if r[2] < 0.5 || r[3] < 0.5 {
+            return Vec::new();
+        }
+        let radius = if self.wm.effects.rounding { radius } else { 0.0 };
+        let area = logical_area(r, 0.0);
+        let slot = self.fx.slot(key + (6 << 40));
+        slot.tint.set_opaque(None);
+        slot.tint.update(&program, area, alpha, &rect_uniforms([0.08, 0.08, 0.09, 1.0], radius, r, area, self.scale));
+        vec![OutputElement::Pixel(slot.tint.clone())]
+    }
+
+    /// Black over the whole output, under a full-screen window.
+    fn black(&mut self, cover: Option<&mut cover::Cover>) {
+        let (Some(program), Some(cover)) = (self.fx.shaders.as_ref().map(|s| s.rounded_rect.clone()), cover) else { return };
+        let r = [0.0, 0.0, self.out_size.w as f32 / self.scale as f32, self.out_size.h as f32 / self.scale as f32];
+        let area = logical_area(r, 0.0);
+        let slot = self.fx.slot(cover.window + (7 << 40));
+        slot.tint.set_opaque(Some(area));
+        slot.tint.update(&program, area, 1.0, &rect_uniforms([0.0, 0.0, 0.0, 1.0], 0.0, r, area, self.scale));
+        let e = OutputElement::Pixel(slot.tint.clone());
+        self.push(e);
+        cover.backed = true;
+    }
+
+    /// Whether this frame must not show window `id`.
+    fn redacts(&self, id: u64) -> bool {
+        self.fx.redact && self.wm.capture_hidden.contains(&id)
+    }
+
     /// Pushes front-first elements bottom first.
     fn push_all(&mut self, elements: Vec<OutputElement>) {
         for e in elements.into_iter().rev() {
@@ -2065,7 +2241,12 @@ fn bloom_subpixel_shift(baked: &[Uniform<'_>], now: &[Uniform<'_>], max_shift: f
                 let cut = e.content_cut();
                 match e.content_clip {
                     Some((c, cr)) => self.surface_tree_in(&surface, geo, e.rect, c, cr, e.alpha * e.content_alpha, true, cut),
-                    None => self.surface_tree(&surface, geo, e.rect, e.radius, e.alpha * e.content_alpha, e.clip),
+                    // (Covering its output, cut to its own edges: only if it draws past them. Uncut, it can go to the monitor.)
+                    None => {
+                        let clip = e.clip && !(self.still && geo.contains_rect(w.window.bbox()));
+                        let cut = cut.filter(|_| clip);
+                        self.surface_tree_in(&surface, geo, e.rect, e.rect, e.radius, e.alpha * e.content_alpha, clip, cut)
+                    }
                 }
             }
             What::Layer { surface, geo, .. } => {
@@ -2079,13 +2260,19 @@ fn bloom_subpixel_shift(baked: &[Uniform<'_>], now: &[Uniform<'_>], max_shift: f
             }
             What::Closing(c) => {
                 let Some(c) = self.wm.closing.get(*c) else { return };
-                (vec![self.snapshot_element(c.fx_key, &c.texture, c.serial, e.rect, e.radius, e.alpha * e.content_alpha)], Vec::new())
+                if self.redacts(c.win) {
+                    (self.redacted_box(c.fx_key, e.rect, e.radius, e.alpha * e.content_alpha), Vec::new())
+                } else {
+                    (vec![self.snapshot_element(c.fx_key, &c.texture, c.serial, e.rect, e.radius, e.alpha * e.content_alpha)], Vec::new())
+                }
             }
             What::ClosingLayer(c) => {
                 let Some(c) = self.wm.closing_layers.get(*c) else { return };
                 (vec![self.snapshot_element(c.fx_key, &c.texture, c.serial, e.rect, e.radius, e.alpha * e.content_alpha)], Vec::new())
             }
             What::Node(id) => (self.node_content(*id, e), Vec::new()),
+            // The input method's candidates are what is being typed there.
+            What::ImPopup(_) if self.wm.focus.is_some_and(|f| self.redacts(f)) => return,
             What::Lock(s) | What::ImPopup(s) => {
                 let geo = Rectangle::from_size((e.rect[2].round() as i32, e.rect[3].round() as i32).into());
                 let s = s.clone();
@@ -2211,6 +2398,7 @@ fn bloom_subpixel_shift(baked: &[Uniform<'_>], now: &[Uniform<'_>], max_shift: f
                 let mut g = GlassLook::new(bkey, brect, bradius, e.alpha, e.z, e.zoom, glass);
                 g.desktop = e.desktop;
                 g.far = !e.desktop && e.z >= self.fx.far_z();
+                g.ui = !e.desktop && e.z.max(e.stack()) >= self.fx.ui_z();
                 g.outline = e.outline;
                 // A declared outline: the body it outlines (one of several,
                 // the islands), drawn through the shaped programs.
@@ -2298,6 +2486,12 @@ fn bloom_subpixel_shift(baked: &[Uniform<'_>], now: &[Uniform<'_>], max_shift: f
         let r = e.rect;
         let radius = if self.wm.effects.rounding { e.radius } else { 0.0 };
         let mut out = Vec::new();
+        let hidden = n.private || n.view.is_some_and(|(src, _)| self.wm.nodes.get(&src).is_some_and(|s| s.private));
+        if self.fx.redact && hidden {
+            // An overlay card in a capture: its body (a shrunk one's is smaller than its rect).
+            let (b, br) = e.shapes.first().copied().unwrap_or((r, radius));
+            return self.redacted_box(key, intersect(b, r), br, e.alpha);
+        }
         match n.kind {
             NODE_RECT => {
                 let Some(program) = self.fx.shaders.as_ref().map(|s| s.rounded_rect.clone()) else { return out };
@@ -2369,7 +2563,14 @@ fn bloom_subpixel_shift(baked: &[Uniform<'_>], now: &[Uniform<'_>], max_shift: f
                     let map = |q: [f32; 4]| self.wm.map_space(n.space, q);
                     (map(p.picture), map(p.clip.value()), p.clip_radius.value * e.zoom)
                 });
-                if let Some((tex, serial)) = picture {
+                if n.picture_win.is_some_and(|w| self.redacts(w)) {
+                    let (b, br) = match (e.content_clip, placed) {
+                        (Some((clip, clip_r)), _) => (intersect(clip, r), clip_r),
+                        (None, Some((pic, clip, clip_r))) => (intersect(intersect(clip, r), pic), clip_r),
+                        (None, None) => (r, radius),
+                    };
+                    out.extend(self.redacted_box(key, b, br, e.alpha));
+                } else if let Some((tex, serial)) = picture {
                     match placed {
                         // A reveal (a closing window's picture drawn back into the bar): stretched
                         // over the box as below, shown only inside the reveal's box (its outline).
@@ -2595,7 +2796,8 @@ fn bloom_subpixel_shift(baked: &[Uniform<'_>], now: &[Uniform<'_>], max_shift: f
         generation: u64,
         history: &std::collections::VecDeque<(u64, Vec<[i32; 4]>)>,
     ) -> Option<OutputElement> {
-        let bounds = outline.map_or(clip, |o| o.bounds(clip));
+        // (A covering declared outline reaches past the box, as a sheet's does.)
+        let bounds = outline.map_or(clip, |o| edge_reach(o.bounds(clip), self.edge_now.as_deref()));
         let dest = intersect(rect, bounds);
         if dest[2] < 0.5 || dest[3] < 0.5 {
             return None;
@@ -2995,6 +3197,8 @@ fn bloom_subpixel_shift(baked: &[Uniform<'_>], now: &[Uniform<'_>], max_shift: f
                     let (c, _) = self.surface_tree_in(&surface, geo, land, bx, radius, win_a * opacity, true, None);
                     content.extend(c);
                 }
+            } else if self.redacts(d.win) {
+                content.extend(self.redacted_box(key, bx, radius, win_a));
             } else if let (Some((tex, serial)), Some(program)) = (d.picture.clone(), self.fx.shaders.as_ref().map(|s| s.backdrop.clone())) {
                 let (pw, ph) = d.picture_size;
                 let (cw, ch) = (bx[2].min(pw), bx[3].min(ph));
@@ -3151,6 +3355,7 @@ fn bloom_subpixel_shift(baked: &[Uniform<'_>], now: &[Uniform<'_>], max_shift: f
             // Through the overview: captured afresh after.
             self.fx.windows.invalidate();
             self.fx.fixed.invalidate();
+            self.fx.motion.invalidate();
         }
 
         if !live_items.is_empty() {
@@ -3283,7 +3488,7 @@ fn bloom_subpixel_shift(baked: &[Uniform<'_>], now: &[Uniform<'_>], max_shift: f
                     }
                 }
 
-                let live_ref = live.clone();
+                let live_ref = live.view();
                 self.fx.effects_time += t0.elapsed();
 
                 for &m in members {
@@ -3305,7 +3510,7 @@ fn bloom_subpixel_shift(baked: &[Uniform<'_>], now: &[Uniform<'_>], max_shift: f
                         uniforms.extend(it.edge.clone());
                         let item_slot = self.fx.slots.entry(it.key).or_default();
                         if members.len() > 1 {
-                            item_slot.live = Some(live_ref.clone());
+                            item_slot.live = Some(live_ref.view());
                         }
                         item_slot.backdrop_live.update(&tex, tex_serial, src, it.rect, it.alpha, Some(program), &uniforms, false);
                         Some(OutputElement::Texture(item_slot.backdrop_live.clone()))
@@ -3321,6 +3526,17 @@ fn bloom_subpixel_shift(baked: &[Uniform<'_>], now: &[Uniform<'_>], max_shift: f
 
         let mut far_windows_ok = false;
         let mut far_fixed_ok = false;
+        let mut far_motion_ok = false;
+        let mut motion_bounds: Vec<Rectangle<i32, Physical>> = Vec::new();
+        // The glass of what is in flight itself (by key: the items move below).
+        let in_flight: HashSet<u64> = self
+            .motion
+            .iter()
+            .filter_map(|&i| match self.items.get(i) {
+                Some(Item::Live { key, .. } | Item::LiveBloom { key, .. }) => Some(*key),
+                _ => None,
+            })
+            .collect();
         let mut win_bounds: Vec<Rectangle<i32, Physical>> = Vec::new();
         let mut fix_bounds: Vec<Rectangle<i32, Physical>> = Vec::new();
         let blur_pad = {
@@ -3331,11 +3547,13 @@ fn bloom_subpixel_shift(baked: &[Uniform<'_>], now: &[Uniform<'_>], max_shift: f
             let t0 = Instant::now();
             let trace = blur_trace::scope("slidebox", || far_items.iter().map(|it| self.key_name(it.key)).collect::<Vec<_>>().join(", "));
             let backdrops = backdrop_ids(&self.fx.slots);
-            let elements = windows_layer(&self.items, &backdrops, self.desktop_end, self.ui_start, &self.fixed, false);
-            let fixed_els = windows_layer(&self.items, &backdrops, self.desktop_end, self.ui_start, &self.fixed, true);
+            let elements = windows_layer(&self.items, &backdrops, self.desktop_end, self.ui_start, &self.fixed, &self.unseen, false);
+            let fixed_els = windows_layer(&self.items, &backdrops, self.desktop_end, self.ui_start, &self.fixed, &self.unseen, true);
             let sc = Scale::from(self.scale);
             win_bounds = elements.iter().map(|e| e.geometry(sc)).collect();
             fix_bounds = fixed_els.iter().map(|e| e.geometry(sc)).collect();
+            let motion_els: Vec<&OutputElement> = self.stand_ins.iter().collect();
+            motion_bounds = motion_els.iter().map(|e| e.geometry(sc)).collect();
             let origin = self.camera_origin();
             let coverage = self.slidebox_coverage();
             // Only what the picture can hold: a glass reaching past the
@@ -3398,6 +3616,33 @@ fn bloom_subpixel_shift(baked: &[Uniform<'_>], now: &[Uniform<'_>], max_shift: f
                 r
             };
             far_fixed_ok = fixed_result.is_some();
+            // The stand-ins of what is in flight on top: laid together, blurred already.
+            let motion_result = if motion_els.is_empty() {
+                None
+            } else {
+                let _t = blur_trace::scope("in flight", String::new);
+                let serial = self.fx.serial + 1;
+                let fx = &mut *self.fx;
+                let r = fx.motion.update(
+                    self.renderer,
+                    &shaders,
+                    &motion_els,
+                    &fx.motion_damage,
+                    zero,
+                    screen,
+                    self.scale,
+                    passes,
+                    radius,
+                    serial,
+                    &needed,
+                    &mut fx.tex_pool,
+                );
+                if r == Some(true) {
+                    self.fx.serial = serial;
+                }
+                r
+            };
+            far_motion_ok = motion_result.is_some();
             drop(trace);
             if self.boxes {
                 let b = &mut self.fx.blur_boxes;
@@ -3407,7 +3652,7 @@ fn bloom_subpixel_shift(baked: &[Uniform<'_>], now: &[Uniform<'_>], max_shift: f
                 if result == Some(true) {
                     b.redone.extend(coverage.intersection(screen));
                 }
-                if fixed_result == Some(true) {
+                if fixed_result == Some(true) || motion_result == Some(true) {
                     b.redone.push(screen);
                 }
             }
@@ -3415,8 +3660,8 @@ fn bloom_subpixel_shift(baked: &[Uniform<'_>], now: &[Uniform<'_>], max_shift: f
             let tone = self.fx.tone_uniforms();
             let noise = self.fx.blur_cfg.noise;
             let reach = (self.fx.lens_cfg.band.max(self.fx.lens_cfg.bend) * self.scale as f32).ceil() as i32 + 2;
-            // Each glass's fixed layer, put in right above its crop once
-            // every glass is placed (inserting moves the items after it).
+            // Each glass's fixed layer and what flies over it, put in right
+            // above its crop once every glass is placed (inserting moves the items after it).
             let mut over: Vec<(usize, OutputElement)> = Vec::new();
             for it in &far_items {
                 self.fx.used.insert(it.key);
@@ -3437,24 +3682,26 @@ fn bloom_subpixel_shift(baked: &[Uniform<'_>], now: &[Uniform<'_>], max_shift: f
                     let slot = self.fx.slots.entry(it.key).or_default();
                     slot.live = None;
                     slot.backdrop_live.update_patched(&tex, tex_serial, src, it.rect, it.alpha, Some(program), &uniforms, None, reach);
-                    if fixed_result.is_some() {
-                        if let Some((ftex, fserial, fsrc)) = self.fx.fixed.crop(it.rect, zero) {
-                            let mut fu = uniforms;
-                            let fts = ftex.size();
-                            for u in fu.iter_mut() {
-                                if u.name == "xform" {
-                                    *u = Uniform::new("xform", crop_xform(fsrc, fts));
-                                }
-                            }
-                            slot.backdrop_fixed.update_patched(&ftex, fserial, fsrc, it.rect, it.alpha, Some(program), &fu, None, reach);
-                            over.push((it.idx, OutputElement::Texture(slot.backdrop_fixed.clone())));
+                    let layers = [
+                        (fixed_result.is_some(), &self.fx.fixed, &mut slot.backdrop_fixed),
+                        (motion_result.is_some() && !in_flight.contains(&it.key), &self.fx.motion, &mut slot.backdrop_motion),
+                    ];
+                    for (on, picture, backdrop) in layers {
+                        let Some((tex, serial, src)) = picture.crop(it.rect, zero).filter(|_| on) else { continue };
+                        let mut u = uniforms.clone();
+                        if let Some(x) = u.iter_mut().find(|u| u.name == "xform") {
+                            *x = Uniform::new("xform", crop_xform(src, tex.size()));
                         }
+                        backdrop.update_patched(&tex, serial, src, it.rect, it.alpha, Some(program), &u, None, reach);
+                        over.push((it.idx, OutputElement::Texture(backdrop.clone())));
                     }
                     Some(OutputElement::Texture(slot.backdrop_live.clone()))
                 });
                 // Nothing in the windows layer: the far desktop alone shows.
                 self.items[it.idx] = Item::El(element.unwrap_or_else(|| OutputElement::Pixel(FxPixel::default())));
             }
+            // Last first: of one glass's two, the later pushed ends up on top.
+            over.reverse();
             over.sort_by_key(|(i, _)| std::cmp::Reverse(*i));
             for (i, e) in over {
                 self.items.insert(i + 1, Item::El(e));
@@ -3465,11 +3712,11 @@ fn bloom_subpixel_shift(baked: &[Uniform<'_>], now: &[Uniform<'_>], max_shift: f
         let origin = self.camera_origin();
         let zero = Point::<f64, Physical>::from((0.0, 0.0));
         // Batch all `slidebox && far` LiveBlooms that overlap windows/fixed into
-        // one shared half-res FBO pass per `(desktop, far)` key instead of one
+        // one shared half-res FBO pass per `(desktop, in flight)` key instead of one
         // bind+render+finish per glass node.
         let mut batched_far_bloom: HashMap<(bool, bool), (GlesTexture, u64)> = HashMap::new();
         if slidebox {
-            let mut groups: HashMap<(bool, bool), (bool, bool, Vec<Rectangle<i32, Physical>>, Vec<String>)> = HashMap::new();
+            let mut groups: HashMap<(bool, bool), (bool, bool, bool, Vec<Rectangle<i32, Physical>>, Vec<String>)> = HashMap::new();
             let half_w = (self.out_size.w / 2).max(1);
             let half_h = (self.out_size.h / 2).max(1);
             for it in &self.items {
@@ -3483,7 +3730,9 @@ fn bloom_subpixel_shift(baked: &[Uniform<'_>], now: &[Uniform<'_>], max_shift: f
                 );
                 let has_win = far_windows_ok && win_bounds.iter().any(|r| r.intersection(padded_area).is_some());
                 let has_fix = far_fixed_ok && fix_bounds.iter().any(|r| r.intersection(padded_area).is_some());
-                if !has_win && !has_fix {
+                let flying = in_flight.contains(key);
+                let has_motion = far_motion_ok && !flying && motion_bounds.iter().any(|r| r.intersection(padded_area).is_some());
+                if !has_win && !has_fix && !has_motion {
                     continue;
                 }
                 let x0 = (area.loc.x / 2).max(0);
@@ -3491,17 +3740,26 @@ fn bloom_subpixel_shift(baked: &[Uniform<'_>], now: &[Uniform<'_>], max_shift: f
                 let x1 = ((area.loc.x + area.size.w + 1) / 2).min(half_w);
                 let y1 = ((area.loc.y + area.size.h + 1) / 2).min(half_h);
                 let dst = Rectangle::<i32, Physical>::new((x0, y0).into(), ((x1 - x0).max(1), (y1 - y0).max(1)).into());
-                let g = groups.entry((*desktop, *far)).or_insert_with(|| (false, false, Vec::new(), Vec::new()));
+                let g = groups.entry((*desktop, flying)).or_insert_with(|| (false, false, false, Vec::new(), Vec::new()));
                 g.0 |= has_win;
                 g.1 |= has_fix;
-                g.2.push(dst);
-                g.3.push(self.key_name(*key));
+                g.2 |= has_motion;
+                g.3.push(dst);
+                g.4.push(self.key_name(*key));
+            }
+            if !groups.is_empty() {
+                let old: Vec<_> = self.fx.far_bloom_shared.keys().filter(|k| !groups.contains_key(k)).copied().collect();
+                for k in old {
+                    if let Some((t, ..)) = self.fx.far_bloom_shared.remove(&k) {
+                        self.fx.tex_pool.release(t);
+                    }
+                }
             }
             let screen = Rectangle::<i32, Physical>::from_size(self.out_size);
             let need = Size::<i32, Buffer>::from((half_w, half_h));
             let screen_dst = Rectangle::<i32, Physical>::from_size((half_w, half_h).into());
-            for ((desktop, far), (any_win, any_fix, dsts, names)) in groups {
-                let pic_opt = self.fx.picture(desktop, far).map(|(tex, serial, _)| {
+            for ((desktop, flying), (any_win, any_fix, any_motion, dsts, names)) in groups {
+                let pic_opt = self.fx.picture(desktop, true).map(|(tex, serial, _)| {
                     let ts = tex.size();
                     let (fx_, fy_) = (ts.w as f64 / self.out_size.w.max(1) as f64, ts.h as f64 / self.out_size.h.max(1) as f64);
                     let (p, _) = self.desktop_crop(screen);
@@ -3510,20 +3768,21 @@ fn bloom_subpixel_shift(baked: &[Uniform<'_>], now: &[Uniform<'_>], max_shift: f
                 });
                 let win_opt = if any_win { self.fx.windows.crop(screen, origin) } else { None };
                 let fix_opt = if any_fix { self.fx.fixed.crop(screen, zero) } else { None };
+                let motion_opt = if any_motion { self.fx.motion.crop(screen, zero) } else { None };
                 let pser = pic_opt.as_ref().map_or(0, |x| x.1);
                 let wser = win_opt.as_ref().map_or(0, |x| x.1);
                 let fser = fix_opt.as_ref().map_or(0, |x| x.1);
+                let mser = motion_opt.as_ref().map_or(0, |x| x.1);
                 let cam = if win_opt.is_some() {
                     (origin.x.round() as i64 as u64).rotate_left(7) ^ (origin.y.round() as i64 as u64).rotate_left(23)
                 } else {
                     0
                 };
-                let combo_serial = pser ^ wser.rotate_left(17) ^ fser.rotate_left(33) ^ cam;
+                let combo_serial = pser ^ wser.rotate_left(17) ^ fser.rotate_left(33) ^ mser.rotate_left(49) ^ cam;
                 let mut fb_trace = blur_trace::scope("far_bloom", || names.join(", "));
                 fb_trace.rect(screen);
-                let hit = self.fx.far_bloom_shared.as_ref().and_then(|(t, ser, df, sz, drawn)| {
+                let hit = self.fx.far_bloom_shared.get(&(desktop, flying)).and_then(|(t, ser, sz, drawn)| {
                     if *ser == combo_serial
-                        && *df == (desktop, far)
                         && *sz == self.out_size
                         && dsts.iter().all(|d| drawn.iter().any(|r| r.contains_rect(*d)))
                     {
@@ -3535,11 +3794,11 @@ fn bloom_subpixel_shift(baked: &[Uniform<'_>], now: &[Uniform<'_>], max_shift: f
                 if let Some(t) = hit {
                     fb_trace.outcome("hit");
                     blur_trace::cache_hit("far_bloom");
-                    batched_far_bloom.insert((desktop, far), (t, combo_serial));
+                    batched_far_bloom.insert((desktop, flying), (t, combo_serial));
                 } else {
                     blur_trace::cache_miss("far_bloom");
                     let bucket_need = blur::bucket(need);
-                    let existing = self.fx.far_bloom_shared.take().and_then(|(t, _, _, _, _)| {
+                    let existing = self.fx.far_bloom_shared.remove(&(desktop, flying)).and_then(|(t, _, _, _)| {
                         let ts = t.size();
                         if ts.w >= need.w && ts.h >= need.h && ts == bucket_need {
                             Some(t)
@@ -3564,13 +3823,16 @@ fn bloom_subpixel_shift(baked: &[Uniform<'_>], now: &[Uniform<'_>], max_shift: f
                             if let Some((ftex, _, fsrc)) = &fix_opt {
                                 frame.render_texture_from_to(ftex, *fsrc, screen_dst, &dsts, &[], Transform::Normal, 1.0, None, &[]).ok()?;
                             }
+                            if let Some((mtex, _, msrc)) = &motion_opt {
+                                frame.render_texture_from_to(mtex, *msrc, screen_dst, &dsts, &[], Transform::Normal, 1.0, None, &[]).ok()?;
+                            }
                             let _ = frame.finish().ok()?;
                             Some(())
                         })();
                         if drawn.is_some() {
                             fb_trace.outcome("baked");
-                            self.fx.far_bloom_shared = Some((target.clone(), combo_serial, (desktop, far), self.out_size, dsts));
-                            batched_far_bloom.insert((desktop, far), (target, combo_serial));
+                            self.fx.far_bloom_shared.insert((desktop, flying), (target.clone(), combo_serial, self.out_size, dsts));
+                            batched_far_bloom.insert((desktop, flying), (target, combo_serial));
                         } else {
                             fb_trace.outcome("failed");
                             self.fx.tex_pool.release(target);
@@ -3591,7 +3853,7 @@ fn bloom_subpixel_shift(baked: &[Uniform<'_>], now: &[Uniform<'_>], max_shift: f
                 continue;
             };
             let resolved = if slidebox && far {
-                if let Some((tex, combo_serial)) = batched_far_bloom.get(&(desktop, far)) {
+                if let Some((tex, combo_serial)) = batched_far_bloom.get(&(desktop, in_flight.contains(&key))) {
                     let src = Rectangle::<f64, Buffer>::new(
                         (area.loc.x as f64 * 0.5, area.loc.y as f64 * 0.5).into(),
                         (area.size.w as f64 * 0.5, area.size.h as f64 * 0.5).into(),
@@ -3653,17 +3915,20 @@ fn bloom_subpixel_shift(baked: &[Uniform<'_>], now: &[Uniform<'_>], max_shift: f
             blur_trace::cache_hit("track_windows");
             self.fx.windows_damage.lost();
             self.fx.fixed_damage.lost();
+            self.fx.motion_damage.lost();
             return;
         }
         trace.outcome("tracked");
         blur_trace::cache_miss("track_windows");
         let origin = self.camera_origin();
         let backdrops = backdrop_ids(&self.fx.slots);
-        let elements = windows_layer(&self.items, &backdrops, self.desktop_end, self.ui_start, &self.fixed, false);
+        let elements = windows_layer(&self.items, &backdrops, self.desktop_end, self.ui_start, &self.fixed, &self.unseen, false);
         self.fx.windows_damage.track(&elements, origin, self.scale);
         // The fixed part in screen space: a slide moves none of it.
-        let fixed = windows_layer(&self.items, &backdrops, self.desktop_end, self.ui_start, &self.fixed, true);
+        let fixed = windows_layer(&self.items, &backdrops, self.desktop_end, self.ui_start, &self.fixed, &self.unseen, true);
         self.fx.fixed_damage.track(&fixed, Point::from((0.0, 0.0)), self.scale);
+        let motion: Vec<&OutputElement> = self.stand_ins.iter().collect();
+        self.fx.motion_damage.track(&motion, Point::from((0.0, 0.0)), self.scale);
     }
 
     /// The tracker's overlay (Settings > Experiments), above everything
@@ -3756,7 +4021,7 @@ fn bloom_subpixel_shift(baked: &[Uniform<'_>], now: &[Uniform<'_>], max_shift: f
 fn backdrop_ids(slots: &HashMap<u64, Slot>) -> HashSet<smithay::backend::renderer::element::Id> {
     slots
         .values()
-        .flat_map(|s| [s.backdrop.id().clone(), s.backdrop_far.id().clone(), s.backdrop_live.id().clone(), s.backdrop_fixed.id().clone(), s.backdrop_room.id().clone()])
+        .flat_map(|s| [s.backdrop.id().clone(), s.backdrop_far.id().clone(), s.backdrop_live.id().clone(), s.backdrop_fixed.id().clone(), s.backdrop_motion.id().clone(), s.backdrop_room.id().clone()])
         .collect()
 }
 
@@ -3766,6 +4031,7 @@ fn windows_layer<'a>(
     desktop_end: Option<usize>,
     ui_start: Option<usize>,
     fixed: &HashSet<usize>,
+    unseen: &HashSet<usize>,
     want_fixed: bool,
 ) -> Vec<&'a OutputElement> {
     let Some(lo) = desktop_end else { return Vec::new() };
@@ -3775,10 +4041,22 @@ fn windows_layer<'a>(
         .iter()
         .enumerate()
         .filter_map(|(k, it)| match it {
-            Item::El(e) if fixed.contains(&(lo + k)) == want_fixed && !backdrops.contains(e.id()) => Some(e),
+            Item::El(e) if fixed.contains(&(lo + k)) == want_fixed && !unseen.contains(&(lo + k)) && !backdrops.contains(e.id()) => Some(e),
             _ => None,
         })
         .collect()
+}
+
+/// How the bars' glass sees an entry (host glass_view).
+fn glass_view(wm: &Wm, e: &Entry) -> scene::GlassView {
+    match &e.what {
+        What::Node(id) => wm.nodes.get(id).map_or(scene::GlassView::Seen, |n| n.glass_view),
+        What::Window(id) => {
+            let sid = wm.get(*id).map(|w| w.toplevel().wl_surface().id());
+            sid.and_then(|s| wm.items.get(&s)).map_or(scene::GlassView::Seen, |p| p.glass_view)
+        }
+        _ => scene::GlassView::Seen,
+    }
 }
 
 /// Whether an entry stays put on screen through a slide (a layer, a
@@ -3953,10 +4231,14 @@ pub fn compose(renderer: &mut GlesRenderer, fx: &mut Fx, wm: &Wm, cursors: &mut 
         desktop_end: None,
         ui_start: None,
         fixed: HashSet::new(),
+        motion: HashSet::new(),
+        unseen: HashSet::new(),
+        stand_ins: Vec::new(),
         names: HashMap::new(),
         boxes,
         u_buf,
         edge_now: None,
+        still: false,
         cached_looks,
         new_looks,
     };
@@ -3966,25 +4248,39 @@ pub fn compose(renderer: &mut GlesRenderer, fx: &mut Fx, wm: &Wm, cursors: &mut 
         ctx.fx.blur_boxes.clear();
     }
     let _trace = blur_trace::scope("compose", || input.output.name());
+    let covering = cover::find(wm, &scene, (out_size.w as f32 / scale as f32, out_size.h as f32 / scale as f32));
+    let covering = match covering {
+        Some(Ok(i)) => Some(i),
+        Some(Err(why)) => {
+            ctx.fx.note_miss(why);
+            None
+        }
+        None => None,
+    };
+    let mut cover = covering.map(|i| cover::Cover::new(&scene, i));
     if blur_trace::active() {
         ctx.names = scene.iter().map(|e| (entry_key(wm, e), entry_name(wm, e))).collect();
     }
     // Nodes below z 0 are under the whole desktop, the wallpaper too (a
     // backdrop for the desktop zoomed out).
     let backdrop = scene.iter().position(|e| !(e.desktop && e.z < 0.0 && matches!(e.what, What::Node(_)))).unwrap_or(scene.len());
-    for i in 0..backdrop {
+    if covering.is_some() {
+        // Nothing of the desktop: the window on black.
+        ctx.black(cover.as_mut());
+    }
+    for i in 0..covering.map_or(backdrop, |_| 0) {
         ctx.entry(&scene, i);
     }
-    if !wm.lock_hides_desktop() {
+    if !wm.lock_hides_desktop() && covering.is_none() {
         ctx.wallpaper();
         // Every output's own (an extra output's swapped in above).
         ctx.update_wallpaper();
     }
     let first_above = scene.iter().position(|e| !e.desktop).unwrap_or(scene.len());
-    for i in backdrop..first_above {
+    for i in backdrop..covering.map_or(first_above, |_| backdrop) {
         ctx.entry(&scene, i);
     }
-    if input.primary && !wm.lock_hides_desktop() {
+    if input.primary && !wm.lock_hides_desktop() && covering.is_none() {
         ctx.update_desktop();
         ctx.desktop_end = Some(ctx.items.len());
         // A plugin's overview draws its own chrome (MS_TAKE_OVERVIEW).
@@ -3993,15 +4289,34 @@ pub fn compose(renderer: &mut GlesRenderer, fx: &mut Fx, wm: &Wm, cursors: &mut 
             ctx.overview_cards();
         }
     }
-    let far_z = ctx.fx.far_z();
-    for i in first_above..scene.len() {
-        if ctx.ui_start.is_none() && scene[i].z >= far_z {
+    let ui_z = ctx.fx.ui_z();
+    let (mut over_from, mut over) = (0, Vec::new());
+    for i in covering.unwrap_or(first_above)..scene.len() {
+        if ctx.ui_start.is_none() && scene[i].z.max(scene[i].stack()) >= ui_z {
             ctx.ui_start = Some(ctx.items.len());
         }
         let first = ctx.items.len();
+        ctx.still = covering == Some(i);
         ctx.entry(&scene, i);
+        if std::mem::take(&mut ctx.still) {
+            over_from = ctx.items.len();
+        } else if covering.is_some() && ctx.items.len() > first {
+            over.push(i); // (some of it may be off the screen: a popout kept ready past its edge)
+        }
+        match glass_view(wm, &scene[i]) {
+            scene::GlassView::Seen => {}
+            scene::GlassView::Unseen => ctx.unseen.extend(first..ctx.items.len()),
+            scene::GlassView::Only => {
+                let drawn = ctx.items.split_off(first);
+                ctx.stand_ins.extend(drawn.into_iter().filter_map(|it| if let Item::El(e) = it { Some(e) } else { None }));
+                continue;
+            }
+        }
         if ctx.ui_start.is_none() && ctx.desktop_end.is_some() && screen_fixed(wm, &scene[i]) {
             ctx.fixed.extend(first..ctx.items.len());
+        }
+        if ctx.ui_start.is_some() && ctx.desktop_end.is_some() && scene[i].z < ui_z {
+            ctx.motion.extend(first..ctx.items.len());
         }
     }
 
@@ -4022,6 +4337,18 @@ pub fn compose(renderer: &mut GlesRenderer, fx: &mut Fx, wm: &Wm, cursors: &mut 
     if input.primary {
         ctx.damage_overlay();
     }
+
+    let screen = Rectangle::<i32, Physical>::from_size(out_size);
+    let seen = |i: &Item| matches!(i, Item::El(e) if e.alpha() >= 0.5 / 255.0 && e.geometry(scale.into()).overlaps(screen));
+    if let Some(c) = &mut cover {
+        c.over = ctx.items[over_from..].iter().filter(|i| seen(i)).count();
+    }
+    // Said when it changes (RUST_LOG=stillwater_core::render=debug): what keeps a game's frames from going direct.
+    if let Some(c) = cover.as_ref().filter(|c| ctx.fx.cover(input.output).map(|b| b.over) != Some(c.over)) {
+        let names: Vec<String> = over.iter().map(|i| format!("{} at {:?}, alpha {}", entry_name(wm, &scene[*i]), scene[*i].rect, scene[*i].alpha)).collect();
+        tracing::debug!("{}: window {} covers it; over it {} drawn: {}", input.output.name(), c.window, c.over, names.join("; "));
+    }
+    ctx.fx.set_cover(&input.output.name(), cover);
 
     // Cursor and drag icon on top.
     let cursor = cursor_elements(ctx.renderer, cursors, &input, scale);
@@ -4075,6 +4402,87 @@ pub fn compose(renderer: &mut GlesRenderer, fx: &mut Fx, wm: &Wm, cursors: &mut 
             Item::El(_) | Item::Live { .. } | Item::LiveBloom { .. } => None,
         })
         .collect()
+}
+
+/// The frame a capture of this output gets while a window hidden from
+/// captures (Wm::capture_hidden) may be in it: composed again with those
+/// windows as plain boxes, under the glass and in the blurs too. None: there
+/// is no such window, the screen's own frame will do. If nothing is captured
+/// now (`wanted` false) it is empty, never the screen's frame.
+pub fn compose_redacted(renderer: &mut GlesRenderer, fx: &mut Fx, wm: &Wm, cursors: &mut crate::cursor::Cursors, input: FrameInput<'_>, wanted: bool) -> Option<Vec<OutputElement>> {
+    if !wm.has_capture_hidden() {
+        fx.redacted = None;
+        return None;
+    }
+    if !wanted {
+        return Some(Vec::new());
+    }
+    let mut r = fx.redacted.take().unwrap_or_else(|| Box::new(Fx::new(&Config::default())));
+    r.redact = true;
+    let frame = compose_apart(renderer, fx, &mut r, wm, cursors, input);
+    fx.redacted = Some(r);
+    Some(frame)
+}
+
+/// A frame of the same scene for something else than the screen, whose own effects state (`r`) and pictures stay as they are.
+pub fn compose_apart(renderer: &mut GlesRenderer, fx: &mut Fx, r: &mut Fx, wm: &Wm, cursors: &mut crate::cursor::Cursors, input: FrameInput<'_>) -> Vec<OutputElement> {
+    r.blur_cfg = fx.blur_cfg.clone();
+    r.shadow_cfg = fx.shadow_cfg.clone();
+    r.rim_cfg = fx.rim_cfg.clone();
+    r.lens_cfg = fx.lens_cfg.clone();
+    r.grain = fx.grain;
+    // Lent for the frame: the same programs, wallpapers and icons.
+    let lend = |a: &mut Fx, b: &mut Fx| {
+        std::mem::swap(&mut a.shaders, &mut b.shaders);
+        std::mem::swap(&mut a.wallpaper_path, &mut b.wallpaper_path);
+        std::mem::swap(&mut a.wallpapers, &mut b.wallpapers);
+        std::mem::swap(&mut a.wall_sizes, &mut b.wall_sizes);
+        std::mem::swap(&mut a.icons, &mut b.icons);
+    };
+    lend(fx, r);
+    // A drag's icon may be what was picked up in a hidden window.
+    let frame = compose(renderer, r, wm, cursors, FrameInput { cursor_only: false, dnd: None, ..input });
+    lend(fx, r);
+    // Compose canvases have one texture, drawn from what is under them: each
+    // of the two frames draws it whole again, never trusts the other's.
+    let mut drawn = false;
+    for slot in r.slots.values_mut() {
+        if let Some(mut layer) = slot.compose.take() {
+            layer.recycle(&mut r.tex_pool);
+            drawn = true;
+        }
+    }
+    if drawn {
+        for layer in fx.slots.values_mut().filter_map(|s| s.compose.as_mut()) {
+            layer.invalidate();
+        }
+        // Nor does a frame where only the pointer moves reuse them.
+        fx.last_frame.remove(&input.output.name());
+    }
+    frame
+}
+
+/// `elements` (front first) drawn into `levels[0]`, as large as the output, and that into the next, half as large, and so on.
+pub fn picture_levels(renderer: &mut GlesRenderer, output: &Output, elements: &[OutputElement], levels: &mut Vec<GlesTexture>) {
+    let Some(mode) = output.current_mode() else { return };
+    let size = output.current_transform().transform_size(mode.size);
+    let sizes: Vec<Size<i32, Buffer>> = (0..4).map(|i| Size::from(((size.w >> i).max(1), (size.h >> i).max(1)))).collect();
+    if levels.iter().map(|t| t.size()).ne(sizes.iter().copied()) {
+        levels.clear();
+        for s in &sizes {
+            let Some(t) = blur::new_texture(renderer, *s) else { return levels.clear() };
+            levels.push(t);
+        }
+    }
+    let back: Vec<&OutputElement> = elements.iter().rev().collect();
+    let scale = output.current_scale().fractional_scale();
+    if blur::capture(renderer, &mut levels[0], Rectangle::from_size(size), 1.0, &back, scale, None).is_none() {
+        return levels.clear();
+    }
+    for i in 1..levels.len() {
+        let (a, b) = levels.split_at_mut(i);
+        blur::halve(renderer, &a[i - 1], &mut b[0]);
+    }
 }
 
 /// The cursor and drag icon, front-most first (none off this output).
@@ -4155,7 +4563,11 @@ impl Fx {
 
     /// An output went away: what was kept for its next frame goes too.
     pub fn output_gone(&mut self, name: &str) {
+        if let Some(r) = &mut self.redacted {
+            r.output_gone(name);
+        }
         self.last_frame.remove(name);
+        self.set_cover(name, None);
         self.clips.remove(name);
         self.gains.remove(name);
         self.extra_pictures.remove(name);
@@ -4244,6 +4656,7 @@ impl State {
             fx_key: serial,
             blur: true,
             output,
+            win: id,
         });
         self.needs_redraw = true;
     }
@@ -4268,6 +4681,7 @@ impl State {
         let mut n = crate::scene::Node::new(crate::plugin::abi::NODE_SNAPSHOT);
         n.picture = Some((texture, serial));
         n.picture_uv = uv;
+        n.picture_win = Some(id);
         n.rect.reset(rect);
         n.placed = true;
         n.z.reset(z);
@@ -4281,7 +4695,8 @@ impl State {
         };
         n.color = [0.0; 4];
         self.wm.nodes.insert(h, n);
-        if self.plugin_closing(id, h) {
+        let ms = crate::plugin::abi::MsAsk { what: crate::plugin::abi::ASK_CLOSING, window: id, node: h, ..Default::default() };
+        if self.ask(&mut Some(crate::asks::Ask::Closing { node: h }), &ms) != Some(false) {
             // Taken once: a toplevel destroyed after an unmap finds nothing more to picture.
             if let Some(w) = self.wm.get_mut(id) {
                 w.last_picture = None;
@@ -4334,7 +4749,7 @@ pub fn snapshot(renderer: &mut GlesRenderer, surface: &WlSurface, geo: Rectangle
     let loc = Point::<i32, Physical>::from((0, 0)) - geo.loc.to_physical_precise_round(scale);
     let elems: Vec<WaylandSurfaceRenderElement<GlesRenderer>> =
         render_elements_from_surface_tree(renderer, surface, loc, scale, 1.0, Kind::Unspecified);
-    if elems.is_empty() {
+    if elems.is_empty() || !blur::room_for(size.w, size.h) || !blur::time_for((size.w, size.h).into()) {
         return None;
     }
     let mut tex: GlesTexture = renderer.create_buffer(Fourcc::Abgr8888, Size::from((size.w, size.h))).ok()?;

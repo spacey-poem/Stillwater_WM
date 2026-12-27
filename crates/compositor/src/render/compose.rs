@@ -222,6 +222,11 @@ impl ComposeLayer {
         Some(true)
     }
 
+    /// The texture was drawn by another frame: the next update draws it whole.
+    pub fn invalidate(&mut self) {
+        self.drawn = false;
+    }
+
     pub fn recycle(&mut self, pool: &mut TexturePool) {
         if let Some(old) = self.capture.take() {
             pool.release(old);

@@ -1,0 +1,55 @@
+# "typo right" lines beside LibreOffice's list. Made unasked, so only what can be nothing else.
+agressiv aggressiv
+akkustik Akustik
+aufjedenfall auf jeden Fall
+brilliant brillant
+daß dass
+dei die
+dsa das
+entgeld Entgelt
+entgültig endgültig
+erstemal erste Mal
+gallerie Galerie
+garkein gar kein
+garkeine gar keine
+garnicht gar nicht
+garnichts gar nichts
+hbae habe
+ihc ich
+interressant interessant
+interresse Interesse
+iß iss
+ißt isst
+jedesmal jedes Mal
+kommitee Komitee
+könte könnte
+letztemal letzte Mal
+maschiene Maschine
+nciht nicht
+nähmlich nämlich
+orginal Original
+reperatur Reparatur
+reperieren reparieren
+rhytmus Rhythmus
+rythmus Rhythmus
+seperat separat
+standart Standard
+terasse Terrasse
+trozdem trotzdem
+udn und
+umsomehr umso mehr
+verständniss Verständnis
+vieleicht vielleicht
+villeicht vielleicht
+vorallem vor allem
+vorraus voraus
+vorraussetzung Voraussetzung
+vorraussichtlich voraussichtlich
+warscheinlich wahrscheinlich
+wieviel wie viel
+wieviele wie viele
+wärend während
+ziehmlich ziemlich
+zuviel zu viel
+zuviele zu viele
+zuwenig zu wenig

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Builds data/fixes.txt, the corrector's known-fixes table: "typo
+"""Builds the English pack's fixes.txt, the corrector's known-fixes table: "typo
 replacement" lines, applied before any scoring (see fixes.h).
 
 Sources: LibreOffice's en-US autocorrect list (eval/fetch-data.sh fetches

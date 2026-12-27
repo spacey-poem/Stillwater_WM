@@ -174,6 +174,8 @@ struct LineEdit {
     void clear(uint64_t now) { set({}, now); }
     void insert(const std::string &utf8, uint64_t now);
 };
+// What a field over `e` says of itself (Ui::describe). `dots`: a secret, told as dots only.
+Access accessOf(const LineEdit &e, const std::string &name, bool focused, bool dots = false);
 // The character the key being typed makes with the layout and modifiers applied
 // (Host::keyChar: Shift+8 is '*'), set round the key's dispatch; 0: unknown. The
 // keysym a key hook gets is the key without its modifiers, so text is made from
@@ -227,6 +229,7 @@ float swapButton(Ui &ui, const std::string &id, float x, float y, const SwapSpec
 struct ListRowSpec {
     std::string icon;
     sk_sp<SkImage> image = nullptr;             // in the icon's place when there is one
+    bool ownIcon = false;             // the icon's place is kept: the owner draws there
     std::string text, supportingText = {}, trailingText, trailingIcon;
     bool selected = false, checked = false, destructive = false;
     bool followsSelection = false;    // only `selected` highlights (the list moves it on hover)

@@ -1,4 +1,4 @@
-// What the desktop shows, read off the plugin's thread (ui/desktop.hpp draws it):
+// What the desktop shows, read off the plugin's thread (shell_ui/desktop/desktop.hpp draws it):
 //
 //   icons  the XDG desktop folder (~/Desktop), live, as the shell's DesktopFolderModel: "home"
 //          and "trash" first, then folders, then everything else in natural name order;

@@ -1,29 +1,29 @@
 // Server-side decorations (the original's window_decoration.cpp): a window
-// asking xdg-decoration for SERVER_SIDE gets the shell's look instead of a
-// bare window. The frame sits outside the content: a tiled window's tile is
-// shrunk by the bar (38 px) at the top and the edge (6 px) elsewhere, and
-// one rounded glass slab (a RECT node: the desktop picture tiled, live blur
-// floating) under the whole window carries the shadow and rim. The slab is
-// one Skia canvas (ui/window_frame.cpp) that also draws, on the bar: the
-// app's icon at the left, the title, and an island in the decoration
-// palette's colour (set_decoration_palette) with minimize / maximize / close.
+// asking xdg-decoration for SERVER_SIDE gets our own apps' titlebar over it,
+// and nothing else: its other three edges are its own. Its tile is shrunk by
+// the bar (52 px) at the top. Two nodes: the bar, a Skia canvas
+// (shell_ui/base/window_frame.cpp: the theme's titlebar colour and opacity, the
+// app's icon, the title, minimize / maximize / close) with the only glass there
+// is, and under it a clear slab the size of both, which casts the one shadow.
+// The window is square where the bar carries on (item_frame), its bar's lower
+// edge is no edge (node_fused_edges). A window with glass of its own keeps it.
 // Without Skia a window gets no server-side frame (it draws its own).
-// The bar catches the pointer (no client under it): a press on a button
-// acts, a double click maximizes, a press elsewhere starts the tile drag.
-// Hidden while maximized or fullscreen (the content fills the area).
+// The bar catches the pointer (no client under it): a click on a button acts, a
+// double click maximizes or restores, a press elsewhere starts the tile drag.
+// Maximized the bar stays, its corners square; in full screen it goes.
 // Shell app windows (app id myshell*) draw their own and never get it.
-// In flight (minimize, restore, the tile drag) the frame stays: its canvas
-// rides the window (node_attach: in its own px, as its reveal box), the
-// canvas being the reveal's box and the content box inside it
-// (decorationRide); on landing it goes back to its workspace where it is
-// (decorationLand).
-// Not yet: button hover, edge resizing, moving a floating window by its bar.
+// In flight (minimize, restore, the tile drag) the window's reveal box is the
+// two together, with one glass and shadow, and the bar is more of its content: it
+// rides the window (node_attach), cut by the same box (decorationRide); on landing
+// it goes back to its workspace where it is (decorationLand).
+// Not yet: edge resizing, moving a floating window by its bar.
 
 #include "interface.hpp"
-#include "ui/window_frame_metrics.hpp"
+#include "shell_ui/base/window_frame_metrics.hpp"
 #ifdef MYSHELL_HAVE_SKIA
 #include "ui/skia_gpu.hpp"
-#include "ui/window_frame.hpp"
+#include "shell_ui/base/carry_icon.hpp"
+#include "shell_ui/base/window_frame.hpp"
 #endif
 
 #include <cmath>
@@ -31,26 +31,19 @@
 namespace stillwater::iface {
 
 namespace {
-constexpr int kBarPx = ui::frame::kBar, kEdgePx = ui::frame::kEdge;
-constexpr int kButtonPx = ui::frame::kButton, kIslandPad = ui::frame::kIslandPad;
+constexpr int kBarPx = ui::frame::kBar;
 constexpr uint32_t kDoubleClickMs = 400;
 constexpr uint32_t kOpenMs = 1000;  // longer than the open motion takes in any motion style
 constexpr float kOpenFrom = 0.85f;  // the core's SPAWN_START_SCALE
 constexpr uint32_t kBtnLeft = 0x110;
-
-bool inside(const ms_rect &r, double x, double y) { return x >= r.x && y >= r.y && x < r.x + r.w && y < r.y + r.h; }
-
-// r scaled by k about (cx, cy).
 }  // namespace
 
+// r scaled by k about (cx, cy).
 ms_rect scaled(const ms_rect &r, float cx, float cy, float k) {
     const float x = cx + (r.x - cx) * k, y = cy + (r.y - cy) * k;
     return {static_cast<int32_t>(std::lround(x)), static_cast<int32_t>(std::lround(y)), static_cast<int32_t>(std::lround(r.w * k)),
             static_cast<int32_t>(std::lround(r.h * k))};
 }
-
-namespace {
-}  // namespace
 
 bool Interface::onDecoration(uint64_t id, bool serverSide) {
 #ifndef MYSHELL_HAVE_SKIA
@@ -67,54 +60,39 @@ bool Interface::decorated(const Window &w) const {
 #ifndef MYSHELL_HAVE_SKIA
     return false;
 #else
-    return w.ssd() && !w.maximized() && !w.fullscreen() && !pips_.count(w.id);
+    return w.ssd() && !w.fullscreen() && !pips_.count(w.id);
 #endif
 }
 
 // The content box inside a decorated tile.
 ms_rect Interface::decorationContent(const ms_rect &outer) const {
-    return {outer.x + kEdgePx, outer.y + kBarPx, std::max(1, outer.w - 2 * kEdgePx), std::max(1, outer.h - kBarPx - kEdgePx)};
+    return {outer.x, outer.y + kBarPx, std::max(1, outer.w), std::max(1, outer.h - kBarPx)};
 }
 
 ms_rect Interface::decorationOuter(const ms_rect &content) const {
-    return {content.x - kEdgePx, content.y - kBarPx, content.w + 2 * kEdgePx, content.h + kBarPx + kEdgePx};
+    return {content.x, content.y - kBarPx, content.w, content.h + kBarPx};
 }
 
-// The three buttons' boxes on the bar of `outer`, left to right.
-void Interface::decorationButtons(const ms_rect &outer, ms_rect out[3]) const {
-    const int islandW = 3 * kButtonPx + 2 * kIslandPad;
-    const int x0 = outer.x + outer.w - kEdgePx - islandW + kIslandPad;
-    const int y = outer.y + (kBarPx - kButtonPx) / 2;
-    for (int i = 0; i < 3; ++i) out[i] = {x0 + i * kButtonPx, y, kButtonPx, kButtonPx};
-}
-
-// The content's corners inside the frame (the slab's, less its edge).
-float Interface::decorationContentRadius() const { return std::max(0.f, windowRadius() - kEdgePx); }
-
-// Its frame's canvas, handed over (its close fades it with the picture); 0
-// if it has none.
-ms_handle Interface::takeDecoration(uint64_t id) {
+// Its frame's nodes, handed over (its close fades them with the picture); none if it has none.
+Decoration Interface::takeDecoration(uint64_t id) {
     auto it = decorations_.find(id);
-    if (it == decorations_.end()) return 0;
-    const ms_handle node = it->second.node;
+    if (it == decorations_.end()) return {};
+    const Decoration d = it->second;
     decorations_.erase(it);  // the canvas stays with `frames_` until closingDone() destroys it
-    return node;
+    return d;
 }
 
-// A closing window's canvas is done.
-void Interface::decorationDestroyNode(ms_handle node) {
-    if (!node) return;
+void Interface::decorationDestroy(const Decoration &d) {
+    if (d.slab) host.nodeDestroy(d.slab);
 #ifdef MYSHELL_HAVE_SKIA
-    if (frames_) {
-        frames_->destroy(node);
-        return;
-    }
+    if (d.bar && frames_) frames_->destroy(d.bar);
 #endif
-    host.nodeDestroy(node);
 }
 
 // A reload: the frames' canvases go (the new version makes them again).
 void Interface::decorationsUnload() {
+    for (auto &[id, d] : decorations_)
+        if (d.slab) host.nodeDestroy(d.slab);
     decorations_.clear();
 #ifdef MYSHELL_HAVE_SKIA
     delete frames_;  // destroys its nodes
@@ -127,71 +105,85 @@ std::map<uint64_t, Decoration>::iterator Interface::makeDecoration(const Window 
 #ifdef MYSHELL_HAVE_SKIA
     if (!gpu_) gpu_ = new ui::Gpu(host);
     if (!frames_) frames_ = new ui::WindowFrame(host, *gpu_);
-    d.node = frames_->create();
+    d.bar = frames_->create();
+    d.slab = host.nodeCreate(MS_NODE_RECT);
 #endif
     return decorations_.emplace(w.id, d).first;
 }
 
-// Sizes the canvas for the window's content box and hands it what to draw.
-void Interface::decorationDraw(const Window &w, ms_handle node) {
 #ifdef MYSHELL_HAVE_SKIA
-    if (!frames_ || !node) return;
+// What the bar of a window `width` wide shows.
+ui::FrameSpec Interface::decorationSpec(const Window &w, int width) const {
     ui::FrameSpec spec;
-    spec.contentW = std::max(1, w.rect.w);
-    spec.contentH = std::max(1, w.rect.h);
+    spec.width = std::max(1, width);
     spec.scale = world.output.scale > 0 ? world.output.scale : 1.0;
+    if (const OutputInfo *o = MS_SPACE_IS_OUTPUT(winSpace(w)) ? world.extraOutput(MS_SPACE_OUTPUT_ID(winSpace(w))) : nullptr; o && o->scale > 0) spec.scale = o->scale;
     spec.appId = w.appId;
     spec.title = w.title;
-    spec.island = {decoIsland_[0], decoIsland_[1], decoIsland_[2], decoIsland_[3]};
+    spec.focused = w.focused();
+    spec.glass = look_.blurWindows;
     spec.maximized = w.maximized();
-    frames_->configure(node, spec);
+    return spec;
+}
+#endif
+
+// The window's titlebar on a canvas that carries its picture (`node`, the two of them `h` px high).
+void Interface::decorationCarry(const Window &w, ms_handle node, float h) {
+#ifdef MYSHELL_HAVE_SKIA
+    if (!decorated(w) || !carry_) return;
+    if (!gpu_) gpu_ = new ui::Gpu(host);
+    if (!frames_) frames_ = new ui::WindowFrame(host, *gpu_);
+    const ms_rect outer = decorationOuter(windowBox(w));
+    carry_->titlebar(node, h * kBarPx / float(std::max(1, outer.h)), float(outer.w),
+                     [this, spec = decorationSpec(w, outer.w)] { return frames_ ? frames_->picture(spec) : nullptr; });
 #else
-    (void)w, (void)node;
+    (void)w, (void)node, (void)h;
 #endif
 }
 
-// A window in flight: its frame drawn round `box` (the reveal's box, in the
-// window's own px), springing on `curve` as the reveal does. The full box
-// (0, 0, w, h: the window as it is) gets the frame at rest round it; any
-// other box is the frame's outer edge (a tray tile, the drag's card): the
-// slab is the box, the bar's pieces scaled into it with the content box
-// (`inner`, `innerRadius`: the window's own reveal box). False if the
-// window has no frame (or the core can't attach nodes): `box` as it is.
-bool Interface::decorationRide(const Window &w, const ms_rect &box, float radius, uint32_t curve, ms_rect &inner, float &innerRadius) {
+// The bar's drawing for a window `width` wide.
+void Interface::decorationDraw(const Window &w, ms_handle bar, int width) {
+#ifdef MYSHELL_HAVE_SKIA
+    if (frames_ && bar) frames_->configure(bar, decorationSpec(w, width));
+#else
+    (void)w, (void)bar, (void)width;
+#endif
+}
+
+// The theme changed: every bar in its colours.
+void Interface::decorationsThemed() {
+    for (auto &[id, d] : decorations_)
+        if (auto w = world.windows.find(id); w != world.windows.end()) decorationDraw(w->second, d.bar, windowBox(w->second).w);
+}
+
+// A window in flight, its content shown inside `content` (its own px, sprung on `curve` as its
+// reveal is): the bar over it, cut by the same box. False: it has no bar.
+bool Interface::decorationRide(const Window &w, const ms_rect &content, float radius, uint32_t curve) {
     if (!decorated(w) || !w.mapped() || !host.canNodeAttach()) return false;
-    const ms_rect b = windowBox(w);
-    const ms_rect full{0, 0, b.w, b.h};
     auto it = decorations_.find(w.id);
     if (it == decorations_.end()) it = makeDecoration(w);
-    const ms_rect outer = decorationOuter(full);  // at rest, in the window's own px
-    const bool rest = box.x == 0 && box.y == 0 && box.w == b.w && box.h == b.h;
-    const float kx = rest ? 1.f : box.w / float(std::max(1, outer.w)), ky = rest ? 1.f : box.h / float(std::max(1, outer.h));
-    const float k = std::min(kx, ky);
-    const float ox = rest ? 0.f : box.x - outer.x * kx, oy = rest ? 0.f : box.y - outer.y * ky;
-    inner = rest ? full
-                 : ms_rect{static_cast<int32_t>(std::lround(ox + full.x * kx)), static_cast<int32_t>(std::lround(oy + full.y * ky)),
-                           static_cast<int32_t>(std::lround(full.w * kx)), static_cast<int32_t>(std::lround(full.h * ky))};
-    innerRadius = rest ? decorationContentRadius() : std::max(0.f, radius - kEdgePx * k);
-    const float slabR = rest ? windowRadius() : radius;
-    const ms_handle n = it->second.node;
-    if (!n) return false;
-    decorationDraw(w, n);
-    // Height: an offset from the window's (attached).
-    host.nodeAttach(n, w.surface);
-    host.nodeSet(n, Node().z(-0.001f).instant());
-    const ms_rect r = rest ? outer : box;
-    host.nodeSet(n, Node().rect(r.x, r.y, r.w, r.h).opacity(1.f).curve(curve, true).radius(slabR).color(0.95f, 0.94f, 0.97f, 0.55f)
-                         .material(glassFor(w)).rim(true).shadow(true).catchPointer(false));
+    const ms_handle bar = it->second.bar;
+    if (!bar) return false;
+    const int width = windowBox(w).w;
+    decorationDraw(w, bar, width);
+    if (it->second.slab) host.nodeSet(it->second.slab, Node().opacity(0.f).instant());
+    host.nodeAttach(bar, w.surface);
+    host.itemFrame(w.surface, kBarPx, -1, -1, -1, -1);
+    // Height: an offset from the window's (attached). Over it: the window has the glass.
+    host.nodeSet(bar, Node().rect(0, -kBarPx, width, kBarPx).z(0.001f).opacity(1.f).radius(0.f).material(MS_MATERIAL_NONE).rim(false)
+                          .shadow(false).catchPointer(false).instant());
+    host.nodeRevealSize(bar, float(width), float(kBarPx));
+    ms_reveal r{};
+    r.box = {content.x, content.y + kBarPx, content.w, content.h};
+    r.radius = radius;
+    r.curve = curve;
+    host.itemReveal(bar, &r);
     return true;
 }
 
 // Landed: the frame back in the window's workspace, where it is, at rest.
 void Interface::decorationLand(const Window &w) {
-    if (auto it = decorations_.find(w.id); it != decorations_.end())
-        if (const ms_handle n = it->second.node) {
-            host.nodeAttach(n, 0);
-            host.itemFxOpacity(n, -1.f, MS_CURVE_INSTANT);
-        }
+    if (auto it = decorations_.find(w.id); it != decorations_.end() && it->second.bar) host.nodeAttach(it->second.bar, 0);
     applyDecoration(w, MS_CURVE_INSTANT);
 }
 
@@ -199,46 +191,62 @@ void Interface::decorationLand(const Window &w) {
 void Interface::decorationDrop(uint64_t id) {
     auto it = decorations_.find(id);
     if (it == decorations_.end()) return;
-    decorationDestroyNode(it->second.node);
+    decorationDestroy(it->second);
     decorations_.erase(it);
 }
 
-// A minimize's box losing its glass and rim: the slab's too.
-void Interface::decorationFxFade(uint64_t id) {
-    if (auto it = decorations_.find(id); it != decorations_.end()) host.itemFxOpacity(it->second.node, 0.f);
+// A maximized floating window is in no tile: placed here, its bar at the screen's top.
+void Interface::decorationMaximized(const Window &w) {
+    const bool on = decorated(w) && w.mapped() && w.maximized() && w.floating();
+    if (!on) {
+        if (!floatMaximized_.erase(w.id)) return;
+        layoutBoxes_.erase(w.id);
+        host.item(w.surface, Item().reset(MS_ITEM_RECT | MS_ITEM_CONFIGURE));
+        return;
+    }
+    if (inMotion(w.id) || w.minimized()) return;
+    const OutputInfo *o = w.output ? world.extraOutput(w.output) : nullptr;
+    const ms_rect box = decorationContent(o ? ms_rect{0, 0, o->rect.w, o->rect.h} : coverBox(w));
+    auto was = layoutBoxes_.find(w.id);
+    if (!floatMaximized_.insert(w.id).second && was != layoutBoxes_.end() && was->second.x == box.x && was->second.y == box.y &&
+        was->second.w == box.w && was->second.h == box.h)
+        return;
+    layoutBoxes_[w.id] = box;
+    host.item(w.surface, Item().rect(box.x, box.y, box.w, box.h).configure(box.w, box.h));
 }
 
 void Interface::applyDecoration(const Window &w, uint32_t curve) {
+    if (w.ssd()) decorationMaximized(w);
     auto it = decorations_.find(w.id);
-    // In motion the frame rides the window (decorationRide moves it); the
-    // window keeps its look at rest under it.
-    if (decorated(w) && w.mapped() && inMotion(w.id) && host.canNodeAttach()) {
-        host.item(w.surface, Item().shadow(false).rim(false).radius(decorationContentRadius()));
-        return;
-    }
-    if (!decorated(w) || !w.mapped() || w.minimized() || inMotion(w.id)) {
-        if (it != decorations_.end()) {
-            decorationDestroyNode(it->second.node);
+    // In motion the bar rides the window (decorationRide), which has the look of both.
+    const bool riding = decorated(w) && w.mapped() && inMotion(w.id) && host.canNodeAttach();
+    if (riding || !decorated(w) || !w.mapped() || w.minimized() || inMotion(w.id)) {
+        const bool had = it != decorations_.end();
+        if (!riding && had) {
+            decorationDestroy(it->second);
             decorations_.erase(it);
         }
-        // Back to the window's own look (a maximized one keeps no rim).
-        if (w.ssd()) {
+        // Back to the window's own look.
+        if (w.ssd() || had) {
             host.item(w.surface, Item().reset(MS_ITEM_SHADOW));
-            applyWindowLook(w);
+            host.itemFrame(w.surface, riding ? kBarPx : 0, -1, -1, -1, -1);
+            if (!riding) applyWindowLook(w);
         }
         return;
     }
     if (it == decorations_.end()) it = makeDecoration(w);
+    const ms_handle bar = it->second.bar, slab = it->second.slab;
+    if (!bar || !slab) return;
     // A divider dragged: the frame keeps up with its window (no curve).
     if (curve == MS_CURVE_DEFAULT && split_.dragging && w.workspace == split_.ws) curve = MS_CURVE_INSTANT;
-    const float r = look_.windowRadius >= 0 ? look_.windowRadius : 12.f;
+    const bool square = w.maximized();  // the screen's edge: no corners, ring or shadow
+    const float r = square ? 0.f : windowRadius();
     const float z = (look_.heightsSet ? heights_.window : 1.f) + (w.floating() ? 0.1f : 0.f);
-    const ms_handle n = it->second.node;
-    if (!n) return;
-    // The window's own shadow and rim go to the slab under it.
-    host.item(w.surface, Item().shadow(false).rim(false).radius(decorationContentRadius()));
-    decorationDraw(w, n);
-    const ms_rect outer = decorationOuter(w.rect);
+    // The shadow is the slab's, cast by the two as one.
+    host.item(w.surface, Item().shadow(false).radius(host.canItemFrame() ? r : 0.f));
+    host.itemFrame(w.surface, kBarPx, 0.f, 0.f, r, r);
+    const ms_rect outer = decorationOuter(w.rect), top{outer.x, outer.y, outer.w, kBarPx};
+    decorationDraw(w, bar, top.w);
     // Opening: from where the window's own open starts (85 % about its
     // centre, clear) on the same curve, so the two move as one. Until that
     // has run, later calls keep the curve (a switch mid-way would part them).
@@ -246,54 +254,106 @@ void Interface::applyDecoration(const Window &w, uint32_t curve) {
     if (curve == MS_CURVE_WINDOW_OPEN) {
         it->second.openUntil = now + kOpenMs;
         const float cx = w.rect.x + w.rect.w / 2.f, cy = w.rect.y + w.rect.h / 2.f;
-        const ms_rect f = scaled(outer, cx, cy, kOpenFrom);
-        host.nodeSet(n, Node().rect(f.x, f.y, f.w, f.h).opacity(0.f).space(winSpace(w)).instant());
+        const ms_rect f = scaled(outer, cx, cy, kOpenFrom), ft = scaled(top, cx, cy, kOpenFrom);
+        host.nodeSet(slab, Node().rect(f.x, f.y, f.w, f.h).opacity(0.f).space(winSpace(w)).instant());
+        host.nodeSet(bar, Node().rect(ft.x, ft.y, ft.w, ft.h).opacity(0.f).space(winSpace(w)).instant());
     } else if (curve == MS_CURVE_DEFAULT && now >= it->second.openUntil) {
         curve = MS_CURVE_WINDOW_RESIZE;
     }
-    host.nodeSet(n, Node().rect(outer.x, outer.y, outer.w, outer.h).opacity(1.f).space(winSpace(w)).curve(curve).radius(r).z(z - 0.001f)
-                         .color(0.95f, 0.94f, 0.97f, 0.55f).material(glassFor(w)).rim(true).shadow(true).catchPointer(true));
+    const bool glass = look_.blurWindows;
+    host.nodeSet(slab, Node().rect(outer.x, outer.y, outer.w, outer.h).opacity(1.f).space(winSpace(w)).curve(curve).radius(r).z(z - 0.002f)
+                           .color(0.f, 0.f, 0.f, 0.f).material(MS_MATERIAL_NONE).rim(false).shadow(!square).catchPointer(false));
+    host.nodeSet(bar, Node().rect(top.x, top.y, top.w, top.h).opacity(1.f).space(winSpace(w)).curve(curve).radius(r).z(z - 0.001f)
+                          .material(glass ? glassFor(w) : uint32_t{MS_MATERIAL_NONE}).rim(glass && !square).shadow(false).catchPointer(true));
+    // Round at the top only; the window carries on from its lower edge.
+    host.nodeRevealSize(bar, float(top.w), float(top.h));
+    ms_freveal rv{};
+    rv.box = {0.f, 0.f, float(top.w), float(top.h)};
+    rv.radius = r;
+    rv.curve = MS_CURVE_INSTANT;
+    ms_foutline o{};
+    o.corners[0] = o.corners[1] = r;
+    host.itemRevealF(bar, &rv, &o);
+    const ms_fused_span under{MS_SIDE_BOTTOM, 0.f, float(top.w), 0.f};
+    host.nodeFusedEdges(bar, &under, 1);
 }
 
-// A press on a bar (screen coords are the active workspace's at rest).
-bool Interface::decorationButton(uint32_t button, bool pressed) {
-    if (button != kBtnLeft || !pressed || drag_.phase != Drag::Idle) return false;
+// The window whose bar the pointer is on, and where on it (the bar's px); null: on none. By the
+// core's own hit test, so not through what lies over it.
+const Window *Interface::decorationAt(float &x, float &y) const {
+    if (decorations_.empty()) return nullptr;
+    const ms_handle node = host.pointerNode();
+    if (!node) return nullptr;
     for (auto &[id, d] : decorations_) {
-        auto wit = world.windows.find(id);
-        if (wit == world.windows.end()) continue;
-        const Window &w = wit->second;
+        if (d.bar != node) continue;
+        auto it = world.windows.find(id);
+        if (it == world.windows.end()) return nullptr;
+        const Window &w = it->second;
+        double px = pointerX_, py = pointerY_;
         // An extra output's window: in that output's px (roles/extra_outputs.cpp).
-        double x = pointerX_, y = pointerY_;
         if (const uint32_t sp = winSpace(w); MS_SPACE_IS_OUTPUT(sp)) {
             const OutputInfo *o = world.extraOutput(MS_SPACE_OUTPUT_ID(sp));
-            if (!o) continue;
-            x -= o->rect.x, y -= o->rect.y;
-        } else if (w.workspace != world.workspaces.active) {
-            continue;
+            if (!o) return nullptr;
+            px -= o->rect.x, py -= o->rect.y;
+        } else if (w.workspace != world.workspaces.active || cameraZoom_ < 0.999f) {
+            return nullptr;  // (screen coords are the active workspace's at rest)
         }
         const ms_rect outer = decorationOuter(w.rect);
-        const ms_rect bar{outer.x, outer.y, outer.w, kBarPx};
-        if (!inside(bar, x, y)) continue;
-        ms_rect b[3];
-        decorationButtons(outer, b);
-        if (inside(b[0], x, y)) host.setMinimized(id, true);
-        else if (inside(b[1], x, y)) host.setMaximized(id, !w.maximized());
-        else if (inside(b[2], x, y)) closeWindow(id);
-        else {
-            const uint64_t now = host.timeMs();
-            if (lastBarClick_.first == id && now - lastBarClick_.second < kDoubleClickMs) {
-                host.setMaximized(id, !w.maximized());
-                lastBarClick_ = {0, 0};
-            } else {
-                lastBarClick_ = {id, now};
-                // The tile drag, as from the app's own titlebar.
-                if (onMoveRequest(id)) host.pointerGrabBegin();
-            }
-        }
-        host.activate(id);
+        x = float(px - outer.x), y = float(py - outer.y);
+        return &w;
+    }
+    return nullptr;
+}
+
+void Interface::decorationPointer() {
+#ifdef MYSHELL_HAVE_SKIA
+    if (!frames_) return;
+    float x = 0, y = 0;
+    const Window *w = drag_.phase == Drag::Idle ? decorationAt(x, y) : nullptr;
+    frames_->pointer(w ? decorations_[w->id].bar : 0, x, y);
+#endif
+}
+
+// A press on a bar, and its release.
+bool Interface::decorationButton(uint32_t button, bool pressed) {
+#ifdef MYSHELL_HAVE_SKIA
+    if (button != kBtnLeft || !frames_) return false;
+    if (!pressed) {
+        const uint64_t id = std::exchange(barPressed_, 0);
+        auto d = decorations_.find(id);
+        auto it = world.windows.find(id);
+        if (!id || d == decorations_.end() || it == world.windows.end()) return false;
+        const std::string on = frames_->release(d->second.bar);
+        if (on == "minimize") host.setMinimized(id, true);
+        else if (on == "maximize") host.setMaximized(id, !it->second.maximized());
+        else if (on == "close") closeWindow(id);
         return true;
     }
+    if (drag_.phase != Drag::Idle) return false;
+    decorationPointer();
+    float x = 0, y = 0;
+    const Window *w = decorationAt(x, y);
+    if (!w) return false;
+    const uint64_t id = w->id;
+    if (frames_->press(decorations_[id].bar)) {
+        barPressed_ = id;
+    } else {
+        const uint64_t now = host.timeMs();
+        if (lastBarClick_.first == id && now - lastBarClick_.second < kDoubleClickMs) {
+            host.setMaximized(id, !w->maximized());
+            lastBarClick_ = {0, 0};
+        } else {
+            lastBarClick_ = {id, now};
+            // The tile drag, as from the app's own titlebar.
+            if (onMoveRequest(id)) host.pointerGrabBegin();
+        }
+    }
+    host.activate(id);
+    return true;
+#else
+    (void)button, (void)pressed;
     return false;
+#endif
 }
 
 }  // namespace stillwater::iface

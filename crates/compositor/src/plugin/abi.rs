@@ -8,6 +8,8 @@ pub const ABI_VERSION: u32 = 1;
 pub const INIT_SYMBOL: &[u8] = b"myshell_module_init\0";
 
 pub type Handle = u64;
+/// The plugin's own handles are above this (plugin.h MS_HANDLE_PICKED).
+pub const PICKED: Handle = 1 << 52;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -33,10 +35,12 @@ impl MsStr {
             std::slice::from_raw_parts(self.ptr as *const u8, self.len)
         }
     }
+    /// Text: it ends at a NUL, as C's does (what takes a CString panics on one inside).
     /// # Safety
     /// As `bytes`.
     pub unsafe fn string(self) -> String {
-        String::from_utf8_lossy(self.bytes()).into_owned()
+        let b = self.bytes();
+        String::from_utf8_lossy(&b[..b.iter().position(|&c| c == 0).unwrap_or(b.len())]).into_owned()
     }
 }
 
@@ -74,6 +78,103 @@ pub struct MsWindow {
     /// The extra output it is on (MsOutputInfo::id), 0: the main one's workspaces.
     pub output: u32,
     pub parent: u64,
+    pub sandbox: MsStr,
+    pub identifier: MsStr,
+    pub min_w: i32,
+    pub min_h: i32,
+}
+
+pub const ASK_MOVE: u32 = 1;
+pub const ASK_RESIZE: u32 = 2;
+pub const ASK_DECORATION: u32 = 3;
+pub const ASK_CLOSING: u32 = 4;
+pub const ASK_ACTIVATION: u32 = 5;
+pub const ASK_AXIS: u32 = 6;
+pub const ASK_MONITOR: u32 = 7;
+
+/// plugin.h ms_ask: a question the core doesn't wait about (crate::asks).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct MsAsk {
+    pub what: u32,
+    pub arg: u32,
+    pub window: u64,
+    pub node: Handle,
+    pub token: MsStr,
+    pub dx: f64,
+    pub dy: f64,
+    pub v120_x: i32,
+    pub v120_y: i32,
+    pub source: u32,
+    pub reserved: u32,
+}
+
+impl Default for MsAsk {
+    fn default() -> MsAsk {
+        // Safety: integers, floats and a null string: all valid as zero.
+        unsafe { std::mem::zeroed() }
+    }
+}
+
+/// plugin.h ms_key_rule: a key the interface may want (crate::key_rules).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct MsKeyRule {
+    pub sym: u32,
+    pub mods: u32,
+    pub mask: u32,
+    pub reserved: u32,
+}
+
+/// plugin.h ms_strip_now: the strip as it is drawn this moment (Wm::strip_now).
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct MsStripNow {
+    pub count: u32,
+    pub horizontal: u32,
+    pub w: f32,
+    pub h: f32,
+    pub pivot_x: f32,
+    pub pivot_y: f32,
+    pub zoom: f32,
+    pub camera: f32,
+    pub step: f32,
+    pub slot_before: u32,
+    pub slot_closing_before: u32,
+    pub slot: f32,
+    pub slot_closing: f32,
+}
+
+/// plugin.h ms_now: what holds now, for the plugin to read instead of asking (State::plugin_now).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct MsNow {
+    pub size: u32,
+    pub locked: u32,
+    pub idle_inhibited: u32,
+    pub test_input: u32,
+    pub dnd_active: u32,
+    pub owner: u32,
+    pub repeat_rate: i32,
+    pub repeat_delay: i32,
+    pub remote_input: u32,
+    pub key_char: u32,
+    pub pointer_focus: Handle,
+    pub pointer_node: Handle,
+    pub client_pid: u32,
+    pub region_count: u32,
+    pub region: Handle,
+    pub region_rects: *const MsRect,
+    pub output_px_w: i32,
+    pub output_px_h: i32,
+    pub output_scale: f64,
+    pub popups_of: u64,
+    pub popups: u32,
+    pub strip: MsStripNow,
+    pub core_pid: u32,
+    pub apart: u32,
+    pub desk: u32,
+    pub glass_sigma: f32,
 }
 
 #[repr(C)]
@@ -194,6 +295,9 @@ pub const ITEM_INPUT: u32 = 1 << 8;
 pub const ITEM_CONFIGURE: u32 = 1 << 9;
 pub const ITEM_SHADOW: u32 = 1 << 10;
 pub const ITEM_ORDER: u32 = 1 << 11;
+
+pub const INPUT_PASSTHROUGH: u32 = 1;
+pub const INPUT_KEYLESS: u32 = 2;
 
 pub const SPACE_SCREEN: u32 = 0xffff_ffff;
 pub const SPACE_CAMERA: u32 = 0xffff_fffe;
@@ -399,6 +503,38 @@ pub struct MsTexture {
     pub reserved: [u32; 2],
 }
 
+/// ms_camera_follow: how the camera goes with a swipe's fingers.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct MsCameraFollow {
+    pub x: f64,
+    pub y: f64,
+    pub position_x: f32,
+    pub position_y: f32,
+    pub position_min: f32,
+    pub position_max: f32,
+    pub zoom_x: f32,
+    pub zoom_y: f32,
+    pub zoom_min: f32,
+    pub zoom_max: f32,
+}
+
+/// ms_shared_texture: that picture for another process (node_share).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct MsSharedTexture {
+    pub fourcc: u32,
+    pub planes: u32,
+    pub width: i32,
+    pub height: i32,
+    pub modifier: u64,
+    pub fd: [i32; 4],
+    pub stride: [u32; 4],
+    pub offset: [u32; 4],
+    pub fence: i32,
+    pub reserved: u32,
+}
+
 pub const NODE_RECT: u32 = 1;
 pub const NODE_OUTLINE: u32 = 2;
 pub const NODE_ICON: u32 = 3;
@@ -466,9 +602,11 @@ pub const NODE_SET_CATCH_RECTS: u32 = 1 << 15;
 pub const NODE_SET_SHAPES: u32 = 1 << 16;
 pub const NODE_SET_ORDER: u32 = 1 << 17;
 pub const NODE_SET_DESKTOP: u32 = 1 << 18;
+pub const NODE_SET_PRIVATE: u32 = 1 << 19;
 pub const WIN_SSD: u32 = 1 << 6;
 pub const WIN_KEYS_INHIBIT: u32 = 1 << 7;
 pub const WIN_POINTER_LOCKED: u32 = 1 << 8;
+pub const WIN_CAPTURE_HIDDEN: u32 = 1 << 9;
 
 /// ms_node: a plugin-drawn item's properties.
 #[repr(C)]
@@ -711,6 +849,39 @@ pub struct MsHost {
     pub window_damage: unsafe extern "C" fn(Ctx, u64, *mut MsRect, c_int) -> c_int,
     pub window_read: unsafe extern "C" fn(Ctx, u64, f64, *mut u8, usize, *mut i32, *mut i32) -> c_int,
     pub window_scroll: unsafe extern "C" fn(Ctx, u64, f64, f64, f64, f64, u32) -> c_int,
+    pub window_capture_hide: unsafe extern "C" fn(Ctx, u64, u32) -> c_int,
+    pub secure_input: unsafe extern "C" fn(Ctx, u32),
+    pub test_input: unsafe extern "C" fn(Ctx) -> c_int,
+    pub window_min_size: unsafe extern "C" fn(Ctx, u64, *mut i32, *mut i32) -> c_int,
+    pub window_popups_dismiss: unsafe extern "C" fn(Ctx, u64) -> c_int,
+    pub dnd_active: unsafe extern "C" fn(Ctx) -> c_int,
+    pub glass_view: unsafe extern "C" fn(Ctx, Handle, u32, Handle, f32) -> f32,
+    pub handle_next: unsafe extern "C" fn(Ctx, Handle),
+    pub now: unsafe extern "C" fn(Ctx) -> *const MsNow,
+    pub key_rules: unsafe extern "C" fn(Ctx, *const MsKeyRule, u32),
+    pub key_answer: unsafe extern "C" fn(Ctx, u64, u32),
+    pub input_rules: unsafe extern "C" fn(Ctx, u32, u32),
+    pub answer: unsafe extern "C" fn(Ctx, u64, u32),
+    pub dnd_accept: unsafe extern "C" fn(Ctx, Handle, u32, u32),
+    pub replay: unsafe extern "C" fn(Ctx),
+    pub window_hold: unsafe extern "C" fn(Ctx, u32),
+    pub window_placed: unsafe extern "C" fn(Ctx, u64),
+    pub command_answer: unsafe extern "C" fn(Ctx, u64, MsStr),
+    pub canvas_device: unsafe extern "C" fn(Ctx, *mut std::ffi::c_char, u32, *mut u64, u32) -> u32,
+    pub canvas_buffer: unsafe extern "C" fn(Ctx, Handle, u32, c_int, u32, u32, u64) -> c_int,
+    pub canvas_show: unsafe extern "C" fn(Ctx, Handle, u32, *const MsRect, u32) -> c_int,
+    pub node_share: unsafe extern "C" fn(Ctx, Handle, *mut MsSharedTexture) -> c_int,
+    pub node_follow: unsafe extern "C" fn(Ctx, Handle, f64, f64) -> c_int,
+    pub camera_follow: unsafe extern "C" fn(Ctx, *const MsCameraFollow),
+    pub gpu_time: unsafe extern "C" fn(Ctx) -> u64,
+    pub person_set: unsafe extern "C" fn(Ctx, u32),
+    pub client_add: unsafe extern "C" fn(Ctx, u32, c_int, MsStr) -> c_int,
+    pub desk_add: unsafe extern "C" fn(Ctx, u32, *const c_void, usize) -> c_int,
+    pub desk_remove: unsafe extern "C" fn(Ctx, u32) -> c_int,
+    pub desk_say: unsafe extern "C" fn(Ctx, u32, MsStr) -> c_int,
+    pub node_desk: unsafe extern "C" fn(Ctx, Handle, u32) -> c_int,
+    pub glass_from: unsafe extern "C" fn(Ctx, Handle, Handle),
+    pub item_frame: unsafe extern "C" fn(Ctx, Handle, f32, f32, f32, f32, f32) -> c_int,
 }
 
 pub const MS_SCROLL_END: u32 = 1;
@@ -868,6 +1039,15 @@ pub struct MsModule {
     pub frame: Option<unsafe extern "C" fn(*mut c_void, u64)>,
     pub key_gesture: Option<unsafe extern "C" fn(*mut c_void, u32, u32)>,
     pub window_content: Option<unsafe extern "C" fn(*mut c_void, u64)>,
+    pub dnd_changed: Option<unsafe extern "C" fn(*mut c_void, u32)>,
+    pub window_pinged: Option<unsafe extern "C" fn(*mut c_void, u64, i64)>,
+    pub key_ask: Option<unsafe extern "C" fn(*mut c_void, u64, u32, u32)>,
+    pub ask: Option<unsafe extern "C" fn(*mut c_void, u64, *const MsAsk)>,
+    pub dnd_at: Option<unsafe extern "C" fn(*mut c_void, Handle, f64, f64, *const MsStr, u32, u32, u32)>,
+    pub command_ask: Option<unsafe extern "C" fn(*mut c_void, u64, MsStr)>,
+    pub canvas_shown: Option<unsafe extern "C" fn(*mut c_void, Handle, u32, u32, c_int)>,
+    pub desk_shown: Option<unsafe extern "C" fn(*mut c_void, u32)>,
+    pub desk_said: Option<unsafe extern "C" fn(*mut c_void, u32, MsStr)>,
 }
 
 pub const MS_ACTIVATION_INPUT: u32 = 0;
@@ -904,7 +1084,6 @@ mod tests {
     fn sizes_match_the_header() {
         assert_eq!(size_of::<MsStr>(), 16);
         assert_eq!(size_of::<MsRect>(), 16);
-        assert_eq!(size_of::<MsWindow>(), 8 + 8 + 16 + 16 + 4 + 4 + 16 + 4 + 4 + 8);
         assert_eq!(std::mem::offset_of!(MsWindow, parent), 80);
         assert_eq!(size_of::<MsLayer>(), 8 + 16 + 4 + 4 + 16);
         assert_eq!(size_of::<MsWorkspaces>(), 24);
@@ -912,7 +1091,59 @@ mod tests {
         assert_eq!(size_of::<MsLayerStyle>(), 24);
         assert_eq!(size_of::<MsArg>(), 4 * 4 + 8 + 8 + 8 + 8);
         assert_eq!(size_of::<MsSurfaceInfo>(), 4 + 4 + 8 + 16 + 4 + 4);
-        assert_eq!(size_of::<MsHost>(), 1208);
+        assert_eq!(size_of::<MsHost>(), 1472);
+        assert_eq!(std::mem::offset_of!(MsHost, item_frame), 1464);
+        assert_eq!(std::mem::offset_of!(MsHost, glass_from), 1456);
+        assert_eq!(std::mem::offset_of!(MsNow, glass_sigma), 172);
+        assert_eq!(std::mem::offset_of!(MsHost, desk_add), 1424);
+        assert_eq!(std::mem::offset_of!(MsHost, node_desk), 1448);
+        assert_eq!(std::mem::offset_of!(MsModule, desk_shown), 456);
+        assert_eq!(std::mem::offset_of!(MsNow, desk), 168);
+        assert_eq!(std::mem::offset_of!(MsHost, camera_follow), 1392);
+        assert_eq!(std::mem::offset_of!(MsHost, gpu_time), 1400);
+        assert_eq!(std::mem::offset_of!(MsHost, client_add), 1416);
+        assert_eq!(size_of::<MsCameraFollow>(), 48);
+        assert_eq!(std::mem::offset_of!(MsHost, node_follow), 1384);
+        assert_eq!(size_of::<MsSharedTexture>(), 80);
+        assert_eq!(std::mem::offset_of!(MsHost, canvas_device), 1352);
+        assert_eq!(std::mem::offset_of!(MsHost, canvas_buffer), 1360);
+        assert_eq!(std::mem::offset_of!(MsHost, canvas_show), 1368);
+        assert_eq!(std::mem::offset_of!(MsHost, node_share), 1376);
+        assert_eq!(std::mem::offset_of!(MsHost, replay), 1320);
+        assert_eq!(std::mem::offset_of!(MsHost, command_answer), 1344);
+        assert_eq!(std::mem::offset_of!(MsHost, canvas_show), 1368);
+        assert_eq!(std::mem::offset_of!(MsHost, node_share), 1376);
+        assert_eq!(std::mem::offset_of!(MsModule, canvas_shown), 448);
+        assert_eq!(std::mem::offset_of!(MsModule, command_ask), 440);
+        assert_eq!(std::mem::offset_of!(MsHost, input_rules), 1296);
+        assert_eq!(std::mem::offset_of!(MsHost, answer), 1304);
+        assert_eq!(std::mem::offset_of!(MsHost, dnd_accept), 1312);
+        assert_eq!(std::mem::offset_of!(MsModule, ask), 424);
+        assert_eq!(std::mem::offset_of!(MsModule, dnd_at), 432);
+        assert_eq!(size_of::<MsAsk>(), 72);
+        assert_eq!(std::mem::offset_of!(MsAsk, dx), 40);
+        assert_eq!(std::mem::offset_of!(MsHost, key_rules), 1280);
+        assert_eq!(std::mem::offset_of!(MsHost, key_answer), 1288);
+        assert_eq!(std::mem::offset_of!(MsModule, key_ask), 416);
+        assert_eq!(size_of::<MsKeyRule>(), 16);
+        assert_eq!(std::mem::offset_of!(MsHost, glass_view), 1256);
+        assert_eq!(std::mem::offset_of!(MsHost, handle_next), 1264);
+        assert_eq!(std::mem::offset_of!(MsHost, now), 1272);
+        assert_eq!(std::mem::offset_of!(MsModule, window_pinged), 408);
+        assert_eq!(size_of::<MsWindow>(), 128);
+        assert_eq!(std::mem::offset_of!(MsWindow, identifier), 104);
+        assert_eq!(size_of::<MsStripNow>(), 52);
+        assert_eq!(size_of::<MsNow>(), 176);
+        assert_eq!(std::mem::offset_of!(MsNow, core_pid), 160);
+        assert_eq!(std::mem::offset_of!(MsNow, apart), 164);
+        assert_eq!(std::mem::offset_of!(MsNow, region), 64);
+        assert_eq!(std::mem::offset_of!(MsNow, strip), 108);
+        assert_eq!(std::mem::offset_of!(MsHost, dnd_active), 1248);
+        assert_eq!(std::mem::offset_of!(MsHost, window_popups_dismiss), 1240);
+        assert_eq!(std::mem::offset_of!(MsHost, window_min_size), 1232);
+        assert_eq!(std::mem::offset_of!(MsHost, secure_input), 1216);
+        assert_eq!(std::mem::offset_of!(MsHost, test_input), 1224);
+        assert_eq!(std::mem::offset_of!(MsHost, window_capture_hide), 1208);
         assert_eq!(std::mem::offset_of!(MsHost, window_damage), 1184);
         assert_eq!(std::mem::offset_of!(MsHost, window_read), 1192);
         assert_eq!(std::mem::offset_of!(MsHost, window_scroll), 1200);
@@ -984,7 +1215,8 @@ mod tests {
         assert_eq!(std::mem::offset_of!(MsHost, record_size), 816);
         assert_eq!(std::mem::offset_of!(MsHost, record_start), 824);
         assert_eq!(std::mem::offset_of!(MsHost, record_stop), 832);
-        assert_eq!(size_of::<MsModule>(), 400);
+        assert_eq!(size_of::<MsModule>(), 472);
+        assert_eq!(std::mem::offset_of!(MsModule, dnd_changed), 400);
         assert_eq!(std::mem::offset_of!(MsModule, window_activation), 368);
         assert_eq!(std::mem::offset_of!(MsModule, frame), 376);
         assert_eq!(std::mem::offset_of!(MsModule, key_gesture), 384);
@@ -1080,7 +1312,7 @@ mod tests {
         assert_eq!(size_of::<MsShadowParams>(), 16);
         assert_eq!(size_of::<MsRimParams>(), 56);
         assert_eq!(size_of::<MsBlurParams>(), 24);
-        assert_eq!(size_of::<MsModule>(), 400);
+        assert_eq!(size_of::<MsModule>(), 472);
         assert_eq!(std::mem::offset_of!(MsModule, window_activation), 368);
         assert_eq!(std::mem::offset_of!(MsModule, frame), 376);
         assert_eq!(std::mem::offset_of!(MsModule, dnd_over), 288);

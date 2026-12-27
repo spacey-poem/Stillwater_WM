@@ -6,8 +6,8 @@
 //! the left edge: the start button on top, the apps under it (scrolling when they don't fit, icons
 //! swelling under the pointer), then status, shortcuts, the clock and notifications at the bottom.
 //! The host draws each slot's content and runs its clicks. Driftdock asks for no network, so the
-//! host tells it where the pointer is. It asks for nothing at all, so it is an offline bar
-//! (docs/plugins.md "Offline bars"): the host also tells it each app slot's app id and title and
+//! host tells it where the pointer is. It asks for `desktop.read` and no way out, so it is a
+//! confined bar (docs/plugins.md "Confined bars"): the host also tells it each app slot's app id and title and
 //! gives it the real theme, as nothing it learns can leave.
 //!
 //! `slots` (a command, for tests) reports what it was given and where it put it.
@@ -26,11 +26,13 @@ use stillwater::plugin::draw::{Canvas, Paint, Radii};
 use stillwater::plugin::input_types::{ControlValue, KeyEvent, PointerEvent};
 use stillwater::plugin::surface::Surface;
 use stillwater::plugin::types::{Rect, Severity, Value};
-use stillwater::plugin::{host, theme, wm};
+use stillwater::plugin::{feeds, host, theme, wm};
 
 thread_local! {
     // How often the host asked for each frame (launcher, popout, card): `frames` reports it.
     static FRAMES: std::cell::Cell<[u32; 3]> = std::cell::Cell::new([0; 3]);
+    // How often the host said a feed changed: `feeds` reports it with what is there.
+    static FEEDS: std::cell::Cell<u32> = std::cell::Cell::new(0);
     static REPORT: RefCell<String> = RefCell::new(String::from("no layout yet"));
 }
 
@@ -54,7 +56,11 @@ impl plugin::Guest for Guest {
         Vec::new()
     }
     fn timer(_id: u32) {}
-    fn setting_changed(_key: String, _v: Value) {}
+    fn setting_changed(key: String, _v: Value) {
+        if key.starts_with("feed:") {
+            FEEDS.with(|c| c.set(c.get() + 1));
+        }
+    }
     fn run_command(id: String, _args: Vec<String>) -> Result<String, String> {
         if id == "frames" {
             let f = FRAMES.with(|c| c.get());
@@ -62,12 +68,23 @@ impl plugin::Guest for Guest {
             host::log(Severity::Info, &s);
             return Ok(s);
         }
+        if id == "feeds" {
+            let all: Vec<String> = feeds::read()
+                .iter()
+                .map(|f| {
+                    let d: Vec<String> = f.data.iter().map(|(k, v)| format!("{k}={v}")).collect();
+                    format!("{}[{}|{}]{}", f.kind, f.source, f.name, d.join(","))
+                })
+                .collect();
+            return Ok(format!("changes={} feeds={} {}", FEEDS.with(|c| c.get()), all.len(), all.join(" ")));
+        }
         if id == "exits" {
-            // An offline bar tries every way out: each must be refused (scripts/probe/plugin_offline_bar.sh).
+            // A confined bar tries every way out: each must be refused (scripts/probe/plugin_layout_bar.sh).
             let url = host::open_url("https://example.com/?seen=1");
             let note = stillwater::plugin::notify::send("leak", "titles", None);
             let app = stillwater::plugin::launch::app("org.example.Leak.desktop");
             let ov = wm::set_overview(true);
+            feeds::publish("weather", &[("condition".into(), "clear".into()), ("temperature".into(), "1".into())]);
             let report = format!(
                 "open-url={} notify={} launch={} overview={}",
                 if url.is_ok() { "sent" } else { "refused" },
@@ -240,6 +257,7 @@ impl Bar {
         let flow = Flow { axis: Axis::Vertical, scroll: true, scroll_area: area };
         bar_layout::place(&self.host, flow, &placed);
 
+        let tray = bar_layout::tray_icons(&self.host);
         let kinds: Vec<String> = slots
             .iter()
             .map(|s| {
@@ -266,6 +284,7 @@ impl Bar {
                 }
                 format!("{}#{}g{}{}{}", k, s.handle, s.group, if f.is_empty() { "" } else { "+" }, f)
                     + if s.status.is_empty() { String::new() } else { format!("({})", s.status) }.as_str()
+                    + tray.iter().find(|t| t.handle == s.handle).map_or("", |t| if t.attention { "<tray!>" } else { "<tray>" })
                     + if s.app_id.is_empty() { String::new() } else { format!("[{}|{}]", s.app_id, s.title) }.as_str()
                     + if s.widget.is_empty() {
                         String::new()

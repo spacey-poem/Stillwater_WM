@@ -1,0 +1,261 @@
+/*
+ * Every ms_host function (H) and ms_module callback (M), in plugin.h's order, and how it works once the
+ * interface is a process of its own (docs/split-plan.md section 2). count.cpp counts by these and
+ * doesn't compile when one is missing or out of place: a new function in plugin.h is added here too.
+ *
+ * H, what the interface asks of the core:
+ *   SEND    one-way. Whatever it returns today is ignored nearly everywhere; the few that look are changed
+ *   HANDLE  one-way, with a number the interface picks
+ *   STATE   no message: answered from what the core told before
+ *   POINT   no message: comes with the pointer or key event it is about
+ *   PIXELS  asked, and a picture (or a "no") comes later
+ *   GL      the process has a GL context and the canvases' buffers of its own
+ *   LOCAL   the process does it itself
+ *   GONE    nobody calls it any more, or it goes with the in-process way
+ *   KEEPER  the machine's, not a person's: the keeper asks it (stage 6)
+ * M, what the core tells or asks:
+ *   EVENT   one-way
+ *   RULE    the core decides at once, by rules it was given before
+ *   EFFECT  drawn inside the core's frame: becomes an effect of the core
+ *   LOCAL, GL, GONE as above
+ */
+H(log, SEND)
+H(stash, SEND)
+H(time_ms, LOCAL)
+H(timer_start, LOCAL)
+H(timer_cancel, LOCAL)
+H(spawn, LOCAL)
+H(request_reload, SEND)
+H(window_activate, SEND)
+H(window_close, SEND)
+H(window_set_minimized, SEND)
+H(window_set_maximized, SEND)
+H(window_set_fullscreen, SEND)
+H(window_set_floating, SEND)
+H(window_move_to_workspace, SEND)
+H(workspace_activate, SEND)
+H(overview_set, SEND)
+H(action, SEND)
+H(reserve_area, SEND)
+H(layer_style, SEND)
+H(hero_origin, SEND)
+H(dock_icon, SEND)
+H(app_icon, SEND) /* a path: the core can't read a person's files (problem 11) */
+H(request_json, PIXELS) /* the reply comes later; as today, through reply() */
+H(socket_listen, LOCAL) /* the core keeps a copy of each open socket for after a crash */
+H(socket_send, LOCAL)
+H(socket_close, LOCAL)
+H(socket_set_tag, LOCAL)
+H(proto_global, HANDLE)
+H(proto_send, SEND)
+H(proto_create, HANDLE)
+H(proto_destroy, SEND)
+H(proto_error, SEND)
+H(proto_set_tag, SEND)
+H(surface_info, GONE)
+H(client_pid, STATE) /* in proto_object */
+H(item_set, SEND)
+H(shadow_params, SEND)
+H(rim_params, SEND)
+H(blur_params, SEND)
+H(light_params, SEND)
+H(process_spawn, LOCAL)
+H(process_signal, LOCAL)
+H(camera_set, SEND)
+H(node_create, HANDLE)
+H(node_set, SEND) /* ICON nodes name a file (problem 11) */
+H(node_destroy, SEND)
+H(item_shape, SEND)
+H(pointer_grab_end, SEND)
+H(node_snapshot, SEND) /* 10 places look: what they do without a picture moves to when the core says no */
+H(space_at, STATE) /* worked out from ms_now.strip (Host::spaceAt) */
+H(process_pid, LOCAL)
+H(workspace_insert, SEND) /* renumbers: the interface's own copy has to do the same at once */
+H(workspace_remove, SEND)
+H(input_config, SEND)
+H(proto_global_allow, SEND)
+H(capture_blank, SEND)
+H(luminance_watch, SEND)
+H(surface_capture, PIXELS)
+H(socket_send_fd, LOCAL)
+H(input_popup_pin, SEND)
+H(pointer_grab_begin, SEND) /* from a press: the core has the button held until the batch is answered */
+H(item_reveal, SEND)
+H(node_picture, SEND)
+H(motion_takeover, SEND)
+H(workspace_axis, SEND)
+H(overview_scrub, SEND)
+H(pid_uid, LOCAL)
+H(owner_set, KEEPER)
+H(owner_get, STATE)
+H(wayland_listen_fd, KEEPER)
+H(socket_listen_fd, LOCAL)
+H(item_reveal_outline, GONE)
+H(idle_inhibit, SEND)
+H(key_hold, SEND) /* before key_answer */
+H(key_hold_end, SEND)
+H(window_open, SEND)
+H(camera_params, SEND)
+H(pointer_focus, POINT)
+H(node_pixels, SEND) /* the bytes in a shared buffer */
+H(strip_slot, SEND)
+H(item_fx_opacity, SEND)
+H(node_attach, SEND)
+H(output_gamma, SEND)
+H(shroud_set, SEND)
+H(item_shroud, SEND)
+H(idle_inhibited, STATE)
+H(session_locked, STATE)
+H(canvas_size, SEND)
+H(canvas_damage, GL) /* the interface paints when it likes; the damage goes with the finished buffer */
+H(gl_proc, GL)
+H(gl_make_current, GL)
+H(fd_watch, LOCAL)
+H(fd_unwatch, LOCAL)
+H(icon_rgba, LOCAL) /* needs an SVG rasterizer in the process */
+H(node_view, SEND)
+H(node_bloom, SEND)
+H(key_repeat, STATE)
+H(dnd_start, SEND)
+H(node_drop, SEND)
+H(output_capture, PIXELS)
+H(record_size, STATE) /* worked out from ms_now.output_px */
+H(record_start, HANDLE)
+H(record_stop, SEND)
+H(key_char, POINT)
+H(wallpaper_set, SEND) /* a path (problem 11) */
+H(pointer_node, POINT)
+H(cursor_hide, SEND)
+H(node_texture, PIXELS) /* asked for every frame of a flight: the picture is shared once, then no message */
+H(clipboard_set, SEND)
+H(canvas_backdrop, SEND)
+H(lens_params, SEND)
+H(region_rects, STATE) /* with the request that names the region */
+H(item_glass_boxes, SEND)
+H(key_tap, SEND)
+H(shadow_heights, SEND)
+H(window_ping, SEND) /* the answer comes as window_pinged */
+H(gl_worker_context, GL)
+H(gl_worker_bind, GL)
+H(gl_worker_destroy, GL)
+H(canvas_async, GL)
+H(canvas_ready, GL)
+H(cursor_named, SEND)
+H(paper_grain, SEND)
+H(node_reveal_size, SEND) /* hero.cpp looks for "an older core": gone by then */
+H(node_fused_edges, SEND)
+H(cursor_config, SEND)
+H(node_span, SEND)
+H(item_rect_f, SEND)
+H(node_rect_f, SEND)
+H(node_shapes_f, SEND)
+H(item_reveal_f, SEND)
+H(node_picture_f, SEND)
+H(activation_token_new, HANDLE) /* a token the interface makes up (random) and registers */
+H(window_sandbox, STATE)
+H(proto_global_sandboxed, SEND)
+H(node_edge_outline, SEND)
+H(frame_request, SEND)
+H(item_edge_outline, SEND)
+H(key_modes, SEND)
+H(capture_clients, KEEPER)
+H(capture_grant, SEND)
+H(window_identifier, STATE)
+H(set_keymap, SEND) /* languages.cpp looks if xkbcommon took it: the core says so later */
+H(remote_input, SEND)
+H(remote_input_now, POINT)
+H(pointer_warp, SEND)
+H(window_damage, PIXELS)
+H(window_read, PIXELS)
+H(window_scroll, PIXELS)
+H(window_capture_hide, SEND)
+H(secure_input, SEND)
+H(test_input, STATE)
+H(window_min_size, STATE)
+H(window_popups_dismiss, SEND)
+H(dnd_active, STATE)
+H(glass_view, SEND) /* the blur's reach is in ms_now */
+H(handle_next, GONE) /* the number goes in the message itself */
+H(now, LOCAL) /* the record is the interface's own, brought up to date by what the core sends */
+H(key_rules, SEND)
+H(key_answer, SEND) /* the rules that changed go before it */
+H(input_rules, SEND)
+H(answer, SEND)
+H(dnd_accept, SEND)
+H(replay, LOCAL) /* these four are the relay's */
+H(window_hold, LOCAL)
+H(window_placed, LOCAL)
+H(command_answer, LOCAL)
+H(canvas_device, LOCAL) /* asked once, by process.cpp */
+H(canvas_buffer, SEND) /* these two: how the process's canvases get to the core (canvas.cpp) */
+H(canvas_show, SEND)
+H(node_share, LOCAL) /* asked by process.cpp for node_texture, once a picture */
+H(node_follow, SEND)
+H(camera_follow, SEND)
+H(gpu_time, LOCAL) /* asked by process.cpp: only the core reads its own fdinfo */
+H(person_set, LOCAL) /* these two are the relay's: who is signed in is not for the interface to say */
+H(client_add, LOCAL)
+H(desk_add, LOCAL) /* and these three */
+H(desk_remove, LOCAL)
+H(desk_say, LOCAL)
+H(node_desk, LOCAL) /* the login screen's: the relay's too */
+H(glass_from, SEND)
+H(item_frame, SEND)
+
+M(unload, EVENT)
+M(window, EVENT)
+M(layer, EVENT)
+M(workspaces, EVENT)
+M(output, EVENT)
+M(key, EVENT) /* with key_rules given: only releases and presses that went past */
+M(socket_open, LOCAL)
+M(socket_data, LOCAL)
+M(socket_closed, LOCAL)
+M(proto_object, EVENT)
+M(proto_request, EVENT)
+M(proto_destroyed, EVENT)
+M(timer, LOCAL)
+M(command, EVENT)
+M(surface_commit, EVENT)
+M(gesture, EVENT) /* input_rules says ahead which swipes */
+M(pointer, EVENT)
+M(process_open, LOCAL)
+M(process_exit, LOCAL)
+M(settled, EVENT)
+M(camera, EVENT)
+M(move_request, GONE) /* asked by ask */
+M(button, EVENT)
+M(grab_end, EVENT)
+M(capture_frame, EVENT)
+M(luminance, EVENT)
+M(decoration, GONE) /* asked by ask */
+M(closing, GONE) /* asked by ask */
+M(resize_request, GONE) /* asked by ask */
+M(activity, EVENT)
+M(axis, GONE) /* asked by ask */
+M(canvas_paint, GL)
+M(fd_ready, LOCAL)
+M(key_up, EVENT)
+M(dnd_over, GONE) /* asked by dnd_at */
+M(dnd_leave, EVENT)
+M(dnd_drop, EVENT)
+M(dnd_end, EVENT)
+M(output_captured, EVENT)
+M(clipboard_owner, EVENT)
+M(blur_texture, GONE)
+M(canvas_compose, EFFECT)
+M(outputs, EVENT)
+M(window_icon, EVENT)
+M(window_activation, GONE) /* asked by ask */
+M(frame, EVENT)
+M(key_gesture, EVENT)
+M(window_content, EVENT)
+M(dnd_changed, EVENT)
+M(window_pinged, EVENT)
+M(key_ask, EVENT)
+M(ask, EVENT)
+M(dnd_at, EVENT)
+M(command_ask, LOCAL) /* the relay's; the interface gets command() */
+M(canvas_shown, EVENT)
+M(desk_shown, EVENT) /* the relay does its own part of it first */
+M(desk_said, LOCAL)

@@ -1,0 +1,17 @@
+{
+  "id": "dev.example.tidepool",
+  "name": "Tidepool",
+  "version": "0.1.0",
+  "sdk": "^1.0",
+  "author": "Example",
+  "description": "A popout drawn by egui, a UI library of its own: text, a slider, a field and a long list, in your colours.",
+  "parts": { "shell": "shell.wasm" },
+  "permissions": ["desktop.read"],
+  "contributes": {
+    "barWidgets": [
+      { "id": "pool", "title": "Tidepool", "icon": "water", "popout": { "width": 380, "height": 460 } }
+    ],
+    "commands": [ { "id": "state", "title": "What do the controls hold? (tests)" },
+                  { "id": "bench", "title": "How long does a frame take? (tests)" } ]
+  }
+}

@@ -19,7 +19,7 @@
 // takes keyboard focus. The compositor keeps it by the word while typing
 // goes on, and fades it in and out.
 
-#define POPOUT_MAX_OFFERS 5
+#define POPOUT_MAX_OFFERS 9 // Alt+1..9: a WASM input method's candidates
 #define POPOUT_MAX_WORD 64
 
 typedef struct {
@@ -30,6 +30,9 @@ typedef struct {
     char offers[POPOUT_MAX_OFFERS][POPOUT_MAX_WORD];
     bool lastIsUndo;                // the last offer puts back what was typed
     bool offerAdd;                  // a final "+ Add" chip (number offerCount + 1)
+    bool ime;                       // an input method's candidates: `shown` is being composed,
+                                    // and they stay up until it says otherwise
+    int selected;                   // ime: the candidate it has highlighted
 } PopoutContent;
 
 // Pick numbers: 0..offerCount-1 for offers, POPOUT_PICK_ADD for "+ Add",

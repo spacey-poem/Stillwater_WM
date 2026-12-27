@@ -68,11 +68,27 @@ ResolvedInputSource defaultInputSource() {
     s.locale = "en_US";
     s.nativeName = "English (US)";
     s.direction = "ltr";
-    s.title = "Default (English US)";
+    s.title = "Built-in (English US)";
     s.badge = "EN";
     s.imeKind = "none";
     s.isDefault = true;
     return s;
+}
+
+bool defaultAutocorrect(std::string &dir, LanguageAutocorrectDecl &ac) {
+    std::error_code ec;
+    const fs::path exe = fs::read_symlink("/proc/self/exe", ec);
+    for (const fs::path &d : {exe.parent_path().parent_path() / "share/myshell-autocorrect", fs::path(STILLWATER_AUTOCORRECT_DATA)}) {
+        if (!d.is_absolute() || !fs::is_regular_file(d / "en_US.freq", ec)) continue;
+        dir = d.string();
+        ac = {};
+        ac.freq = "en_US.freq";
+        ac.fixes = "fixes.txt";
+        ac.keyboard = "keyboard.json";
+        ac.rules = "rules.json";
+        return true;
+    }
+    return false;
 }
 
 std::string resolvePackageAsset(const std::string &pkgDir, const std::string &rel) {
@@ -159,7 +175,7 @@ ResolvedUiLanguage defaultUiLanguage() {
     ResolvedUiLanguage u;
     u.id = "default";
     u.locale = "en_US";
-    u.nativeName = "Default (English US)";
+    u.nativeName = "Built-in (English US)";
     u.direction = "ltr";
     u.isDefault = true;
     return u;

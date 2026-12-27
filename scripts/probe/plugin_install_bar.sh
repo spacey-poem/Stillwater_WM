@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Installing a bar package and turning it on, headless: Tidebar (sdk/examples/sealed-bar, built into
-# build/plugin-pkg/dev.example.tidebar) packed as Tidebar.swplugin in ~/Downloads -> stillwater-app
+# Installing a bar package and turning it on, headless: Tideline (sdk/examples/sealed-bar, built into
+# build/plugin-pkg/dev.example.tideline) packed as Tideline.swplugin in ~/Downloads -> stillwater-app
 # --install (what Files runs on a double-click). Checks: the review names the bar style, Install
 # turns it on, the done state's "Use this bar" puts it in force as soon as the plugin is running
 # (SET_BAR_STYLE before the package is loaded: the interface layer waits for it, 30 s).
@@ -10,19 +10,19 @@ root="$(cd "$(dirname "$0")/../.." && pwd)"
 plugin="${1:-$root/build/plugin/stillwater/libstillwater-interface.so}"
 app="$root/build/tools/app-host/stillwater-app"
 pkgtool="$root/build/libs/plugins/stillwater-pkg"
-tide="$root/build/plugin-pkg/dev.example.tidebar"
+tide="$root/build/plugin-pkg/dev.example.tideline"
 for f in "$app" "$pkgtool" "$tide/shell.wasm"; do [ -e "$f" ] || { echo "no $f" >&2; exit 1; }; done
 seed="$(mktemp -d)"
 trap 'rm -rf "$seed"' EXIT
 mkdir -p "$seed/cfg"
-# Under an id of its own: Tidebar comes preinstalled, and only its author's update may take its id.
+# Under an id of its own: Tideline comes preinstalled, and only its author's update may take its id.
 cp -r "$tide" "$seed/pkg" && rm -f "$seed/pkg/SIGNATURE"
 python3 - "$seed/pkg/manifest.json" <<'EOF'
 import json, sys
-m = json.load(open(sys.argv[1])); m["id"] = "dev.probe.tidebar"; m["enabledByDefault"] = False
+m = json.load(open(sys.argv[1])); m["id"] = "dev.probe.tideline"; m["enabledByDefault"] = False
 json.dump(m, open(sys.argv[1], "w"), indent=2)
 EOF
-"$pkgtool" pack --unsigned "$seed/pkg" "$seed/Tidebar.swplugin" >/dev/null
+"$pkgtool" pack --unsigned "$seed/pkg" "$seed/Tideline.swplugin" >/dev/null
 cat >"$seed/drive.sh" <<EOS
 set -u
 run=/tmp/msc-install-bar
@@ -41,12 +41,12 @@ w = next(walk(json.load(sys.stdin)), None)
 print(*(w[k] for k in ("x", "y", "width", "height")) if w else ["none"])'; }
 cfg="\${XDG_CONFIG_HOME:-\$HOME/.config}"
 mkdir -p "\$cfg/stillwater" "\$HOME/Downloads"
-cp "$seed/Tidebar.swplugin" "\$HOME/Downloads/"
+cp "$seed/Tideline.swplugin" "\$HOME/Downloads/"
 echo '{"enabled": {}}' >"\$cfg/stillwater/plugins.json"
 sleep 15
 {
 echo "in force before: \$(m plugin barstyle list | grep "^\*")"
-"$app" --install "\$HOME/Downloads/Tidebar.swplugin" >\$run/app.log 2>&1 &
+"$app" --install "\$HOME/Downloads/Tideline.swplugin" >\$run/app.log 2>&1 &
 sleep 4
 read -r ix iy iw ih < <(win myshell-dialog:stillwater-installer)
 echo "installer window: \$ix \$iy \$iw \$ih"
@@ -58,7 +58,7 @@ sleep 2
 } >>\$run/answers.txt 2>&1
 shot done
 {
-python3 -c 'import json,sys; print("turned on:", "dev.probe.tidebar" in json.load(open(sys.argv[1]))["enabled"])' "\$cfg/stillwater/plugins.json"
+python3 -c 'import json,sys; print("turned on:", "dev.probe.tideline" in json.load(open(sys.argv[1]))["enabled"])' "\$cfg/stillwater/plugins.json"
 read -r ix iy iw ih < <(win myshell-dialog:stillwater-installer)
 [ "\$ix" != none ] && click \$((ix + iw - 80)) \$((iy + ih - 38))   # Use this bar
 sleep 6

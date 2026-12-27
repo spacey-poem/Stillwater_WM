@@ -3,6 +3,7 @@
 #include "desktop_apps.hpp"
 #include "fs_model.hpp"
 #include "mpris_service.hpp"
+#include "media_info.hpp"
 #include "video_surface.hpp"
 #include "video/player.hpp"
 #include "ui/bar_theme.hpp"
@@ -56,6 +57,8 @@ public:
     ~MediaViewer();
 
     bool isOpen() const { return open_; }
+    // Full screen, a video playing and its controls gone: no pointer over it
+    bool pointerHidden() const;
     bool covering() const { return (open_ || exiting_) && heroT_ >= 0.999f; }  // the window is fully opaque with the viewer
     bool isVisible() const { return open_ || exiting_; }  // true while sliding out
     bool isFullscreen() const { return fullscreen_; }
@@ -117,6 +120,8 @@ public:
 
     int eventFd() const;
 
+    void wakeChrome();  // the bars, faded out while nothing moves: shown again
+
 private:
     void refreshNeighbors();
     void loadCurrentFile();
@@ -162,6 +167,28 @@ private:
     bool heroSrcValid_ = false;
     std::function<bool(const std::string &, kit::Box &)> heroRectFn_;
     bool fullscreen_ = false;
+    bool videoFill_ = false;      // the video covers the stage (cropped) instead of fitting in it
+    double videoSpeed_ = 1.0;     // 0.25x .. 4x (kept from video to video)
+    bool speedMenuOpen_ = false;  // the speed pill's menu, above it
+    // The playing video's tracks (ffprobe on a thread, media::readVideo: its own, then the subtitle
+    // files beside it); `path` says which file they are of.
+    struct TrackProbe {
+        std::mutex mu;
+        bool done = false;
+        std::string path;
+        media::Video v;
+    };
+    std::shared_ptr<TrackProbe> probe_;
+    std::vector<media::Track> subTracks() const;  // its own subtitles, then the files beside it, as mpv numbers them
+    std::vector<media::Track> audioTracks() const;
+    std::string subSid_ = "auto";  // chosen subtitle ("auto": mpv's pick, "no": off, else an sid)
+    int aid_ = 0;                  // chosen sound track (0: mpv's pick)
+    int trackMenu_ = 0;            // 1 the subtitles menu, 2 the sound tracks menu (under the toolbar)
+    SkRect trackMenuBox_ = SkRect::MakeEmpty(), trackBtnBox_ = SkRect::MakeEmpty();
+    SkRect speedMenuBox_ = SkRect::MakeEmpty(), speedPillBox_ = SkRect::MakeEmpty();
+    int sideSubs_ = 0;            // subtitle files beside the current video (loaded with it)
+    bool subsOn_ = true;          // show subtitles when there are some
+    void stepVideo(int dir);      // to the previous / next video in the list, if any
     bool mediaOnly_ = true;
     bool galleryFsSeen_ = false;  // the gallery's full screen was granted: losing it closes the gallery
     bool gallery_ = false;
@@ -188,7 +215,6 @@ private:
     double lastPx_ = 0, lastPy_ = 0;
     double px_ = 0, py_ = 0;
     bool chromeVisible_ = true;
-    void wakeChrome();
 
     // Click tracking for double clicks
     uint64_t lastClickMs_ = 0;

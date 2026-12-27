@@ -1,0 +1,10 @@
+[Unit]
+Description=Stillwater network broker socket
+
+[Socket]
+ListenStream=/run/stillwater-net.sock
+SocketMode=0666
+Backlog=128
+
+[Install]
+WantedBy=sockets.target

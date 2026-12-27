@@ -526,6 +526,16 @@ std::vector<PlayerRequest> PlayerBus::take() {
     return out;
 }
 
+bool PlayerBus::leave() {
+    if (!registered_) return true;
+    std::unique_lock lock(mu_);
+    leaving_ = 1;
+    out_.push_back({Out::Leave, {}, {}, {}, 0, false});
+    wake();
+    left_.wait_for(lock, std::chrono::seconds(2), [this] { return leaving_ != 1; });
+    return leaving_ == 2;
+}
+
 void PlayerBus::setOwner(const std::string &owner) {
     std::lock_guard lock(mu_);
     owner_ = owner;
@@ -601,7 +611,7 @@ void PlayerBus::run() {
                         PlayerBusImpl::nameChanged, &b);
     auto lastTry = std::chrono::steady_clock::now();
     while (!quit_) {
-        // Another process may hold the name (myshell-player, until it is gone): ask again now and then.
+        // Another process may hold the name: ask again now and then.
         if (!registered_ && std::chrono::steady_clock::now() - lastTry > std::chrono::seconds(5)) {
             lastTry = std::chrono::steady_clock::now();
             if (sd_bus_request_name(b.bus, kName, 0) >= 0) registered_ = true;
@@ -626,6 +636,21 @@ void PlayerBus::run() {
             case Out::Previous: sd_bus_emit_signal(b.bus, kPath, kName, "PreviousRequested", "s", owner); break;
             case Out::Action: sd_bus_emit_signal(b.bus, kPath, kName, "Action", "sss", owner, o.s1.c_str(), o.s2.c_str()); break;
             case Out::PauseOthers: b.pauseOthers(o.s1, o.owner); break;
+            case Out::Leave: {
+                // What was sent to the name before it went is here by the time the bus answers.
+                sd_bus_release_name(b.bus, kName);
+                while (sd_bus_process(b.bus, nullptr) > 0) {}
+                bool asked = false;
+                {
+                    std::lock_guard lock(mu_);
+                    for (const PlayerRequest &r : in_) asked |= r.kind == PlayerRequest::Open;
+                }
+                if (asked) sd_bus_request_name(b.bus, kName, 0);
+                std::lock_guard lock(mu_);
+                leaving_ = asked ? 3 : 2;
+                left_.notify_all();
+                break;
+            }
             }
         }
         b.mprisFlush();

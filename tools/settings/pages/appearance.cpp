@@ -1,4 +1,5 @@
 #include "app.hpp"
+#include "pages/desktop_preview.hpp"
 #include "util/i18n.hpp"
 #include "include/core/SkCanvas.h"
 #include "include/core/SkData.h"
@@ -16,13 +17,13 @@ namespace settings {
 using namespace kit;
 namespace Rg = stillwater::ui;
 
-namespace {
-
-Rg::Rgba schemeRgba(const palette::SchemeMap &m, const std::string &role, float alpha = 1.f) {
+Rg::Rgba schemeRgba(const palette::SchemeMap &m, const std::string &role, float alpha) {
     palette::Rgb rgb{0x80, 0x80, 0x80};
     if (const auto it = m.find(role); it != m.end()) palette::parseHex(it->second, rgb);
     return {rgb.r / 255.f, rgb.g / 255.f, rgb.b / 255.f, std::clamp(alpha, 0.f, 1.f)};
 }
+
+namespace {
 
 SkColor4f sk4(Rg::Rgba c) { return {c.r, c.g, c.b, c.a}; }
 
@@ -83,13 +84,7 @@ void drawAppWindowPreview(
     c->save();
     c->clipRRect(SkRRect::MakeRectXY(area.sk(), 12, 12), true);
 
-    // 1. Vivid wallpaper backdrop (brandVivid gradient + glowing ambient bokeh orbs).
-    fillGradientH(ui, area, 0,
-                  {schemeRgba(m, "brandVividStart"), schemeRgba(m, "brandVividMid"), schemeRgba(m, "brandVividEnd")},
-                  {0.f, 0.55f, 1.f});
-    circle(ui, area.x + area.w * 0.16f, area.y + area.h * 0.78f, area.h * 0.30f, {1, 1, 1, 0.24f});
-    circle(ui, area.x + area.w * 0.62f, area.y + area.h * 0.16f, area.h * 0.18f, {0, 0, 0, 0.16f});
-    circle(ui, area.x + area.w * 0.88f, area.y + area.h * 0.72f, area.h * 0.34f, {1, 1, 1, 0.18f});
+    drawVividBackdrop(ui, area, m);
 
     int hitIdx = 0;
     auto reg = [&](Box b, float r, const std::string &role, const std::string &surf, float alpha) {
@@ -422,6 +417,16 @@ void drawWallpaperTile(Ui &ui, const std::string &id, Box b, const sk_sp<SkImage
 }
 
 }  // namespace
+
+// Vivid wallpaper backdrop (brandVivid gradient + glowing ambient bokeh orbs).
+void drawVividBackdrop(Ui &ui, Box area, const palette::SchemeMap &m) {
+    fillGradientH(ui, area, 0,
+                  {schemeRgba(m, "brandVividStart"), schemeRgba(m, "brandVividMid"), schemeRgba(m, "brandVividEnd")},
+                  {0.f, 0.55f, 1.f});
+    circle(ui, area.x + area.w * 0.16f, area.y + area.h * 0.78f, area.h * 0.30f, {1, 1, 1, 0.24f});
+    circle(ui, area.x + area.w * 0.62f, area.y + area.h * 0.16f, area.h * 0.18f, {0, 0, 0, 0.16f});
+    circle(ui, area.x + area.w * 0.88f, area.y + area.h * 0.72f, area.h * 0.34f, {1, 1, 1, 0.18f});
+}
 
 sk_sp<SkImage> App::presetThumb(const std::string &path) {
     return getWallpaperThumb(path, 320, 180);

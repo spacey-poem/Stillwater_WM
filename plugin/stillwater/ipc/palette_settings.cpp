@@ -29,6 +29,7 @@
 // runs here (as the Settings app runs it), a notification says when it's done.
 //
 // Rows are rebuilt when the palette opens and when the timers change.
+#include "util/config.hpp"
 #include "interface.hpp"
 #include "util/machine_config.hpp"
 #include "util/account.hpp"
@@ -232,7 +233,7 @@ void Interface::paletteSettingWrite(const std::string &domain, const std::string
 
 // app_theme.json, the Settings app's first source for the appearance keys: one key set.
 void Interface::paletteThemeJsonSet(const std::string &key, json::Value v) {
-    const std::string path = configHome() + "/myshell/app_theme.json";
+    const std::string path = stillwater::iface::accountConfigPath("app_theme.json");
     std::string text;
     if (std::ifstream in(path, std::ios::binary); in) {
         std::ostringstream ss;

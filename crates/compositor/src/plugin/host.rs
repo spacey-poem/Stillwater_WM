@@ -171,6 +171,39 @@ pub fn vtable() -> MsHost {
         window_damage: h_window_damage,
         window_read: h_window_read,
         window_scroll: h_window_scroll,
+        window_capture_hide: h_window_capture_hide,
+        secure_input: h_secure_input,
+        test_input: h_test_input,
+        window_min_size: h_window_min_size,
+        window_popups_dismiss: h_window_popups_dismiss,
+        dnd_active: h_dnd_active,
+        glass_view: h_glass_view,
+        handle_next: h_handle_next,
+        now: h_now,
+        key_rules: h_key_rules,
+        key_answer: h_key_answer,
+        input_rules: h_input_rules,
+        answer: h_answer,
+        dnd_accept: h_dnd_accept,
+        replay: h_replay,
+        window_hold: h_window_hold,
+        window_placed: h_window_placed,
+        command_answer: h_command_answer,
+        canvas_device: h_canvas_device,
+        canvas_buffer: h_canvas_buffer,
+        canvas_show: h_canvas_show,
+        node_share: h_node_share,
+        node_follow: h_node_follow,
+        camera_follow: h_camera_follow,
+        gpu_time: h_gpu_time,
+        person_set: h_person_set,
+        client_add: h_client_add,
+        desk_add: h_desk_add,
+        desk_remove: h_desk_remove,
+        desk_say: h_desk_say,
+        node_desk: h_node_desk,
+        glass_from: h_glass_from,
+        item_frame: h_item_frame,
     }
 }
 
@@ -183,8 +216,24 @@ struct PingSent(std::cell::Cell<Option<std::time::Instant>>);
 /// smithay clears its pending serial on the pong, which is how an answer
 /// shows: the next call can send again.
 unsafe extern "C" fn h_window_ping(ctx: *mut c_void, id: u64) -> i64 {
-    use smithay::wayland::shell::PingError;
     let s = st(ctx);
+    let waited = window_ping(s, id);
+    // Told as well, for a plugin that doesn't wait for answers.
+    let uid = s.desk_uid();
+    s.loop_handle.insert_idle(move |state| {
+        state.on_desk(uid, |s| {
+            s.plugin_call(|m| {
+                if let Some(f) = m.window_pinged {
+                    unsafe { f(m.this, id, waited) }
+                }
+            })
+        });
+    });
+    waited
+}
+
+fn window_ping(s: &mut State, id: u64) -> i64 {
+    use smithay::wayland::shell::PingError;
     let Some(w) = s.wm.get(id) else { return -1 };
     let client = w.toplevel().client();
     let sent = |c: &smithay::wayland::shell::xdg::ShellClient| {
@@ -538,34 +587,56 @@ unsafe extern "C" fn h_lens_params(ctx: *mut c_void, p: *const MsLensParams) {
 /// region_rects: a wl_region's added rectangles; with subtractions, their
 /// bounding box alone.
 unsafe extern "C" fn h_region_rects(ctx: *mut c_void, region: Handle, out: *mut MsRect, cap: u32) -> u32 {
-    use smithay::reexports::wayland_server::protocol::wl_region::WlRegion;
-    use smithay::reexports::wayland_server::Resource;
-    use smithay::wayland::compositor::{get_region_attributes, RectangleKind};
-    let s = st(ctx);
-    let Some(id) = s.plugin.handles.object_id(region) else { return 0 };
-    if id.interface().name != "wl_region" {
-        return 0;
-    }
-    let Ok(region) = WlRegion::from_id(&s.display_handle, id) else { return 0 };
-    let attrs = get_region_attributes(&region);
-    let mut rects: Vec<Rectangle<i32, Logical>> =
-        attrs.rects.iter().filter(|(k, r)| matches!(k, RectangleKind::Add) && r.size.w > 0 && r.size.h > 0).map(|(_, r)| *r).collect();
-    if rects.len() > 1 && attrs.rects.iter().any(|(k, _)| matches!(k, RectangleKind::Subtract)) {
-        let all = rects.iter().skip(1).fold(rects[0], |a, r| a.merge(*r));
-        rects = vec![all];
-    }
+    let rects = st(ctx).plugin_region(region);
     if !out.is_null() {
         for (i, r) in rects.iter().take(cap as usize).enumerate() {
-            *out.add(i) = MsRect { x: r.loc.x, y: r.loc.y, w: r.size.w, h: r.size.h };
+            *out.add(i) = *r;
         }
     }
     rects.len() as u32
+}
+
+impl State {
+    /// A wl_region's rectangles: those that add, or one round them all when others subtract.
+    pub fn plugin_region(&self, region: Handle) -> Vec<MsRect> {
+        use smithay::reexports::wayland_server::protocol::wl_region::WlRegion;
+        use smithay::reexports::wayland_server::Resource;
+        use smithay::wayland::compositor::{get_region_attributes, RectangleKind};
+        let Some(id) = self.plugin.handles.object_id(region).filter(|id| id.interface().name == "wl_region") else { return Vec::new() };
+        let Ok(region) = WlRegion::from_id(&self.display_handle, id) else { return Vec::new() };
+        let attrs = get_region_attributes(&region);
+        let mut rects: Vec<Rectangle<i32, Logical>> =
+            attrs.rects.iter().filter(|(k, r)| matches!(k, RectangleKind::Add) && r.size.w > 0 && r.size.h > 0).map(|(_, r)| *r).collect();
+        if rects.len() > 1 && attrs.rects.iter().any(|(k, _)| matches!(k, RectangleKind::Subtract)) {
+            rects = vec![rects.iter().skip(1).fold(rects[0], |a, r| a.merge(*r))];
+        }
+        rects.iter().map(|r| MsRect { x: r.loc.x, y: r.loc.y, w: r.size.w, h: r.size.h }).collect()
+    }
+
+    /// The surface the pointer is on (its root), 0 if none.
+    pub fn plugin_pointer_focus(&mut self) -> Handle {
+        let pos = self.pointer.current_location();
+        match self.surface_under(pos) {
+            Some((surface, _)) => {
+                let root = crate::state::root_surface(&surface);
+                self.plugin.handles.object(&smithay::reexports::wayland_server::Resource::id(&root))
+            }
+            None => 0,
+        }
+    }
 }
 
 unsafe extern "C" fn h_item_glass_boxes(ctx: *mut c_void, surface: Handle, boxes: *const MsRect, n: u32) -> c_int {
     let n = if boxes.is_null() { 0 } else { (n as usize).min(crate::scene::MAX_GLASS_BOXES) };
     let boxes: Vec<[f32; 4]> = (0..n).map(|i| rect_of(&*boxes.add(i))).filter(|b| b[2] > 0.0 && b[3] > 0.0).collect();
     st(ctx).plugin_item_glass_boxes(surface, boxes) as c_int
+}
+
+unsafe extern "C" fn h_item_frame(ctx: *mut c_void, surface: Handle, top: f32, tl: f32, tr: f32, br: f32, bl: f32) -> c_int {
+    let c = [tl, tr, br, bl];
+    let corners = c.iter().all(|v| v.is_finite() && *v >= 0.0).then(|| c.map(|v| v.min(4096.0)));
+    let top = if top.is_finite() { top.clamp(0.0, 4096.0) } else { 0.0 };
+    st(ctx).plugin_item_frame(surface, top, corners) as c_int
 }
 
 unsafe extern "C" fn h_blur_params(ctx: *mut c_void, p: *const MsBlurParams) {
@@ -615,7 +686,7 @@ unsafe extern "C" fn h_camera_set(ctx: *mut c_void, position: f32, zoom: f32, _r
     let s = st(ctx);
     let w = &s.wm;
     let before = (w.camera.target, w.camera.value, w.overview.target, w.overview.value, w.active_ws, w.free_scroll);
-    s.wm.set_camera(position, zoom, follow != 0);
+    s.plugin_camera(position, zoom, follow != 0);
     let w = &s.wm;
     let changed = before != (w.camera.target, w.camera.value, w.overview.target, w.overview.value, w.active_ws, w.free_scroll);
     asked(s, "camera_set", changed);
@@ -637,12 +708,158 @@ fn curve_of(c: u32) -> Option<stillwater_common::motion::Curve> {
     })
 }
 
+/// The record itself: State::plugin_now() fills it in before each call.
+unsafe extern "C" fn h_now(ctx: *mut c_void) -> *const MsNow {
+    &*st(ctx).plugin.now
+}
+
+/// The keys the plugin may want from now on (crate::key_rules).
+unsafe extern "C" fn h_key_rules(ctx: *mut c_void, rules: *const MsKeyRule, count: u32) {
+    let rules = if rules.is_null() || count == 0 { &[] } else { std::slice::from_raw_parts(rules, count as usize) };
+    st(ctx).key_rules_set(rules.to_vec());
+}
+
+/// Which swipes and scrolls are the plugin's (crate::asks).
+unsafe extern "C" fn h_input_rules(ctx: *mut c_void, swipe_fingers: u32, every_axis: u32) {
+    st(ctx).asks.rules = Some((swipe_fingers, every_axis != 0));
+}
+
+/// The answer to ask.
+unsafe extern "C" fn h_answer(ctx: *mut c_void, serial: u64, yes: u32) {
+    st(ctx).answer(serial, yes != 0);
+}
+
+/// What the plugin makes of the drag over one of its nodes (dnd_at).
+unsafe extern "C" fn h_dnd_accept(ctx: *mut c_void, node: Handle, mime: u32, action: u32) {
+    st(ctx).dnd_accept(node, mime, action);
+}
+
+unsafe extern "C" fn h_replay(ctx: *mut c_void) {
+    st(ctx).plugin_replay_now();
+}
+
+/// New windows' first configures wait for window_placed, `ms` at most (crate::asks).
+unsafe extern "C" fn h_window_hold(ctx: *mut c_void, ms: u32) {
+    st(ctx).asks.hold = (ms > 0).then(|| std::time::Duration::from_millis(ms.min(1000) as u64));
+}
+
+unsafe extern "C" fn h_window_placed(ctx: *mut c_void, id: u64) {
+    st(ctx).window_release(id, false);
+}
+
+/// The answer to command_ask.
+unsafe extern "C" fn h_command_answer(ctx: *mut c_void, serial: u64, text: MsStr) {
+    st(ctx).ipc_command_answer(serial, text.string());
+}
+
+/// Where another process may paint canvases for us (plugin::outer).
+unsafe extern "C" fn h_canvas_device(ctx: *mut c_void, node: *mut c_char, cap: u32, mods: *mut u64, most: u32) -> u32 {
+    let Some((path, list)) = st(ctx).plugin_canvas_device() else { return 0 };
+    if node.is_null() || mods.is_null() || path.len() + 1 > cap as usize {
+        return 0;
+    }
+    std::ptr::copy_nonoverlapping(path.as_ptr() as *const c_char, node, path.len());
+    *node.add(path.len()) = 0;
+    let n = list.len().min(most as usize);
+    std::ptr::copy_nonoverlapping(list.as_ptr(), mods, n);
+    n as u32
+}
+
+unsafe extern "C" fn h_canvas_buffer(ctx: *mut c_void, node: Handle, buffer: u32, fd: c_int, stride: u32, offset: u32, modifier: u64) -> c_int {
+    if fd < 0 || buffer == 0 {
+        return 0;
+    }
+    let Ok(fd) = std::os::fd::BorrowedFd::borrow_raw(fd).try_clone_to_owned() else { return 0 };
+    st(ctx).plugin_canvas_buffer(node, buffer, fd, stride, offset, modifier) as c_int
+}
+
+unsafe extern "C" fn h_canvas_show(ctx: *mut c_void, node: Handle, buffer: u32, rects: *const MsRect, n: u32) -> c_int {
+    let rects = if rects.is_null() || n == 0 { &[] } else { std::slice::from_raw_parts(rects, n as usize) };
+    st(ctx).plugin_canvas_show(node, buffer, rects) as c_int
+}
+
+unsafe extern "C" fn h_node_share(ctx: *mut c_void, node: Handle, out: *mut MsSharedTexture) -> c_int {
+    let Some(out) = out.as_mut() else { return 0 };
+    match st(ctx).plugin_node_share(node) {
+        Some(s) => {
+            *out = s;
+            1
+        }
+        None => 0,
+    }
+}
+
+unsafe extern "C" fn h_node_follow(ctx: *mut c_void, node: Handle, x: f64, y: f64) -> c_int {
+    if !x.is_finite() || !y.is_finite() {
+        return 0;
+    }
+    let s = st(ctx);
+    let Some(n) = s.wm.nodes.get_mut(&node) else { return s.plugin_item_follow(node, x, y) as c_int };
+    n.follow_from = Some((x, y));
+    1
+}
+
+unsafe extern "C" fn h_camera_follow(ctx: *mut c_void, f: *const MsCameraFollow) {
+    let all = |f: &MsCameraFollow| {
+        f.x.is_finite() && f.y.is_finite() && [f.position_x, f.position_y, f.position_min, f.position_max, f.zoom_x, f.zoom_y, f.zoom_min, f.zoom_max].iter().all(|v| v.is_finite())
+    };
+    st(ctx).plugin.camera_next = f.as_ref().copied().filter(all);
+}
+
+/// Our GPU time by the kernel's own count: every descriptor of a card says its client's whole time.
+unsafe extern "C" fn h_gpu_time(_ctx: *mut c_void) -> u64 {
+    let mut clients = std::collections::BTreeMap::new();
+    for fd in std::fs::read_dir("/proc/self/fd").into_iter().flatten().flatten() {
+        if !std::fs::read_link(fd.path()).is_ok_and(|p| p.starts_with("/dev/dri")) {
+            continue;
+        }
+        let Ok(info) = std::fs::read_to_string(format!("/proc/self/fdinfo/{}", fd.file_name().to_string_lossy())) else { continue };
+        let (mut id, mut ns) = (None, 0u64);
+        for (key, value) in info.lines().filter_map(|l| l.split_once(':')) {
+            let number = || value.split_whitespace().next().and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+            if key == "drm-client-id" {
+                id = Some(number());
+            } else if key.starts_with("drm-engine-") && !key.starts_with("drm-engine-capacity") {
+                ns += number();
+            }
+        }
+        if let Some(id) = id {
+            clients.insert(id, ns);
+        }
+    }
+    clients.values().sum()
+}
+
+/// `r`, worked out for the pointer where node_follow said: for where it is now.
+fn followed(n: &crate::scene::Node, at: (f64, f64), mut r: [f32; 4]) -> [f32; 4] {
+    if let Some(from) = n.follow_from {
+        r[0] += (at.0 - from.0) as f32;
+        r[1] += (at.1 - from.1) as f32;
+    }
+    r
+}
+
+/// The answer to key_ask.
+unsafe extern "C" fn h_key_answer(ctx: *mut c_void, serial: u64, taken: u32) {
+    st(ctx).key_answer(serial, taken != 0);
+}
+
+/// The plugin's own number for the next node, protocol object, global or recording it makes.
+unsafe extern "C" fn h_handle_next(ctx: *mut c_void, h: Handle) {
+    if !st(ctx).plugin.handles.pick(h) {
+        tracing::warn!(target: "plugin", "handle_next: {h} isn't above the last one");
+    }
+}
+
 unsafe extern "C" fn h_node_create(ctx: *mut c_void, kind: u32) -> Handle {
     if !(NODE_RECT..=NODE_VIEW).contains(&kind) {
         return 0;
     }
     let s = st(ctx);
-    let h = s.plugin.handles.fresh();
+    let h = s.plugin.handles.take_picked().unwrap_or_else(|| s.plugin.handles.fresh());
+    if s.wm.nodes.len() >= 8192 {
+        return 0; // (hundreds at the most, but for one gone wild)
+    }
     let mut node = crate::scene::Node::new(kind);
     if kind == NODE_CANVAS {
         node.canvas = Some(crate::scene::Canvas::default());
@@ -688,7 +905,18 @@ unsafe extern "C" fn h_dnd_start(ctx: *mut c_void, items: *const MsDndItem, n: u
         return 0;
     }
     let actions = DndAction::from_bits_truncate(actions);
-    s.plugin_dnd_start(list, if actions.is_empty() { DndAction::Copy } else { actions }) as c_int
+    let started = s.plugin_dnd_start(list, if actions.is_empty() { DndAction::Copy } else { actions });
+    if !started {
+        // A drag that didn't start is one that ended: the plugin needn't look at the answer.
+        s.loop_handle.insert_idle(|state| {
+            state.plugin_call(|m| {
+                if let Some(f) = m.dnd_end {
+                    unsafe { f(m.this, 0, 0) }
+                }
+            });
+        });
+    }
+    started as c_int
 }
 
 /// Sets the seat's clipboard selection from the plugin (empty clears it).
@@ -810,7 +1038,12 @@ unsafe extern "C" fn h_node_texture(ctx: *mut c_void, node: Handle, out: *mut cr
     use smithay::backend::renderer::Texture;
     let s = st(ctx);
     let Some(out) = out.as_mut() else { return 0 };
-    let Some((tex, _)) = s.wm.nodes.get(&node).and_then(|n| n.picture.as_ref()) else { return 0 };
+    let Some(n) = s.wm.nodes.get(&node) else { return 0 };
+    // Drawn into a canvas, a hidden window's picture couldn't be told from the rest.
+    if n.picture_win.is_some_and(|w| s.wm.capture_hidden.contains(&w)) {
+        return 0;
+    }
+    let Some((tex, _)) = n.picture.as_ref() else { return 0 };
     let size = tex.size();
     *out = crate::plugin::abi::MsTexture { texture: tex.tex_id(), format: 0x8058 /* GL_RGBA8 */, width: size.w, height: size.h, reserved: [0; 2] };
     1
@@ -819,7 +1052,7 @@ unsafe extern "C" fn h_node_texture(ctx: *mut c_void, node: Handle, out: *mut cr
 /// The character of the key the plugin's key hook is handling (0 outside it, or for a key that types nothing).
 unsafe extern "C" fn h_key_char(ctx: *mut c_void) -> u32 {
     let s = st(ctx);
-    if s.in_key_hook { s.hook_char } else { 0 }
+    s.key_typed()
 }
 
 /// The keyboard's repeat rate (keys a second) and delay (ms), as the seat's keyboard has them.
@@ -915,7 +1148,8 @@ unsafe fn edge_outline_of(
                 (c.rect.w > 0.0 && c.rect.h > 0.0).then(|| ([c.rect.x, c.rect.y, c.rect.w, c.rect.h].map(fin), fin(c.radius).max(0.0)))
             },
             bound: [b.x, b.y, b.w.max(0.0), b.h.max(0.0)].map(fin),
-            gap: fin(gap).max(0.0),
+            // (-0.5: right up to the edge, half covered on it, as a plain box's content.)
+            gap: fin(gap).max(-0.5),
             cover: flags & MS_EDGE_COVER != 0,
             rect_px: flags & MS_EDGE_RECT_PX != 0,
         })
@@ -977,6 +1211,7 @@ unsafe extern "C" fn h_node_set(ctx: *mut c_void, node: Handle, p: *const MsNode
     let Some(p) = p.as_ref() else { return 0 };
     let s = st(ctx);
     let instant = p.curve == 99 || !s.wm.effects.animations;
+    let (at, grabbed) = (s.plugin.follow_at(), s.plugin.grabbed);
     let Some(n) = s.wm.nodes.get_mut(&node) else { return 0 };
     // Each field: set, and noted when it differs (the same values again
     // are no frame: asked below).
@@ -996,7 +1231,8 @@ unsafe extern "C" fn h_node_set(ctx: *mut c_void, node: Handle, p: *const MsNode
     n.firm = p.firm != 0;
     let set = p.set;
     if set & NODE_SET_RECT != 0 {
-        changed |= place_node(n, rect_of(&p.rect), instant, false);
+        changed |= place_node(n, followed(n, at, rect_of(&p.rect)), instant, false);
+        n.follows = n.follow_from.take().is_some() && grabbed;
     }
     if set & NODE_SET_Z != 0 {
         put!(n.z.target, p.z);
@@ -1027,6 +1263,9 @@ unsafe extern "C" fn h_node_set(ctx: *mut c_void, node: Handle, p: *const MsNode
     }
     if set & NODE_SET_DESKTOP != 0 {
         put!(n.desktop, p.desktop != 0);
+    }
+    if set & NODE_SET_PRIVATE != 0 {
+        put!(n.private, true);
     }
     if set & NODE_SET_MATERIAL != 0 {
         put!(n.material, Material::from_abi(p.material));
@@ -1101,12 +1340,14 @@ unsafe extern "C" fn h_node_rect_f(ctx: *mut c_void, node: Handle, rect: *const 
     let Some(r) = rect.as_ref().and_then(frect_of) else { return 0 };
     let s = st(ctx);
     let instant = curve == 99 || !s.wm.effects.animations;
+    let (at, grabbed) = (s.plugin.follow_at(), s.plugin.grabbed);
     let Some(n) = s.wm.nodes.get_mut(&node) else { return 0 };
     if let Some(c) = curve_of(curve) {
         n.curve = c;
     }
     n.firm = firm != 0;
-    let changed = place_node(n, r, instant, true);
+    let changed = place_node(n, followed(n, at, r), instant, true);
+    n.follows = n.follow_from.take().is_some() && grabbed;
     asked(s, "node_rect_f", changed);
     1
 }
@@ -1220,14 +1461,14 @@ unsafe extern "C" fn h_item_reveal_f(ctx: *mut c_void, surface: Handle, r: *cons
 /// The plugin's own idle inhibit (the shell's D-Bus ScreenSaver.Inhibit).
 unsafe extern "C" fn h_idle_inhibit(ctx: *mut c_void, on: u32) {
     let s = st(ctx);
-    s.protocols.plugin_idle_inhibit = on != 0;
+    s.protocols.held.idle_inhibit = on != 0;
     s.update_idle_inhibit();
 }
 
 /// Any client idle-inhibit object, or the plugin's own flag.
 unsafe extern "C" fn h_idle_inhibited(ctx: *mut c_void) -> u32 {
     let s = st(ctx);
-    (!s.protocols.idle_inhibitors.is_empty() || s.protocols.plugin_idle_inhibit) as u32
+    s.idle_inhibited() as u32
 }
 
 /// An ext-session-lock is active.
@@ -1278,15 +1519,7 @@ unsafe extern "C" fn h_camera_params(ctx: *mut c_void, params: *const MsCameraPa
 
 /// The surface the pointer is on (its root: a window's or layer's own), 0 if none.
 unsafe extern "C" fn h_pointer_focus(ctx: *mut c_void) -> Handle {
-    let s = st(ctx);
-    let pos = s.pointer.current_location();
-    match s.surface_under(pos) {
-        Some((surface, _)) => {
-            let root = crate::state::root_surface(&surface);
-            s.plugin.handles.object(&smithay::reexports::wayland_server::Resource::id(&root))
-        }
-        None => 0,
-    }
+    st(ctx).plugin_pointer_focus()
 }
 
 /// A SNAPSHOT node's picture from the plugin's pixels (RGBA, premultiplied).
@@ -1333,6 +1566,54 @@ unsafe extern "C" fn h_item_fx_opacity(ctx: *mut c_void, surface: Handle, opacit
         return 1;
     }
     s.plugin_item_fx_opacity(surface, fx, curve_of(curve), curve == 99) as c_int
+}
+
+/// How the bars' glass sees a window or a node (scene::GlassView). Answers the sigma (physical px)
+/// that glass is blurred with, for the plugin to blur a stand-in's picture as much; 0: no blur.
+unsafe extern "C" fn h_glass_view(ctx: *mut c_void, item: Handle, view: u32, of: Handle, reach: f32) -> f32 {
+    use crate::scene::GlassView;
+    let s = st(ctx);
+    let v = match view {
+        1 => GlassView::Unseen,
+        2 => GlassView::Only,
+        _ => GlassView::Seen,
+    };
+    let changed = if let Some(n) = s.wm.nodes.get_mut(&item) {
+        let now = (v, (of, if reach.is_finite() { reach.clamp(0.0, 512.0) } else { 0.0 }));
+        let changed = (n.glass_view, n.stands_for) != now;
+        (n.glass_view, n.stands_for) = now;
+        changed
+    } else {
+        // (A surface has no stand-in of its own to be.)
+        let Some(id) = s.plugin.handles.object_id(item).filter(|i| i.interface().name == "wl_surface" && v != GlassView::Only) else { return 0.0 };
+        if v == GlassView::Seen && !s.wm.items.contains_key(&id) {
+            return 0.0;
+        }
+        let p = s.wm.items.entry(id).or_default();
+        let changed = p.glass_view != v;
+        p.glass_view = v;
+        changed
+    };
+    asked(s, "glass_view", changed);
+    if !s.wm.effects.blur {
+        return 0.0;
+    }
+    crate::render::blur::window_sigma(s.fx.blur_cfg.passes, s.fx.blur_cfg.radius)
+}
+
+/// The glass of one item goes on from another's (Fx::glass_from).
+unsafe extern "C" fn h_glass_from(ctx: *mut c_void, item: Handle, from: Handle) {
+    let s = st(ctx);
+    let key = |h: Handle| {
+        if s.wm.nodes.contains_key(&h) {
+            return Some((1u64 << 55) + h);
+        }
+        let id = s.plugin.handles.object_id(h)?;
+        s.wm.wins.iter().find(|w| w.surface_id() == id).map(|w| w.id)
+    };
+    if let (Some(to), Some(from)) = (key(item), key(from)) {
+        s.fx.glass_from(to, from);
+    }
 }
 
 /// A node drawn in an item's own px (0: detached).
@@ -1407,13 +1688,15 @@ unsafe fn node_picture(ctx: *mut c_void, node: Handle, picture: Option<[f32; 4]>
     use stillwater_common::motion::{Curve, RectSpring, Spring};
     let s = st(ctx);
     let instant = curve == 99 || !s.wm.effects.animations;
+    let at = s.plugin.follow_at();
     let Some(n) = s.wm.nodes.get_mut(&node) else { return 0 };
     let Some(picture) = picture else {
         n.placement = None;
         s.needs_redraw = true;
         return 1;
     };
-    let clip = clip.unwrap_or(picture);
+    let clip = followed(n, at, clip.unwrap_or(picture));
+    let picture = followed(n, at, picture);
     let radius = clip_radius.max(0.0);
     let c = curve_of(curve).unwrap_or(Curve::Hero);
     match n.placement.as_mut() {
@@ -1689,6 +1972,33 @@ unsafe extern "C" fn h_window_scroll(ctx: *mut c_void, window: u64, x: f64, y: f
     st(ctx).probe_scroll(window, x, y, dx, dy, flags & super::abi::MS_SCROLL_END != 0, flags & super::abi::MS_SCROLL_HOLD != 0) as c_int
 }
 
+/// window_popups_dismiss: xdg_popup.popup_done to each pop-up open on the window.
+unsafe extern "C" fn h_window_popups_dismiss(ctx: *mut c_void, window: u64) -> c_int {
+    let state = st(ctx);
+    let Some(w) = state.wm.get(window) else { return 0 };
+    crate::users::dismiss_popups(w.toplevel().wl_surface()) as c_int
+}
+
+/// dnd_active: a drag and drop is going on (State::dnd_set).
+unsafe extern "C" fn h_dnd_active(ctx: *mut c_void) -> c_int {
+    st(ctx).dnd_on as c_int
+}
+
+/// window_capture_hide: a window out of every screen capture (Wm::capture_hidden).
+unsafe extern "C" fn h_window_capture_hide(ctx: *mut c_void, window: u64, on: u32) -> c_int {
+    st(ctx).plugin_window_capture_hide(window, on != 0) as c_int
+}
+
+/// secure_input: input that is the overlay's alone (secure_input.rs).
+unsafe extern "C" fn h_secure_input(ctx: *mut c_void, mask: u32) {
+    st(ctx).set_secure_input(mask);
+}
+
+/// test_input: made-up input over the IPC works here (a test run, never a live session).
+unsafe extern "C" fn h_test_input(ctx: *mut c_void) -> c_int {
+    st(ctx).test_input_allowed() as c_int
+}
+
 unsafe extern "C" fn h_luminance_watch(ctx: *mut c_void, interval_ms: u32) {
     let s = st(ctx);
     let new = if interval_ms == 0 { 0 } else { interval_ms.max(50) };
@@ -1749,6 +2059,31 @@ unsafe extern "C" fn h_pid_uid(_ctx: *mut c_void, pid: u32) -> u32 {
     crate::users::uid_of_pid(pid)
 }
 
+unsafe extern "C" fn h_desk_add(ctx: *mut c_void, uid: u32, stash: *const c_void, len: usize) -> c_int {
+    let stash = if stash.is_null() || len == 0 { &[] } else { std::slice::from_raw_parts(stash as *const u8, len) };
+    st(ctx).desk_add(uid, stash) as c_int
+}
+
+unsafe extern "C" fn h_desk_remove(ctx: *mut c_void, uid: u32) -> c_int {
+    st(ctx).desk_remove(uid) as c_int
+}
+
+unsafe extern "C" fn h_desk_say(ctx: *mut c_void, uid: u32, text: MsStr) -> c_int {
+    st(ctx).desk_say(uid, text.string().into_bytes()) as c_int
+}
+
+unsafe extern "C" fn h_node_desk(ctx: *mut c_void, node: Handle, uid: u32) -> c_int {
+    st(ctx).node_desk(node, uid) as c_int
+}
+
+/// Was: who is signed in. Those with a desk are (desk_add).
+unsafe extern "C" fn h_person_set(_ctx: *mut c_void, _uid: u32) {}
+
+/// A connection the person's own process accepted.
+unsafe extern "C" fn h_client_add(ctx: *mut c_void, kind: u32, fd: c_int, exe: MsStr) -> c_int {
+    st(ctx).add_client(kind, fd, &exe.string()) as c_int
+}
+
 unsafe extern "C" fn h_owner_set(ctx: *mut c_void, uid: u32) {
     st(ctx).set_owner(uid);
 }
@@ -1792,6 +2127,7 @@ unsafe extern "C" fn h_canvas_size(ctx: *mut c_void, node: Handle, w: i32, h: i3
         // is dropped (its canvas_ready finds nothing).
         s.plugin.dead_syncs.extend(super::canvas_syncs(c));
         c.ring.clear();
+        c.outer = Default::default();
     }
     c.opaque = opaque;
     s.needs_redraw = true;
@@ -1978,6 +2314,18 @@ unsafe extern "C" fn h_window_sandbox(ctx: *mut c_void, window: u64, out: *mut s
     std::ptr::copy_nonoverlapping(text.as_ptr(), out as *mut u8, text.len());
     *out.add(text.len()) = 0;
     text.len() as u32
+}
+
+/// window_min_size: what the client asked for with xdg_toplevel.set_min_size.
+unsafe extern "C" fn h_window_min_size(ctx: *mut c_void, window: u64, w: *mut i32, h: *mut i32) -> c_int {
+    let Some(size) = st(ctx).wm.min_size(window) else { return 0 };
+    if !w.is_null() {
+        *w = size.w.max(0);
+    }
+    if !h.is_null() {
+        *h = size.h.max(0);
+    }
+    1
 }
 
 unsafe extern "C" fn h_proto_global_sandboxed(ctx: *mut c_void, global: Handle, visible: u32) -> c_int {

@@ -82,6 +82,12 @@ int main() {
 
     setenv("XDG_DATA_HOME", tmp.c_str(), 1);
     setenv("STILLWATER_NETMON_SOCKET", sockPath.c_str(), 1);
+    // The network broker's side: process 4242 is its, and what it moved was two others'.
+    const fs::path netPath = tmp / "net.sock";
+    const int netSrv = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    std::snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", netPath.c_str());
+    check(bind(netSrv, reinterpret_cast<const sockaddr *>(&addr), sizeof(addr)) == 0 && listen(netSrv, 1) == 0, "the broker's socket");
+    setenv("STILLWATER_NET_SOCKET", netPath.c_str(), 1);
 
     NetUsage nu;
     check(nu.start(), "NetUsage::start");
@@ -104,6 +110,26 @@ int main() {
     check(live.rxRate == 750.0 && live.txRate == 250.0, "smoothed rates match");
     const auto liveRows = NetUsage::usage(live, 1);
     check(liveRows.size() == 2, "base json + live app merged");
+
+    pollfd npfd{netSrv, POLLIN, 0};
+    check(poll(&npfd, 1, 3000) == 1, "the broker is watched");
+    const int netCli = accept(netSrv, nullptr, nullptr);
+    const std::string who = "{\"pid\":4242}\n{\"moved\":{\"maps.tiles\":[100,5000],\"calendar.feeds\":[1,1000],\"app:dev.example.none\":[200,7000]}}\n";
+    check(send(netCli, who.data(), who.size(), 0) == ssize_t(who.size()), "send the broker's");
+    usleep(200000);
+    const std::string its = "{\"pid\":4242,\"rx\":13000,\"tx\":301,\"comm\":\"stillwater-netd\"}\n{\"tick\":1000}\n";
+    check(send(cli, its.data(), its.size(), 0) == ssize_t(its.size()), "send the counter's");
+    std::map<std::string, NetAppTotal> by;
+    for (int i = 0; i < 20 && !by.count("plugin:dev.example.none"); ++i) {
+        pollfd pfd{nu.fd(), POLLIN, 0};
+        if (poll(&pfd, 1, 200) > 0 && nu.take(live))
+            for (const auto &r : NetUsage::usage(live, 1)) by[r.key] = r;
+    }
+    check(by["plugin:dev.example.none"].rx == 7000 && by["plugin:dev.example.none"].name == "dev.example.none", "a plugin's under its own name");
+    check(by["net:stillwater"].rx == 6000 && by["net:stillwater"].tx == 101 && by["net:stillwater"].name == "Stillwater", "our own parts' together");
+    check(by.size() == 4, "nothing as the broker's");
+    close(netCli);
+    close(netSrv);
 
     nu.clear();
     bool cleared = false;

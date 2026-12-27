@@ -1,0 +1,8 @@
+[package]
+name = "stillwater-sockets"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "A Stillwater app's socket as an ordinary std::io stream"
+
+[workspace]

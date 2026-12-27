@@ -1,0 +1,11 @@
+[Unit]
+Description=Stillwater network dialer socket behind sw0 (the broker's only)
+PartOf=stillwater-net-adapter.service
+
+[Socket]
+ListenStream=/run/stillwater-net/sw0.sock
+SocketUser=stillwater-net
+SocketMode=0600
+DirectoryMode=0755
+Backlog=128
+RemoveOnStop=yes

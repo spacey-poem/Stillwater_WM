@@ -1,0 +1,66 @@
+{
+  "version": 1,
+  "class": "browser",
+  "search": { "include_native_menus": true, "include_unlisted": true },
+  "menus": [
+    {
+      "title": "File",
+      "items": [
+        { "label": "New Tab", "match": { "keys": "Ctrl+T", "alt": ["New Tab"] } },
+        { "label": "New Window", "match": { "keys": "Ctrl+N", "alt": ["New Window"] } },
+        { "label": "New Incognito Window", "match": { "keys": "Ctrl+Shift+N", "alt": ["New Incognito Window", "New Private Window"] } },
+        { "label": "Reopen Closed Tab", "match": { "keys": "Ctrl+Shift+T", "alt": ["Reopen closed tab", "Restore closed tab"] } },
+        { "type": "separator" },
+        { "label": "Save Page", "match": { "keys": "Ctrl+S", "alt": ["Save page as", "Save Page", "Save as"] } },
+        { "label": "Print", "match": { "keys": "Ctrl+P", "alt": ["Print"] } },
+        { "type": "separator" },
+        { "label": "Downloads", "match": { "keys": "Ctrl+J", "alt": ["Downloads"] } },
+        { "label": "Bookmarks", "match": { "keys": "Ctrl+Shift+O", "alt": ["Bookmarks", "Bookmark Manager"] } },
+        { "label": "History", "match": { "keys": "Ctrl+H", "alt": ["History"] } }
+      ]
+    },
+    {
+      "title": "Edit",
+      "items": [
+        { "label": "Undo", "match": { "keys": "Ctrl+Z", "alt": ["Undo"] } },
+        { "label": "Redo", "match": { "keys": "Ctrl+Y", "alt": ["Redo"] } },
+        { "type": "separator" },
+        { "label": "Cut", "match": { "keys": "Ctrl+X", "alt": ["Cut"] } },
+        { "label": "Copy", "match": { "keys": "Ctrl+C", "alt": ["Copy"] } },
+        { "label": "Paste", "match": { "keys": "Ctrl+V", "alt": ["Paste"] } },
+        { "type": "separator" },
+        { "label": "Find", "match": { "keys": "Ctrl+F", "alt": ["Find", "Find in page"] } },
+        { "label": "Settings", "match": { "keys": "Ctrl+,", "alt": ["Settings", "Preferences"] } }
+      ]
+    },
+    {
+      "title": "View",
+      "items": [
+        { "label": "Reload", "match": { "keys": "Ctrl+R", "alt": ["Reload", "Refresh"] } },
+        { "type": "separator" },
+        { "label": "Zoom In", "match": { "keys": "Ctrl++", "alt": ["Zoom in"] } },
+        { "label": "Zoom Out", "match": { "keys": "Ctrl+-", "alt": ["Zoom out"] } },
+        { "label": "Reset Zoom", "match": { "keys": "Ctrl+0", "alt": ["Actual size", "Reset zoom"] } },
+        { "type": "separator" },
+        { "label": "Full Screen", "match": { "keys": "F11", "alt": ["Full screen", "Fullscreen"] } },
+        { "label": "Developer Tools", "match": { "keys": "Ctrl+Shift+I", "alt": ["Developer tools", "Web Developer Tools", "Inspect"] } }
+      ]
+    },
+    {
+      "title": "Tabs",
+      "items": [
+        { "label": "New Tab", "match": { "keys": "Ctrl+T", "alt": ["New Tab"] } },
+        { "label": "Close Tab", "match": { "keys": "Ctrl+W", "alt": ["Close tab", "Close"] } },
+        { "label": "Reopen Closed Tab", "match": { "keys": "Ctrl+Shift+T", "alt": ["Reopen closed tab"] } },
+        { "label": "Search Tabs", "match": { "keys": "Ctrl+Shift+A", "alt": ["Tab search", "Search tabs"] } }
+      ]
+    },
+    {
+      "title": "Help",
+      "items": [
+        { "label": "Help", "match": { "keys": "F1", "alt": ["Help", "Help Center"] } },
+        { "label": "About", "match": { "alt": ["About Google Chrome", "About Chromium", "About Firefox", "About"] } }
+      ]
+    }
+  ]
+}

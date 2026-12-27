@@ -68,7 +68,28 @@ pub struct InputMethodHandle {
     pub(crate) inner: Arc<Mutex<InputMethod>>,
 }
 
+/// MyShell: the input method of somebody who isn't on screen, with its popup and its grab.
+#[derive(Default, Debug)]
+pub struct ParkedInputMethod(InputMethod);
+
+impl ParkedInputMethod {
+    /// Whether nobody holds this slot.
+    pub fn is_empty(&self) -> bool {
+        self.0.instance.is_none()
+    }
+
+    /// Whether `object` holds this slot.
+    pub fn holds(&self, object: &ZwpInputMethodV2) -> bool {
+        self.0.instance.as_ref().is_some_and(|i| i.object == *object)
+    }
+}
+
 impl InputMethodHandle {
+    /// MyShell: the seat's slot and `parked` change places. Nothing is told: leave the text field first.
+    pub fn trade(&self, parked: &mut ParkedInputMethod) {
+        std::mem::swap(&mut *self.inner.lock().unwrap(), &mut parked.0);
+    }
+
     pub(super) fn add_instance(&self, instance: &ZwpInputMethodV2) {
         let mut inner = self.inner.lock().unwrap();
         if inner.instance.as_ref().is_some_and(|i| i.object.is_alive()) {
@@ -85,7 +106,6 @@ impl InputMethodHandle {
         }
     }
 
-    /// Whether there's an acitve instance of input-method.
     /// MyShell: `f` on the holder's pending state, if `object` is the holder.
     fn with_pending(&self, object: &ZwpInputMethodV2, f: impl FnOnce(&mut PendingCommit)) {
         let mut inner = self.inner.lock().unwrap();
@@ -115,7 +135,8 @@ impl InputMethodHandle {
         }
     }
 
-    pub(crate) fn has_instance(&self) -> bool {
+    /// Whether there's an active instance of input-method.
+    pub fn has_instance(&self) -> bool {
         self.inner.lock().unwrap().instance.is_some()
     }
 
@@ -286,8 +307,11 @@ where
                     debug!(serial, current_serial, "dropping a stale input-method commit");
                     return;
                 }
-                data.handle.set_preedit(seat, pending.preedit.clone());
+                // MyShell: a composition is a field's: one that comes late, with no field
+                // active any more, isn't kept for the next.
+                let mut active = false;
                 data.text_input_handle.with_active_text_input(|ti, _surface| {
+                    active = true;
                     if let Some((before, after)) = pending.delete {
                         ti.delete_surrounding_text(before, after);
                     }
@@ -298,6 +322,7 @@ where
                         ti.preedit_string(Some(text), begin, end);
                     }
                 });
+                data.handle.set_preedit(seat, pending.preedit.filter(|_| active));
                 data.text_input_handle.done(false);
             }
             zwp_input_method_v2::Request::GetInputPopupSurface { id, surface } => {
@@ -350,6 +375,7 @@ where
                 );
                 let mut keyboard = input_method.keyboard_grab.inner.lock().unwrap();
                 keyboard.grab = Some(instance.clone());
+                keyboard.on = true;
                 keyboard.text_input_handle = data.text_input_handle.clone();
                 let guard = data.keyboard_handle.arc.internal.lock().unwrap();
                 instance.repeat_info(guard.repeat_rate, guard.repeat_delay);

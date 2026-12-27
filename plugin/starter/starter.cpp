@@ -273,13 +273,13 @@ public:
             if (it == world.windows.end()) return "no such window";
             const ms_rect u = world.output.usable;
             const int w = 480, h = 270, m = 24;
-            bool ok = host.item(it->second.surface, myshell::Item()
+            host.item(it->second.surface, myshell::Item()
                                                         .screen()
                                                         .rect(u.x + u.w - w - m, u.y + u.h - h - m, w, h)
                                                         .z(1.5f)
                                                         .material(MS_MATERIAL_NONE)
                                                         .curve(MS_CURVE_WINDOW_MORPH));
-            return ok ? "pip on" : "not an item";
+            return "pip on";
         }
         if (cmd.rfind("unpip ", 0) == 0) {
             auto it = world.windows.find(std::strtoull(std::string(cmd.substr(6)).c_str(), nullptr, 10));

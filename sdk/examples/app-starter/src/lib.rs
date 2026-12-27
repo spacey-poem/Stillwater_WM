@@ -80,7 +80,7 @@ impl plugin::Guest for Guest {
                 S.with(|s| s.borrow_mut().count = i64::from_le_bytes(a));
             }
         }
-        // The stack in Files outlives the process, but publish it at each start so it matches storage.
+        // The stack in Files lasts as long as the process: published at each start.
         inbox::publish();
         S.with(|s| s.borrow_mut().inbox = inbox::names());
         Ok(())

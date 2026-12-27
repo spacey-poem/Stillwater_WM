@@ -1,4 +1,5 @@
 #include "learn.h"
+#include "utf8.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -11,7 +12,7 @@
 #define REPEAT_DAYS 2
 #define MAX_CANDIDATES 4096
 #define MAX_FIELD_SEEN 128
-#define MAX_LEARN_WORD 32
+#define MAX_LEARN_WORD 63
 
 typedef enum { STATE_COUNTING = 'c', STATE_SUGGESTED = 's', STATE_NEVER = 'n' } State;
 
@@ -178,10 +179,10 @@ void learnFree(void) {
 static bool eligible(const char *word) {
     size_t len = strlen(word);
     if (len < 3 || len > MAX_LEARN_WORD) return false;
-    for (size_t i = 0; i < len; ++i) {
-        char c = word[i];
-        if (c >= 'a' && c <= 'z') continue;
-        if (c == '\'' && i > 0 && i + 1 < len) continue;
+    for (size_t i = 0, n; i < len; i += n) {
+        uint32_t c = utf8At(word + i, &n);
+        if (utf8IsLetter(c) && !utf8IsUpper(c)) continue;
+        if ((c == '\'' || c == UTF8_APOSTROPHE) && i > 0 && i + n < len) continue;
         return false;
     }
     return true;

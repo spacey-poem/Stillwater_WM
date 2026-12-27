@@ -1,4 +1,6 @@
 #include "ui/skia_gpu.hpp"
+
+#include "stillwater/plugin.hpp"
 #include "ui/draw_util.hpp"
 #include "ui/font_fallback.hpp"
 #include "util/i18n.hpp"
@@ -456,6 +458,20 @@ sk_sp<SkTypeface> Gpu::icons(float fill, float weight) {
     return face;
 }
 
+namespace {
+// Whether `blob` is one glyph the font has: a name it has no ligature for comes out as its letters.
+bool oneGlyph(const sk_sp<SkTextBlob> &blob) {
+    if (!blob) return false;
+    int count = 0;
+    SkTextBlob::Iter it(*blob);
+    for (SkTextBlob::Iter::Run run; it.next(&run);)
+        for (int i = 0; i < run.fGlyphCount; ++i, ++count)
+            if (run.fGlyphIndices[i] == 0) return false;
+    return count == 1;
+}
+constexpr const char *kMissingIcon = "broken_image";
+}  // namespace
+
 sk_sp<SkTextBlob> Gpu::icon(const std::string &name, const SkFont &font) {
     fontsUp();
     if (!shaper_ || !font.getTypeface()) return nullptr;
@@ -466,16 +482,25 @@ sk_sp<SkTextBlob> Gpu::icon(const std::string &name, const SkFont &font) {
     SkTextBlobBuilderRunHandler handler(name.c_str(), {0, 0});
     shaper_->shape(name.c_str(), name.size(), font, true, FLT_MAX, &handler);
     sk_sp<SkTextBlob> blob = handler.makeBlob();
+    // No such icon: the broken picture, never the name written out over what is beside it.
+    if (!name.empty() && !oneGlyph(blob)) blob = name == kMissingIcon ? nullptr : icon(kMissingIcon, font);
     iconBlobs_[key] = blob;
     return blob;
 }
 
+bool Gpu::hasIcon(const std::string &name, const SkFont &font) {
+    if (name.empty()) return false;
+    const sk_sp<SkTextBlob> blob = icon(name, font);
+    return blob && (name == kMissingIcon || blob != icon(kMissingIcon, font));
+}
+
 namespace {
 // The blob keeps the font it was shaped with: an unhinted one (text under an animated scale)
-// must not be served the hinted blob of the same string, nor the other way round.
+// must not be served the hinted blob of the same string, nor the other way round. Nor one shaped
+// without subpixel positions, whose advances are whole pixels.
 uint32_t faceKey(const SkFont &font) {
     return (font.getTypeface() ? font.getTypeface()->uniqueID() : 0) ^
-           (font.getHinting() == SkFontHinting::kNone ? 0x80000000u : 0u);
+           (font.getHinting() == SkFontHinting::kNone ? 0x80000000u : 0u) ^ (font.isSubpixel() ? 0u : 0x40000000u);
 }
 }  // namespace
 

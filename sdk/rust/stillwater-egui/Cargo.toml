@@ -1,0 +1,17 @@
+# egui in a Stillwater plugin's surface (docs/plugins.md "UI libraries"): the plugin runs egui, the
+# host draws its triangles (sdk/wit/ui.wit draw-mesh).
+[package]
+name = "stillwater-egui"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+egui = { version = "0.38.1", default-features = false }
+
+[features]
+default = ["default-fonts"]
+# egui's own fonts, built into the plugin; without it give egui a font (Context::set_fonts).
+default-fonts = ["egui/default_fonts"]
+
+[workspace]

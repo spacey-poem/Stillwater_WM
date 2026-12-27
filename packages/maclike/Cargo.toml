@@ -1,0 +1,22 @@
+# Mac-like: a bar in two parts, a strip on the wallpaper and a dock (docs/plugins.md "Bars in two parts"). The probe: scripts/probe/plugin_maclike.sh.
+[package]
+name = "maclike-plugin"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+wit-bindgen = "0.64"
+stillwater-egui = { path = "../../sdk/rust/stillwater-egui" }
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
+
+[workspace]

@@ -3,7 +3,7 @@
 // the space rules (lock / descend / swallow / type), the selection (kept by
 // item across pushes), the item context menu, the filter chips, the
 // calculator row and the activation dispatch (opensettings:, confirm:,
-// category_fill:, settimer:, ...). ui/command_palette.cpp draws it and feeds
+// category_fill:, settimer:, ...). shell_ui/launcher/command_palette.cpp draws it and feeds
 // it keys; `msg plugin palette` drives it headless. What it decides comes
 // out as actions for the interface to send (EVENT:SHELL_OPEN palette ...).
 
@@ -25,6 +25,7 @@ struct PaletteAction {
         Copy,      // a = text, for the clipboard (and its history)
         Settings,  // a = the Settings page to open
         Timer,     // a = "set" | "repeat" | "schedule", b = the setting key or schedule id
+        Entered,   // a = provider id, b = item id, c = its action, "fill:...": went into a level that is filled in on demand
         Close,
     } kind;
     std::string a, b, c, d;

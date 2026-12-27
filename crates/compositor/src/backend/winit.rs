@@ -80,14 +80,13 @@ pub fn init(event_loop: &mut EventLoop<'static, State>, state: &mut State) -> an
 
     // Frame pacing: a frame clock at the output's refresh; frames are only
     // drawn when something changed or moves.
-    let interval = state.frame_interval();
-    let mut deadline = Instant::now() + interval;
+    let mut deadline = Instant::now() + state.frame_interval();
     event_loop
         .handle()
         .insert_source(Timer::from_deadline(deadline), move |_, _, state: &mut State| {
             state.winit_render();
             // A fixed cadence: a slow frame doesn't push every later one back.
-            deadline += interval;
+            deadline += state.frame_interval();
             let now = Instant::now();
             if deadline < now {
                 deadline = now;
@@ -108,6 +107,7 @@ impl State {
     }
 
     fn winit_render(&mut self) {
+        let _at = crate::crash::drawing();
         self.tick_animations();
         if !self.needs_redraw && !self.cursor_moved {
             self.virtual_render();
@@ -168,9 +168,13 @@ impl State {
         }
         // Screencopy after the frame went out (it binds other targets).
         let now: std::time::Duration = self.clock.now().into();
-        let State { backend, screencopy, .. } = self;
+        let State { backend, fx, wm, cursors, cursor_status, cursor_hidden, cursor_named, pointer_lock, plugin, screencopy, .. } = self;
+        let cursor_status = if pointer_lock.is_some() || *cursor_hidden { &hidden } else { cursor_named.as_ref().unwrap_or(&*cursor_status) };
+        let input = FrameInput { output: &output, output_geo, primary, pointer, cursor: cursor_status, dnd: None, compose_fn: plugin.compose_fn(), cursor_only: false };
         if let Backend::Winit(data) = backend {
-            screencopy.serve(data.backend.renderer(), &output, &elements, damaged, now);
+            let renderer = data.backend.renderer();
+            let redacted = crate::render::compose_redacted(renderer, fx, wm, cursors, input, screencopy.wants(&output, damaged, now));
+            screencopy.serve(renderer, &output, redacted.as_ref().unwrap_or(&elements), damaged, now);
         }
         self.fx.keep_frame(&output, elements);
         let cpu = t0.elapsed();

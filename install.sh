@@ -11,7 +11,8 @@
 #   ./install.sh --skia          also build Skia first if it isn't there
 #                                (scripts/skia-build.sh: ~15 min on a fast machine,
 #                                hours on a slow one)
-#   ./install.sh --system        also the machine's root services (system/install.sh)
+#   ./install.sh --system        also all of the machine's root services (system/install.sh); without it
+#                                the switch helper, app storage and those already here are updated
 #   ./install.sh --uninstall     remove what was installed (its manifest)
 #   ./install.sh --stage DIR     build and stage into DIR only: no root, nothing on this machine
 #                                changes (packages; scripts/install-tree.sh DIR installs it later)
@@ -86,9 +87,9 @@ dnf_build=(
     sqlite-devel openssl-devel libsecret-devel mpv-devel ffmpeg-free-devel
     freetype-devel fontconfig-devel harfbuzz-devel libicu-devel libpng-devel libjpeg-turbo-devel
     libwebp-devel zlib-ng-compat-devel expat-devel patchelf
-    fuse3-devel fuse3 libargon2
+    fuse3-devel fuse3 libargon2 pipewire-devel
 )
-dnf_optional=(swayidle swaylock wlopm mpv mpv-libs tesseract tesseract-langpack-eng hunspell-en acl libbpf-devel)
+dnf_optional=(swayidle swaylock wlopm mpv mpv-libs tesseract tesseract-langpack-eng hunspell-en acl libbpf-devel libmysofa)
 apt_build=(
     cargo rustc gcc g++ cmake pkg-config clang ninja-build python3 git curl
     libwayland-dev wayland-protocols libxkbcommon-dev libinput-dev libudev-dev libsystemd-dev
@@ -97,9 +98,9 @@ apt_build=(
     libsqlite3-dev libssl-dev libsecret-1-dev libmpv-dev libavformat-dev libavcodec-dev libavutil-dev
     libfreetype-dev libfontconfig-dev libharfbuzz-dev libicu-dev libpng-dev libjpeg-dev
     libwebp-dev zlib1g-dev libexpat1-dev patchelf
-    libfuse3-dev fuse3 libargon2-1
+    libfuse3-dev fuse3 libargon2-1 libpipewire-0.3-dev
 )
-apt_optional=(swayidle swaylock wlopm mpv libmpv2 tesseract-ocr tesseract-ocr-eng hunspell-en-us acl libbpf-dev)
+apt_optional=(swayidle swaylock wlopm mpv libmpv2 tesseract-ocr tesseract-ocr-eng hunspell-en-us acl libbpf-dev libmysofa1)
 # The WASM toolchain for the system plugin packages (the scratchpad, on by default): Rust's wasm32
 # std, a wasm linker, wasm-tools. With rustup, its own wasm32 target instead of the distribution's std.
 dnf_wasm=(rust-std-static-wasm32-unknown-unknown lld wasm-tools)
@@ -110,7 +111,7 @@ pc_modules=(
     wayland-server wayland-client wayland-egl wayland-protocols xkbcommon libinput libudev
     libseat gbm libdrm pixman-1 egl glesv2 libsystemd cairo pangocairo libcrypt libpulse
     libcurl sqlite3 freetype2 harfbuzz libsecret-1 zlib mpv libavformat libavcodec libavutil
-    fuse3
+    fuse3 libpipewire-0.3
 )
 # Only Skia's own build needs these.
 pc_skia=(fontconfig icu-uc libpng libjpeg libwebp)
@@ -258,7 +259,7 @@ if [ ! -f "$SKIA_DIR/lib/cmake/Skia/SkiaConfig.cmake" ]; then
 fi
 
 echo "==> Building Stillwater core (release)"
-cargo build --profile "$CARGO_PROFILE" -p stillwater-core --locked 2>/dev/null || cargo build --profile "$CARGO_PROFILE" -p stillwater-core
+cargo build --profile "$CARGO_PROFILE" -p stillwater-core -p stillwater-between -p stillwater-capture -p stillwater-pictures --locked 2>/dev/null || cargo build --profile "$CARGO_PROFILE" -p stillwater-core -p stillwater-between -p stillwater-capture -p stillwater-pictures
 
 echo "==> Building the plugin runtime (wasmtime: third-party plugins and plugin apps)"
 wasm_ok=1
@@ -276,9 +277,9 @@ JOBS=${JOBS:-$(nproc)}
 mkdir -p build
 cmake -S . -B build/cpp-install -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF -DMYSHELL_DEV_OVERRIDES=OFF \
     -DMYSHELL_PROTOCOLS_DIR="$PROTOCOLS_DIR" \
-    -DMYSHELL_AUTOCORRECT_DATA_DIR="$PREFIX/share/myshell-autocorrect" \
     -DMYSHELL_SKIA_DIR="$SKIA_DIR" -DMYSHELL_SKIA_RPATH:STRING='$ORIGIN/../lib/stillwater/skia' \
     -DMYSHELL_PLUGIN_SKIA_RPATH="$SKIA_LIB_DIR" -DSTILLWATER_PREFIX="$PREFIX" \
+    -DSTILLWATER_AUTOCORRECT_DATA="$PREFIX/share/myshell-autocorrect" \
     -DMYSHELL_WASM_LIB="$PREFIX/lib/stillwater/libstillwater_wasm.so" \
     -DMYSHELL_FFMPEG_SUFFIX="${FFMPEG_DIR:+_sw}" \
     -DMYSHELL_FFMPEG_RPATH:STRING="${FFMPEG_DIR:+\$ORIGIN/../lib/stillwater/ffmpeg}" >build/cpp-configure.log 2>&1 || {
@@ -335,6 +336,9 @@ put_sed() {  # MODE SRC DEST SED-SCRIPT
 
 echo "==> Staging Stillwater ($PREFIX) in $STAGE"
 put 755 "$CARGO_OUT/stillwater-core" "$PREFIX/bin/stillwater-core"
+put 755 "$CARGO_OUT/stillwater-between" "$PREFIX/bin/stillwater-between"
+put 755 "$CARGO_OUT/stillwater-capture" "$PREFIX/bin/stillwater-capture"
+put 755 "$CARGO_OUT/stillwater-pictures" "$PREFIX/bin/stillwater-pictures"
 put 755 data/stillwater-session "$PREFIX/bin/stillwater-session"
 put 755 data/stillwater-autostart "$PREFIX/bin/stillwater-autostart"
 # An account's first settings (the look, the bar, the clock format), copied once by the session.
@@ -345,6 +349,9 @@ put 644 data/defaults/shell_layout "$PREFIX/share/stillwater-core/defaults/shell
 put 755 data/screen-backlight "$PREFIX/bin/screen-backlight"
 put 755 data/kbd-backlight "$PREFIX/bin/kbd-backlight"
 put 755 build/cpp-install/tools/lock/stillwater-lock "$PREFIX/lib/stillwater-core/bin/stillwater-lock"
+put 755 build/cpp-install/tools/face-presence/stillwater-face-presence "$PREFIX/lib/stillwater-core/bin/stillwater-face-presence"
+# What draws a plugin's lock screen, in a process of its own (docs/plugins.md "Lock screens"); found beside the lock.
+put 755 build/cpp-install/tools/lock-view/stillwater-lock-view "$PREFIX/lib/stillwater-core/bin/stillwater-lock-view"
 # Browser tabs in the dock menu and the palette: the extension (load it unpacked from
 # $PREFIX/share/stillwater/chrome-tabs-extension; its key fixes its id) and its native messaging
 # host, which Chrome and Chromium find only in their own folders under /etc.
@@ -356,10 +363,9 @@ done
 for f in manifest.json background.js; do
     put 644 "tools/chrome-tabs/extension/$f" "$PREFIX/share/stillwater/chrome-tabs-extension/$f"
 done
-# Autocorrect: the input-method daemon (the plugin starts it when input.conf turns it on), its
-# lexicon and fixes table, and the scripts Settings and the session run.
+# Autocorrect: the input-method daemon and the scripts Settings and the session run.
 put 755 build/cpp-install/tools/autocorrect/myshell-autocorrect "$PREFIX/bin/myshell-autocorrect"
-for f in en_US.freq fixes.txt dicts/biomedical.dic; do
+for f in en_US.freq fixes.txt keyboard.json rules.json dicts/biomedical.dic; do   # the built-in's English
     put 644 "tools/autocorrect/data/$f" "$PREFIX/share/myshell-autocorrect/$f"
 done
 for f in install-medical-dict.sh sync-enchant-dict.sh; do
@@ -371,6 +377,12 @@ put 755 build/cpp-install/tools/overlay/stillwater-overlay "$PREFIX/bin/stillwat
 # under this session's desktop name, for every account (the session also copies it into the
 # person's own config, where a config of theirs would otherwise come first).
 put 755 build/cpp-install/tools/cast-picker/stillwater-cast-picker "$PREFIX/bin/stillwater-cast-picker"
+# What a window plays, heard from its side of the screen (docs/spatial-audio-plan.md; on headphones, off as shipped, by libmysofa and its ears)
+if [ -x build/cpp-install/tools/spatial/stillwater-spatial ]; then
+    put 755 build/cpp-install/tools/spatial/stillwater-spatial "$PREFIX/bin/stillwater-spatial"
+else
+    echo "note: no libpipewire-0.3 (libpipewire-0.3-dev / pipewire-devel): stillwater-spatial isn't built; sound can't follow windows" >&2
+fi
 put_sed 644 data/xdpw.conf "$PREFIX/share/stillwater-core/xdpw.conf" "s#@BINDIR@#$PREFIX/bin#"
 put_sed 644 data/xdpw.conf /etc/xdg/xdg-desktop-portal-wlr/MyShellCore "s#@BINDIR@#$PREFIX/bin#"
 # Remote control: the RemoteDesktop portal's backend. D-Bus starts it on each account's bus; the
@@ -495,14 +507,42 @@ elif ! packages/scratchpad/build.sh build/plugin-pkg >build/scratchpad-build.log
 else
     put_preinstalled build/plugin-pkg/dev.stillwater.scratchpad
 fi
-# Tidebar (sdk/examples/sealed-bar): a sealed bottom bar, preinstalled; on, not in use until picked in
-# Settings > Desktop > Bar styles from plugins.
+# Tidebar (packages/tidebar): a whole bar drawn with egui, preinstalled; off (it asks to see apps and
+# windows) until allowed and picked in Settings > Desktop > Bar.
 if [ ${#wasm_missing[@]} -eq 0 ]; then
-    if ! sdk/examples/sealed-bar/build.sh build/plugin-pkg >build/tidebar-build.log 2>&1; then
+    if ! packages/tidebar/build.sh build/plugin-pkg >build/tidebar-build.log 2>&1; then
         echo "note: Tidebar did not build (build/tidebar-build.log)" >&2
     else
         put_preinstalled build/plugin-pkg/dev.example.tidebar
     fi
+fi
+# Mac-like (packages/maclike): a strip on top and a dock, preinstalled; off, as Tidebar.
+if [ ${#wasm_missing[@]} -eq 0 ]; then
+    if ! packages/maclike/build.sh build/plugin-pkg >build/maclike-build.log 2>&1; then
+        echo "note: Mac-like did not build (build/maclike-build.log)" >&2
+    else
+        put_preinstalled build/plugin-pkg/dev.example.maclike
+    fi
+fi
+# Backlit clock (packages/backlit): a lock screen, preinstalled; off until allowed and picked in Settings > Lock screen.
+if [ ${#wasm_missing[@]} -eq 0 ]; then
+    if ! packages/backlit/build.sh build/plugin-pkg >build/backlit-build.log 2>&1; then
+        echo "note: Backlit clock did not build (build/backlit-build.log)" >&2
+    else
+        put_preinstalled build/plugin-pkg/dev.stillwater.backlit
+    fi
+fi
+# The system's video player (packages/player): a system package, on by default. D-Bus starts it (stillwater-app holds mpv, the
+# package draws) when an app has something played: without it apps' videos don't play.
+if [ ${#wasm_missing[@]} -gt 0 ]; then
+    echo "note: no video player (a WASM package) for the same reason: apps' videos won't play." >&2
+elif ! packages/player/build.sh build/plugin-pkg >build/player-build.log 2>&1; then
+    echo "note: the video player did not build (build/player-build.log): apps' videos won't play" >&2
+else
+    for f in manifest.json app.wasm; do
+        put 644 "build/plugin-pkg/dev.stillwater.player/$f" "$PREFIX/share/stillwater/plugins/dev.stillwater.player/$f"
+    done
+    put_sed 644 packages/player/data/org.myshell.Player.service "$PREFIX/share/dbus-1/services/org.myshell.Player.service" "s#@BINDIR@#$PREFIX/bin#"
 fi
 # The music player (packages/music): a system package too, off until turned on in Settings > Plugins.
 if [ ${#wasm_missing[@]} -eq 0 ]; then
@@ -514,12 +554,65 @@ if [ ${#wasm_missing[@]} -eq 0 ]; then
         done
     fi
 fi
-# Default English (US) language pack (no WASM required): reference .swlang pack and en_US catalog.
-if ! packages/lang-en-us/build.sh build/plugin-pkg >build/lang-en-us-build.log 2>&1; then
-    echo "note: the lang-en-us package did not build (build/lang-en-us-build.log)" >&2
-else
-    for f in manifest.json ui/en_US.json ac/keyboard.json; do
-        put 644 "build/plugin-pkg/dev.stillwater.lang.en-us/$f" "$PREFIX/share/stillwater/plugins/dev.stillwater.lang.en-us/$f"
+# Archive browser (packages/archive): sandboxed lazy WASM archive plugin (enabled by default; falls back to myshell-archive).
+if [ ${#wasm_missing[@]} -eq 0 ]; then
+    if ! packages/archive/build.sh build/plugin-pkg >build/archive-pkg-build.log 2>&1; then
+        echo "note: the archive package did not build (build/archive-pkg-build.log): using myshell-archive" >&2
+    else
+        put_preinstalled build/plugin-pkg/dev.stillwater.archive
+    fi
+fi
+# Package inspector (packages/pkg-inspector): sandboxed lazy WASM inspector for .deb/.rpm/.flatpakref/.flatpakrepo.
+if [ ${#wasm_missing[@]} -eq 0 ]; then
+    if ! packages/pkg-inspector/build.sh build/plugin-pkg >build/pkg-inspector-build.log 2>&1; then
+        echo "note: the pkg-inspector package did not build (build/pkg-inspector-build.log): using built-in package page" >&2
+    else
+        put_preinstalled build/plugin-pkg/dev.stillwater.pkg-inspector
+    fi
+fi
+# Windows program inspector (packages/win-inspector): sandboxed lazy WASM inspector for .exe/.msi/.dll.
+if [ ${#wasm_missing[@]} -eq 0 ]; then
+    if ! packages/win-inspector/build.sh build/plugin-pkg >build/win-inspector-build.log 2>&1; then
+        echo "note: the win-inspector package did not build (build/win-inspector-build.log): using built-in Windows page" >&2
+    else
+        put_preinstalled build/plugin-pkg/dev.stillwater.win-inspector
+    fi
+fi
+# Folder cards (packages/folder-cards): sandboxed lazy WASM Project/Git + Wine prefix cards.
+if [ ${#wasm_missing[@]} -eq 0 ]; then
+    if ! packages/folder-cards/build.sh build/plugin-pkg >build/folder-cards-build.log 2>&1; then
+        echo "note: the folder-cards package did not build (build/folder-cards-build.log): using built-in folder cards" >&2
+    else
+        put_preinstalled build/plugin-pkg/dev.stillwater.folder-cards
+    fi
+fi
+# Document cards (packages/doc-cards): sandboxed lazy WASM metadata cards for PDF, Office/ODF, Markdown, and text/code.
+if [ ${#wasm_missing[@]} -eq 0 ]; then
+    if ! packages/doc-cards/build.sh build/plugin-pkg >build/doc-cards-build.log 2>&1; then
+        echo "note: the doc-cards package did not build (build/doc-cards-build.log): using built-in document cards" >&2
+    else
+        put_preinstalled build/plugin-pkg/dev.stillwater.doc-cards
+    fi
+fi
+# Media cards (packages/media-cards): sandboxed lazy WASM metadata cards for images (EXIF), audio (lofty), and video (MP4/MKV).
+if [ ${#wasm_missing[@]} -eq 0 ]; then
+    if ! packages/media-cards/build.sh build/plugin-pkg >build/media-cards-build.log 2>&1; then
+        echo "note: the media-cards package did not build (build/media-cards-build.log): using built-in media cards" >&2
+    else
+        put_preinstalled build/plugin-pkg/dev.stillwater.media-cards
+    fi
+fi
+# The language packs, each with an engine and words of its own: off until turned on. Without them there is the built-in's English.
+if [ ${#wasm_missing[@]} -eq 0 ]; then
+    for lang in en-us fr-fr de-de; do
+        id="dev.stillwater.lang.$lang"
+        if ! "packages/lang-$lang/build.sh" build/plugin-pkg >"build/lang-$lang-build.log" 2>&1; then
+            echo "note: the $lang language pack did not build (build/lang-$lang-build.log)" >&2
+            continue
+        fi
+        while IFS= read -r f; do
+            put 644 "build/plugin-pkg/$id/$f" "$PREFIX/share/stillwater/plugins/$id/$f"
+        done < <(cd "build/plugin-pkg/$id" && find . -type f ! -name SIGNATURE -printf '%P\n')
     done
 fi
 # The app SDK (sdk/docs/apps.md): the WIT this WM speaks, the guide, build-app.sh and the examples, so
@@ -578,11 +671,25 @@ for f in protocols/*.xml; do put 644 "$f" "$PROTOCOLS_DIR/$(basename "$f")"; don
 put 644 data/config.example.toml "$PREFIX/share/doc/stillwater-core/config.example.toml"
 put 644 README.md "$PREFIX/share/doc/stillwater-core/README.md"
 for f in LICENSE THIRD_PARTY.md LICENSES/*.txt; do put 644 "$f" "$PREFIX/share/doc/stillwater-core/$f"; done
+# The interface in a process of its own (`interface=core` in core-session.conf keeps it in the core; docs/split-plan.md): the process, which
+# finds what is beside the core as the core does, and the core's side of it.
+# (711 as stillwater-app and Files: it may have plugins' storage keys, so nobody looks into it.)
+put 711 build/cpp-install/plugin/split/stillwater-interface "$PREFIX/bin/stillwater-interface"
+put 755 build/cpp-install/plugin/split/stillwater-person "$PREFIX/bin/stillwater-person"
+put 755 build/cpp-install/plugin/split/librelay.so "$PREFIX/lib/stillwater/libstillwater-relay.so"
 put 755 build/cpp-install/plugin/stillwater/libstillwater-interface.so "$PREFIX/lib/stillwater/libstillwater-interface.so"
 # The display manager's session entry (called "Stillwater"): display managers only look in the
 # system's own session folder.
 put_sed 644 data/stillwater.desktop "$SESSION_DIR/stillwater.desktop" \
     "s#^Exec=stillwater-session#Exec=$PREFIX/bin/stillwater-session#; s#^TryExec=stillwater-core#TryExec=$PREFIX/bin/stillwater-core#"
+
+# Where this machine's own install came from: Settings > Login screen types its system/install.sh into the terminal. Not in a
+# release or a package.
+if [ -z "$opt_stage" ]; then
+    src=$(mktemp); echo "$PWD" >"$src"
+    put 644 "$src" "$PREFIX/share/stillwater-core/source"
+    rm -f "$src"
+fi
 
 mkdir -p "$STAGE$MANIFEST_DIR"
 printf '%s\n' "${staged[@]}" | sort -u >"$STAGE$MANIFEST_DIR/core"
@@ -600,19 +707,10 @@ if [ -n "$opt_system" ]; then
     echo "==> The machine's root services (system/install.sh)"
     system/install.sh
 else
-    # The switch helper and network monitor, whenever they changed.
-    cmake -S system -B build/system -DSTILLWATER_PREFIX="$PREFIX" >/dev/null && cmake --build build/system --target myshell-userswitchd >/dev/null
-    if [ -x build/system/myshell-userswitchd ] && ! cmp -s build/system/myshell-userswitchd "$PREFIX/libexec/myshell/myshell-userswitchd"; then
-        echo "==> The switch helper (runs from the next boot)"
-        system/userswitch/install.sh
-    fi
-    if pkg-config --exists libbpf 2>/dev/null; then
-        cmake --build build/system --target stillwater-netmon >/dev/null 2>&1 || true
-        if [ -x build/system/stillwater-netmon ] && { [ ! -e "$PREFIX/libexec/stillwater/stillwater-netmon" ] || ! cmp -s build/system/stillwater-netmon "$PREFIX/libexec/stillwater/stillwater-netmon"; }; then
-            echo "==> Network monitor (stillwater-netmon)"
-            system/netmon/install.sh
-        fi
-    fi
+    # The root services the installed programs talk to go with them: the switch helper and the apps' storage always, the
+    # network monitor where it can be built, and whatever else system/install.sh put on this machine. Each is staged and
+    # compared file by file; sudo is asked for only when one changed.
+    system/services-current.sh "$PREFIX"
 fi
 
 if [ -n "${files_bin:-}" ]; then
@@ -628,6 +726,6 @@ Installed Stillwater. Log out and pick "Stillwater" in the display manager.
   files-neo:          $files_line
   hot reload:         the plugin reloads in the running session on every install; the core,
                       session script and lock take effect at the next login
-  root services:      ./install.sh --system (the switch helper alone is installed every time);
-                      then stillwater-system-setup --help
+  root services:      the switch helper, app storage and the ones already here are kept up to date;
+                      all of them: ./install.sh --system, then stillwater-system-setup --help
 EOF

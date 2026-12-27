@@ -42,11 +42,19 @@ void Ui::begin(SkCanvas *canvas, Gpu &gpu, const Theme &theme, uint64_t now, flo
     later_.clear();
     movingKeys_.clear();
     moving_ = wake_ = false;
+    if ((accessWanted_ != 0) != (log_ != nullptr)) log_ = accessWanted_ ? std::make_unique<AccessLog>() : nullptr;
+    if (log_) {
+        log_->clear();
+        // Text is told where it is in the canvas's logical px: without the scale it began with.
+        if (!canvas->getTotalMatrix().invert(&accessBase_)) accessBase_.reset();
+    }
 }
 
 void Ui::end() {
+    if (log_) ++log_->quiet;  // tips and pills over the content repeat it
     ox_ = oy_ = 0;
     clip_ = {-1e9f, -1e9f, 2e9f, 2e9f};
+    drawRing();
     for (auto &f : later_) f();
     later_.clear();
     drawTip();
@@ -92,8 +100,148 @@ bool Ui::hit(const std::string &id, Box b, float radius, uint32_t flags) {
     h.clip = clip_;
     h.radius = radius;
     h.flags = flags;
+    if (access()) {
+        const Box &c = h.clip;
+        log_->regions.push_back({id, {h.box.x, h.box.y, h.box.w, h.box.h}, {c.x, c.y, c.w, c.h}, flags, log_->group, log_->order++});
+    }
     building_.push_back(std::move(h));
     return hovered(id);
+}
+
+// ── What assistive technology is told ──
+
+void Ui::setAccess(bool on, AccessFor who) {
+    const uint32_t want = on ? accessWanted_ | who : accessWanted_ & ~uint32_t(who);
+    if (accessWanted_ == want) return;
+    accessWanted_ = want;
+    dirty_ = true;
+}
+
+void Ui::describe(const std::string &id, Box b, Access a, bool part) {
+    if (!access()) return;
+    const Box m = b.moved(ox_, oy_);
+    log_->said.push_back({id, {m.x, m.y, m.w, m.h}, {clip_.x, clip_.y, clip_.w, clip_.h}, std::move(a), part, log_->group, log_->order++});
+}
+
+std::vector<AccessNode> Ui::accessNodes() const {
+    std::vector<AccessNode> nodes = log_ ? buildAccess(*log_, w_, h_) : std::vector<AccessNode>();
+    if (focusable_) {
+        // Only one has it: a plugin's field may still think so once Tab has left it
+        const bool ringed = !focusKey_.empty() && std::any_of(nodes.begin(), nodes.end(), [&](const AccessNode &n) { return n.key == focusKey_; });
+        for (AccessNode &n : nodes) {
+            if (ringed) n.is.states &= ~uint32_t(kAccFocused);
+            if ((n.is.states & kAccPressable) && !(n.is.states & kAccDisabled)) n.is.states |= kAccFocusable;
+            if (!focusKey_.empty() && n.key == focusKey_) n.is.states |= kAccFocused;
+        }
+    }
+    return nodes;
+}
+
+void Ui::setFocus(const std::string &key) {
+    if (focusKey_ == key) return;
+    focusKey_ = key;
+    dirty_ = true;
+}
+
+void Ui::drawRing() {
+    const std::string was = std::move(ringId_);
+    ringId_.clear();
+    focusLost_ = false;
+    if (focusKey_.empty() || !log_) return;  // not noted yet: with the next frame
+    std::string id = focusKey_.rfind("h:", 0) == 0 ? focusKey_.substr(2) : std::string();
+    bool field = false;
+    for (const AccessLog::Said &s : log_->said) {
+        if (id.empty() ? "k:" + s.is.key != focusKey_ : s.id != id) continue;
+        id = s.id;
+        field = s.is.role == Role::Entry || s.is.role == Role::Password || s.is.role == Role::Terminal;
+    }
+    const Hit *h = nullptr;
+    for (const Hit &b : building_)
+        if (!id.empty() && b.id == id) h = &b;
+    if (!h) {
+        focusLost_ = true;
+        return;
+    }
+    ringId_ = id;
+    if (was != id) {
+        ringSince_ = now_;
+        wake_ = true;  // its tip, from the next frame on
+    }
+    if (field) return;  // it shows by itself that it has the keyboard
+    const Box seen{std::max(h->clip.x, 0.f), std::max(h->clip.y, 0.f), std::min(h->clip.right(), w_) - std::max(h->clip.x, 0.f),
+                   std::min(h->clip.bottom(), h_) - std::max(h->clip.y, 0.f)};
+    if (seen.w <= 0 || seen.h <= 0) return;
+    // Round it with a gap, on any ground it stands out from; inside it where the list or the window ends there.
+    Box ring = h->box.inset(-3);
+    float r = h->radius > 0 ? std::min(h->radius, std::min(h->box.w, h->box.h) / 2) + 3 : 7;
+    if (ring.x < seen.x || ring.y < seen.y || ring.right() > seen.right() || ring.bottom() > seen.bottom()) {
+        ring = h->box.inset(1);
+        r = std::max(4.f, r - 4);
+    }
+    canvas_->save();
+    canvas_->clipRect(seen.sk(), true);
+    stroke(*this, ring.inset(-1), r + 1, 4, fade(pal_.surface, 0.85f));
+    stroke(*this, ring, r, 2, pal_.primary);
+    canvas_->restore();
+}
+
+Ui::Group::Group(Ui &ui, const char *key, Role role, const std::string &name) : ui_(ui), on_(ui.access()) {
+    if (!on_) return;
+    AccessLog &l = *ui_.log_;
+    was_ = l.group;
+    l.groups.push_back({key, role, name, l.group, l.order++});
+    l.group = int(l.groups.size()) - 1;
+}
+
+Ui::Group::~Group() {
+    if (on_ && ui_.log_) ui_.log_->group = was_;
+}
+
+void Ui::noteText(const std::string &s, float x, float baseline, float w, float size) {
+    if (!access() || !canvas_) return;
+    const SkRect r = SkMatrix::Concat(accessBase_, canvas_->getTotalMatrix()).mapRect(SkRect::MakeXYWH(x, baseline - size * 0.95f, w, size * 1.25f));
+    const auto from = log_->whole.find(s);
+    log_->runs.push_back({from == log_->whole.end() ? s : from->second, {r.x(), r.y(), r.width(), r.height()},
+                          {clip_.x, clip_.y, clip_.w, clip_.h}, size, log_->group, log_->order++, log_->heading, false});
+    log_->heading = false;
+}
+
+void Ui::noteGlyph(const std::string &name, float cx, float cy, float size) {
+    if (!access() || !canvas_) return;
+    const SkRect r = SkMatrix::Concat(accessBase_, canvas_->getTotalMatrix()).mapRect(SkRect::MakeXYWH(cx - size / 2, cy - size / 2, size, size));
+    // Its order isn't counted: a paragraph's lines follow each other whatever is drawn beside them.
+    log_->runs.push_back({name, {r.x(), r.y(), r.width(), r.height()}, {clip_.x, clip_.y, clip_.w, clip_.h}, size, log_->group,
+                          log_->order, false, true});
+}
+
+void Ui::noteCut(const std::string &shown, const std::string &from) {
+    if (access() && shown != from) log_->whole[shown] = from;
+}
+
+bool Ui::aim(const std::string &id, SkPoint *where, float along, const AccessRange &r) {
+    const Hit *h = find(id);
+    if (!h || aimed_.on) return false;
+    aimed_ = {true, pointerIn_, px_, py_};
+    px_ = h->box.cx(), py_ = h->box.cy();
+    if (along >= 0) {
+        const float room = std::max(0.f, (r.vertical ? h->box.h : h->box.w) - 2 * r.inset);
+        (r.vertical ? py_ : px_) = (r.vertical ? h->box.y : h->box.x) + r.inset + std::clamp(along, 0.f, 1.f) * room;
+    }
+    pointerIn_ = true;
+    hot_ = id;
+    if (where) *where = {px_, py_};
+    return true;
+}
+
+void Ui::unaim() {
+    if (!aimed_.on) return;
+    px_ = aimed_.x, py_ = aimed_.y, pointerIn_ = aimed_.in;
+    aimed_.on = false;
+    active_.clear();
+    holdPending_ = false;
+    hot_.clear();
+    rehover();
+    dirty_ = true;
 }
 
 std::vector<Ui::Hit> Ui::takeHitsFrom(size_t mark) {
@@ -197,18 +345,19 @@ Ui::Memo &Ui::memo(const std::string &key) {
 }
 
 void Ui::tip(const std::string &id, const std::string &text, TipSide side) {
-    if (text.empty() || !hovered(id)) return;
+    if (!text.empty() && access()) log_->tips[id] = text;
+    if (text.empty() || !(hovered(id) || ringed(id))) return;
     const Hit *h = nullptr;
     for (const Hit &b : building_)
         if (b.id == id) h = &b;
     if (!h) return;
-    tips_.push_back({id, text, h->box, side});
+    tips_.push_back({id, text, h->box, side, hovered(id) ? hotSince_ : ringSince_});
 }
 
 void Ui::drawTip() {
     if (tips_.empty() || !canvas_) return;
     const Tip &t = tips_.back();
-    const uint64_t since = now_ > hotSince_ ? now_ - hotSince_ : 0;
+    const uint64_t since = now_ > t.since ? now_ - t.since : 0;
     const float shown = ease("tip#" + t.id, since >= kTipDelay ? 1.f : 0.f, "fade");
     if (since < kTipDelay) {
         wake();  // the delay counts down in frames (only while hovering a button with a tip)
@@ -457,6 +606,9 @@ void Ui::reset() {
     live_.clear();
     eases_.clear();
     memos_.clear();
+    focusKey_.clear();
+    ringId_.clear();
+    focusLost_ = false;
     dirty_ = true;
 }
 

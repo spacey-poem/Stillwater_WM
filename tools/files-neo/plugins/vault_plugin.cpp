@@ -1049,6 +1049,13 @@ void VaultPlugin::renderOverlay(kit::Ui &ui, float winW, float winH) {
         fill(ui, box, radiusSm, P.surfaceContainerLowest);
         stroke(ui, box, radiusSm, focused ? 1.5f : 1.f, focused ? P.primary : fade(P.outlineVariant, 0.8f));
         ui.hit(id, box, 0, kClick);
+        if (ui.access()) {
+            kit::LineEdit said;
+            said.text = value;
+            said.cursor = value.size();
+            ui.describe(id, box, kit::accessOf(said, placeholder, focused, true));  // dots only
+            std::fill(said.text.begin(), said.text.end(), '\0');
+        }
         const std::string masked(value.size(), '*');
         if (masked.empty())
             text(ui, placeholder, box.x + 12.f, midBaseline(ui, type::bodyMedium, box.y, box.h), type::bodyMedium,
@@ -1224,11 +1231,6 @@ bool VaultPlugin::key(uint32_t sym, uint32_t, const std::string &utf8) {
         overlayNewPin_.clear();
         overlayPassword_.clear();
         overlayPassword2_.clear();
-        wake();
-        return true;
-    }
-    if (sym == XKB_KEY_Tab && overlayMode_ == OverlayMode::Create) {
-        overlayField_ = 1 - overlayField_;
         wake();
         return true;
     }
@@ -1660,11 +1662,6 @@ bool VaultPlugin::settingsKey(uint32_t sym, uint32_t mods, const std::string &, 
         return false;
     }
     if (!changePwOpen_) return false;
-    if (sym == XKB_KEY_Tab) {
-        settingsFocus_ = (settingsFocus_ % 3) + 1;
-        wake();
-        return true;
-    }
     if (sym == XKB_KEY_Return || sym == XKB_KEY_KP_Enter) {
         confirmChangePassword();
         return true;

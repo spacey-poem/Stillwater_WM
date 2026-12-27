@@ -3,7 +3,7 @@
 #include <stdbool.h>
 
 // Known-fixes table: typos with exactly one right answer ("teh" -> "the",
-// "dont" -> "don't", "i" -> "I"), loaded from data/fixes.txt (see
+// "dont" -> "don't", "i" -> "I"), loaded from the pack's (English's: see
 // data/gen-fixes.py). correctTypedWord() consults it before anything else,
 // including the "is this already a word?" check — so "i" becomes "I" even
 // though hunspell accepts "i" — and it needs no confidence gate: every

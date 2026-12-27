@@ -62,16 +62,19 @@ interface bar-model {
 /// clock), its hover and open fills, and runs its clicks, menus and popouts. Call `slots` when
 /// `update` comes (the host sends one whenever the slots change), then `place`.
 interface bar-layout {
-    use types.{rect};
+    use types.{rect, color};
     use surface.{surface};
+    use draw.{canvas};
 
     enum slot-kind { start, app, status, shortcut, clock, notifications }
 
     record slot {
         handle: u32,
         kind: slot-kind,
-        /// Apps: their workspace's group, 0, 1, ... in the strip's order (minimized and not-running
-        /// pins: the last group). Others: 0.
+        /// Apps: their workspace's group, 0, 1, ... in the strip's order (minimized, floating containers and
+        /// not-running pins: the last group). Others: 0. One app slot with no window is the desktop's Home (after the idle pins,
+        /// `focused` while the empty desktop is up): draw-slot draws its tile, a click goes there. The apps come in the built-in top bar's order: the
+        /// pins with nothing open, each workspace's windows (an open pin's too), floating containers, minimized.
         group: u32,
         pinned: bool,
         running: bool,
@@ -79,11 +82,11 @@ interface bar-layout {
         minimized: bool,
         /// Status: its key ("battery", "wifi", ...: bar-state's status); else "".
         status: string,
-        /// Apps, for an offline bar only (docs/plugins.md "Offline bars"): its app id and its window's
+        /// Apps, for a bar with `desktop.read` only (docs/plugins.md "Confined bars"): its app id and its window's
         /// title ("" for a pin with no window). Every other bar gets "".
         app-id: string,
         title: string,
-        /// Status slots of a plugin's bar widget, for an offline bar only: the widget ("<package>/<widget>")
+        /// Status slots of a plugin's bar widget, for a confined bar only: the widget ("<package>/<widget>")
         /// and its latest `bar-widget-host.publish` snapshot (empty unless it shares with bars).
         /// Its size is the host's: a placement only moves it (centred in the rect given).
         widget: string,
@@ -124,6 +127,134 @@ interface bar-layout {
     /// for frames whenever it asks for the bar, never when a launcher or widget opens.
     enum frame-kind { bar, launcher, popout, card }
     painting: func(bar: borrow<surface>) -> frame-kind;
+
+    /// A bar that draws its slots' content itself (manifest `"sealed": {"layout": true, "drawsContent":
+    /// true}` and `desktop.read`, granted; docs/plugins.md "Bars that draw their content"). False: the
+    /// host draws them (not asked for, or `desktop.read` was taken back). The host still runs every
+    /// click, menu and popout, at the rects given to `place`.
+    draws-content: func(bar: borrow<surface>) -> bool;
+
+    /// How a slot is now, beside what `slots` says. `update` comes whenever one of these changes.
+    record look {
+        handle: u32,
+        /// The glyph's name ("wifi_2_bar", "settings"); "" for a picture (an app, a tray icon).
+        icon: string,
+        /// The clock's text, an input source's letters.
+        label: string,
+        /// A status icon's own colour (a low battery's).
+        color: option<color>,
+        hovered: bool,
+        pressed: bool,
+        /// Its popout or menu is open.
+        open: bool,
+        /// Apps: its workspace is the one on screen.
+        active: bool,
+    }
+    /// Empty unless `draws-content`.
+    looks: func(bar: borrow<surface>) -> list<look>;
+    /// Draws a slot's own picture into `r` of the bar's paint, anywhere, any size: the app's or tray
+    /// program's icon (in its colours), a glyph (or the style's icon pack) in `tint`, else its own
+    /// colour. Only in `bar.paint`, and only when `draws-content`.
+    draw-slot: func(bar: borrow<surface>, c: borrow<canvas>, handle: u32, r: rect, tint: option<color>);
+
+    record workspace {
+        /// `slot.group`.
+        group: u32,
+        /// A numbered workspace's number (1-10; 11: the game workspace), 0 for one that comes and goes.
+        number: u32,
+        /// The one on screen.
+        active: bool,
+    }
+    /// The workspaces with windows, in the strip's order, and a numbered one on screen with none (no slot
+    /// has its group). With `desktop.read` only, else empty. `update` comes whenever it changes.
+    workspaces: func(bar: borrow<surface>) -> list<workspace>;
+
+    enum menu-kind { app, menu, more }
+    /// A title of the focused app's menu bar. `place` puts it as it does a slot; the bar draws the text, and the host
+    /// runs the click and draws the menu that opens under it.
+    record menu-title {
+        /// Its own, not in `slots`. Stable while the title lasts.
+        handle: u32,
+        /// `app`: the app's name (or the desktop's), always there and first. `more`: always last; place it only when the others don't
+        /// all fit: its menu has those you didn't place.
+        kind: menu-kind,
+        label: string,
+        hovered: bool,
+        pressed: bool,
+        /// Its menu is open.
+        open: bool,
+    }
+    /// For a bar that `draws-content`, with `menus.read`; else empty. An app's titles may come a moment after it has the
+    /// focus, and some apps have none. `update` comes whenever one changes.
+    menus: func(bar: borrow<surface>) -> list<menu-title>;
+
+    record tray-icon {
+        /// Its status slot's, in `slots`.
+        handle: u32,
+        /// The program asks for the person's attention. With `desktop.read` only, else false.
+        attention: bool,
+    }
+    /// Which status slots are programs' tray icons, in the slots' order; every other one is the system's or a bar
+    /// widget. Their picture is the program's own: draw-slot never tints it, but takes `tint` for the ink used there, and
+    /// puts the icon on a plate when it couldn't be seen beside that. `update` comes whenever this changes.
+    tray-icons: func(bar: borrow<surface>) -> list<tray-icon>;
+
+    /// Gives a popout of the bar's own (`bar:control`, `bar:calendar`...) the size of what is in it: 160 by 120 px at least (an
+    /// `app-menu`: 40 high), the manifest's `width` and `height` at most; a `width` of 0 leaves it. `popout` is its surface; call it from its paint, as often as you like. It stays by its button. A menu's
+    /// height is the host's already (false, as for any other surface).
+    fit-popout: func(popout: borrow<surface>, width: f32, height: f32) -> bool;
+}
+
+/// Windows folding away into the bar and coming back, drawn by the bar itself (manifest `"sealed":
+/// {"windowMotion": {"minimize": 420, "restore": 440}}`, ms, with `drawsContent` and `windows.animate`;
+/// docs/plugins.md "Bars that animate windows"). While a window is on its way the host calls `bar.paint` once
+/// a frame with a canvas over the way it takes, and `flying` answers; at rest, never. The host keeps
+/// the clock and the landing: the window itself is hidden meanwhile and is back, where the flight said it
+/// would be, when progress reaches 1.
+interface window-motion {
+    use types.{point, rect, color};
+    use surface.{surface};
+    use draw.{canvas, vertex};
+
+    /// All rects are in the paint's canvas (logical px).
+    record flight {
+        /// The same number for as long as this window flies.
+        window: u64,
+        /// Empty: a popout, the launcher or a menu of the bar's (manifest `popoutMotion`), out of its button or back in.
+        app-id: string,
+        /// Into the bar; else out of it.
+        minimizing: bool,
+        /// 0 at the start, 1 at the end, even in time: ease it yourself.
+        progress: f32,
+        /// The window at rest, and its corners. It may change on the way (the tiler made room).
+        window-rect: rect,
+        window-radius: f32,
+        /// Where its icon is on the bar: a square round it. It moves when the icon does (the bar makes room, a
+        /// minimized window goes to its place), and is where it rests at progress 1.
+        tile: rect,
+        tile-radius: f32,
+        icon-size: f32,
+        /// A see-through window: a colour to lay under its picture for a body (its glass: `draw-glass`).
+        translucent: bool,
+        body: color,
+    }
+
+    /// The flight `bar.paint` is painting now; none while it paints the bar or a frame.
+    flying: func(bar: borrow<surface>) -> option<flight>;
+    /// The window's picture as a mesh, as `canvas.draw-mesh` draws an image: u and v 0..1 across and down
+    /// it, colours multiplied by it, its own transparency and round corners kept. The picture never
+    /// becomes an `image`: it can be bent, tinted and faded, not read. Only on the canvas of this paint.
+    draw-window: func(bar: borrow<surface>, c: borrow<canvas>, vertices: list<vertex>, indices: list<u16>, alpha: f32);
+    /// The glass behind it, in a shape of your own: the blur, the lens along the edge, the rim and the shadow it
+    /// has at rest, inside `outline` (a closed line of 3 to 512 points, no crossings; close together where it
+    /// bends: the host rounds it into arcs). Always under all you draw. Say it anew each paint, before
+    /// `draw-window`: the picture is then cut to the outline and lies under the edge's light, as at rest (let
+    /// the mesh reach a little past it, with hard edges). An opaque
+    /// window gets its rim and shadow only. You never see what is behind it.
+    /// A bar in two parts (manifest `strip`) also calls it while it paints the bar: the dock's own glass.
+    draw-glass: func(bar: borrow<surface>, c: borrow<canvas>, outline: list<point>, alpha: f32);
+    /// The window's app's icon (nothing for a popout).
+    draw-icon: func(bar: borrow<surface>, c: borrow<canvas>, r: rect, alpha: f32);
 }
 
 /// A whole bar. The style's spec (edge, frame, thickness, ...) is in the manifest.

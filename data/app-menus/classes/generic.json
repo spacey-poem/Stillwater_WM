@@ -1,0 +1,50 @@
+{
+  "version": 1,
+  "class": "generic",
+  "search": { "include_native_menus": true, "include_unlisted": true },
+  "menus": [
+    {
+      "title": "File",
+      "items": [
+        { "label": "New", "match": { "keys": "Ctrl+N", "alt": ["New", "New Tab", "New Window"] } },
+        { "label": "Open", "match": { "keys": "Ctrl+O", "alt": ["Open"] } },
+        { "label": "Save", "match": { "keys": "Ctrl+S", "alt": ["Save"] } },
+        { "label": "Save As", "match": { "keys": "Ctrl+Shift+S", "alt": ["Save As"] } },
+        { "label": "Export", "match": { "alt": ["Export", "Export as PDF"] } },
+        { "label": "Print", "match": { "keys": "Ctrl+P", "alt": ["Print"] } }
+      ]
+    },
+    {
+      "title": "Edit",
+      "items": [
+        { "label": "Undo", "match": { "keys": "Ctrl+Z", "alt": ["Undo"] } },
+        { "label": "Redo", "match": { "keys": "Ctrl+Y", "alt": ["Redo"] } },
+        { "type": "separator" },
+        { "label": "Cut", "match": { "keys": "Ctrl+X", "alt": ["Cut"] } },
+        { "label": "Copy", "match": { "keys": "Ctrl+C", "alt": ["Copy"] } },
+        { "label": "Paste", "match": { "keys": "Ctrl+V", "alt": ["Paste"] } },
+        { "label": "Select All", "match": { "keys": "Ctrl+A", "alt": ["Select All"] } },
+        { "type": "separator" },
+        { "label": "Find", "match": { "keys": "Ctrl+F", "alt": ["Find", "Search"] } },
+        { "label": "Preferences", "match": { "keys": "Ctrl+,", "alt": ["Preferences", "Settings"] } }
+      ]
+    },
+    {
+      "title": "View",
+      "items": [
+        { "label": "Zoom In", "match": { "keys": "Ctrl++", "alt": ["Zoom In"] } },
+        { "label": "Zoom Out", "match": { "keys": "Ctrl+-", "alt": ["Zoom Out"] } },
+        { "label": "Reset Zoom", "match": { "keys": "Ctrl+0", "alt": ["Reset Zoom", "Actual Size"] } },
+        { "label": "Full Screen", "match": { "keys": "F11", "alt": ["Full Screen", "Fullscreen"] } }
+      ]
+    },
+    {
+      "title": "Help",
+      "items": [
+        { "label": "Keyboard Shortcuts", "match": { "alt": ["Keyboard Shortcuts"] } },
+        { "label": "Help", "match": { "keys": "F1", "alt": ["Help"] } },
+        { "label": "About", "match": { "alt": ["About"] } }
+      ]
+    }
+  ]
+}

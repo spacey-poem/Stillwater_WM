@@ -68,7 +68,9 @@ install -m644 "$SDK_DIR/cmake/StillwaterSDKConfig.cmake" "$LIB_DIR/cmake/Stillwa
 # Headers
 cp -a "$ROOT/libs/ui/ui/kit/." "$INC_DIR/ui/kit/"
 install -m644 "$ROOT"/libs/ui/ui/*.hpp "$INC_DIR/ui/"
+(cd "$ROOT/libs/shell_ui" && find shell_ui -name '*.hpp' -exec install -Dm644 {} "$INC_DIR/{}" \;)  # bar_style.hpp names the bar's
 cp -a "$ROOT/plugin/include/stillwater/." "$INC_DIR/stillwater/"
+install -m644 "$ROOT/plugin/stillwater/roles/lanes.hpp" "$INC_DIR/stillwater/"  # Settings' desktop preview
 cp -a "$ROOT/libs/util/util/." "$INC_DIR/util/"
 cp -a "$ROOT/libs/services/services/." "$INC_DIR/services/"
 cp -a "$ROOT/libs/video/video/." "$INC_DIR/video/"

@@ -1,0 +1,19 @@
+{
+  "letters": "ascii",
+  "dictionaries": ["en_US", "en_GB"],
+  "plurals": ["+s", "+es", "y+ies"],
+  "abbreviations": ["e.g", "i.e", "etc", "vs", "mr", "mrs", "ms", "dr", "st", "jr", "sr", "approx", "incl", "cf", "fig"],
+  "split": {
+    "short": ["a", "i", "am", "an", "as", "at", "be", "by", "do", "go", "he", "if", "in", "is", "it",
+              "me", "my", "no", "of", "oh", "ok", "on", "or", "so", "to", "up", "us", "we"],
+    "prefixes": ["anti", "ante", "auto", "bio", "endo", "extra", "hemi", "hyper", "hypo", "infra", "inter",
+                 "intra", "macro", "micro", "mini", "multi", "neo", "non", "para", "peri", "poly", "post",
+                 "pre", "pseudo", "quasi", "retro", "semi", "sub", "super", "supra", "trans", "tri", "ultra"],
+    "suffixes": ["ability", "able", "ably", "fold", "ful", "hood", "less", "like", "ment", "ness", "ship",
+                 "ward", "wards", "wise"],
+    "heads": ["back", "counter", "cross", "down", "out", "over", "photo", "self", "under"],
+    "function": ["a", "all", "an", "and", "any", "at", "by", "for", "her", "his", "i", "in", "it", "its",
+                 "me", "my", "of", "on", "our", "that", "the", "their", "them", "there", "these", "this",
+                 "those", "to", "us", "we", "you", "your"]
+  }
+}

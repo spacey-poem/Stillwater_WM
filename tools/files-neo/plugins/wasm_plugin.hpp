@@ -134,6 +134,9 @@ private:
     std::map<std::string, std::string> helperErrors_;
     std::vector<std::thread> helperThreads_;
     std::atomic<bool> shuttingDown_{false};
+    uint8_t kvKey_[32]{};
+    bool haveKvKey_ = false;
+    uint64_t kvRetryAt_ = 0;
 };
 
 } // namespace files

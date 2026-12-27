@@ -1,0 +1,41 @@
+package stillwater:plugin@1.0.0;
+
+/// Connections in the app's own protocol: MQTT, SMB, IMAP, a printer, anything over TCP (docs/plugins.md, "Sockets").
+/// Permission `sockets`. The system knows no protocol; it decides only where to. The manifest's `endpoints` names each server:
+///
+///   {"id": "cloud", "address": "mqtt.example.com:8883", "tls": true}      known: approved as the app is turned on
+///   {"id": "broker", "title": "MQTT broker", "ask": true, "port": 1883}   the person's own: `ask` opens a card for its address
+///       with "find": "_mqtt._tcp" the card also lists the servers of that kind on the local network
+///
+/// The code is the same for both, and for a server on the network or on the internet. With `"tls": true` the host does the TLS
+/// and checks the certificate; the app reads and writes plain bytes. Without it the app may bring its own.
+///
+/// Never blocking: `connect` returns at once, and whatever happens after comes as the exported
+/// `plugin.setting-changed("socket:<id>", boolean(open))`: it is open, bytes came, there is room to write again, or (false) it
+/// is over. Then `read` until it gives nothing, and look at `status`.
+///
+/// Limits: 16 sockets at a time, those that are over counted until `close`; 1 MiB waiting each way; 20 s to connect.
+interface sockets {
+    /// The address `endpoint` has now ("nas.local:1883"); none before the person gave or approved one.
+    address: func(endpoint: string) -> option<string>;
+    /// Opens the host's card that asks the person for the address of an `ask` endpoint, also to change it (after a click: not from
+    /// the background). The answer is `setting-changed("endpoint:<id>", boolean(it has an address))`, which also comes when
+    /// Settings takes one away. Its open sockets end when the address changes.
+    ask: func(endpoint: string) -> result<_, string>;
+    /// Starts a connection; its id, or why not (no such endpoint, no address yet, too many).
+    connect: func(endpoint: string) -> result<u32, string>;
+    variant state {
+        connecting,
+        open,
+        /// Why; "" the server ended it. What came before can still be read.
+        closed(string),
+    }
+    status: func(socket: u32) -> state;
+    /// What has come, at most `max` bytes; empty when there is nothing (more).
+    read: func(socket: u32, max: u32) -> list<u8>;
+    /// Takes as many bytes as there is room for (also while connecting) and says how many; fewer than given: go on at the
+    /// next `setting-changed`. An error once it is closed.
+    write: func(socket: u32, data: list<u8>) -> result<u32, string>;
+    /// Ends it once what was written has gone out (5 s at most). Its id is gone at once.
+    close: func(socket: u32);
+}

@@ -27,7 +27,7 @@ int Interface::kbdIdleMs() const {
 
 void Interface::kbdIdleArm(int ms) {
     if (kbdIdleTimer_) host.timerCancel(kbdIdleTimer_);
-    kbdIdleTimer_ = ms > 0 ? host.timerStart(static_cast<uint32_t>(ms), false) : 0;
+    kbdIdleTimer_ = ms > 0 && deskShown_ ? host.timerStart(static_cast<uint32_t>(ms), false) : 0;
 }
 
 void Interface::kbdRollUp() {
@@ -40,7 +40,7 @@ void Interface::kbdRollUp() {
 void Interface::kbdActivity() {
     kbdLastInput_ = std::chrono::steady_clock::now();
     kbdRollUp();
-    if (!kbdIdleTimer_) kbdIdleArm(kbdIdleMs());
+    if (!kbdIdleTimer_ && deskShown_) kbdIdleArm(kbdIdleMs());
 }
 
 // The timeout or media focus changed: counted afresh from now.
@@ -77,7 +77,12 @@ void Interface::mediaFocusSync() {
     bool found = false;
     if (!shellPresent()) {  // a shell's MediaFocusManager says it (SET_MEDIA_FOCUS)
         for (const svc::Player &p : uiStatus_.media.players) {
-            if (!p.playing() || !p.pid) continue;
+            if (!p.playing()) continue;
+            if (filmFull_) {  // the system's player covers the screen: its film may be on its app's own MPRIS player
+                found = true;
+                break;
+            }
+            if (!p.pid) continue;
             std::vector<const Window *> cands;
             for (auto &[id, w] : world.windows)
                 if (w.pid == p.pid && w.mapped()) cands.push_back(&w);
@@ -89,7 +94,7 @@ void Interface::mediaFocusSync() {
                     for (char &c : t) c = char(std::tolower(static_cast<unsigned char>(c)));
                     if (title.empty() || t.find(title) == std::string::npos) continue;
                 }
-                if (w->fullscreen() && !w->minimized() && w->workspace == world.workspaces.active) found = true;
+                if (w->fullscreen() && !w->minimized() && (w->workspace == world.workspaces.active || pips_.count(w->id))) found = true;
             }
             if (found) break;
         }

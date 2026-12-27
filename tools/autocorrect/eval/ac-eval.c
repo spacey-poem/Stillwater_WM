@@ -29,6 +29,7 @@
 #include "../dict.h"
 #include "../corrector.h"
 #include "../fixes.h"
+#include "../rules.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -395,6 +396,8 @@ int main(int argc, char **argv) {
 
     double t0 = nowUs();
     char path[1024];
+    snprintf(path, sizeof(path), "%s/rules.json", lexiconDir);
+    rulesLoad(path);
     snprintf(path, sizeof(path), "%s/en_US.freq", lexiconDir);
     char wordList[1100];
     const char *wordLists[2] = { NULL, NULL };

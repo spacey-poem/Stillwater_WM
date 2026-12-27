@@ -24,7 +24,7 @@ add_executable(stillwater-settingsd main.cpp daemon.cpp bus.cpp server.cpp wm_cl
     svc/net_usage.cpp svc/transfer_hold.cpp svc/low_battery.cpp svc/screensaver.cpp svc/sound.cpp
     svc/startup_apps.cpp svc/energy.cpp svc/energy_model.cpp svc/fan.cpp svc/timers.cpp svc/appearance.cpp svc/icon_theme.cpp svc/files.cpp svc/cleanup.cpp svc/timezone.cpp
     browser_history.cpp)
-target_link_libraries(stillwater-settingsd PRIVATE settingsd-core PkgConfig::DEPS Threads::Threads)
+target_link_libraries(stillwater-settingsd PRIVATE settingsd-core sw::net sw::plugins PkgConfig::DEPS Threads::Threads)
 install(TARGETS stillwater-settingsd RUNTIME DESTINATION bin)
 
 include(CTest)

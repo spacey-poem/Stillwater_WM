@@ -1,4 +1,4 @@
-//! Tidebar: a sealed bar's look (sdk/wit bar-style, docs/plugins.md "Sealed bars").
+//! Tideline: a sealed bar's look (sdk/wit bar-style, docs/plugins.md "Sealed bars").
 //!
 //! A sealed bar's plugin paints only the bar itself: here a frosted band with a tide line along its
 //! top. The host draws the start button, the apps, the status icons, shortcuts, clock and

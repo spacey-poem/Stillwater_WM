@@ -14,6 +14,9 @@ world shell {
     import controls;
     import bar-widget-host;
     import bar-layout;
+    import window-motion;
+    import feeds;
+    import system;
 
     export plugin;
     export wm-events;
@@ -33,6 +36,7 @@ world settings-ui {
     import surface;
     import draw;
     import controls;
+    import bar-settings;
 
     export plugin;
     export settings-page;
@@ -52,12 +56,16 @@ world standalone {
     import app-host;
     import files;
     import http;
+    import sockets;
     import frame;
     import media;
     import video;
+    import montage;
+    import player;
     import web-resolver;
     import clipboard;
     import stacks;
+    import feeds;
 
     export plugin;
     export app;
@@ -72,6 +80,18 @@ world ime {
 
     export plugin;
     export ime-engine;
+}
+
+/// corrector.wasm: a language pack's own autocorrect, run by the IM host. No storage: nothing it learns
+/// there can stay.
+world corrector {
+    import host;
+    import settings;
+    import ime-assets;
+    import lexicon;
+
+    export plugin;
+    export corrector-engine;
 }
 
 /// files.wasm: run by stillwater-files-neo for external Files providers.
@@ -91,4 +111,30 @@ world files-plugin {
     export plugin;
     export files-provider;
     export settings-page;
+}
+
+/// archive.wasm: run by stillwater-files-neo on a dedicated worker thread for lazy archive browsing.
+world files-archive {
+    import host;
+    import storage;
+    import settings;
+    import files-archive-host;
+
+    export plugin;
+    export archive-provider;
+}
+
+/// lock.wasm: run by stillwater-lock-view while the screen is locked. No storage: nothing it learns there
+/// can stay.
+world lock {
+    import host;
+    import settings;
+    import theme;
+    import surface;
+    import draw;
+    import controls;
+    import system;
+
+    export plugin;
+    export lock-screen;
 }

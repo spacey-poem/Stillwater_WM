@@ -28,6 +28,7 @@ public:
     // Launch a file with the specified desktop file or ID
     static bool launch(const std::string &desktopPathOrId, const std::string &filePath);
     static bool launch(const std::string &desktopPathOrId, const std::vector<std::string> &filePaths);
+    static std::vector<std::string> launchCommand(const std::string &desktopPathOrId, const std::vector<std::string> &filePaths);
 
     // Set default application for a MIME type
     bool setDefaultApp(const std::string &mime, const std::string &desktopId);

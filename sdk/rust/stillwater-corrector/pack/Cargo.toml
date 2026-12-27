@@ -1,0 +1,20 @@
+[package]
+name = "corrector-pack"
+version = "1.0.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+stillwater-corrector = { path = ".." }
+wit-bindgen = "0.64"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+
+[workspace]

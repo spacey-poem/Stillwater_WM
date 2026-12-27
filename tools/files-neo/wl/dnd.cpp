@@ -120,8 +120,9 @@ Dnd::Dnd(Display &wl) : wl_(wl) {
                 std::vector<std::string> paths = d.source_ ? d.sourcePaths_ : d.readUris(*o);
                 const uint32_t act = o->action ? o->action : d.lastAction_;
                 // Fixed positions arrive with motion; the app keeps the last one
-                if (d.drop) d.drop(-1, -1, std::move(paths), act);
-                if (o->action) wl_data_offer_finish(o->offer);
+                const bool taken = d.drop && d.drop(-1, -1, std::move(paths), act);
+                // Destroyed unfinished, the offer cancels the source
+                if (taken && o->action) wl_data_offer_finish(o->offer);
             }
             d.destroyOffer(o);
         },

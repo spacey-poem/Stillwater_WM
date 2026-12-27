@@ -93,7 +93,7 @@ int main() {
     sd_bus_open_user(&bus);
     sd_bus_add_object_vtable(bus, &slot, "/org/freedesktop/PolicyKit1/Authority", "org.freedesktop.PolicyKit1.Authority", vt, nullptr);
     sd_bus_request_name(bus, "org.freedesktop.PolicyKit1", 0);
-    std::thread serve([&] { for (int i = 0; i < 400; ++i) { while (sd_bus_process(bus, nullptr) > 0) {} sd_bus_wait(bus, 50000); } });
+    std::thread serve([&] { for (int i = 0; i < 800; ++i) { while (sd_bus_process(bus, nullptr) > 0) {} sd_bus_wait(bus, 50000); } });
 
     PolkitAgent a;
     CHECK(a.start());
@@ -146,6 +146,29 @@ int main() {
     a.cancel();
     t5.join();
     CHECK(result == "org.freedesktop.PolicyKit1.Error.Cancelled");
+
+    // Held (a lock, another's desk on screen): the one on screen goes, a new one doesn't come up, a withdrawn one is
+    // answered; then the first is asked again, from the start, and the next after it.
+    std::string r6 = "pending", r7 = "pending";
+    sd_bus *caller2 = nullptr;
+    sd_bus_open_user(&caller2);
+    std::thread t6([&] { r6 = begin(caller, "c1"); });
+    CHECK(waitFor(a, v, [](const PolkitView &x) { return x.active && !x.busy; }));
+    a.hold(true);
+    CHECK(waitFor(a, v, [](const PolkitView &x) { return !x.active; }));
+    std::thread t7([&] { r7 = begin(caller2, "c3"); });
+    std::this_thread::sleep_for(std::chrono::milliseconds(600));
+    a.take(v);
+    CHECK(!v.active && r6 == "pending" && r7 == "pending");
+    a.hold(false);
+    CHECK(waitFor(a, v, [](const PolkitView &x) { return x.active && !x.busy && x.prompt == "Password:"; }));
+    a.submit("secret");
+    t6.join();
+    CHECK(r6.empty() && r7 == "pending");
+    CHECK(waitFor(a, v, [](const PolkitView &x) { return x.active && !x.busy; }));
+    a.cancel();
+    t7.join();
+    CHECK(r7 == "org.freedesktop.PolicyKit1.Error.Cancelled");
 
     a.stop();
     std::printf(fails ? "FAILED\n" : "ok\n");

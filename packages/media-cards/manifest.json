@@ -1,0 +1,13 @@
+{
+  "id": "dev.stillwater.media-cards",
+  "name": "Media Cards",
+  "version": "0.1.0",
+  "sdk": "^1.0",
+  "author": "Stillwater",
+  "description": "Sandboxed pure-Rust metadata cards for images (EXIF/dimensions), audio (ID3/Vorbis/FLAC/MP4/WAV via lofty), and video (MP4/MOV/MKV/WebM headers). Replaces ffprobe for read-only metadata; playback, waveforms, and tag editing stay native.",
+  "icon": "perm_media",
+  "enabledByDefault": true,
+  "parts": { "archive": "media-cards.wasm" },
+  "memoryMiB": 96,
+  "callMs": 15000
+}

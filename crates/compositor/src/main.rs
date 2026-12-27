@@ -4,9 +4,13 @@
 //! interfaces live in the hot-reloaded plugin; the shell (telemetry-service)
 //! is started by the plugin's supervisor, or by --shell.
 
+mod asks;
 mod backend;
+mod clock;
 mod config;
 mod cursor;
+mod desk_pictures;
+mod desks;
 mod dnd;
 mod gestures;
 mod grabs;
@@ -14,6 +18,7 @@ mod handlers;
 mod image_capture;
 mod input;
 mod ipc;
+mod key_rules;
 mod layout;
 mod render;
 mod scene;
@@ -22,6 +27,7 @@ mod output_power;
 mod record;
 mod remote_input;
 mod screencopy;
+mod secure_input;
 mod shadow;
 mod state;
 mod stats;
@@ -30,6 +36,8 @@ mod plugin;
 mod protocols;
 mod tile_drag;
 mod users;
+mod watchdog;
+mod crash;
 mod window_probe;
 mod wm;
 
@@ -44,11 +52,11 @@ use crate::config::Config;
 use crate::state::State;
 
 const HELP: &str = "\
-myshell-core — the smithay core of the MyShell compositor
+stillwater-core: Stillwater's compositor
 
 USAGE:
-    myshell-core [OPTIONS]
-    myshell-core msg <REQUEST>
+    stillwater-core [OPTIONS]
+    stillwater-core msg <REQUEST>
 
 OPTIONS:
     --winit              Run nested in a window (default when a display is present)
@@ -102,9 +110,19 @@ fn main() -> anyhow::Result<()> {
         return msg(&args[1..]);
     }
 
+    // Passwords typed into the polkit card, windows' pictures and the accounts' tokens are in this
+    // memory: no other program of the account may read it, through ptrace, /proc/<pid>/mem or a core
+    // dump. Root's /etc/stillwater/allow-core-dumps keeps it open for debugging. Programs started
+    // from here are as usual (exec puts it back).
+    if !std::path::Path::new("/etc/stillwater/allow-core-dumps").exists() {
+        unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) };
+    }
+
     // usvg warns about every attribute it skips in app icons (marker-*="none"...): only its errors.
     let filter = tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info,usvg=error".into());
     tracing_subscriber::fmt().with_env_filter(filter).init();
+
+    crash::start();
 
     let mut backend = None;
     let mut start_shell = true;
@@ -160,7 +178,8 @@ fn main() -> anyhow::Result<()> {
     // X11 before the plugin: what it starts at once (files-neo's service, the shell) and
     // everything those launch need DISPLAY, or X11-only apps (many AppImages) can't open.
     std::env::remove_var("DISPLAY");
-    if state.config.xwayland {
+    // (Not as the display manager: each person has their own.)
+    if state.config.xwayland && !users::display() {
         start_xwayland_satellite();
     }
     // Before the shell: its globals and sockets are there when it looks.
@@ -189,9 +208,10 @@ fn main() -> anyhow::Result<()> {
         state.spawn(c);
     }
 
+    watchdog::start(&event_loop.handle());
     event_loop.run(None, &mut state, |state| state.on_loop_iteration())?;
 
-    state.plugin_shutdown();
+    state.every_desk(|s| s.plugin_shutdown());
 
     if let Some(mut child) = state.shell_child.take() {
         let _ = child.kill();
@@ -256,6 +276,11 @@ fn msg(args: &[String]) -> anyhow::Result<()> {
         },
         "spawn" => Request::Spawn { command: args[1..].join(" ") },
         "overview" => Request::ToggleOverview,
+        "activity" => Request::Activity,
+        "backlight" => match (args.get(1), args.get(2), args.get(3).and_then(|v| v.parse().ok())) {
+            (Some(subsystem), Some(name), Some(value)) => Request::Backlight { subsystem: subsystem.clone(), name: name.clone(), value },
+            _ => anyhow::bail!("backlight backlight|leds <name in /sys/class> <raw level>"),
+        },
         "workspace" => Request::SetWorkspace { index: args.get(1).and_then(|s| s.parse::<usize>().ok()).unwrap_or(1).saturating_sub(1) },
         "quit" => Request::Quit,
         "windows" => Request::Subscribe,
@@ -307,27 +332,30 @@ fn msg(args: &[String]) -> anyhow::Result<()> {
         "realkey" => {
             // realkey <evdev code> [press|release]: as a keyboard's key, the whole way
             // (Caps Lock's role, sticky modifiers, the plugin, the bindings); both when neither.
-            let code = args.get(1).and_then(|s| s.parse::<u32>().ok()).ok_or_else(|| anyhow::anyhow!("realkey <evdev code> [press|release]"))?;
+            let code = args.get(1).and_then(|s| s.parse::<u32>().ok()).ok_or_else(|| anyhow::anyhow!("realkey <evdev code> [press|release|uinput-press|uinput-release]"))?;
             match args.get(2).map(String::as_str) {
-                Some("press") => Request::RealKey { code, pressed: true },
-                Some("release") => Request::RealKey { code, pressed: false },
+                Some("press") => Request::RealKey { code, pressed: true, made_up: false },
+                Some("release") => Request::RealKey { code, pressed: false, made_up: false },
+                // As from a /dev/uinput device: refused while a card has the keyboard.
+                Some("uinput-press") => Request::RealKey { code, pressed: true, made_up: true },
+                Some("uinput-release") => Request::RealKey { code, pressed: false, made_up: true },
                 _ => {
                     let mut s = UnixStream::connect(&path)?;
-                    s.write_all(stillwater_common::ipc::encode(&Request::RealKey { code, pressed: true }).as_bytes())?;
+                    s.write_all(stillwater_common::ipc::encode(&Request::RealKey { code, pressed: true, made_up: false }).as_bytes())?;
                     BufReader::new(s).read_line(&mut String::new())?;
-                    Request::RealKey { code, pressed: false }
+                    Request::RealKey { code, pressed: false, made_up: false }
                 }
             }
         }
         "pointer" => {
-            // pointer <x> <y> [press|release]: real input, for testing.
+            // pointer <x> <y> [press|release [right]]: real input, for testing.
             let num = |i: usize| args.get(i).and_then(|s| s.parse::<f64>().ok()).ok_or_else(|| anyhow::anyhow!("pointer <x> <y> [press|release]"));
             let button = match args.get(3).map(String::as_str) {
                 Some("press") => Some(true),
                 Some("release") => Some(false),
                 _ => None,
             };
-            Request::TestPointer { x: num(1)?, y: num(2)?, button }
+            Request::TestPointer { x: num(1)?, y: num(2)?, button, right: args.get(4).map(String::as_str) == Some("right") }
         }
         "effects" | "tune" => {
             subscribe_effects = true;

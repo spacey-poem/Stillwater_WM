@@ -79,6 +79,8 @@ enum ms_window_flags {
     /* Its pointer is locked (pointer-constraints lock, active): a game's mouse look. Not for a
      * confined pointer. An older core never sets it. */
     MS_WIN_POINTER_LOCKED = 1u << 8,
+    /* Hidden from screen captures (window_capture_hide). An older core never sets it. */
+    MS_WIN_CAPTURE_HIDDEN = 1u << 9,
 };
 
 /* A toplevel. `rect` is where the tiling puts it (logical px, relative to
@@ -104,6 +106,11 @@ typedef struct ms_window {
      * host fields hands a shorter struct, so read it only when they exist
      * (Host::windowParentValid()). */
     uint64_t parent; /* id of the window this one is a child of (xdg_toplevel.set_parent: dialogs), 0 if none or gone */
+    /* Appended with ms_host.now(), to be read only when that is there. What window_sandbox(),
+     * window_identifier() and window_min_size() answer. */
+    ms_str sandbox;    /* "engine\napp id\ninstance id", empty: not sandboxed */
+    ms_str identifier; /* its ext-foreign-toplevel-list one, empty: none yet */
+    int32_t min_w, min_h;
 } ms_window;
 
 enum ms_layer_kind { MS_LAYER_BACKGROUND = 0, MS_LAYER_BOTTOM = 1, MS_LAYER_TOP = 2, MS_LAYER_OVERLAY = 3 };
@@ -255,6 +262,9 @@ enum ms_material {
 enum ms_item_input {
     MS_INPUT_NORMAL = 0,
     MS_INPUT_PASSTHROUGH = 1, /* the pointer goes to whatever is below */
+    MS_INPUT_KEYLESS = 2,     /* a window: the pointer as usual, but neither opening nor a click gives it the
+                               * keyboard, which stays with the app the person is in; only window_activate()
+                               * does, and full screen (a video over one's work) */
 };
 
 /* Not on a workspace: fixed to the screen, unmoved by the camera. */
@@ -482,6 +492,28 @@ typedef struct ms_texture {
     uint32_t reserved[2];
 } ms_texture;
 
+/* camera_follow: the fingers' travel since the swipe began that the next camera_set() is for (the sum
+ * of its updates' dx and dy), how far the position and the zoom go for each px of it, and their ends. */
+typedef struct ms_camera_follow {
+    double x, y;
+    float position_x, position_y, position_min, position_max;
+    float zoom_x, zoom_y, zoom_min, zoom_max;
+} ms_camera_follow;
+
+/* The same picture for another process (node_share): the GPU's memory it is in, to import there. The
+ * descriptors are the caller's to close; `fence` (a sync_file, or -1): the picture is drawn once it
+ * is signalled. */
+typedef struct ms_shared_texture {
+    uint32_t fourcc; /* DRM's */
+    uint32_t planes; /* 1-4 */
+    int32_t width, height;
+    uint64_t modifier;
+    int32_t fd[4];
+    uint32_t stride[4], offset[4];
+    int32_t fence;
+    uint32_t reserved;
+} ms_shared_texture;
+
 /* -------- Nodes: things a plugin draws -----------------------------------
  * Scene items without a client: a plugin creates them, sets their
  * properties (any subset, like ms_item) and destroys them. They stack and
@@ -519,7 +551,11 @@ enum ms_node_field {
     MS_NODE_SET_SHAPES = 1u << 16, /* shapes: where its shadow, material and rim go (none: the whole rect) */
     MS_NODE_SET_ORDER = 1u << 17,  /* order: where it is drawn and hit, if not at its z (NaN: at z again) */
     MS_NODE_SET_DESKTOP = 1u << 18, /* desktop: part of the desktop plane captured into the desktop blur */
+    MS_NODE_SET_PRIVATE = 1u << 19, /* screen captures get a plain dark box in its place, for as long as it lives */
 };
+
+/* secure_input(): what is the plugin's alone. */
+enum ms_secure_input { MS_SECURE_KEYS = 1u << 0, MS_SECURE_POINTER = 1u << 1 };
 
 /* item_reveal(): a container changing shape. The item is drawn as `box`
  * (surface-local logical px, rounded by `radius`): its shadow, material and
@@ -778,6 +814,82 @@ typedef struct ms_dnd_item {
 /* ms_dnd_action: the wl_data_device_manager actions. */
 enum ms_dnd_action { MS_DND_COPY = 1u << 0, MS_DND_MOVE = 1u << 1, MS_DND_ASK = 1u << 2 };
 
+/* The strip as the core draws it this moment, enough to tell where a workspace
+ * is (Host::spaceAt). Lengths in logical px. */
+typedef struct ms_strip_now {
+    uint32_t count;               /* workspaces */
+    uint32_t horizontal;          /* a row, else a column */
+    float w, h;                   /* a workspace's, at zoom 1 */
+    float pivot_x, pivot_y, zoom; /* zoomed about the pivot */
+    float camera, step;           /* workspace n is (n - camera) * step along the strip */
+    uint32_t slot_before, slot_closing_before; /* room opened before a workspace (strip_slot), 0: none */
+    float slot, slot_closing;                  /* how far open, in steps: half of it each way */
+} ms_strip_now;
+
+/* ms_host.now(). `size` grows as fields are appended. */
+typedef struct ms_now {
+    uint32_t size;
+    uint32_t locked;         /* a session lock is up */
+    uint32_t idle_inhibited; /* by a client or by the plugin */
+    uint32_t test_input;     /* a test run: input may be made up over the core's socket */
+    uint32_t dnd_active;     /* a drag and drop is going on */
+    uint32_t owner;          /* the uid on screen (owner_set) */
+    int32_t repeat_rate, repeat_delay; /* the keyboard's, keys a second and ms */
+    /* The input a callback is about. */
+    uint32_t remote_input; /* it is a remote session's */
+    uint32_t key_char;     /* what the key types, 0 for nothing (key()) */
+    ms_handle pointer_focus; /* the surface under the pointer, 0 for none; and */
+    ms_handle pointer_node;  /* the node that catches it: as of the last pointer(), button() or axis() */
+    /* The client's pid, for a proto_object() or proto_request(). */
+    uint32_t client_pid;
+    /* The wl_region a proto_request() names, its rectangles (surface-local; those that add, or one
+     * round them all when others subtract). Until it returns. */
+    uint32_t region_count;
+    ms_handle region;
+    const ms_rect *region_rects;
+    int32_t output_px_w, output_px_h; /* the main output's, physical */
+    double output_scale;
+    uint64_t popups_of; /* the focused window (0: none), and */
+    uint32_t popups;    /* how many pop-ups it has open */
+    ms_strip_now strip;
+    uint32_t core_pid; /* the compositor's process */
+    uint32_t apart;    /* the plugin runs in a process of its own (plugin/split): what must outlive a
+                        * crash is stashed as it changes, there may be no unload() */
+    uint32_t desk;     /* whose desk this plugin is of (desk_add); on screen if it is `owner` */
+    float glass_sigma; /* what glass_view returns: the blur of the bars' glass, physical px (0: no blur) */
+} ms_now;
+
+/* A question the core doesn't wait about (ms_module.ask, ms_host.answer). */
+enum ms_ask_what {
+    MS_ASK_MOVE = 1,       /* move_request: `window`. Until the answer the pointer is held as on a yes */
+    MS_ASK_RESIZE = 2,     /* resize_request: `window`, `arg` the edges. The pointer likewise */
+    MS_ASK_DECORATION = 3, /* decoration, server-side: `window`. Until the answer the client draws its own */
+    MS_ASK_CLOSING = 4,    /* closing: `window`, `node`. Until the answer the picture stands; on a no it goes */
+    MS_ASK_ACTIVATION = 5, /* window_activation: `window`, `arg` the ms_activation_kind, `token` */
+    MS_ASK_AXIS = 6,       /* axis: dx, dy, v120_x, v120_y, source */
+    MS_ASK_MONITOR = 7,    /* `window` asked for full screen on output `arg` (0: the main one), where it isn't:
+                            * the plugin moves it there or not. It is in full screen where it is meanwhile */
+};
+typedef struct ms_ask {
+    uint32_t what; /* ms_ask_what */
+    uint32_t arg;
+    uint64_t window;
+    ms_handle node;
+    ms_str token;
+    double dx, dy;
+    int32_t v120_x, v120_y;
+    uint32_t source; /* ms_axis_source */
+    uint32_t reserved;
+} ms_ask;
+
+/* A key the plugin may want (ms_host.key_rules): keysym `sym` (a letter in
+ * lower case, which names both; 0: any key) while the ms_mod bits in `mask`
+ * are exactly `mods`. */
+typedef struct ms_key_rule {
+    uint32_t sym, mods, mask;
+    uint32_t reserved; /* 0 */
+} ms_key_rule;
+
 typedef struct ms_host {
     uint32_t abi_version; /* MS_ABI_VERSION of the compositor */
     uint32_t size;        /* sizeof(ms_host) as the compositor knows it */
@@ -911,8 +1023,9 @@ typedef struct ms_host {
      * `index` (those from there on, and the camera if it's on them, move one
      * along: nothing on screen jumps), or the empty one at `index` removed
      * (later ones move back). Windows, items and nodes keep their place;
-     * their workspace numbers change (MS_CHANGED). 0 if refused (full at
-     * 32; not empty; the last one). */
+     * their workspace numbers change (MS_CHANGED). A window that opened on
+     * the removed one meanwhile goes to the one before. 0 if refused (full
+     * at 32; the last one). */
     int (*workspace_insert)(void *ctx, uint32_t index);
     int (*workspace_remove)(void *ctx, uint32_t index);
 
@@ -1517,7 +1630,199 @@ typedef struct ms_host {
      * (Chrome: x12): measure how far it moved. 0 if refused: locked, the pointer held by a
      * button or drag, nothing of the window there. */
     int (*window_scroll)(void *ctx, uint64_t window, double x, double y, double dx, double dy, uint32_t flags);
+
+    /* Leave a window out of every screen capture (on 1), or put it back (0).
+     * It stays as it is on screen; clients' captures, output_capture and
+     * record_start get a plain dark box in its place (its pictures while it
+     * closes, is minimized or carried too, and what glass over it blurs), its
+     * pop-ups are left out, and a capture of the window itself is gray.
+     * surface_capture, window_read and node_texture of it (or of a snapshot of
+     * it) fail. Its xdg dialogs, open or to come, go with it. The core keeps it
+     * until the window closes, across reloads (MS_WIN_CAPTURE_HIDDEN). Not
+     * hidden: its title and icon wherever the shell shows them. 0: no such
+     * window. */
+    int (*window_capture_hide)(void *ctx, uint64_t window, uint32_t on);
+
+    /* Input that is the plugin's alone while a card of its own must be
+     * answered (ms_secure_input, 0: over). KEYS: every key press goes to the
+     * key hook and to no client, whatever the focused one inhibits and
+     * whatever the hook answers (VT switching stays). POINTER: no client on
+     * any monitor gets motion, buttons or scrolls. With either, keyboards and
+     * pointers are grabbed from other readers of /dev/input, and input made
+     * up through /dev/uinput is dropped (unless root made
+     * /etc/stillwater/allow-virtual-input). Not while locked. Ends with the
+     * plugin's unload. */
+    void (*secure_input)(void *ctx, uint32_t mask);
+
+    /* Whether made-up input over the core's IPC works here: a headless or
+     * nested run, or one started with MYSHELL_CORE_TEST_INPUT=1. Commands that
+     * fake a prompt or answer one are for these only. */
+    int (*test_input)(void *ctx);
+
+    /* The smallest size the window's client says it can take
+     * (xdg_toplevel.set_min_size, logical px, its own geometry: no frame of
+     * the plugin's), 0 along an axis it doesn't limit. An X11 window's hint
+     * arrives this way through xwayland-satellite. Known from the window's
+     * first event on; a later change comes with the next one. 0: no such
+     * window. */
+    int (*window_min_size)(void *ctx, uint64_t window, int32_t *w, int32_t *h);
+
+    /* Close every pop-up (menu, combo list) open on the window, as a click
+     * outside them would: each is told it's done, the innermost first. The
+     * number told; 0: none open, or no such window. */
+    int (*window_popups_dismiss)(void *ctx, uint64_t window);
+
+    /* 1 while a drag and drop is going on, a client's or the plugin's own
+     * (dnd_start). Its changes come as the module's dnd_changed(). */
+    int (*dnd_active)(void *ctx);
+
+    /* How the glass of the bars and popouts (MS_MATERIAL_LIVE at their height)
+     * sees a window's surface or a node: `view` an ms_glass_view. For what
+     * flies past a bar: blurred again each frame it would cost a blur a frame,
+     * so its picture is blurred once by the plugin and goes along.
+     * MS_GLASS_ONLY (nodes): a stand-in. It is drawn inside that glass, over
+     * what the glass blurs, and nowhere else, and is not blurred again. With
+     * `of` (a node, else 0) it is wherever that node is, `reach` logical px
+     * larger each way, and gone when that is; its own rect must still have been
+     * set. The glass of what is in flight above a bar doesn't show it.
+     * MS_GLASS_UNSEEN: what has a stand-in elsewhere. Returns the blur of that
+     * glass (its sigma, physical px), 0 with no blur or no such thing. */
+    float (*glass_view)(void *ctx, ms_handle item, uint32_t view, ms_handle of, float reach);
+
+    /* The plugin's own number for what it makes with its very next call of
+     * node_create, proto_create, proto_global or record_start, which returns
+     * it. So the plugin needn't wait for the answer to name the thing (in a
+     * process of its own it can't). Above MS_HANDLE_PICKED and higher than
+     * every one before, an earlier version's too; any other is refused, and
+     * the core picks. If the thing can't be made the number still stands for
+     * it: an object is then told of as proto_destroyed, a recording as
+     * process_exit(-1), a little later; a node is just not there. */
+    void (*handle_next)(void *ctx, ms_handle handle);
+
+    /* What holds now, instead of a question each: the core brings it up to
+     * date before every callback (and before myshell_module_init). The same
+     * record for as long as the plugin is loaded; only to be read. */
+    const struct ms_now *(*now)(void *ctx);
+
+    /* The keys the plugin may want from now on, all of them each time (none:
+     * count 0). From the first call the core doesn't wait for the plugin
+     * about a key any more: one that no rule names goes on at once (the core's
+     * bindings, then the client; the plugin hears of it as `key`, pressed 3),
+     * one that a rule names comes as `key_ask`. A rule may name more than the
+     * plugin takes, never less. Not given: every press comes as `key`,
+     * pressed 1, and its return decides. Forgotten on a reload. */
+    void (*key_rules)(void *ctx, const ms_key_rule *rules, uint32_t count);
+
+    /* The answer to key_ask: taken (1) or not (0). The keys pressed since wait
+     * for it, and are held against the rules as they are then: what the key
+     * changed about them is said first. After a second without one the key is
+     * dropped. With key_hold() before it, taken means held back. */
+    void (*key_answer)(void *ctx, uint64_t serial, uint32_t taken);
+
+    /* The swipes and scrolls that may be the plugin's, said ahead. Bit n of
+     * `swipe_fingers`: swipes of n fingers are the plugin's, from their begin
+     * (it hears of no other gesture then). `every_axis`: it is asked about
+     * every scroll, else only about one over a node of its own that catches
+     * the pointer. Not given: `gesture` decides by its return, and every
+     * scroll is asked about. Forgotten on a reload. */
+    void (*input_rules)(void *ctx, uint32_t swipe_fingers, uint32_t every_axis);
+
+    /* The answer to ask: yes (1) or no (0). None for a second is a no. */
+    void (*answer)(void *ctx, uint64_t serial, uint32_t yes);
+
+    /* What the plugin makes of the drag over `node` (dnd_at): the index of
+     * the type wanted and the action, as dnd_over returns them. It holds until
+     * said otherwise or the drag leaves the node. */
+    void (*dnd_accept)(void *ctx, ms_handle node, uint32_t mime, uint32_t action);
+
+    /* --- a plugin that stands for one in a process of its own (plugin/split/relay.cpp) ---
+     * replay: all that outlives a reload is told again, from within the call: the process is a new
+     * one. window_hold: from now on a new window's first configure waits until window_placed(), `ms`
+     * at most (0: it doesn't, as at first). command_answer: to ms_module.command_ask. */
+    void (*replay)(void *ctx);
+    void (*window_hold)(void *ctx, uint32_t ms);
+    void (*window_placed)(void *ctx, uint64_t window);
+    void (*command_answer)(void *ctx, uint64_t serial, ms_str text);
+
+    /* --- canvases painted by another process, in buffers of the GPU both can use ---
+     * canvas_device: the render node the core draws on, into `node` (`cap` bytes), and the layouts
+     * (DRM modifiers) of ABGR8888 it can draw from, `most` at most: how many it wrote, 0 if it has no
+     * such GPU. canvas_buffer: a buffer of CANVAS `node`, of its canvas_size() (one plane; the
+     * descriptor stays the caller's), from then on known as `buffer` (not 0). 4 at most for a node;
+     * canvas_size() with another size forgets them. canvas_show: this buffer is the canvas from the
+     * next frame on. It is finished: the core doesn't wait for the GPU. `changed`: what differs from
+     * the one shown before it (texture px; n 0: all; one with a negative size: all, and what lies
+     * over it is to blur it anew). Answered once, before that frame: ms_module.canvas_shown. */
+    uint32_t (*canvas_device)(void *ctx, char *node, uint32_t cap, uint64_t *modifiers, uint32_t most);
+    int (*canvas_buffer)(void *ctx, ms_handle node, uint32_t buffer, int fd, uint32_t stride, uint32_t offset, uint64_t modifier);
+    int (*canvas_show)(void *ctx, ms_handle node, uint32_t buffer, const ms_rect *changed, uint32_t n);
+    /* node_texture for another process. 0 where that gives none, or the driver can't share it. */
+    int (*node_share)(void *ctx, ms_handle node, ms_shared_texture *out);
+
+    /* Before a node's rect (and picture) that was worked out from the pointer: where the pointer was then,
+     * main output px. The core adds what it has moved since, and from there on moves the node with the
+     * pointer by itself, until the plugin's grab ends or the node gets a rect without this. `node` may be
+     * a window's surface (item_set): moved by whole px, unless its rect comes with fractions. */
+    int (*node_follow)(void *ctx, ms_handle node, double x, double y);
+    /* The same for the camera and a swipe the plugin has taken: before a camera_set() worked out from
+     * the fingers. Until they lift the core moves the camera on by itself. Lifted, it waits a moment for
+     * a camera_set(), then settles on the nearest space at zoom 1. */
+    void (*camera_follow)(void *ctx, const ms_camera_follow *f);
+    /* The GPU time the core has used, ns (its /proc/<pid>/fdinfo is closed to others). */
+    uint64_t (*gpu_time)(void *ctx);
+
+    /* The core as the display manager, in an account of its own (docs/split-plan.md, section 15). */
+    /* Does nothing any more: who has a desk (desk_add) is signed in, and their programs may do what the
+     * core's own account's may (lock the screen, read the clipboard, input methods, output power). */
+    void (*person_set)(void *ctx, uint32_t uid);
+    /* A connection accepted elsewhere (by the person's own process, in their runtime dir). Takes `fd`.
+     * `exe`: the program at the other end, which only its own account can look up. 0: not taken. */
+    int (*client_add)(void *ctx, uint32_t kind, int fd, ms_str exe);
+
+    /* Several people signed in (docs/split-plan.md, section 16). Each has a desk: their windows, lock and
+     * everything a plugin makes, and a plugin of their own, this same library loaded once more. What that
+     * one asks for goes to its desk, on screen or not; the core's own account has the desk of the login
+     * screen. owner_set() says which is on screen: at once, or right after the call that asks.
+     * desk_add: `uid` is signed in; theirs is initialized with `stash`. 0: it doesn't load, or they are in. */
+    int (*desk_add)(void *ctx, uint32_t uid, const void *stash, size_t len);
+    /* Signed out: their plugin is unloaded soon, their desk gone. 0: nobody's, or it is on screen. */
+    int (*desk_remove)(void *ctx, uint32_t uid);
+    /* A word to the plugin of another desk: its desk_said(), after this call. 0: there is none. */
+    int (*desk_say)(void *ctx, uint32_t uid, ms_str text);
+    /* A SNAPSHOT node that shows somebody's desk, live and small: what they'd see now, their lock if it is locked. Drawn over
+     * the login screen's lock, on the main output. Only for the core's own account's plugin, which gets no pixels of it.
+     * MS_NOBODY: it no longer does. 0: refused. */
+    int (*node_desk)(void *ctx, ms_handle node, uint32_t uid);
+
+    /* `item` (a window's surface or a node) is drawn in the place of `from` from now on: its glass
+     * goes on from what that one's shows at this moment, midway from one blur to another or not,
+     * and from there to its own (a window's near blur of the desktop, a carried card's as the
+     * popouts have it). Else a glass that wasn't there is at once what it is to be. */
+    void (*glass_from)(void *ctx, ms_handle item, ms_handle from);
+
+    /* A window the plugin draws a part of: `top` logical px over it are its titlebar (0: none), so an
+     * item_reveal's box that goes up over them is still on the window (else the window follows it up).
+     * And its corners one by one (logical px: top-left, top-right, bottom-right, bottom-left), its content and
+     * its glass cut to them: square where it carries on into that titlebar. Instead of MS_ITEM_RADIUS where it
+     * is drawn; an item_reveal has its own shape while it is on. A negative one: one radius again.
+     * 0 if `surface` is no window. */
+    int (*item_frame)(void *ctx, ms_handle surface, float top, float top_left, float top_right, float bottom_right, float bottom_left);
 } ms_host;
+
+#define MS_NOBODY 0xffffffffu
+enum ms_client_kind {
+    MS_CLIENT_WAYLAND = 0,
+    MS_CLIENT_IPC = 1, /* `stillwater-core msg` */
+};
+
+/* The plugin's own handles are above this (and below 2^53: a JSON number holds them). */
+#define MS_HANDLE_PICKED ((ms_handle)1 << 52)
+
+enum ms_glass_view {
+    MS_GLASS_SEEN = 0,
+    MS_GLASS_UNSEEN = 1,
+    MS_GLASS_ONLY = 2,
+};
 
 enum ms_scroll_flags {
     MS_SCROLL_END = 1u << 0,
@@ -1561,7 +1866,8 @@ typedef struct ms_module {
     /* A key, before the compositor's own bindings: return 1 to take it
      * (the release is swallowed too), 0 to let it through. The release of
      * a key let through comes too, with pressed 0: for knowing (a modifier
-     * tapped alone); the return is ignored, the client gets it anyway. */
+     * tapped alone); the return is ignored, the client gets it anyway. With
+     * key_rules() given, pressed 3 is a press that went past the plugin. */
     int (*key)(void *self, uint32_t keysym, uint32_t mods, uint32_t pressed);
 
     /* Sockets: a connection (tag empty when new, the last socket_set_tag()
@@ -1737,6 +2043,43 @@ typedef struct ms_module {
      * video, a browser's page). surface_commit doesn't tell of those; a
      * window's own commits come there, not here. */
     void (*window_content)(void *self, uint64_t window);
+
+    /* A drag and drop began (1) or its button was let go (0), anyone's and
+     * wherever it is (dnd_over tells only of one over the plugin's own
+     * targets). After the input that did it, not during. Not replayed on a
+     * reload: ask ms_host.dnd_active. */
+    void (*dnd_changed)(void *self, uint32_t active);
+
+    /* The answer to a window_ping(), a little later: what it returned. */
+    void (*window_pinged)(void *self, uint64_t window, int64_t waited);
+
+    /* A press one of the plugin's rules names (ms_host.key_rules): answered
+     * with ms_host.key_answer(serial), here or later. */
+    void (*key_ask)(void *self, uint64_t serial, uint32_t keysym, uint32_t mods);
+
+    /* One question for the callbacks above whose return the core would have
+     * to wait for (ms_ask_what names each one's): answered with
+     * ms_host.answer(serial), here or later. Given, those aren't called. */
+    void (*ask)(void *self, uint64_t serial, const ms_ask *ask);
+
+    /* dnd_over, answered with ms_host.dnd_accept. Given, dnd_over isn't called. */
+    void (*dnd_at)(void *self, ms_handle node, double x, double y, const ms_str *mimes, uint32_t nmimes, uint32_t actions, uint32_t own);
+
+    /* `msg plugin ...`, answered with ms_host.command_answer(serial). Given, command() is called
+     * only for "reload" and "status". */
+    void (*command_ask)(void *self, uint64_t serial, ms_str command);
+
+    /* A frame begins that shows `shown` (ms_host.canvas_show): time for the next paint. `freed` was
+     * shown before (0: none): the core has stopped reading it once `fence` (a sync_file, the core's:
+     * dup it to keep it; -1: it already has) is signalled. */
+    void (*canvas_shown)(void *self, ms_handle node, uint32_t shown, uint32_t freed, int fence);
+
+    /* This plugin's desk came on screen (1) or left it (0). The devices (the keyboard's layout and modes,
+     * pointer settings, gamma, cursors, capture_clients, secure_input, luminance_watch) are as at the
+     * start then: say what they should be. */
+    void (*desk_shown)(void *self, uint32_t on);
+    /* desk_say() from the plugin of `uid`. */
+    void (*desk_said)(void *self, uint32_t uid, ms_str text);
 } ms_module;
 
 enum ms_activation_kind {

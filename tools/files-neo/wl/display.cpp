@@ -13,7 +13,19 @@ Display::Display(const std::string &parent) {
             auto &d = *static_cast<Display *>(p);
 #define BIND(field, type, cap) if (!std::strcmp(iface, #type)) d.field = static_cast<type *>(wl_registry_bind(r, name, &type##_interface, std::min({ver, uint32_t(cap), uint32_t(type##_interface.version)})))
             BIND(compositor, wl_compositor, 6);
-            else BIND(seat, wl_seat, 9);
+            else if (!std::strcmp(iface, "wl_seat") && !d.seat) {
+                d.seat = static_cast<wl_seat *>(wl_registry_bind(r, name, &wl_seat_interface, std::min({ver, uint32_t(9), uint32_t(wl_seat_interface.version)})));
+                // Heard from here on: what it has is said once, and behind stillwater-between with a busy core it comes
+                // within the roundtrip below. An event nobody listens for is thrown away: no pointer, no keyboard.
+                static const wl_seat_listener listener = {
+                    [](void *q, wl_seat *, uint32_t caps) {
+                        auto &disp = *static_cast<Display *>(q);
+                        disp.seatCaps = caps;
+                        if (disp.seatChanged) disp.seatChanged(caps);
+                    },
+                    [](void *, wl_seat *, const char *) {}};
+                wl_seat_add_listener(d.seat, &listener, &d);
+            }
             else BIND(shm, wl_shm, 1);
             else BIND(dataManager, wl_data_device_manager, 3);
             else BIND(wm_, xdg_wm_base, 6);
@@ -112,11 +124,12 @@ Display::Display(const std::string &parent) {
             auto &d = *static_cast<Display *>(p);
             if (w > 0) d.width = w;
             if (h > 0) d.height = h;
-            d.maximized = false;
+            d.maximized = d.activated = false;
             d.fullscreen = false;
             const auto *v = static_cast<uint32_t *>(states->data);
             for (size_t i = 0; i < states->size / sizeof(uint32_t); ++i) {
                 if (v[i] == XDG_TOPLEVEL_STATE_MAXIMIZED) d.maximized = true;
+                if (v[i] == XDG_TOPLEVEL_STATE_ACTIVATED) d.activated = true;
                 if (v[i] == XDG_TOPLEVEL_STATE_FULLSCREEN) d.fullscreen = true;
             }
         },

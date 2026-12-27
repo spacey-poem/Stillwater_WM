@@ -88,10 +88,34 @@ class FakeNetmon(threading.Thread):
         try:
             while True:
                 conn.sendall(json.dumps({"pid": self.pid, "rx": 300 * 1024, "tx": 1024, "comm": "downloader"}).encode() + b"\n")
-                conn.sendall(b'{"tick":1000}\n')
+                conn.sendall(b'{"pid":4242,"rx":203000,"tx":15,"comm":"stillwater-netd"}\n{"tick":1000}\n')
                 time.sleep(1)
         except OSError:
             pass
+
+
+class FakeBroker(threading.Thread):
+    """The network broker's side: process 4242 is its; what it moved was a plugin's."""
+    def __init__(self, path):
+        super().__init__(daemon=True)
+        self.srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.srv.bind(path)
+        self.srv.listen(4)
+
+    def run(self):
+        while True:
+            conn, _ = self.srv.accept()
+            if conn.recv(99) != b"WATCH\n":
+                conn.close()
+                continue
+            try:
+                conn.sendall(b'{"pid":4242}\n')
+                for _ in range(8):  # then it goes, as in a restart
+                    conn.sendall(b'{"moved":{"app:dev.example.feed":[10,200000],"maps.tiles":[5,3000]}}\n')
+                    time.sleep(1)
+            except OSError:
+                pass
+            conn.close()
 
 
 def ctl(*args):
@@ -172,7 +196,9 @@ def main():
     app = subprocess.Popen(["sleep", "120"])
     env = dict(os.environ, XDG_CONFIG_HOME=os.path.join(tmp, "cfg"), XDG_DATA_HOME=os.path.join(tmp, "data"),
                XDG_RUNTIME_DIR=run, MYSHELL_WM_SOCKET=os.path.join(run, "wm.sock"),
-               STILLWATER_NETMON_SOCKET=os.path.join(run, "netmon.sock"), MYSHELL_SCAPHANDRE_URL="http://127.0.0.1:1/x")
+               STILLWATER_NETMON_SOCKET=os.path.join(run, "netmon.sock"), MYSHELL_SCAPHANDRE_URL="http://127.0.0.1:1/x",
+               STILLWATER_NET_SOCKET=os.path.join(run, "net.sock"))
+    FakeBroker(env["STILLWATER_NET_SOCKET"]).start()
     os.environ.update(env)
     wm = FakeWm(env["MYSHELL_WM_SOCKET"], app.pid)
     wm.start()
@@ -224,6 +250,9 @@ time.sleep(5)
         names = [a["name"] for a in n.get("now", [])]
         check("org.example.Downloader" in [a["appId"] for a in n.get("now", [])], "transfer charged to the window's app: %s" % names)
 
+        by = {a["key"]: a["name"] for a in n.get("now", [])}
+        check(by.get("plugin:dev.example.feed") == "dev.example.feed" and by.get("net:stillwater") == "Stillwater" and not any("netd" in k for k in by),
+              "what went through the broker: under who asked for it: %s" % by)
         print("... waiting 21 s for the transfer hold")
         time.sleep(21)
         th = state("transferhold")
@@ -290,6 +319,7 @@ time.sleep(5)
     data = json.load(open(usage)) if os.path.exists(usage) else {}
     day = next(iter(data.get("days", {}).values()), {})
     check(any(v.get("rx", 0) > 1e6 for v in day.values()), "netusage.json written on exit")
+    check(day.get("plugin:dev.example.feed", {}).get("rx", 0) > 1.6e6, "netusage.json: the plugin's, the broker watched again after it went")
     check(not os.path.exists(os.path.join(run, "myshell-settings.sock")), "socket removed on exit")
     err += restart_case(tmp, env, app)
     if failures:

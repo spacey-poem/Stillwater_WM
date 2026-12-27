@@ -1,0 +1,43 @@
+[Unit]
+Description=Stillwater network broker (what its own parts and plugins may reach)
+Documentation=file://@DATADIR@/doc/stillwater-core/network.md
+Requires=stillwater-net.socket stillwater-net-dialer.socket
+After=stillwater-net.socket stillwater-net-dialer.socket
+
+[Service]
+ExecStart=@LIBEXECDIR@/stillwater/stillwater-netd
+User=stillwater-net
+StateDirectory=stillwater-net
+StateDirectoryMode=0711
+# It decides, and connects to nothing: the dialer does.
+PrivateNetwork=yes
+RestrictAddressFamilies=AF_UNIX
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateIPC=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+LimitCORE=0
+MemoryMax=512M
+TasksMax=600
+LimitNOFILE=8192
+Restart=on-failure
+
+[Install]
+Also=stillwater-net.socket

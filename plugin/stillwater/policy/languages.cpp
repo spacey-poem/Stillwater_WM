@@ -85,14 +85,14 @@ void Interface::langInit() {
     langApplyKeymap(active);
 }
 
-bool Interface::langApplyKeymap(const plugins::ResolvedInputSource &src) {
+void Interface::langApplyKeymap(const plugins::ResolvedInputSource &src) {
     if (src.isDefault) return host.setKeymap("", "", "", "");
     if (!src.xkb.keymap.empty()) {
         const std::string path = plugins::resolvePackageAsset(src.pkgDir, src.xkb.keymap);
         std::string text;
         if (path.empty() || !plugins::readFile(path, text, 512 * 1024)) {
             host.info("lang: unreadable xkb.keymap for " + src.id);
-            return false;
+            return;
         }
         return host.setKeymap("", "", "", text);
     }
@@ -101,7 +101,9 @@ bool Interface::langApplyKeymap(const plugins::ResolvedInputSource &src) {
 }
 
 bool Interface::langShouldRunAutocorrect() const {
-    return autocorrectOn_ && langImeMode_ != "external";
+    // Autocorrect off or on is the daemon's own to heed (input.conf): it also closes brackets and
+    // runs packages' input methods.
+    return langImeMode_ != "external";
 }
 
 void Interface::langSyncAutocorrectProcess(bool wantRun) {
@@ -109,7 +111,10 @@ void Interface::langSyncAutocorrectProcess(bool wantRun) {
     const std::string uid = std::to_string(::getuid());
     const std::string pattern = "'(^|/)myshell-autocorrect$'";
     host.info(std::string("ime: ") + (wantRun ? "starting" : "stopping") + " myshell-autocorrect");
-    if (wantRun) host.spawn("pgrep -f -u " + uid + " " + pattern + " >/dev/null || exec myshell-autocorrect");
+    // Started again if it crashes (it ends with 0 when stopped or not needed), as stillwater-autostart does.
+    if (wantRun)
+        host.spawn("pgrep -f -u " + uid + " " + pattern + " >/dev/null && exit; n=0; while :; do s=$(date +%s); myshell-autocorrect && break; "
+                   "[ $(($(date +%s) - s)) -gt 60 ] && n=0; n=$((n + 1)); [ $n -ge 5 ] && break; sleep $n; done");
     else host.spawn("exec pkill -f -u " + uid + " " + pattern);
 }
 
@@ -167,12 +172,12 @@ bool Interface::langUse(std::string_view id, bool showOsd) {
     langCfg_.save();
     langActiveId_ = target.id;
     langStamp_ = buildLangStamp();
-    const bool ok = langApplyKeymap(target);
+    langApplyKeymap(target);
     if (showOsd) host.info("lang: switched input source to " + target.id + " (" + target.title + ")");
     broadcast("EVENT:INPUT_SOURCE " + target.id);
     paletteNativeRefresh("plugin.languages");
     skiaBarSync();
-    return ok;
+    return true;
 }
 
 bool Interface::langUseUi(std::string_view id) {

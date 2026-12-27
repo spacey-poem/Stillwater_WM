@@ -224,7 +224,7 @@ bool Interface::agentCommand(ms_handle conn, const std::string &cmd, std::istrin
         if (ownerUid() != a->uid) return true;
         iconAgentAnswer(kind, name, r == "-" ? std::string() : local(r));
         if (r == "-") host.info("icons: uid " + std::to_string(a->uid) + "'s agent has none for " + kind + " " + name);
-        if (r != "-") {  // what drew the fallback looks again (ui/app_icons.cpp, window frames)
+        if (r != "-") {  // what drew the fallback looks again (shell_ui/base/app_icons.cpp, window frames)
             skiaIconsChanged();
             windowsChanged();
         }

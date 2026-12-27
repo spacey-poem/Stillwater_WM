@@ -2,9 +2,10 @@
 //!
 //! The app keeps text files in its own storage ("app" in `files`, folder `inbox/`) and shows them
 //! in Files as the stack "Starter inbox" (`stack://dev.example.starter/inbox`). People can drop or
-//! paste text files on it there: the app is started (if it isn't running) with
+//! paste text files on it there: the app is activated with
 //! `--offer inbox --files <id>...`, copies each one into `inbox/` and answers, or turns it down
-//! with a reason Files shows. The stack is published again whenever the folder changes.
+//! with a reason Files shows. The stack lasts as long as the app runs, so it is
+//! published at every start, and again whenever the folder changes.
 //!
 //! The storage exists only once the app is installed (`stillwater-app --install Starter.swapp`, or
 //! from Files); without it `files::granted("app")` is none and the page says so.

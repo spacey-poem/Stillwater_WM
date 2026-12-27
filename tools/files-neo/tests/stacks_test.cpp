@@ -2,6 +2,7 @@
 // removing (the last file takes the stack), undo, renames, and a second window's changes.
 #include "stacks.hpp"
 
+#include <unistd.h>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
@@ -132,18 +133,22 @@ int main() {
     // An app's stacks (stillwater-app's app-stacks/<package>.json): read-only, beside the own ones,
     // found by id and address; a file not named after its package, or a bad id, is left out
     const std::string apps = root + "/run/stillwater/app-stacks";
-    write(apps + "/dev.example.paint.json", R"({"version": 1, "package": "dev.example.paint", "app": "paint",
+    const std::string mine = "{\"pid\": " + std::to_string(::getpid());
+    write(apps + "/dev.gone.json", R"({"pid": 2147483000, "package": "dev.gone", "stacks": [{"id": "x", "title": "Killed"}]})");
+    write(apps + "/dev.example.paint.json", mine + R"(, "version": 1, "package": "dev.example.paint", "app": "paint",
       "name": "Paint", "icon": "brush", "stacks": [
         {"id": "current", "title": "Poster", "accepts": ["image/*"],
-         "items": [{"path": "projects/p1/assets/a.png", "name": "Background"}, {"path": "../escape", "name": "x"}]},
+         "items": [{"path": "projects/p1/assets/a.png", "name": "Background"}, {"path": "../escape", "name": "x"},
+           {"file": "/home/x/clip.mp4", "name": "Clip", "key": "s1", "editable": true, "editing": true, "why": "too long"}]},
         {"id": "Bad/Id", "title": "no", "accepts": [], "items": []}]})");
-    write(apps + "/dev.other.json", R"({"package": "dev.example.paint", "stacks": [{"id": "x", "title": "Spoof"}]})");
+    write(apps + "/dev.other.json", mine + R"(, "package": "dev.example.paint", "stacks": [{"id": "x", "title": "Spoof"}]})");
     StackStore c(file);
     CHECK(c.appStacks().size() == 1 && c.stacks().size() == 2);
     const auto *ap = c.forUri("stack://dev.example.paint/current");
     CHECK(ap && ap->fromApp() && ap->id == "app:dev.example.paint/current" && ap->name == "Poster");
     CHECK(ap && ap->app == "paint" && ap->appName == "Paint" && ap->appIcon == "brush");
-    CHECK(ap && ap->items.size() == 1 && ap->items[0].name == "Background");
+    CHECK(ap && ap->items.size() == 2 && ap->items[0].name == "Background" && ap->items[0].key.empty() && !ap->items[0].editable);
+    CHECK(ap && ap->items[1].path == "/home/x/clip.mp4" && ap->items[1].key == "s1" && ap->items[1].editable && ap->items[1].editing && ap->items[1].why == "too long");
     CHECK(ap && ap->takes("image/png") && !ap->takes("text/plain"));
     CHECK(c.find("app:dev.example.paint/current") == ap);
     CHECK(c.add("app:dev.example.paint/current", {docs + "/b.pdf"}) == 0);  // only the app adds to it

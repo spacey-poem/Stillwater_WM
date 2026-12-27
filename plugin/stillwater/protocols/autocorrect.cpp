@@ -101,7 +101,8 @@ bool Interface::autocorrectKey(uint32_t sym, uint32_t mods) {
     }
     if (!picks) return false;
 
-    if (isAltKey(sym) && !(mods & others) && host.keyHold()) {
+    if (isAltKey(sym) && !(mods & others) && host.canKeyHold()) {
+        host.keyHold();
         heldAlt_ = true;
         return true;
     }
@@ -128,10 +129,9 @@ void Interface::autocorrectKeyRelease(uint32_t sym) {
 }
 
 // The on/off state is the shell's (ime/inputmanager.cpp): the key
-// MYSHELL_AUTOCORRECT_ENABLED in input.conf, which the shell watches and
-// answers by starting or stopping the myshell-autocorrect daemon. The
-// plugin sets it by writing that file, so both sides stay one state (a
-// stopped daemon has no protocol object to tell anyway).
+// MYSHELL_AUTOCORRECT_ENABLED in input.conf, which the daemon reads itself
+// each second (off, it still closes brackets and runs input methods). The
+// plugin sets it by writing that file, so all sides stay one state.
 namespace {
 std::string inputConfPath() {
     const char *o = std::getenv("MYSHELL_INPUT_CONF");
@@ -187,9 +187,8 @@ std::string Interface::autocorrectMsg(std::string_view args) {
     return on ? "on" : "off";
 }
 
-// The daemon follows the key with no shell to do it (InputManager::startDaemon / stopDaemon): each
-// second the file's mtime is looked at (with the look's tick); a change to the key starts
-// myshell-autocorrect (unless one runs) or stops it. myshell-autostart.sh started it at login if on.
+// Each second the file's mtime is looked at (with the look's tick). The daemon follows the key by
+// itself; turned on with none running (it gave up, or was stopped by hand), one is started.
 void Interface::autocorrectWatch() {
     struct stat st{};
     const std::string path = inputConfPath();
@@ -213,14 +212,8 @@ void Interface::autocorrectWatch() {
     }
 
     const bool on = autocorrectMsg({}) == "on";
-    const bool wasRun = langShouldRunAutocorrect();
-    if (first || on == autocorrectOn_) {
-        autocorrectOn_ = on;
-        return;
-    }
+    if (!first && on && !autocorrectOn_ && langShouldRunAutocorrect()) langSyncAutocorrectProcess(true);
     autocorrectOn_ = on;
-    const bool wantRun = langShouldRunAutocorrect();
-    if (wantRun != wasRun) langSyncAutocorrectProcess(wantRun);
 }
 
 }  // namespace stillwater::iface

@@ -18,6 +18,7 @@
 // without LibreOffice a .docx/.odt shows its text, which we read ourselves.
 #include "app.hpp"
 #include "spawn.hpp"
+#include "tracker_index.hpp"
 
 #include "ui/kit/controls.hpp"
 #include "ui/kit/icon.hpp"
@@ -1067,8 +1068,56 @@ float App::docPanel(const FileItem *f, int idx, float x, float y, float w, kit::
         if (!right.empty()) text(ui_, elided(ui_, right, type::bodySmall, inner * 0.6f), x + w - cp, cy + 16.f, type::bodySmall, muted, Align::Right);
     };
 
-    // ── About ──
-    {
+    // ── About (lazy WASM doc-cards for PDF/Office/Markdown/Text, media-cards for Picture/Video/Audio, built-in fallback) ──
+    const doc::Kind dk = pageDocKind(*f);
+    const bool isDocCardKind = dk == doc::Kind::Pdf || dk == doc::Kind::Markdown || dk == doc::Kind::Text || dk == doc::Kind::Office;
+    const bool isMediaCardKind = dk == doc::Kind::Picture || dk == doc::Kind::Video || dk == doc::Kind::Audio;
+    bool docCardsFallback = false;
+    std::optional<InspectorDoc> docCardsDoc;
+    if (front && isDocCardKind && docCardsWasm_.available()) {
+        docCardsDoc = docCardsWasm_.inspectorFor(f->path, &docCardsFallback);
+        if (!docCardsDoc && !docCardsFallback) docCardsWasm_.inspect(f->path);
+    }
+    bool mediaCardsFallback = false;
+    std::optional<InspectorDoc> mediaCardsDoc;
+    if (front && isMediaCardKind && mediaCardsWasm_.supports(f->path)) {
+        mediaCardsDoc = mediaCardsWasm_.inspectorFor(f->path, &mediaCardsFallback);
+        if (!mediaCardsDoc && !mediaCardsFallback) mediaCardsWasm_.inspect(f->path);
+    }
+    const bool useDocCards = docCardsDoc && !docCardsDoc->cards.empty();
+    const bool useMediaCards = mediaCardsDoc && !mediaCardsDoc->cards.empty();
+    if (useDocCards || useMediaCards) {
+        InspectorDoc filtered = useDocCards ? *docCardsDoc : *mediaCardsDoc;
+        if (useDocCards) {
+            const bool hostEditsProps = have && info.hasProps && info.canEdit;
+            if (hostEditsProps) {
+                filtered.cards.erase(std::remove_if(filtered.cards.begin(), filtered.cards.end(),
+                                                    [](const InspectorCard &c) { return c.title == "Properties"; }),
+                                     filtered.cards.end());
+            }
+        } else if (useMediaCards) {
+            // Audio keeps native audioCards() for editing & album tracks; Video keeps native mediaCards() when probed for track switching.
+            const bool hostAudioCard = have && dk == doc::Kind::Audio;
+            const bool hostVideoSwitch = have && dk == doc::Kind::Video &&
+                                         (info.video.audio.size() > 1 || !info.video.subs.empty() || !info.video.chapters.empty());
+            filtered.cards.erase(std::remove_if(filtered.cards.begin(), filtered.cards.end(),
+                                                [&](const InspectorCard &c) {
+                                                    if (hostAudioCard && c.title == "Track") return true;
+                                                    if (hostVideoSwitch && (c.title == "Tracks" || c.title == "Chapters")) return true;
+                                                    return false;
+                                                }),
+                                 filtered.cards.end());
+        }
+        const std::string loc = FsModel::collapseHome(fs::path(f->path).parent_path().string());
+        for (auto &c : filtered.cards) {
+            if (c.title == "About") {
+                c.rows.push_back({"Changed", f->modified, ""});
+                c.rows.push_back({"Location", loc, ""});
+                break;
+            }
+        }
+        y = drawInspectorCards(filtered, x, y, w, live);
+    } else {
         struct Big { std::string v, label; };
         std::vector<Big> bigs;
         if (have) {
@@ -1142,8 +1191,8 @@ float App::docPanel(const FileItem *f, int idx, float x, float y, float w, kit::
         }
         y = card.bottom() + gap;
     }
-    // A picture's camera and place; a video's tracks and chapters
-    if (have && (info.kind == doc::Kind::Picture || info.kind == doc::Kind::Video)) y = mediaCards(info, x, y, w, live);
+    // A picture's camera and place (from media-cards when active); a video's interactive tracks and chapters
+    if (have && ((info.kind == doc::Kind::Picture && !useMediaCards) || info.kind == doc::Kind::Video)) y = mediaCards(info, x, y, w, live);
     // An audio file's tags (edited in place) and its album's tracks
     if (have && info.kind == doc::Kind::Audio) y = audioCards(*f, info, x, y, w, live);
     // An archive's kinds, its largest files, a test
@@ -1151,8 +1200,8 @@ float App::docPanel(const FileItem *f, int idx, float x, float y, float w, kit::
     // A package: the installed version beside this one
     if (pageDocKind(*f) == doc::Kind::Package) y = packageCards(*f, x, y, w, live);
 
-    // ── Properties: the document's own ──
-    if (have && info.hasProps) {
+    // ── Properties: the document's own (host handles interactive editing; read-only comes from doc-cards) ──
+    if (have && info.hasProps && (!useDocCards || info.canEdit)) {
         static const char *const kLabels[4] = {"Title", "Author", "Subject", "Keywords"};
         const bool edit = info.canEdit && live;
         bool dirty = false;
@@ -1246,6 +1295,7 @@ float App::docPanel(const FileItem *f, int idx, float x, float y, float w, kit::
             const Box nb{x + cp, cy, inner, noteH};
             du.noteBox = nb;
             ui_.hit("page/doc/note", nb, 10.f, kClick | kDrag);
+            if (ui_.access()) ui_.describe("page/doc/note", nb, du.note.access("Note", focus_ == 10));
             fill(ui_, nb, 10.f, P.dark ? P.surfaceContainerLow : P.surfaceContainerLowest);
             stroke(ui_, nb, 10.f, focus_ == 10 ? 2.f : 1.f, focus_ == 10 ? P.primary : fade(P.outline, 0.5f));
             du.note.draw(ui_, nb.inset(10.f, 8.f), {.font = type::bodyMedium, .placeholder = "A note about this file", .focused = focus_ == 10});
@@ -1257,24 +1307,17 @@ float App::docPanel(const FileItem *f, int idx, float x, float y, float w, kit::
         y = card.bottom() + gap;
     }
 
-    // ── Where it came from ──
-    if (have && !info.origin.empty()) {
-        const bool ref = !info.referrer.empty() && hostOf(info.referrer) != hostOf(info.origin);
-        const Box card{x, y, w, cp + 24.f + 46.f + (ref ? 20.f : 0.f) + cp - 6.f};
-        fill(ui_, card, 20.f, cardFill);
-        cardTitle(card.y + cp - 4.f, "Where it came from", "");
-        const Box row{x + cp - 8.f, card.y + cp + 22.f, inner + 16.f, 44.f};
-        if (live) {
-            stateLayer(ui_, "page/doc/origin", row, 12.f, P.colorOnSurface, {.zoomHover = false});
-            ui_.tip("page/doc/origin", info.origin);
-        }
-        glyph(ui_, "download", row.x + 20.f, row.cy(), 20, P.primary);
-        text(ui_, elided(ui_, "Downloaded from " + hostOf(info.origin), type::bodyMedium, row.w - 48.f), row.x + 40.f, row.y + 18.f, type::bodyMedium,
-             P.colorOnSurface);
-        text(ui_, elided(ui_, info.origin, type::bodySmall, row.w - 48.f), row.x + 40.f, row.y + 36.f, type::bodySmall, muted);
-        if (ref) text(ui_, elided(ui_, "From a page on " + hostOf(info.referrer), type::bodySmall, inner - 32.f), row.x + 40.f, row.bottom() + 14.f,
-                      type::bodySmall, muted);
-        y = card.bottom() + gap;
+    // ── Where it came from: the app that downloaded or saved it, and the link ──
+    if (!f->path.empty() && f->path[0] == '/') {
+        const float h = pageSourceCard(f->path, have ? info.origin : std::string(), have ? info.referrer : std::string(), x, y, w, live);
+        if (h > 0.f) y += h + gap;
+    }
+
+    // ── Owner and permissions (page_perms.cpp) ──
+    if (front && !f->path.empty() && f->path[0] == '/') {
+        const Details::Info di = details_.get({f->path}, f->mime, f->mtimeSec * 1000003 + f->sizeBytes);
+        const float h = pagePermsCard(f->path, di, x, y, w, live, live && pageHasTerminal(*f));
+        if (h > 0.f) y += h + gap;
     }
 
     // ── Related ──
@@ -1373,8 +1416,7 @@ bool App::docPageButton(const kit::Event &e, uint32_t b, bool down, int idx) {
     }
     else if (e.under("page/doc/tag/rm/", &tail)) docRemoveTag(size_t(std::atoi(tail.c_str())));
     else if (e.is("page/doc/origin")) {
-        std::string url;
-        if (auto box = page_.doc) { std::lock_guard lk(box->mu); url = box->info.origin; }
+        const std::string url = pageOriginUrl_;
         if (url.rfind("http://", 0) == 0 || url.rfind("https://", 0) == 0) spawnDetached({"xdg-open", url});
     }
     else if (e.under("page/doc/rel/", &tail)) {
@@ -1437,12 +1479,6 @@ bool App::pageDocKey(uint32_t sym, uint32_t mods) {
             return true;
         }
         if (enter) { focus(0); docSaveProps(); return true; }
-        if (sym == XKB_KEY_Tab || sym == XKB_KEY_ISO_Left_Tab) {
-            du.propFocus = (du.propFocus + ((mods & MS_MOD_SHIFT) || sym == XKB_KEY_ISO_Left_Tab ? 3 : 1)) % 4;
-            du.props[du.propFocus].cursor = du.props[du.propFocus].text.size();
-            dirty_ = true;
-            return true;
-        }
         return false;
     }
     if (focus_ == 9) {
@@ -1623,6 +1659,65 @@ void App::docSaveProps() {
         wake();
     }).detach();
     dirty_ = true;
+}
+
+
+// The page's "Where it came from" card: the app that downloaded or saved the file (the file tracker,
+// as the details pane shows it) and the link: the file's own xdg.origin.url, else the browser
+// history's. Returns its height (0: nothing known, nothing drawn).
+float App::pageSourceCard(const std::string &path, const std::string &fileOrigin, const std::string &referrer,
+                          float x, float y, float w, bool live) {
+    const auto &P = ui_.pal();
+    const auto &wr = TrackerIndex::instance().writerFor(path);
+    std::string origin = fileOrigin.empty() ? FsModel::originUrl(path) : fileOrigin;
+    if (origin.empty()) origin = wr.sourceUrl;
+    if (wr.name.empty() && origin.empty()) return 0.f;
+    if (live) pageOriginUrl_ = origin;
+
+    const Rgba cardFill = P.dark ? fade(P.surfaceContainerHigh, 0.9f) : P.surfaceContainer;
+    const Rgba muted = P.colorOnSurfaceVariant;
+    const float cp = 18.f, inner = w - cp * 2.f;
+    const bool ref = !origin.empty() && !referrer.empty() && hostOf(referrer) != hostOf(origin);
+    const float appH = wr.name.empty() ? 0.f : 44.f, linkH = origin.empty() ? 0.f : 44.f;
+    const Box card{x, y, w, cp + 24.f + appH + linkH + (ref ? 20.f : 0.f) + cp - 6.f};
+    fill(ui_, card, 20.f, cardFill);
+    text(ui_, "Where it came from", x + cp, card.y + cp - 4.f + 16.f, type::titleSmall, P.colorOnSurface);
+    float ry = card.y + cp + 22.f;
+    const bool downloads = path.rfind(FsModel::xdgDir("DOWNLOAD") + "/", 0) == 0;
+    if (!wr.name.empty()) {
+        const Box row{x + cp - 8.f, ry, inner + 16.f, appH};
+        if (!wr.icon.empty()) kit::icon(ui_, wr.icon, row.x + 20.f, row.cy(), 24);
+        else glyph(ui_, "apps", row.x + 20.f, row.cy(), 20, P.primary);
+        const bool dl = downloads || !origin.empty();
+        text(ui_, elided(ui_, (dl ? "Downloaded by " : "Saved by ") + wr.name, type::bodyMedium, row.w - 48.f), row.x + 40.f,
+             row.y + (wr.timeMs > 0 ? 18.f : 27.f), type::bodyMedium, P.colorOnSurface);
+        if (wr.timeMs > 0) {
+            const std::time_t t = std::time_t(wr.timeMs / 1000);
+            std::tm tm{};
+            localtime_r(&t, &tm);
+            char when[64];
+            std::strftime(when, sizeof when, "%e %B %Y, %H:%M", &tm);
+            std::string ws = when;
+            if (!ws.empty() && ws[0] == ' ') ws.erase(0, 1);
+            text(ui_, ws, row.x + 40.f, row.y + 36.f, type::bodySmall, muted);
+        }
+        ry += appH;
+    }
+    if (!origin.empty()) {
+        const Box row{x + cp - 8.f, ry, inner + 16.f, linkH};
+        const bool web = origin.rfind("http://", 0) == 0 || origin.rfind("https://", 0) == 0;
+        if (live && web) {
+            stateLayer(ui_, "page/doc/origin", row, 12.f, P.colorOnSurface, {.zoomHover = false});
+            ui_.tip("page/doc/origin", origin);
+        }
+        glyph(ui_, web ? "link" : "download", row.x + 20.f, row.cy(), 20, P.primary);
+        text(ui_, elided(ui_, "From " + hostOf(origin), type::bodyMedium, row.w - 48.f), row.x + 40.f, row.y + 18.f, type::bodyMedium,
+             P.colorOnSurface);
+        text(ui_, elided(ui_, origin, type::bodySmall, row.w - 48.f), row.x + 40.f, row.y + 36.f, type::bodySmall, muted);
+        if (ref) text(ui_, elided(ui_, "From a page on " + hostOf(referrer), type::bodySmall, inner - 32.f), row.x + 40.f, row.bottom() + 14.f,
+                      type::bodySmall, muted);
+    }
+    return card.h;
 }
 
 }  // namespace files

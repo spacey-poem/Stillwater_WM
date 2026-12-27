@@ -380,9 +380,186 @@ pub struct swr_host {
     >,
     pub bar_layout: Option<unsafe extern "C" fn(Ctx, swr_cookie, u32, swr_bytes, *mut swr_out) -> i32>,
     pub bar_widget_publish: Option<unsafe extern "C" fn(Ctx, swr_str, swr_bytes)>,
+    pub feeds: Option<unsafe extern "C" fn(Ctx, u32, swr_bytes, *mut swr_out) -> i32>,
+    pub system: Option<unsafe extern "C" fn(Ctx, u32, swr_bytes, *mut swr_out) -> i32>,
+    pub storage_key: Option<unsafe extern "C" fn(Ctx, *mut u8) -> i32>,
+    pub bar_settings: Option<unsafe extern "C" fn(Ctx, u32, u32, *mut swr_out) -> i32>,
+    pub lexicon: Option<unsafe extern "C" fn(Ctx, u32, swr_bytes, *mut swr_out) -> i32>,
+    pub sockets: Option<unsafe extern "C" fn(Ctx, u32, u32, u32, swr_bytes, *mut swr_out) -> i64>,
+    pub montage: Option<unsafe extern "C" fn(Ctx, u32, u32, f64, f64, swr_bytes, *mut swr_out) -> i64>,
+    pub archive_host: Option<
+        unsafe extern "C" fn(Ctx, u32, u32, u64, u32, i32, swr_str, swr_bytes, *mut swr_out, *mut swr_out) -> i32,
+    >,
+    pub player: Option<unsafe extern "C" fn(Ctx, u32, f64, swr_str, *mut swr_out) -> i64>,
 }
 
+pub const PLAYER_STATUS: u32 = 0;
+pub const PLAYER_STREAM: u32 = 1;
+pub const PLAYER_FRAME: u32 = 2;
+pub const PLAYER_ART: u32 = 3;
+pub const PLAYER_PREVIEW: u32 = 4;
+pub const PLAYER_PAUSED: u32 = 5;
+pub const PLAYER_SEEK: u32 = 6;
+pub const PLAYER_STEP: u32 = 7;
+pub const PLAYER_VOLUME: u32 = 8;
+pub const PLAYER_SPEED: u32 = 9;
+pub const PLAYER_FULLSCREEN: u32 = 10;
+pub const PLAYER_FILL: u32 = 11;
+pub const PLAYER_PREVIOUS: u32 = 12;
+pub const PLAYER_NEXT: u32 = 13;
+pub const PLAYER_ACTION: u32 = 14;
+pub const PLAYER_SUBTITLE: u32 = 15;
+pub const PLAYER_CLOSE: u32 = 16;
+pub const PLAYER_POINTER: u32 = 17;
+
+pub const AH_HANDLE_STAT: u32 = 0;
+pub const AH_HANDLE_READ: u32 = 1;
+pub const AH_EXTRACT_MKDIR: u32 = 2;
+pub const AH_EXTRACT_WRITE: u32 = 3;
+pub const AH_EXTRACT_PROGRESS: u32 = 4;
+pub const AH_TOAST: u32 = 5;
+pub const AH_DIR_LIST: u32 = 6;
+pub const AH_DIR_READ: u32 = 7;
+
+#[repr(C)]
+pub struct swr_archive_meta {
+    pub format: swr_str,
+    pub method: swr_str,
+    pub one_folder: swr_str,
+    pub file_count: u64,
+    pub folder_count: u64,
+    pub unpacked_bytes: u64,
+    pub encrypted: i32,
+    pub has_unsafe_paths: i32,
+}
+
+#[repr(C)]
+pub struct swr_archive_entry {
+    pub name: swr_str,
+    pub path: swr_str,
+    pub is_dir: i32,
+    pub is_hidden: i32,
+    pub encrypted: i32,
+    pub size_bytes: u64,
+    pub packed_bytes: u64,
+    pub mtime_sec: i64,
+}
+
+#[repr(C)]
+pub struct swr_archive_job_result {
+    pub ok: i32,
+    pub created: *const swr_str,
+    pub n_created: usize,
+    pub skipped: *const swr_str,
+    pub n_skipped: usize,
+    pub message: swr_str,
+}
+
+#[repr(C)]
+pub struct swr_inspector_stat {
+    pub label: swr_str,
+    pub value: swr_str,
+}
+
+#[repr(C)]
+pub struct swr_inspector_row {
+    pub label: swr_str,
+    pub value: swr_str,
+    pub tone: swr_str,
+}
+
+#[repr(C)]
+pub struct swr_inspector_action {
+    pub id: swr_str,
+    pub label: swr_str,
+    pub icon: swr_str,
+    pub primary: i32,
+}
+
+#[repr(C)]
+pub struct swr_inspector_card {
+    pub title: swr_str,
+    pub icon: swr_str,
+    pub tone: swr_str,
+    pub body: swr_str,
+    pub rows: *const swr_inspector_row,
+    pub n_rows: usize,
+    pub actions: *const swr_inspector_action,
+    pub n_actions: usize,
+}
+
+#[repr(C)]
+pub struct swr_inspector_doc {
+    pub format: swr_str,
+    pub subtitle: swr_str,
+    pub stats: *const swr_inspector_stat,
+    pub n_stats: usize,
+    pub cards: *const swr_inspector_card,
+    pub n_cards: usize,
+    pub actions: *const swr_inspector_action,
+    pub n_actions: usize,
+}
+
+pub const MONTAGE_OPEN: u32 = 0;
+pub const MONTAGE_ABOUT: u32 = 1;
+pub const MONTAGE_CLOSE: u32 = 2;
+pub const MONTAGE_STILL: u32 = 3;
+pub const MONTAGE_TAKE_STILL: u32 = 4;
+pub const MONTAGE_PEAKS: u32 = 5;
+pub const MONTAGE_TAKE_PEAKS: u32 = 6;
+pub const MONTAGE_FORGET: u32 = 7;
+pub const MONTAGE_SHOW: u32 = 8;
+pub const MONTAGE_SHOW_SOURCE: u32 = 9;
+pub const MONTAGE_RANGE: u32 = 10;
+pub const MONTAGE_HIDE: u32 = 11;
+pub const MONTAGE_PLAY: u32 = 12;
+pub const MONTAGE_SEEK: u32 = 13;
+pub const MONTAGE_MUTE: u32 = 14;
+pub const MONTAGE_STATUS: u32 = 15;
+pub const MONTAGE_FRAME: u32 = 16;
+pub const MONTAGE_LISTEN: u32 = 17;
+pub const MONTAGE_UNLISTEN: u32 = 18;
+pub const MONTAGE_SAVE: u32 = 19;
+pub const MONTAGE_SAVING: u32 = 20;
+pub const MONTAGE_CANCEL_SAVE: u32 = 21;
+
+pub const SOCKET_ADDRESS: u32 = 0;
+pub const SOCKET_ASK: u32 = 1;
+pub const SOCKET_CONNECT: u32 = 2;
+pub const SOCKET_STATUS: u32 = 3;
+pub const SOCKET_READ: u32 = 4;
+pub const SOCKET_WRITE: u32 = 5;
+pub const SOCKET_CLOSE: u32 = 6;
+
+pub const LEXICON_CONTAINS: u32 = 0;
+pub const LEXICON_PROBABILITY: u32 = 1;
+pub const LEXICON_NEAREST: u32 = 2;
+pub const LEXICON_STANDARD: u32 = 3;
+
+pub const BAR_SETTINGS_GET: u32 = 0;
+pub const BAR_SETTINGS_THICKNESS: u32 = 1;
+pub const BAR_SETTINGS_FLOATS: u32 = 2;
+pub const BAR_SETTINGS_SHRINKS: u32 = 3;
+
+pub const SYSTEM_READ: u32 = 0;
+pub const SYSTEM_COVER: u32 = 1;
+pub const SYSTEM_ACT: u32 = 2;
+
+pub const FEEDS_PUBLISH: u32 = 0;
+pub const FEEDS_READ: u32 = 1;
+
 pub const BAR_LAYOUT_PAINTING: u32 = 3;
+pub const BAR_LAYOUT_DRAWS: u32 = 4;
+pub const BAR_LAYOUT_LOOKS: u32 = 5;
+pub const BAR_LAYOUT_DRAW: u32 = 6;
+pub const BAR_LAYOUT_FLIGHT: u32 = 7;
+pub const BAR_LAYOUT_FLIGHT_WINDOW: u32 = 8;
+pub const BAR_LAYOUT_FLIGHT_ICON: u32 = 9;
+pub const BAR_LAYOUT_FLIGHT_GLASS: u32 = 11;
+pub const BAR_LAYOUT_WORKSPACES: u32 = 10;
+pub const BAR_LAYOUT_MENUS: u32 = 12;
+pub const BAR_LAYOUT_FIT: u32 = 13;
+pub const BAR_LAYOUT_TRAY: u32 = 14;
 pub const BAR_LAYOUT_SLOTS: u32 = 0;
 pub const BAR_LAYOUT_PLACE: u32 = 1;
 pub const BAR_LAYOUT_SCROLL: u32 = 2;
@@ -855,6 +1032,9 @@ pub const FILES_REMOVE: u32 = 7;
 pub const FILES_MKDIR: u32 = 8;
 pub const FILES_RENAME: u32 = 9;
 pub const FILES_PICK: u32 = 10;
+pub const FILES_KEEP: u32 = 11;
+pub const FILES_RECALL: u32 = 12;
+pub const FILES_FORGET: u32 = 13;
 
 // ---- the extended draw API (swr_draw_call) ----
 pub const DRAW_ROTATE: u32 = 0;
@@ -876,6 +1056,7 @@ pub const DRAW_IMAGE_DECODE_LATER: u32 = 15;
 pub const DRAW_IMAGE_TAKE: u32 = 16;
 pub const DRAW_SCROLL_BOX_BEGIN: u32 = 17;
 pub const DRAW_SCROLL_BOX_END: u32 = 18;
+pub const DRAW_MESH: u32 = 19;
 
 pub const CLIP_READ: u32 = 0;
 pub const CLIP_WRITE_TEXT: u32 = 1;
@@ -884,6 +1065,7 @@ pub const CLIP_WRITE_IMAGE: u32 = 2;
 pub const STACK_PUBLISH: u32 = 0;
 pub const STACK_WITHDRAW: u32 = 1;
 pub const STACK_ANSWER: u32 = 2;
+pub const STACK_PUBLISH_LIBRARY: u32 = 3;
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -927,6 +1109,15 @@ pub struct swr_font {
     pub italic: i32,
 }
 #[repr(C)]
+#[derive(Clone, Copy)]
+pub struct swr_vertex {
+    pub x: f32,
+    pub y: f32,
+    pub u: f32,
+    pub v: f32,
+    pub color: swr_color,
+}
+#[repr(C)]
 pub struct swr_draw_call {
     pub op: u32,
     pub canvas: swr_cookie,
@@ -950,6 +1141,10 @@ pub struct swr_draw_call {
     pub h_out: *mut u32,
     pub metrics_out: *mut f32,
     pub data: swr_bytes,
+    pub vertices: *const swr_vertex,
+    pub n_vertices: usize,
+    pub indices: *const u16,
+    pub n_indices: usize,
 }
 
 /// One directory entry (swr_out_entry).
@@ -1011,6 +1206,22 @@ pub struct swr_ime_outcome {
 pub type swr_ime_outcome_fn = Option<unsafe extern "C" fn(*mut c_void, *const swr_ime_outcome)>;
 
 #[repr(C)]
+pub struct swr_check_request {
+    pub before: swr_str,
+    pub word: swr_str,
+    pub after: swr_str,
+    pub sentence_start: i32,
+}
+
+#[repr(C)]
+pub struct swr_check_suggestion {
+    pub text: swr_str,
+    pub confidence: f32,
+}
+
+pub type swr_check_fn = Option<unsafe extern "C" fn(*mut c_void, i32, *const swr_check_suggestion, usize)>;
+
+#[repr(C)]
 pub struct swr_plugin_config {
     pub struct_size: usize,
     pub id: swr_str,
@@ -1023,6 +1234,7 @@ pub struct swr_plugin_config {
     pub storage_mib: u32,
     pub deadline_ms: u32,
     pub slow_ms: u32,
+    pub downloads_dir: swr_str,
 }
 
 pub const PERM_WM_READ: u32 = 1 << 0;
@@ -1034,6 +1246,15 @@ pub const PERM_FILES: u32 = 1 << 5;
 pub const PERM_NET: u32 = 1 << 6;
 pub const PERM_MEDIA: u32 = 1 << 7;
 pub const PERM_MOUNTS: u32 = 1 << 8;
+pub const PERM_FEEDS_READ: u32 = 1 << 9;
+pub const PERM_SYSTEM_READ: u32 = 1 << 11;
+pub const PERM_MEDIA_READ: u32 = 1 << 12;
+pub const PERM_CALENDAR_READ: u32 = 1 << 13;
+pub const PERM_SYSTEM_CONTROL: u32 = 1 << 14;
+pub const PERM_APPS_READ: u32 = 1 << 15;
+pub const PERM_APPS_CONTROL: u32 = 1 << 16;
+pub const PERM_NOTES_READ: u32 = 1 << 17;
+pub const PERM_SOCKETS: u32 = 1 << 21;
 
 // ---- helpers ----------------------------------------------------------------------------------
 
@@ -1155,7 +1376,18 @@ mod abi_tests {
         assert_eq!(offset_of!(swr_bar_state, media), 80);
         assert_eq!(offset_of!(swr_bar_state, open_popout), 112);
         assert_eq!(size_of::<swr_face>(), 48);
-        assert_eq!(size_of::<swr_host>(), 672);
+        assert_eq!(size_of::<swr_host>(), 744);
+        assert_eq!(offset_of!(swr_host, player), 736);
+        assert_eq!(offset_of!(swr_host, archive_host), 728);
+        assert_eq!(offset_of!(swr_host, montage), 720);
+        assert_eq!(offset_of!(swr_host, sockets), 712);
+        assert_eq!(offset_of!(swr_host, lexicon), 704);
+        assert_eq!(size_of::<swr_check_request>(), 56);
+        assert_eq!(size_of::<swr_check_suggestion>(), 24);
+        assert_eq!(offset_of!(swr_host, bar_settings), 696);
+        assert_eq!(offset_of!(swr_host, system), 680);
+        assert_eq!(offset_of!(swr_host, storage_key), 688);
+        assert_eq!(offset_of!(swr_host, feeds), 672);
         assert_eq!(offset_of!(swr_host, bar_layout), 656);
         assert_eq!(offset_of!(swr_host, bar_widget_publish), 664);
         assert_eq!(offset_of!(swr_host, control_ex), 616);
@@ -1181,7 +1413,10 @@ mod abi_tests {
         assert_eq!(size_of::<swr_effect>(), 32);
         assert_eq!(offset_of!(swr_effect, matrix), 24);
         assert_eq!(size_of::<swr_font>(), 32);
-        assert_eq!(size_of::<swr_draw_call>(), 192);
+        assert_eq!(size_of::<swr_vertex>(), 20);
+        assert_eq!(size_of::<swr_draw_call>(), 224);
+        assert_eq!(offset_of!(swr_draw_call, vertices), 192);
+        assert_eq!(offset_of!(swr_draw_call, indices), 208);
         assert_eq!(offset_of!(swr_draw_call, data), 176);
         assert_eq!(offset_of!(swr_draw_call, r1), 40);
         assert_eq!(offset_of!(swr_draw_call, has_r1), 72);
@@ -1242,9 +1477,10 @@ mod abi_tests {
         assert_eq!(offset_of!(swr_host, measure_text), 360);
         assert_eq!(offset_of!(swr_host, control_button), 392);
         assert_eq!(offset_of!(swr_host, refresh_face), 440);
-        assert_eq!(size_of::<swr_plugin_config>(), 104);
+        assert_eq!(size_of::<swr_plugin_config>(), 120);
         assert_eq!(offset_of!(swr_plugin_config, wasm_path), 32);
         assert_eq!(offset_of!(swr_plugin_config, permissions), 80);
         assert_eq!(offset_of!(swr_plugin_config, slow_ms), 96);
+        assert_eq!(offset_of!(swr_plugin_config, downloads_dir), 104); // the size it had before this field: lib.rs takes one of that too
     }
 }

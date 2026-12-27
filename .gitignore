@@ -4,3 +4,8 @@
 /sdk/examples/*/wit
 /sdk/examples/*/out
 .secrets/
+/packages/*/wit
+/packages/*/out
+/sdk/rust/**/wit
+/sdk/rust/**/target
+/sdk/rust/stillwater-corrector/Cargo.lock

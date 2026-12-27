@@ -107,12 +107,17 @@ impl State {
     fn plugin_socket_add(&mut self, listener: UnixListener, path: PathBuf) -> Handle {
         listener.set_nonblocking(true).ok();
         let h = self.plugin.handles.fresh();
+        let uid = self.desk_uid();
         let token = self
             .loop_handle
             .insert_source(Generic::new(listener, Interest::READ, Mode::Level), move |_, l, state: &mut State| {
                 loop {
                     match l.accept() {
-                        Ok((stream, _)) => state.plugin_socket_accept(h, stream),
+                        Ok((stream, _)) => {
+                            if state.on_desk(uid, |s| s.plugin_socket_accept(h, stream)).is_none() {
+                                return Ok(PostAction::Remove);
+                            }
+                        }
                         Err(e) if e.kind() == ErrorKind::WouldBlock => break,
                         Err(e) => {
                             tracing::warn!("plugin socket accept: {e}");
@@ -132,12 +137,14 @@ impl State {
         let Ok(read_half) = stream.try_clone() else { return };
         let pid = peer_pid(&stream);
         let h = self.plugin.handles.fresh();
+        let uid = self.desk_uid();
         let token = self
             .loop_handle
             .insert_source(Generic::new(read_half, Interest::READ, Mode::Level), move |_, s, state: &mut State| {
                 // Safety: we only read from the stream.
                 let stream = unsafe { s.get_mut() };
                 let mut buf = [0u8; 8192];
+                let mut got = Vec::new();
                 let mut closed = false;
                 loop {
                     match stream.read(&mut buf) {
@@ -145,10 +152,7 @@ impl State {
                             closed = true;
                             break;
                         }
-                        Ok(n) => {
-                            let Some(c) = state.plugin.sockets.conns.get_mut(&h) else { return Ok(PostAction::Remove) };
-                            c.inbuf.extend_from_slice(&buf[..n]);
-                        }
+                        Ok(n) => got.extend_from_slice(&buf[..n]),
                         Err(e) if e.kind() == ErrorKind::WouldBlock => break,
                         Err(e) if e.kind() == ErrorKind::Interrupted => {}
                         Err(_) => {
@@ -157,11 +161,16 @@ impl State {
                         }
                     }
                 }
-                state.plugin_socket_lines(h);
-                if closed {
-                    state.plugin_socket_gone(h);
-                }
-                Ok(if state.plugin.sockets.conns.contains_key(&h) { PostAction::Continue } else { PostAction::Remove })
+                let goes_on = state.on_desk(uid, |state| {
+                    let Some(c) = state.plugin.sockets.conns.get_mut(&h) else { return false };
+                    c.inbuf.extend_from_slice(&got);
+                    state.plugin_socket_lines(h);
+                    if closed {
+                        state.plugin_socket_gone(h);
+                    }
+                    state.plugin.sockets.conns.contains_key(&h)
+                });
+                Ok(if goes_on == Some(true) { PostAction::Continue } else { PostAction::Remove })
             })
             .ok();
         self.plugin.sockets.conns.insert(h, Conn { listener, stream, inbuf: Vec::new(), tag: Vec::new(), pid, _token: token });
@@ -259,7 +268,14 @@ impl State {
 
     /// Its read source isn't removed here (this may run inside it): the
     /// shutdown wakes it, it finds the connection gone and removes itself.
+    /// (A listener too: nobody connects any more.)
     pub fn plugin_socket_close(&mut self, h: Handle) {
+        if let Some(l) = self.plugin.sockets.listeners.remove(&h) {
+            if let Some(t) = l._token {
+                self.loop_handle.remove(t);
+            }
+            return;
+        }
         if let Some(c) = self.plugin.sockets.conns.remove(&h) {
             let _ = c.stream.shutdown(std::net::Shutdown::Both);
         }

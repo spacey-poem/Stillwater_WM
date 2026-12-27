@@ -5,7 +5,7 @@
 // adaptive brightness runs, the screen's step is its (the level on screen,
 // boosted or normal, never a script write that shows the bare level).
 // Either way the shell then sends the values back as SHELL_OSD show and the
-// plugin draws them over the built-in keys (ui/builtin_display_osd.cpp),
+// plugin draws them, centred or over the built-in keys (shell_ui/prompts/builtin_display_osd.cpp),
 // unless it hasn't said skia_builtin_osd (Skia bar off): the shell's own OSD.
 // With no shell the plugin reads them itself (osdKeyArm: the audio status,
 // the backlights' sysfs levels).
@@ -130,13 +130,14 @@ void Interface::osdPrefsLoad() {
     const std::string conf = qs::shellConfPath();
     auto get = [&](const char *key) { return qs::rawValue(conf, "Osd", key).value_or(""); };
     int key = osdKeySize_, left = osdLeft_;
+    const bool align = get("alignToKeys") == "true";
     if (const std::string v = get("keySizePx"); !v.empty()) key = std::clamp(std::atoi(v.c_str()), 24, 160);
     if (const std::string v = get("leftOffsetPx"); !v.empty()) left = std::max(-1, std::atoi(v.c_str()));
     osdSteps_[0] = parseCurve(get("steps\\screen"), {{10, 1}, {30, 3}, {100, 5}});
     osdSteps_[1] = parseCurve(get("steps\\keyboard"), {{20, 2}, {100, 10}});
     osdSteps_[2] = parseCurve(get("steps\\volume"), {{10, 1}, {30, 2}, {100, 5}});
-    if (key != osdKeySize_ || left != osdLeft_) {
-        osdKeySize_ = key, osdLeft_ = left;
+    if (key != osdKeySize_ || left != osdLeft_ || align != osdAlignToKeys_) {
+        osdKeySize_ = key, osdLeft_ = left, osdAlignToKeys_ = align;
         skiaBarSync();
     }
 }
@@ -181,9 +182,6 @@ bool Interface::isSuper(uint32_t sym) {
 }
 
 bool Interface::fullscreenShown() const {
-#ifdef MYSHELL_HAVE_MPV
-    if (videoFullscreen_) return true;
-#endif
     for (auto &[id, w] : world.windows)
         if (w.mapped() && !w.minimized() && w.fullscreen() && (w.workspace == world.workspaces.active || pipMatches(w))) return true;
     return false;

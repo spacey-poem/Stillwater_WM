@@ -216,6 +216,7 @@ impl State {
     pub fn begin_plugin_grab(&mut self, start: GrabStartData<State>, serial: Serial) {
         let pointer = self.pointer.clone();
         pointer.set_grab(self, PluginGrab::new(start), serial, Focus::Clear);
+        self.plugin.grabbed = true;  // (after: the one before it has ended)
     }
 
     pub fn end_plugin_grab(&mut self) {

@@ -1,0 +1,8 @@
+#%PAM-1.0
+# stillwater-display.service: the display's own session (logind: its seat and runtime dir). No password is
+# ever asked here: the people who sign in go through myshell-switch.
+auth        required      pam_deny.so
+account     required      pam_permit.so
+session     optional      pam_keyinit.so force revoke
+session     optional      pam_loginuid.so
+session     required      pam_systemd.so

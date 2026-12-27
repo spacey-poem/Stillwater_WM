@@ -80,7 +80,7 @@ use crate::{
     utils::{Logical, Rectangle},
 };
 
-pub use input_method_handle::{InputMethodHandle, InputMethodUserData};
+pub use input_method_handle::{InputMethodHandle, InputMethodUserData, ParkedInputMethod};
 pub use input_method_keyboard_grab::{InputMethodKeyboardGrab, InputMethodKeyboardUserData};
 pub use input_method_popup_surface::InputMethodPopupSurfaceUserData;
 

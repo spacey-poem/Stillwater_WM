@@ -80,6 +80,10 @@ pub fn bake(
     let k = scale * factor;
     let used = Size::<i32, Buffer>::from((((size.w as f64) * k).ceil().max(1.0) as i32, ((size.h as f64) * k).ceil().max(1.0) as i32));
     let pooled = bucket(used);
+    if !super::blur::time_for(pooled) {
+        *stale = true;
+        return None;
+    }
     let mut tex = match baked.take() {
         Some(b) if b.tex.size() == pooled => b.tex,
         Some(b) => {

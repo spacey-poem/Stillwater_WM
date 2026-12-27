@@ -162,6 +162,7 @@ App::App(const std::string &page, bool debug, bool readOnly) : egl_(wl_), input_
     wpPresets_ = discoverWallpaperPresets();
     if (!service_.start()) throw std::runtime_error("Cannot start UiService");
     netUsage_.start();
+    netBroker_.start();
     playerSaved_ = stillwater::video::readPlayerPrefs();
     playerDraftPreset_ = playerSaved_.preset;
     playerDraftValues_ = playerSaved_.custom;
@@ -249,6 +250,7 @@ App::App(const std::string &page, bool debug, bool readOnly) : egl_(wl_), input_
             dirty_ = true;
         } else if (e.under("desktop/slider/", &tail)) {
             desktopSlider(tail, e);
+        } else if (plugUi_ && plugUi_->event(e)) {
         } else if (pkgSlider(e, false)) {
         } else if (e.under("ptr/slider/", &tail)) {
             dragPointerSlider(tail, e);
@@ -269,6 +271,7 @@ App::App(const std::string &page, bool debug, bool readOnly) : egl_(wl_), input_
     input_.scroll = [this](double p, int v, uint32_t src, bool stop) { scroll(p, v, src, stop); };
     input_.key = [this](uint32_t sym, uint32_t mods, const std::string &s) { key(sym, mods, s); };
     input_.edit = [this](const std::string &s, const std::string &pre, uint32_t before, uint32_t after) {
+        if (!focus_ && plugUi_ && plugUi_->typing()) { plugUi_->ime(s, pre, before, after); return; }
         if (!focus_) return;
         auto &e = editFor(focus_);
         const size_t start = e.cursor - std::min(size_t(before), e.cursor);
@@ -283,6 +286,15 @@ App::App(const std::string &page, bool debug, bool readOnly) : egl_(wl_), input_
     langRefresh();
     if (!resolve(page)) throw std::runtime_error("Unknown settings page: " + page);
     navigate(page);
+    wmMenu_.setCallbacks(
+        [this](const std::string &id) { runInternalMenuAction(id); },
+        [this](const std::string &query) {
+            query_.text = query;
+            query_.cursor = query.size();
+            query_.all = false;
+            searchIndex_ = 0;
+            dirty_ = true;
+        });
 }
 App::~App() {
     if (page_ && page_->id == "bluetooth") {
@@ -293,10 +305,11 @@ App::~App() {
     restoreBloomPreviewIfNeeded();
     desktopPageShown(false);
     stopWallpaperThumbWorker();
+    fetch_.reset();
     mapTileQuit_ = true;
     if (mapTileThread_.joinable()) mapTileThread_.join();
     if (pickerThread_.joinable()) pickerThread_.detach();
-    netUsage_.stop(); service_.stop();
+    netUsage_.stop(); netBroker_.stop(); service_.stop();
     term_.reset();
     if (termWakeFd_ >= 0) close(termWakeFd_);
     if (caretFd_ >= 0) close(caretFd_);
@@ -306,6 +319,7 @@ App::~App() {
     if (kbdInotifyFd_ >= 0) close(kbdInotifyFd_);
 }
 int App::run() {
+    accessStart();
     while (wl_.running) {
         if (wl_display_dispatch_pending(wl_.display) < 0) return 1;
         const uint64_t now = monoMs();
@@ -319,6 +333,8 @@ int App::run() {
             if (page_->id == "language" || page_->id == "ime") langRefresh();
     if (page_->id == "desktop") trayStore_.load();
     if (page_->id == "notifications" && notifyStore_.reloadIfChanged()) dirty_ = true;
+            if (page_->id == "app_menus") refreshRunningWindows();  // apps open and close
+            if (page_->id == "sound" && spatial_.there && soundDragId_.empty()) refreshSpatial();  // what plays, or the media card's toggle
     if (page_->id == "assign_workspaces") refreshWorkspaceAssignments();  // Desktop > Tray icons: edited by hand or by another Settings
             if (page_->id == "pointer") refreshPointerPrefs();  // the Qt page or another client changed them  // the daemon, the shell or a browser changed a list
             if (stamp != themeStamp_) {
@@ -334,6 +350,7 @@ int App::run() {
             nextBtPing_ = now + 5000;
         }
         if (activePlugin_) activePlugin_->tick(now);
+        if (plugUi_) plugUi_->tick(now);
         if (page_->id == "battery" && now >= nextEnergyHistory_) requestBatteryHistory();
         if (page_->id == "screen_time" && now >= nextScreenUsage_) refreshScreenTime();
         if (blurTraceAt_ && now >= blurTraceAt_) {
@@ -344,6 +361,7 @@ int App::run() {
         }
         if (lastScroll_ && now >= lastScroll_ + 800) { dirty_ = true; lastScroll_ = 0; }
         if (dirty_ && wl_.configured && wl_.ready) paint();
+        access_->window("Settings", wl_.width, wl_.height, wl_.activated);
         while (wl_display_prepare_read(wl_.display) != 0) if (wl_display_dispatch_pending(wl_.display) < 0) return 1;
         const int flushed = wl_display_flush(wl_.display);
         if (flushed < 0 && errno != EAGAIN) { wl_display_cancel_read(wl_.display); return 1; }
@@ -351,13 +369,16 @@ int App::run() {
             {service_.fd(), POLLIN, 0}, {input_.repeatFd(), POLLIN, 0}, {caretFd_, POLLIN, 0}, {noticeFd_, POLLIN, 0},
             {netUsage_.fd(), POLLIN, 0}, {pickerFd_, POLLIN, 0}, {settingsd_.fd(), POLLIN, 0}, {ime_.fd(), POLLIN, 0},
             {keyCapture_.fd(), POLLIN, 0}, {instanceFd_, POLLIN, 0}, {fpWorker_.fd(), POLLIN, 0},
-            {fpPamFd_, POLLIN, 0}, {kbdInotifyFd_, POLLIN, 0}, {termWakeFd_, POLLIN, 0}, {localCleanup_ ? localCleanup_->fd() : -1, POLLIN, 0}};
+            {fpPamFd_, POLLIN, 0}, {kbdInotifyFd_, POLLIN, 0}, {termWakeFd_, POLLIN, 0},
+            {localCleanup_ ? localCleanup_->fd() : -1, POLLIN, 0}, {wmMenu_.fd(), POLLIN, 0},
+            {netBroker_.fd(), POLLIN, 0}, {access_->fd(), POLLIN, 0}};
         uint64_t deadline = nextTheme_;
         if (page_->id == "wifi") deadline = std::min(deadline, nextWifi_);
         if (page_->id == "bluetooth") deadline = std::min(deadline, nextBtPing_);
         if (activePlugin_) {
             if (const uint64_t t = activePlugin_->nextTickMs()) deadline = std::min(deadline, t);
         }
+        if (plugUi_) deadline = std::min(deadline, plugUi_->nextMs());
         if (page_->id == "battery") deadline = std::min(deadline, nextEnergyHistory_);
         if (page_->id == "screen_time") deadline = std::min(deadline, nextScreenUsage_);
         if (page_->id == "display") deadline = std::min(deadline, nextBrightness_);
@@ -367,16 +388,20 @@ int App::run() {
         if (const uint64_t r = settingsd_.nextRetryMs()) deadline = std::min(deadline, r);
         const auto beforePoll = monoMs();
         const int wait = int(std::min(uint64_t(2000), deadline > beforePoll ? deadline - beforePoll : 0));
-        const int result = poll(fds, 16, wait);
+        wmMenu_.ensureConnected(beforePoll);
+        wmMenu_.publish(buildInternalMenuState());
+        const int result = poll(fds, std::size(fds), wait);
         if (result < 0) { wl_display_cancel_read(wl_.display); if (errno == EINTR) continue; return 1; }
         if (fds[0].revents & POLLIN) { if (wl_display_read_events(wl_.display) < 0) return 1; }
         else wl_display_cancel_read(wl_.display);
         if (fds[0].revents & (POLLERR | POLLHUP)) return 1;
         if (fds[1].revents & POLLIN) updateStatus();
+        if (fds[18].revents & POLLIN && access_->take()) dirty_ = true;
         if (fds[2].revents & POLLIN) input_.repeat();
         if (fds[3].revents & POLLIN) { drain(caretFd_); if (focus_) dirty_ = true; }
         if (fds[4].revents & POLLIN) { drain(noticeFd_); expireNotices(); }
         if (fds[5].revents & POLLIN && netUsage_.take(net_)) dirty_ = true;
+        if (fds[17].revents & POLLIN && netBroker_.take(netView_)) dirty_ = true;
         if ((fds[8].revents & POLLIN) && ime_.take()) dirty_ = true;
         if (fds[9].revents & (POLLIN | POLLHUP | POLLERR)) keyCaptureInput();
         if (fds[10].revents & POLLIN) instanceRequest();
@@ -395,11 +420,16 @@ int App::run() {
                 handlePickedWallpaper();
                 drainWallpaperThumbs();
                 drainMapTiles();
+                pkgFetched();
             }
         }
         if (fds[15].revents & POLLIN && localCleanup_) {
             drain(localCleanup_->fd());
             if (localCleanup_->take(localCleanupSnap_)) dirty_ = true;
+        }
+        if (fds[16].revents & (POLLIN | POLLERR | POLLHUP)) {
+            wmMenu_.pump();
+            dirty_ = true;
         }
         if (fds[13].revents & POLLIN) {
             char buf[1024];
@@ -415,6 +445,7 @@ int App::run() {
             uint64_t val = 0;
             while (::read(termWakeFd_, &val, sizeof(val)) > 0) {}
             if (term_ && term_->pump()) dirty_ = true;
+            signinTerminal();
         }
     }
     return 0;
@@ -476,7 +507,10 @@ void App::paint() {
     if (page_ && page_->id == "bluetooth") bluetoothOverlay();
     if (page_ && page_->id == "keys") keysOverlay();
     ui_.end();
-    dirty_ = ui_.moving() || benchScroll_;
+    access_->painted(ui_.moving() || plugUiFrame_, now);
+    dirty_ = ui_.moving() || benchScroll_ || plugUiFrame_;
+    plugUiFrame_ = false;
+    if (plugUi_ && !plugUi_->paintedSince()) plugUi_.reset(), plugUiKey_.clear();
     rim_.sweep();
     const float dockedT = std::clamp((contentLeft_ - kSidebarRail) / (kSidebarFull - kSidebarRail), 0.f, 1.f);
     wl_.geometry(glass() && dockedT > 0.001f, int(std::ceil(contentLeft_)), glass(), int(kTitlebarH));
@@ -489,7 +523,10 @@ void App::paint() {
         auto *surface = egl_.begin();
         frameDamage_.paint(surface, damageRects);
         wl_.frame();
-        egl_.swap(surface, damageRects);
+        if (!egl_.swap(surface, damageRects)) {
+            frameDamage_.invalidate();
+            dirty_ = true;
+        }
     }
     syncText(); cursor();
     if (benchScroll_) benchReport(threadMs() - cpu0, wallMs() - wall0);
@@ -581,8 +618,12 @@ void App::navigate(const std::string &target, bool record) {
     if (page_->id == "desktop") trayStore_.load();
     if (page_->id == "notifications" && notifyStore_.reloadIfChanged()) dirty_ = true;
     if (page_->id == "assign_workspaces") refreshWorkspaceAssignments();
+    if (page_->id == "app_menus") refreshRunningWindows();
+    if (page_->id == "sound") refreshSpatial();
+    if (page_->id == "signin") signin_ = {}, lockQueried_ = false, gdmConfirm_ = false;
     if (page_->id == "capture") refreshCapture(), captureNote_.clear();
     if (page_->id == "permissions") refreshPermissions();
+    netBroker_.show(page_->id == "system_network"), netClear_ = false, snEditing_.clear();
     desktopPageShown(page_->id == "desktop");
     passwordSsid_.clear(); password_.clear(monoMs());
     netCfgPath_.clear(); netCfgDevicePath_.clear(); netCfgError_.clear(); netForgetConfirm_.clear(); netFieldKey_.clear();
@@ -646,10 +687,14 @@ void App::onButton(uint32_t b, bool down, uint32_t serial) {
     dirty_ = true;
     if (down && b == 0x113) { history(-1); return; }
     if (down && b == 0x114) { history(1); return; }
-    if (down && b == Ui::kLeftButton && edges()) { wl_.resize(serial, edges()); return; }
+    if (down && b == Ui::kLeftButton && !access_->acting() && edges()) { wl_.resize(serial, edges()); return; }
     const auto e = down ? ui_.press(b) : ui_.release(b);
     if (down && !e.under("term/")) termFocus_ = false;
     if (termButton(e, b, down)) return;
+    if (plugUi_) {  // a plugin's own page: its controls, and its field lets go of the keyboard for a press elsewhere
+        if (plugUi_->event(e)) { if (down) focus(0); return; }
+        if (down) plugUi_->stopTyping();
+    }
     if (down) {
         if (e.is("titlebar") || e.is("side/drag")) {
             const auto now = monoMs();
@@ -968,6 +1013,7 @@ void App::event(const Event &e) {
     } else if (pointerEvent(e)) {
     } else if (keysEvent(e)) {
     } else if (captureEvent(e)) {
+    } else if (systemNetworkEvent(e)) {
     } else if (permissionsEvent(e)) {
     } else if (timerEvent(e)) {
     } else if (timeEvent(e)) {
@@ -1024,9 +1070,6 @@ void App::event(const Event &e) {
     } else if (e.is("appear/resetMode")) {
         (colorEditDark_ ? appearCfg_.colorOverridesDark : appearCfg_.colorOverridesLight).clear();
         syncAppearanceHsv();
-        saveAppearanceNow();
-    } else if (e.is("exp/skiaui") || e.is("exp/skiaui/sw")) {
-        appearCfg_.experimentalSkiaUi = !appearCfg_.experimentalSkiaUi;
         saveAppearanceNow();
     } else if (e.is("exp/damage") || e.is("exp/damage/sw")) {
         appearCfg_.experimentalDamageOverlay = !appearCfg_.experimentalDamageOverlay;
@@ -1302,6 +1345,8 @@ void App::event(const Event &e) {
             }
         }
     } else if (soundEvent(e)) {
+    } else if (appMenusEvent(e)) {
+    } else if (signinEvent(e)) {
     } else if (assignWorkspacesEvent(e)) {
     }
     syncText();
@@ -1329,20 +1374,29 @@ kit::LineEdit &App::editFor(int f) {
     case 16: return netFieldEdit_;
     case 17: return stSearch_;
     case 18: return cleanupCmdEdit_;
+    case 19: return snEdit_;
     default: return query_;
     }
 }
 void App::syncText() {
     auto &e = editFor(focus_);
-    const kit::Box field = focus_ == 3 ? appIdBox_ : focus_ == 4 ? imeSearchBox_ : focus_ == 6 ? keyCmdBox_ : focus_ == 7 ? calendarNameBox_ : focus_ == 8 ? calendarUrlBox_ : focus_ == 9 ? lockPinBox_ : focus_ == 10 ? lockPwBox_ : focus_ == 11 ? pkgEditBox_ : focus_ == 12 ? wsAssignAppBox_ : focus_ == 13 ? wsAssignTitleBox_ : focus_ == 14 ? captureBox_ : focus_ == 15 ? tzSearchBox_ : focus_ == 16 ? netFieldBoxes_[netFieldKey_] : focus_ == 17 ? stSearchBox_ : focus_ == 18 ? cleanupCmdBox_ : imeAddBox_;
+    const kit::Box field = focus_ == 3 ? appIdBox_ : focus_ == 4 ? imeSearchBox_ : focus_ == 6 ? keyCmdBox_ : focus_ == 7 ? calendarNameBox_ : focus_ == 8 ? calendarUrlBox_ : focus_ == 9 ? lockPinBox_ : focus_ == 10 ? lockPwBox_ : focus_ == 11 ? pkgEditBox_ : focus_ == 12 ? wsAssignAppBox_ : focus_ == 13 ? wsAssignTitleBox_ : focus_ == 14 ? captureBox_ : focus_ == 15 ? tzSearchBox_ : focus_ == 16 ? netFieldBoxes_[netFieldKey_] : focus_ == 17 ? stSearchBox_ : focus_ == 18 ? cleanupCmdBox_ : focus_ == 19 ? snEditBox_ : imeAddBox_;
     const int ax = focus_ == 2 ? int(passwordBox_.x + 12) : focus_ >= 9 ? int(field.x + 12) : focus_ >= 3 ? int(field.x + 40) : 52;
     const int ay = focus_ == 2 ? int(passwordBox_.y + 4) : focus_ >= 3 ? int(field.y + 4) : 80;
     if (focus_ == 11) pkgTextCommit();  // a plugin's text setting is stored as it is typed
     if (focus_ == 16) netFieldCommit();
+    if (stillwater::plugins::draw::TextState ts; !focus_ && plugUi_ && plugUi_->textState(ts)) {
+        input_.textFocus(true, false, ts.surrounding, ts.cursor, int(ts.caret.x), int(ts.caret.y));
+        return;
+    }
     input_.textFocus(focus_ != 0, focus_ == 2, focus_ == 2 ? "" : e.text, focus_ == 2 ? 0 : e.cursor, ax, ay);
 }
 void App::key(uint32_t sym, uint32_t mods, const std::string &utf8) {
     if (termKey(sym, mods, utf8)) return;
+    if (!focus_ && plugUi_ && plugUi_->typing()) {
+        if (!plugUi_->key(sym, mods, utf8) && sym == XKB_KEY_Escape) plugUi_->stopTyping();
+        return;
+    }
     if ((mods & MS_MOD_ALT) && sym == XKB_KEY_Left) { history(-1); return; }
     if ((mods & MS_MOD_ALT) && sym == XKB_KEY_Right) { history(1); return; }
     if ((mods & MS_MOD_CTRL) && (sym == XKB_KEY_f || sym == XKB_KEY_F)) { focus(1); query_.all = true; return; }
@@ -1369,6 +1423,7 @@ void App::key(uint32_t sym, uint32_t mods, const std::string &utf8) {
         else if (focus_ == 12) { wsAssignAppEdit_.clear(monoMs()); wsAssignDraftLabel_.clear(); focus(0); }
         else if (focus_ == 13) { wsAssignTitleEdit_.clear(monoMs()); focus(0); }
         else if (focus_ == 14) { captureEdit_.clear(monoMs()); focus(0); }
+        else if (focus_ == 19) netEdit("", "");
         else if (focus_ == 15) { tzSearch_.clear(monoMs()); focus(0); }
         else if (focus_ == 16) { netFieldCommit(); focus(0); }
         else if (focus_ == 17) { stSearch_.clear(monoMs()); focus(0); }
@@ -1403,6 +1458,7 @@ void App::key(uint32_t sym, uint32_t mods, const std::string &utf8) {
         else if (focus_ == 11) focus(0);
         else if (focus_ == 12 || focus_ == 13) event({Event::Click, "assign/add"});
         else if (focus_ == 14) event({Event::Click, "capture/add"});
+        else if (focus_ == 19) netEditSave();
         else if (focus_ == 16) event({Event::Click, "net/cfg/save"});
         else if (focus_ == 4) {}
         else { const auto results = filter(query_.text); if (!results.empty()) { const auto *p = results[size_t(std::clamp(searchIndex_, 0, int(results.size()) - 1))]; const auto s = sectionFor(*p, query_.text); navigate(p->id + (s.empty() ? "" : "#" + s)); } }
@@ -1412,9 +1468,13 @@ void App::key(uint32_t sym, uint32_t mods, const std::string &utf8) {
     if (!focus_) return;
     auto &e = editFor(focus_);
     const auto old = e.text;
+    const bool paste = ((mods & MS_MOD_CTRL) && (sym == XKB_KEY_v || sym == XKB_KEY_V)) || ((mods & MS_MOD_SHIFT) && sym == XKB_KEY_Insert);
     // The PIN takes digits only, up to 8.
     if (focus_ == 9 && !utf8.empty() && static_cast<unsigned char>(utf8[0]) >= 32 && (utf8.size() != 1 || utf8[0] < '0' || utf8[0] > '9' || e.text.size() >= 8)) return;
-    if (!(mods & (MS_MOD_CTRL | MS_MOD_ALT | MS_MOD_LOGO)) && !utf8.empty() && static_cast<unsigned char>(utf8[0]) >= 32 && utf8[0] != 127) e.insert(utf8, monoMs());
+    if (paste) {
+        const std::string t = focus_ == 9 ? "" : pasteLine();
+        if (!t.empty()) e.insert(t, monoMs());
+    } else if (!(mods & (MS_MOD_CTRL | MS_MOD_ALT | MS_MOD_LOGO)) && !utf8.empty() && static_cast<unsigned char>(utf8[0]) >= 32 && utf8[0] != 127) e.insert(utf8, monoMs());
     else e.key(sym, mods, monoMs());
     if (focus_ == 1 && old != e.text) { searchIndex_ = 0; sideScroll_ = 0; }
     if (focus_ == 5 && old != e.text) imeNote_.clear();
@@ -1432,6 +1492,7 @@ void App::scroll(double pixels, int value120, uint32_t source, bool stop) {
         return;
     }
     if (ui_.under(kWheel) != "content") return;
+    if (!stop && plugUi_ && plugUi_->scroll(float(px_), float(py_), float(amount))) { dirty_ = true; return; }
     if (!stop) {
         velocity_ = 0; scrollTarget_ = std::clamp(scrollTarget_ + float(amount), 0.f, maxScroll_);
         if (touch) {
@@ -1879,6 +1940,79 @@ void App::followCompositorDark() {
     bloomTabDark_ = bloomSavedDark_ = dark;
     syncAppearanceHsv();
     dirty_ = true;  // app_theme.json follows from settingsd; the theme stamp reloads it
+}
+
+stillwater::svc::InternalMenuState App::buildInternalMenuState() const {
+    using stillwater::svc::InternalMenuAction;
+    using stillwater::svc::InternalMenuGroup;
+    using stillwater::svc::InternalMenuState;
+    InternalMenuState st;
+    st.pid = uint32_t(::getpid());
+    st.app = "stillwater-settings";
+    st.context = "settings";
+    st.title = page_ ? page_->title : "Settings";
+    st.filter.supported = true;
+    st.filter.value = query_.text;
+    st.filter.placeholder = "Search settings…";
+
+    // One menu group per Settings section group (including dynamically registered plugin pages).
+    for (const Group &g : groups()) {
+        InternalMenuGroup mg;
+        mg.title = g.title;
+        for (const Page &p : g.pages) {
+            InternalMenuAction a;
+            a.id = "page/" + p.id;
+            a.label = p.title;
+            a.icon = p.icon;
+            a.toggleState = (&p == page_) ? 1 : -1;
+            mg.items.push_back(std::move(a));
+        }
+        if (!mg.items.empty()) st.menus.push_back(std::move(mg));
+    }
+
+    InternalMenuGroup view;
+    view.title = "View";
+    view.items.push_back({"search/focus", "Search settings…", "search", "Ctrl+F"});
+    if (!query_.text.empty()) {
+        view.items.push_back({"search/clear", "Clear search", "filter_alt_off", ""});
+    }
+    InternalMenuAction sep;
+    sep.separator = true;
+    view.items.push_back(sep);
+    view.items.push_back({"view/sidebar", sidebarOpen_ ? "Hide sidebar" : "Show sidebar",
+                          sidebarOpen_ ? "left_panel_close" : "left_panel_open", ""});
+    view.items.push_back({"view/close", "Close Settings", "close", ""});
+    st.menus.push_back(std::move(view));
+    return st;
+}
+
+void App::runInternalMenuAction(const std::string &id) {
+    if (id.rfind("page/", 0) == 0) {
+        navigate(id.substr(5));
+        dirty_ = true;
+        return;
+    }
+    if (id == "search/focus") {
+        focus(1);
+        query_.all = true;
+        dirty_ = true;
+        return;
+    }
+    if (id == "search/clear") {
+        query_.clear(monoMs());
+        searchIndex_ = 0;
+        dirty_ = true;
+        return;
+    }
+    if (id == "view/sidebar") {
+        sidebarOpen_ = !sidebarOpen_;
+        dirty_ = true;
+        return;
+    }
+    if (id == "view/close") {
+        wl_.running = false;
+        return;
+    }
 }
 
 }

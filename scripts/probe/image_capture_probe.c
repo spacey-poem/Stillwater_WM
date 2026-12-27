@@ -2,6 +2,8 @@
 //
 //   image_capture_probe globals
 //       which capture globals this client sees (one name a line).
+//   image_capture_probe list
+//       the windows the toplevel list names (app id, title).
 //   image_capture_probe output OUT.ppm [FRAMES]
 //   image_capture_probe window APP_ID OUT.ppm [FRAMES]
 //       capture the first output / the window with that app id; FRAMES frames one after the
@@ -214,6 +216,10 @@ int main(int argc, char **argv) {
     wl_display_roundtrip(dpy);
     wl_display_roundtrip(dpy);
     if (list_globals) return 0;
+    if (!strcmp(mode, "list")) {
+        for (int i = 0; i < ntls; ++i) printf("%s\t%s\n", tls[i].app_id, tls[i].title);
+        return 0;
+    }
     if (!copy_mgr || !out_src_mgr || !tl_src_mgr || !shm || !output) return printf("missing globals\n"), 2;
 
     struct ext_image_capture_source_v1 *src = NULL;

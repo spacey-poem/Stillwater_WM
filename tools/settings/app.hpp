@@ -4,12 +4,15 @@
 #include "appearance_prefs.hpp"
 #include "blur_trace.hpp"
 #include "display_prefs.hpp"
+#include "net_broker.hpp"
 #include "net_usage.hpp"
 #include "screen_usage.hpp"
 #include "power_prefs.hpp"
 #include "settingsd_client.hpp"
 #include "fan_curve.hpp"
 #include "plugin_registry.hpp"
+#include "plugin_ui.hpp"
+#include "plugins/fetch.hpp"
 #include "plugins/package.hpp"
 #include "video/player_prefs.hpp"
 #include "wl/display.hpp"
@@ -20,9 +23,12 @@
 #include "plugins/lang_config.hpp"
 #include "pointer_prefs.hpp"
 #include "shortcut_keys.hpp"
+#include "ui/a11y/access_window.hpp"
 #include "ui/kit/controls.hpp"
 #include "ui/kit/frame_damage.hpp"
 #include "ui/kit/terminal.hpp"
+#include "services/app_automation.hpp"
+#include "services/internal_menu_client.hpp"
 #include "services/apps.hpp"
 #include "services/notify_store.hpp"
 #include "services/tray_store.hpp"
@@ -78,6 +84,7 @@ private:
     void terminalOverlay();
     void termStart();
     void openTerminal(const std::string &command = {});
+    std::string pasteLine();
     bool termButton(const kit::Event &e, uint32_t b, bool down);
     bool termKey(uint32_t sym, uint32_t mods, const std::string &utf8);
     bool termWheel(double pixels, int value120, uint32_t source);
@@ -91,6 +98,23 @@ private:
                        const std::string &devicePath, bool isWifi);
     void drawNetConfigPanel(float x, float &y, float w);
     void dataUsage(float x, float &y, float w);
+    // pages/system_network.cpp: Connections > Stillwater network (the network broker's log and switches).
+    void systemNetworkPage(float x, float &y, float w);
+    bool systemNetworkEvent(const kit::Event &e);
+    void netWhoRow(const std::string &who, const std::string &icon, const std::string &what, float x, float &y, float w);
+    std::string netWho(const std::string &who) const;
+    NetBroker netBroker_;
+    NetBrokerView netView_;
+    std::string netRange_ = "1", netOpen_;  // the days shown; whose hosts are shown
+    uint64_t netConn_ = 0;                  // the connection whose details are
+    bool netMore_ = false, netClear_ = false;
+    float netCardH_[4] = {};
+    void netWays(const std::string &who, float x, float &y, float w);
+    void netEdit(const std::string &what, const std::string &text);  // opens the field for "route/<who>" or "replace/<endpoint>" ("": closes)
+    void netEditSave();
+    kit::LineEdit snEdit_;      // focus 19
+    kit::Box snEditBox_;
+    std::string snEditing_, snSent_;  // what the field is for; the request that waits for its answer
     sk_sp<SkImage> appIcon(const std::string &iconPath, int &budget);
     void appearance(float x, float &y, float w);
     void syncAppearanceHsv();
@@ -200,6 +224,10 @@ private:
     bool timerEvent(const kit::Event &e);
     void sound(float x, float &y, float w);
     bool soundEvent(const kit::Event &e);
+    // Sound follows windows: the shell's (myshell-wm.sock GET_SPATIAL), asked again while the page shows.
+    void soundWindows(float x, float &y, float w);
+    void refreshSpatial() { spatialAsk("GET_SPATIAL"); }
+    void spatialAsk(const std::string &line);
     bool soundSlider(const kit::Event &e, bool commit);
     void player(float x, float &y, float w);
     void startup(float x, float &y, float w);
@@ -209,9 +237,23 @@ private:
     bool fingerprintEvent(const kit::Event &e);
     void fingerprintTake();                               // fpWorker_'s events (its fd in run()'s poll)
     void fingerprintHelp(float x, float &y, float w);     // where it works, trouble with the reader
+    bool pkexecStart(const std::vector<std::string> &argv, std::string &error);  // one at a time: fpPamPid_
     void fingerprintPamRun(bool on);                      // pkexec the tool that turns pam_fprintd on/off
     void fingerprintPamDone();                            // its pidfd in run()'s poll
+    void lockReturnToGdm();                               // the older compositor account's session only
+    // pages/signin.cpp: Privacy & security > Login screen.
+    struct SigninState {
+        bool asked = false, known = false, boots = false, apart = false;  // known: the setup tool answered
+        std::string tool, manager, missing, running = "no";               // running: no | try | boot
+    } signin_;
+    bool signinStale_ = false;    // a command runs in the terminal
+    void signinQuery();
+    void signinTerminal();
+    void signinPage(float x, float &y, float w);
+    bool signinEvent(const kit::Event &e);
     void lockQuery();
+    void lockLooks(float x, float &y, float w);
+    void lockUse(const std::string &key);
     void options(float x, float &y, float w);
     void calendars(float x, float &y, float w);
     // pages/capture.cpp: Screen capture (GET_CAPTURE, SET_CAPTURE_APPS, STOP_SHARING).
@@ -254,6 +296,14 @@ private:
     void assignWorkspaces(float x, float &y, float w);
     bool assignWorkspacesEvent(const kit::Event &e);
     void refreshWorkspaceAssignments();
+    void refreshRunningWindows();  // GET_WINDOWS -> wsRunningWindows_ (and the app catalog's poll)
+    // pages/app_menus.cpp: Automation > App menus.
+    void appMenusPage(float x, float &y, float w);
+    bool appMenusEvent(const kit::Event &e);
+    stillwater::svc::AppAutomationConfig appAutomation_;
+    stillwater::svc::InternalMenuClient wmMenu_;
+    stillwater::svc::InternalMenuState buildInternalMenuState() const;
+    void runInternalMenuAction(const std::string &id);  // [AppAutomation] in TelemetryService.conf
     void saveWorkspaceAssignmentsNow();
     void pluginsPage(float x, float &y, float w);
     bool pluginsEvent(const kit::Event &e);
@@ -270,6 +320,9 @@ private:
     void pkgList(float x, float &y, float w);
     void pkgDetailPage(float x, float &y, float w);
     void pkgSchemaPage(float x, float &y, float w);
+    void pkgDownloads(const stillwater::plugins::Manifest &m, float x, float &y, float w);
+    bool pkgDownloadEvent(const std::string &what, const std::string &tail);  // what: get, cancel, remove, source, license
+    void pkgFetched();  // fetch_ got further, or ended (pickerFd_)
     bool pkgEvent(const kit::Event &e);
     bool pkgSlider(const kit::Event &e, bool commit);
     bool pkgTextPress(const kit::Event &e);
@@ -281,6 +334,8 @@ private:
     std::map<std::string, std::unique_ptr<stillwater::plugins::SettingsStore>> pkgSettings_;  // by package id
     std::map<std::string, double> pkgDrag_;  // "<id>/<key>": a slider's value while dragged
     std::string pkgStamp_;
+    std::unique_ptr<stillwater::plugins::Fetch> fetch_;  // the download that runs: one at a time
+    std::map<std::string, std::string> fetchFailed_;     // "<package>/<download>": why the last try did
     std::string pkgDetail_;   // the plugin whose details the Plugins page shows ("" the list)
     std::string pkgConsent_;  // the plugin whose permissions are being asked
     std::string pkgConfirm_;  // "clear/<id>" | "remove/<id>": the second click does it
@@ -303,10 +358,10 @@ private:
     void desktopPageShown(bool shown);
     void refreshDesktopWm();
     void desktopIcons(float x, float &y, float w);
-    void desktopWorkspaces(float x, float &y, float w);
     void desktopDock(float x, float &y, float w);
     void barShortcuts(float x, float &y, float w);  // Desktop > Bar shortcuts (pages/packages.cpp)
     void setBarPin(const std::string &id, bool pinned);
+    void statusIcons(float x, float &y, float w);
     void desktopOsd(float x, float &y, float w);
     void desktopStepCard(int kind, float x, float &y, float w);
     void desktopSendOsdPlace();
@@ -380,6 +435,19 @@ private:
     // The timer editor (one setting at a time; empty key: closed).
     std::string timerKey_;
     int timerValue_ = 0, timerForMin_ = 60, timerDays_ = 127, timerStartMin_ = 18 * 60;
+    struct SpatialApp {
+        std::string id, name, note;
+        bool out = false, playing = false;
+        bool operator==(const SpatialApp &) const = default;
+    };
+    struct SpatialState {
+        bool there = false, speakers = false, headphones = false, installed = false;  // there: a shell that knows of it answered
+        bool onHeadphones = false, follows = false;                                  // what is in use, and whether it is on there
+        std::string fault;                                                           // why not on headphones
+        int strength = 100, away = 6, room = 60;
+        std::vector<SpatialApp> apps;
+        bool operator==(const SpatialState &) const = default;
+    } spatial_;
     std::string soundDragId_;
     int soundDragValue_ = 0;
     bool timerRepeat_ = false;
@@ -395,7 +463,7 @@ private:
     kit::LineEdit lockPin_, lockPw_;  // focus 9, 10
     kit::Box lockPinBox_, lockPwBox_;
     int lockPinSet_ = -1, autologin_ = -1;
-    bool lockAdmin_ = false, lockQueried_ = false, lockNoteOk_ = false, gdmConfirm_ = false;
+    bool lockQueried_ = false, lockNoteOk_ = false, gdmConfirm_ = false;
     bool lockGreeter_ = false;  // this session is MyShell's own account (the greeter), not a person's own login
     std::string lockNote_;
     // Fingerprint (fprintd, util/fprint.hpp): the reader, this user's prints, an enrollment.
@@ -426,7 +494,9 @@ private:
     std::string desktopDragKey_;
     bool desktopLoaded_ = false;
     // Workspaces, Dock, OSD (the compositor's over myshell-wm.sock; the rest TelemetryService.conf)
-    int wsMax_ = 2, wsSpawn_ = 1, dockWidth_ = 42;
+    int dockWidth_ = 42;
+    int sideIcon_ = 0;    // the side bar's app icons (px); 0: as below
+    int islandIcon_ = 0;  // the islands' app icons (px); 0: an interface layer that doesn't know them
     std::string shellLayout_ = "sidebar";
     std::string sideStyle_ = "islands";  // the sidebar layout's look: islands | bar (SET_SIDEBAR_STYLE)
     std::string barEdge_ = "right";      // the sidebar bar's edge: right | left
@@ -437,14 +507,28 @@ private:
         std::string package, packageName;  // the plugin it comes from
         bool sealed = false;               // can't see the person's apps or theme (docs/plugins.md "Sealed bars")
         int thickness = 0, min = 16, max = 160;
+        bool floats = false;               // it can: SET_BAR_STYLE_FLOAT
+        bool flights = false;              // it draws windows' minimize and restore: SET_BAR_STYLE_SHRINK
     };
     std::vector<BarStyleChoice> barStylesInstalled_;
     int barStyleHeight_ = 0;  // the plugin style in force's height (EVENT:BAR_STYLE_HEIGHT; 0: none)
+    bool barStyleShrink_ = false;  // windows shrink straight to their icon instead (EVENT:BAR_STYLE_SHRINK)
+    bool barStyleFloat_ = false;  // and whether it floats (EVENT:BAR_STYLE_FLOAT)
     bool pluginBarInUse() const { return barStyle_.rfind("ext-", 0) == 0; }
-    void desktopPluginBars(float x, float &y, float w);
+    // Desktop > Bar (pages/desktop.cpp): every bar in a list, and under it a space for the one in use: the built-in's rows,
+    // or a plugin's own page (plugUi_), or Settings' rows for it.
+    void desktopBuiltinBar(float x, float &y, float w);
+    void desktopPluginBar(const BarStyleChoice &s, float x, float &y, float w);
+    // A package's own page (parts.settings) at x, y: false when it can't be shown (plugUiError_ says why).
+    bool plugUi(const stillwater::plugins::Package &p, const std::string &page, float x, float &y, float w);
+    std::unique_ptr<PluginUi> plugUi_;  // one at a time: gone once a frame doesn't show it
+    bool plugUiFrame_ = false;          // it asked for a frame during the paint
+    std::string plugUiKey_;             // what it is: the package, its version and file, the page
+    std::string plugUiError_;           // why it can't be shown
     std::string barStyle_;
     int osdKey_ = 60, osdLeft_ = -1, screenW_ = 1920;
-    bool osdPreviewWanted_ = true, osdPreviewOn_ = false;
+    bool osdAlignToKeys_ = false;  // [Osd] alignToKeys: above a Chromebook's keys, else centred
+    bool osdPreviewWanted_ = false, osdPreviewOn_ = false;
     std::vector<std::pair<int, int>> osdSteps_[3];  // {upTo, step}
     int64_t desktopConfStamp_ = -1;
     std::vector<std::string> barPins_;  // [TopBar] quickPins, re-read with the rest of the file
@@ -486,6 +570,7 @@ private:
     int arrangeX_ = 0, arrangeY_ = 0;
     bool arrangeMoved_ = false;
     void displayArrangement(float x, float &y, float w);
+    static float displayWindowsHeight(const MonitorInfo &m, float w);
     void displayWindowsRow(const MonitorInfo &m, float x, float &y, float w);  // how many windows it tiles
     void commitArrangement();
     MonitorInfo *activeMonitor();
@@ -517,6 +602,10 @@ private:
     std::vector<stillwater::plugins::ResolvedInputSource> langSources_;
     std::vector<stillwater::plugins::ResolvedUiLanguage> uiLangs_;
     void langRefresh();
+    std::string imeLang_;  // whose words the IME page shows ("en"); "" until chosen: the active input's
+    std::vector<std::pair<std::string, stillwater::plugins::ResolvedInputSource>> imeLanguages();  // name, the input that stands for it
+    void imeLanguageSync();
+    void imeSharing(float x, float &y, float w);
     kit::LineEdit imeSearch_, imeAdd_;
     kit::Box imeSearchBox_, imeAddBox_;
     kit::LineEdit tzSearch_;
@@ -533,6 +622,9 @@ private:
     kit::Box calendarNameBox_, calendarUrlBox_;
     std::string imeNote_;  // the last add's outcome under the add box
     bool imeNoteOk_ = false;
+    size_t imeChromeIdx_ = 0;
+    std::string imeChromeNote_;
+    bool imeChromeOk_ = false;
     InputPrefs pointerPrefs_;
     GameKeys gameKeys_;  // Keyboard > Typing's games card (GET_GAME_KEYS)
     bool pointerReached_ = true;
@@ -578,6 +670,10 @@ private:
     std::thread thumbThread_;
     stillwater::ui::Theme theme_;
     kit::Ui ui_;
+    // The accessibility bus (access.cpp): what the window shows, and presses from there.
+    std::unique_ptr<stillwater::ui::AccessWindow> access_;
+    void accessStart();
+    bool accessOwn(const stillwater::ui::AccessServer::Request &r, const kit::AccessNode &n);
     kit::FrameDamage frameDamage_;
     const Page *page_ = nullptr;
     std::vector<std::string> history_;

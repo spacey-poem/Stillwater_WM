@@ -1,7 +1,7 @@
 // The session's polkit authentication agent, served by the plugin itself (sd-bus),
 // in place of the shell's PolkitAgent (MyShell repo system/polkitagent.cpp, PolkitQt1).
 // polkitd calls BeginAuthentication on it when something needs a password (pkexec, disk
-// mounts, system settings); the UI (ui/polkit_ui.hpp) asks for it, and the answer goes to
+// mounts, system settings); the UI (shell_ui/prompts/polkit_ui.hpp) asks for it, and the answer goes to
 // polkit-agent-helper-1, the setuid helper every agent uses: it talks PAM and, on
 // success, tells polkitd itself.
 //
@@ -82,13 +82,17 @@ public:
     // Try to register again now and every 250 ms for 3 s: the agent that held the session
     // (the shell's) has just gone. Otherwise it tries every 2 s while it isn't registered.
     void retryNow();
+    // While held no request is shown and none is begun (its helper would take the fingerprint reader
+    // and the camera): the lock is up, or somebody else has the screen. The one on screen goes back
+    // to the head of the queue; all of them come up when it's over.
+    void hold(bool on);
 
     // Everything a request carries, as the bus delivers it (also the tests').
     struct Request;
 
 private:
     struct Cmd {
-        enum Kind { Submit, Cancel, Select, Retry } kind = Submit;
+        enum Kind { Submit, Cancel, Select, Retry, Hold } kind = Submit;
         std::string text;
         int index = 0;
     };

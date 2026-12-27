@@ -1,0 +1,13 @@
+{
+  "id": "dev.stillwater.folder-cards",
+  "name": "Folder Cards",
+  "version": "0.1.0",
+  "sdk": "^1.0",
+  "author": "Stillwater",
+  "description": "Sandboxed pure-Rust folder cards (code project build/run + git safety checks, and Wine/Proton prefix inspector) running lazily on a worker thread over scoped directory handles.",
+  "icon": "code",
+  "enabledByDefault": true,
+  "parts": { "archive": "folder-cards.wasm" },
+  "memoryMiB": 64,
+  "callMs": 15000
+}

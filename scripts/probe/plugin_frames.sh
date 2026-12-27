@@ -5,7 +5,7 @@
 # that both are kept for the next start), its controls in the areas, maximize from the button and
 # a double click on the header, and the close button. Answers and screenshots in /tmp/msc-plugin-frames/.
 #   scripts/probe/plugin_frames.sh [PLUGIN.so]
-# Needs target/release/myshell-core, target/release/libstillwater_wasm.so,
+# Needs target/release/stillwater-core, target/release/libstillwater_wasm.so,
 # build/tools/app-host/stillwater-app and the example built (sdk/examples/app-frames/build.sh).
 set -euo pipefail
 root="$(cd "$(dirname "$0")/../.." && pwd)"

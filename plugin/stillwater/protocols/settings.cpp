@@ -107,11 +107,11 @@ bool Interface::screensaverRequest(ms_handle obj, uint32_t uid, uint32_t opcode,
     return true;
 }
 
-// Only the account on screen keeps it awake (and the plugin's own video player while it plays);
+// Only the account on screen keeps it awake;
 // called on any change, an object's end and an account switch.
 void Interface::updateIdleInhibit() {
     const uint32_t owner = ownerUid();
-    const bool on = videoHoldsScreen() || std::any_of(screensaverInhibit_.begin(), screensaverInhibit_.end(), [&](auto &e) { return e.second == owner; });
+    const bool on = std::any_of(screensaverInhibit_.begin(), screensaverInhibit_.end(), [&](auto &e) { return e.second == owner; });
     if (on == idleInhibited_) return;
     idleInhibited_ = on;
     host.idleInhibit(on);
@@ -214,8 +214,7 @@ void Interface::settingsRequest(ms_handle, uint32_t opcode, const Args &a) {
         setShadowHeights(a.u(0), a.u(1));
         return;
     case kSetDecorationPalette:  // island_argb, text_argb
-        argbOf(a.u(0), decoIsland_);
-        for (auto &[id, w] : world.windows) applyDecoration(w);
+        decorationsThemed();  // (the bars go by the theme's file)
         return;
     case kSetEdgeBloom:  // strength_pct, size_px, tail_pct
         look_.rim.bloom_strength = std::min<uint32_t>(a.u(0), 300) / 100.0f;
@@ -265,9 +264,9 @@ void Interface::setColorAdjustment(uint32_t temperatureK, uint32_t contrastPct, 
     adj.gamma = pct(gammaPct, 50, 200);
     adj.invert = invert;
     // The core resamples to each CRTC's own LUT size.
-    const int outputs = host.outputGamma(colorAdjustmentRamp(adj, 1024));
+    host.outputGamma(colorAdjustmentRamp(adj, 1024));
     host.info("colour adjustment " + std::to_string(adj.temperatureK) + "K contrast " + std::to_string(contrastPct) + "% gamma " +
-              std::to_string(gammaPct) + "% invert " + std::to_string(adj.invert) + ": " + std::to_string(outputs) + " output(s)");
+              std::to_string(gammaPct) + "% invert " + std::to_string(adj.invert));
 }
 
 // The window and popout heights (percent), and everything placed by them.
@@ -445,6 +444,7 @@ void Interface::appearanceApply(bool force) {
     if (!force && m == appearanceMtime_ && dark == appearanceDark_) return;
     if (m < 0 && !force) return;  // no file (yet): the defaults stand as the core has them
     appearanceMtime_ = m;
+    spatialPrefsLoad();
     osdPrefsLoad();  // [Osd]: the OSD's place and the keys' step curves (policy/keys.cpp)
     const AppearanceFile f = appearanceRead();
     const AppearanceFile o = appearanceLast_;  // a copy: appearanceLast_ takes the new values below

@@ -60,6 +60,9 @@ struct ResolvedUiLanguage {
 
 // Built-in default input source ("default" -> English (US), current system XKB + prebuilt autocorrect).
 ResolvedInputSource defaultInputSource();
+// What the default source, the built-in, corrects with: English data that comes with the system and is no package's, so it
+// is there whatever is installed. False when it isn't. `dir`: its folder, what the paths are relative to.
+bool defaultAutocorrect(std::string &dir, LanguageAutocorrectDecl &ac);
 // Built-in default UI language ("default" -> English (US) built-in strings).
 ResolvedUiLanguage defaultUiLanguage();
 

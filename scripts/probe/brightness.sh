@@ -10,7 +10,7 @@
 # Needs target/release/stillwater-core and build/cpp-install's stillwater-settings (optional).
 set -euo pipefail
 root="$(cd "$(dirname "$0")/../.." && pwd)"
-plugin="${1:-$root/build/cpp-install/plugin/stillwater/libstillwater-interface.so}"
+plugin="${1:-$root/build/plugin/stillwater/libstillwater-interface.so}"
 settings="$root/build/cpp-install/tools/settings/stillwater-settings"
 fake="$(mktemp -d)"
 trap 'rm -rf "$fake"' EXIT

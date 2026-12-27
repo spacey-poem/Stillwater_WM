@@ -4,7 +4,7 @@
 # dev.example.jotter (the scratchpad's app under another id), whose shortcut's icon is a picture in
 # its package (assets/jotter.svg). A third, dev.example.sneaky, points its icon at a symlink out of
 # the package: refused, drawn as "extension". Checks: the icons the bar draws, each pinned
-# shortcut's bar key, a click on the jotter's button opening its app, the control centre's tiles.
+# shortcut's bar key, a click on the jotter's button opening its app, the shortcuts' tiles.
 # Answers and screenshots in /tmp/msc-shortcut-icon/.
 #   scripts/probe/plugin_shortcut_icon.sh [PLUGIN.so]
 set -euo pipefail
@@ -72,13 +72,13 @@ shot opened
 echo "--- again: closes"
 click \$((bx + bw / 2)) \$((by + bh / 2))
 sleep 2
-echo "--- the control centre (screenshot control.png)"
-m plugin skiabar control
+echo "--- the shortcuts (screenshot control.png)"
+m plugin skiabar shortcuts
 sleep 1
 } >>\$run/answers.txt 2>&1
 shot control
 {
-m plugin skiabar control close
+m plugin skiabar shortcuts close
 echo "--- jotter disabled: no icon, no key"
 m plugin pkg disable dev.example.jotter
 sleep 1

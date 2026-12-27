@@ -197,6 +197,16 @@ pub struct FrameStats {
     pub gpu_window_ms: f32,
     pub gpu_otherfx_ms: f32,
     pub gpu_other_ms: f32,
+    /// Frames of a monitor covered by a full-screen window, and how each got there: its own buffer
+    /// (`direct`), or drawn, by why: something over it, the pointer, a format or layout the monitor
+    /// can't read, refused by it, anything else.
+    pub full_screen: u32,
+    pub direct: u32,
+    pub drawn_over: u32,
+    pub drawn_pointer: u32,
+    pub drawn_format: u32,
+    pub drawn_refused: u32,
+    pub drawn_other: u32,
 }
 
 /// Shell -> compositor.
@@ -236,14 +246,34 @@ pub enum Request {
     PluginAxis { dy: f64, v120: i32, source: u32 },
     /// Moves the pointer to (x, y) on the primary output and optionally
     /// presses/releases the left button, as real input (for testing headless).
-    TestPointer { x: f64, y: f64, button: Option<bool> },
+    TestPointer {
+        x: f64,
+        y: f64,
+        button: Option<bool>,
+        /// The right button, not the left.
+        #[serde(default)]
+        right: bool,
+    },
     /// An evdev key pressed or released for the focused client, past every
     /// binding (for testing headless: typing into a lock screen).
     TestKey { code: u32, pressed: bool },
+    /// Someone is here: counts as input for the idle timers (ext-idle-notify) and
+    /// wakes DPMS-off outputs, nothing more (the face check before the dim).
+    Activity,
+    /// A light of the machine's (`subsystem`: "backlight" or "leds"; its name in /sys/class): through
+    /// logind, which lets the session with the seat. With a core that is the display manager that is the
+    /// core's, not the person's; for who is on screen.
+    Backlight { subsystem: String, name: String, value: u32 },
     /// An evdev key pressed or released the whole way a keyboard's goes:
     /// the Caps Lock key's role, sticky modifiers, the plugin, the bindings,
     /// then the client (for testing headless).
-    RealKey { code: u32, pressed: bool },
+    /// `made_up`: as from a device made through /dev/uinput (secure_input.rs).
+    RealKey {
+        code: u32,
+        pressed: bool,
+        #[serde(default)]
+        made_up: bool,
+    },
     /// Where a popout's hero box grows from when the next layer surface with
     /// this namespace maps (and shrinks back to when it closes).
     HeroOrigin { namespace: String, rect: Rect },

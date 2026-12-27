@@ -1,0 +1,70 @@
+#!/bin/bash
+# The core as the display manager (docs/split-plan.md, sections 15 and 16), as an account that is nobody's: it draws, takes
+# the input and shows the login screen; who signs in has a session of their own (myshell-userswitchd's PERSON). Nothing of a
+# person's is loaded here.
+#   stillwater-display             the core; systemd starts it again (stillwater-display.service, `display try`)
+#   stillwater-display --check     is all there that this account needs? (stillwater-system-setup asks before the screen changes)
+#   stillwater-display --session   from GDM or SDDM, which signs this account in at the start (`display on`): the same, started
+#                                  again here if it crashes. Five times in a minute and it gives up: their login screen comes
+set -u
+bin="@BINDIR@"
+lib="@PREFIX@/lib"
+lock="$lib/stillwater-core/bin"
+# (Programs are run, not read: stillwater-interface is closed to readers, mode 711.)
+for f in "$bin/stillwater-core" "$bin/stillwater-interface" "$bin/stillwater-person" "$lock/stillwater-lock"; do
+    [ -f "$f" ] && [ -x "$f" ] || { echo "stillwater-display: can't run $f (./install.sh)" >&2; exit 78; }
+done
+for f in "$lib/stillwater/libstillwater-relay.so" "$lib/stillwater/libstillwater-interface.so"; do
+    [ -r "$f" ] || { echo "stillwater-display: can't read $f (./install.sh)" >&2; exit 78; }
+done
+
+case ${1:-} in
+--check) exit 0 ;;
+--session)
+    [ "$(id -un)" = stillwater ] || { echo "stillwater-display: only for the account stillwater" >&2; exit 78; }
+    if [ -z "${STILLWATER_DISPLAY_LOGGED:-}" ] && command -v systemd-cat >/dev/null; then
+        export STILLWATER_DISPLAY_LOGGED=1
+        exec systemd-cat -t stillwater-display "$0" --session
+    fi
+    # GDM waits for a session to say it has started, else its own login screen comes up over this one.
+    busctl --system --timeout=2 call org.gnome.DisplayManager /org/gnome/DisplayManager/Manager \
+        org.gnome.DisplayManager.Manager RegisterSession >/dev/null 2>&1
+    # The boot splash quits some seconds after an autologin, and the kernel's console may take the screen with it: for the
+    # first 40 s it is taken straight back.
+    if [ -n "${XDG_SESSION_ID:-}" ]; then
+        (
+            for _ in $(seq 80); do
+                sleep 0.5
+                [ "$(loginctl show-session "$XDG_SESSION_ID" -p Active --value 2>/dev/null)" = no ] &&
+                    loginctl activate "$XDG_SESSION_ID" 2>/dev/null && echo "the screen was taken from this session at the start (boot splash?): switched back"
+            done
+        ) </dev/null &
+        guard=$!
+    fi
+    core=""
+    trap 'kill $core ${guard:-} 2>/dev/null; wait $core 2>/dev/null; exit 0' TERM INT HUP
+    fails=0 since=$SECONDS
+    while :; do
+        "$0" --again & core=$!
+        wait $core; rc=$?
+        if [ $rc -eq 0 ] || [ $rc -eq 78 ]; then break; fi
+        if [ $((SECONDS - since)) -gt 60 ]; then fails=0 since=$SECONDS; fi
+        fails=$((fails + 1))
+        echo "the core ended ($rc), $fails in a minute"
+        [ $fails -ge 5 ] && break
+        sleep 1
+    done
+    kill ${guard:-} 2>/dev/null
+    exit $rc ;;
+--again)
+    # Frames before builds, as the unit's Nice=: rtkit gives it to this process, which becomes the core.
+    chrt --other --reset-on-fork -p 0 $$ 2>/dev/null &&
+        busctl --system --timeout=2 call org.freedesktop.RealtimeKit1 /org/freedesktop/RealtimeKit1 \
+            org.freedesktop.RealtimeKit1 MakeThreadHighPriorityWithPID tti -- $$ $$ -15 >/dev/null 2>&1 ;;
+esac
+
+export PATH="$lock:$PATH" MYSHELL_LOCK_BIN="$lock/stillwater-lock"
+export STILLWATER_DISPLAY=1 STILLWATER_INTERFACE="$lib/stillwater/libstillwater-interface.so" STILLWATER_INTERFACE_HOST="$bin/stillwater-interface"
+export XDG_CURRENT_DESKTOP=MyShellCore:MyShell
+unset WAYLAND_DISPLAY DISPLAY
+exec "$bin/stillwater-core" --tty --plugin "$lib/stillwater/libstillwater-relay.so"

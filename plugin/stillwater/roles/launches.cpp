@@ -114,7 +114,7 @@ Interface::LaunchMatch Interface::takeLaunch(const Window &w) {
         for (PendingLaunch &l : pendingLaunches_)
             if (&l != hit && named(l)) hit = &l;
     if (!hit)
-        if (const std::string sandboxApp = lower(host.windowSandbox(w.id).appId); !sandboxApp.empty())
+        if (const std::string sandboxApp = lower(Host::sandboxOf(w.sandbox).appId); !sandboxApp.empty())
             for (PendingLaunch &l : pendingLaunches_)
                 if (std::find(l.appIds.begin(), l.appIds.end(), sandboxApp) != l.appIds.end()) hit = &l;
     if (!hit)
@@ -186,7 +186,7 @@ std::string Interface::launchesStatus() {
     // Each window's scope: what the launches go by.
     for (const auto &[id, w] : world.windows) {
         out << "window " << id << (w.focused() ? " (focused)" : "") << " ws=" << w.workspace << " pid=" << w.pid << xPidNote(id) << " app=" << w.appId << " scope=" << svc::launcher::appScopeOf(w.pid);
-        if (const auto sb = host.windowSandbox(id)) out << " sandbox=" << sb.engine << ":" << sb.appId;
+        if (const auto sb = Host::sandboxOf(w.sandbox)) out << " sandbox=" << sb.engine << ":" << sb.appId;
         if (auto d = dialogs_.find(id); d != dialogs_.end()) out << " owner=" << d->second.owner << "(" << ownerByName(d->second.by) << ")";
         if (w.floating()) out << " floating";
         out << "\n";

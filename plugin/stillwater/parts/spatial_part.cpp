@@ -1,0 +1,277 @@
+#include "spatial_part.hpp"
+
+#include "services/launcher.hpp"
+#include "services/ui_service.hpp"
+
+#include <algorithm>
+#include <fstream>
+#include <sstream>
+
+namespace stillwater::iface {
+
+namespace {
+constexpr uint32_t kSettleMs = 800;  // Chrome's player names a page that starts only a moment after its stream is there
+constexpr uint32_t kEveryMs = 33;  // places are told this often at most; the program glides between them
+
+uint32_t parentOf(uint32_t pid) {
+    std::ifstream f("/proc/" + std::to_string(pid) + "/stat");
+    std::string s;
+    std::getline(f, s);
+    const size_t close = s.rfind(')');  // the name may hold spaces and parentheses
+    return close == std::string::npos || close + 4 >= s.size() ? 0 : uint32_t(std::strtoul(s.c_str() + close + 4, nullptr, 10));
+}
+}  // namespace
+
+const std::string &SpatialPart::scopeOf(uint32_t pid) {
+    auto it = scopes_.find(pid);
+    if (it == scopes_.end()) it = scopes_.emplace(pid, svc::launcher::appScopeOf(pid)).first;
+    return it->second;
+}
+
+void SpatialPart::setPrefs(const Prefs &p) {
+    if (p == prefs_) return;
+    const bool turned = p.speakers != prefs_.speakers || p.headphones != prefs_.headphones;
+    prefs_ = p;
+    if (turned) {
+        failed_ = 0, retryMs_ = 0, fault_.clear();
+        if (on()) rematch();
+    }
+    tell();
+}
+
+std::vector<SpatialPart::App> SpatialPart::apps() const {
+    std::vector<App> out;
+    for (const auto &[index, p] : playing_) {
+        App a{p.id, p.app, {}};
+        const sound::Match &m = p.item.match;
+        if (p.left) a.note = p.state == "failed" ? "It couldn't be placed" : "You sent it to an output of its own";
+        else if (m.window) a.note = "";
+        else if (!m.among.empty()) a.note = std::to_string(m.among.size()) + " windows are open, and it doesn't say which one plays";
+        else if (m.why == "a game") a.note = "A game places its own sounds";
+        else if (m.why == "more than two channels") a.note = "Surround sound stays as it is";
+        else a.note = p.item.stream.corked ? "It has no window open" : "Plays in the background: it has no window open";
+        if (std::none_of(out.begin(), out.end(), [&](const App &o) { return o.id == a.id && (!a.id.empty() || (o.name == a.name && o.note == a.note)); })) out.push_back(std::move(a));
+    }
+    return out;
+}
+
+void SpatialPart::status(const svc::Audio &a, const svc::Media &m) {
+    present_ = a.present;
+    if (!present_) return;  // not known yet (just after a reload), or PipeWire went, and the program with it
+    outKind_ = a.outKind;
+    speakers_ = a.outKind != "headphones";
+    std::map<uint32_t, Playing> now;
+    bool changed = false;
+    for (const svc::AudioStream &s : a.streams) {
+        if (!s.node) continue;
+        Playing p;
+        if (auto it = playing_.find(s.index); it != playing_.end() && it->second.node == s.node && it->second.item.stream.pid == s.pid) {
+            p = std::move(it->second);
+            changed |= p.item.stream.channels != s.channels || p.item.stream.title != s.title || p.item.stream.corked != s.corked;
+        } else {
+            changed = true;
+            p.node = s.node;
+            sound::Stream &to = p.item.stream;
+            to.pid = s.pid, to.scope = s.scope;
+            // Only within its scope: above that is what started the app, not the app.
+            for (uint32_t up = parentOf(s.pid); up > 1 && to.above.size() < 8 && svc::launcher::appScopeOf(up) == s.scope; up = parentOf(up)) to.above.push_back(up);
+            if (auto h = had_.find(s.node); h != had_.end()) {
+                p.item.match.window = h->second.first, to.own = h->second.second;
+                p.told.emplace();  // the program has it: told again, or to let go
+                p.told->quieter = -1;
+                had_.erase(h);
+            }
+        }
+        p.app = s.app;
+        p.item.stream.channels = s.channels, p.item.stream.title = s.title, p.item.stream.corked = s.corked;
+        now[s.index] = std::move(p);
+    }
+    playing_ = std::move(now);
+    had_.clear();
+    std::vector<sound::Player> players;
+    for (const svc::Player &p : m.players) players.push_back({p.pid, p.title, p.artist, p.playing()});
+    if (players != players_) players_ = std::move(players), changed = true;
+    if (changed) settleAt_ = host_.timeMs() + kSettleMs;
+    if (changed && on()) rematch();
+    tell();
+}
+
+void SpatialPart::windowsChanged() {
+    if (!on() || playing_.empty()) return;
+    rematch();
+    tell();
+}
+
+void SpatialPart::viewMoved() {
+    if (on() && conn_) tell();
+}
+
+void SpatialPart::rematch() {
+    std::vector<sound::Win> wins = needs_.windows();
+    std::set<uint32_t> pids;
+    for (sound::Win &w : wins) w.scope = scopeOf(w.pid), pids.insert(w.pid);
+    std::erase_if(scopes_, [&](const auto &s) { return !pids.count(s.first); });
+    if (settleAt_ && host_.timeMs() >= settleAt_) settleAt_ = 0;
+    std::vector<sound::Item *> items;
+    bool open = false;
+    for (auto &[index, p] : playing_) p.item.had = p.item.match.window, items.push_back(&p.item);
+    sound::matchAll(items, wins, players_, !settleAt_);
+    for (sound::Item *i : items) i->stream.own |= i->match.window && std::any_of(wins.begin(), wins.end(), [&](const sound::Win &w) { return w.id == i->match.window && w.pid == i->stream.pid; });
+    for (auto &[index, p] : playing_) {
+        const auto w = std::find_if(wins.begin(), wins.end(), [&](const sound::Win &x) { return x.id == p.item.match.window; });
+        p.id = w == wins.end() ? std::string() : w->app;
+    }
+    for (const sound::Item *i : items) open |= !i->match.among.empty();
+    if (settleAt_ && open) later(uint32_t(settleAt_ - host_.timeMs()));  // (else nobody asks the players)
+}
+
+void SpatialPart::later(uint32_t ms) {
+    if (!timer_) timer_ = host_.timerStart(ms, false);
+}
+
+void SpatialPart::end() {
+    if (!conn_ || ending_) return;
+    host_.sendLine(conn_, "EVENT:SPATIAL_END");
+    ending_ = true;
+    for (auto &[index, p] : playing_) p.told.reset(), p.state.clear();
+}
+
+void SpatialPart::tell() {
+    if (on() && !present_) return;
+    if (!wanted()) return end();
+    if (ending_) return;  // once it has ended: another
+    const std::string mode = (speakers_ ? "speakers " : "headphones ") + std::to_string(prefs_.room);
+    if (conn_ && mode != mode_) host_.sendLine(conn_, "EVENT:SPATIAL_MODE " + (mode_ = mode));  // before any place
+    const uint64_t now = host_.timeMs();
+    if (conn_ && now - toldMs_ < kEveryMs) return later(uint32_t(kEveryMs - (now - toldMs_)));
+    for (auto &[index, p] : playing_) {
+        if (p.left) continue;
+        // Its window went and it plays on (Music, closed): as the app made it, and still the program's, as letting go would be heard.
+        const sound::Match &m = p.item.match;
+        const bool windowless = p.told && !m.window && (m.why == sound::kNoWindow || !m.among.empty());
+        if (!placed(p) && !windowless) {
+            if (p.told && conn_) host_.sendLine(conn_, "EVENT:SPATIAL_FREE " + std::to_string(p.node)), p.told.reset(), toldMs_ = now;
+            continue;
+        }
+        const std::optional<sound::Place> seen = windowless ? std::nullopt : needs_.place(m.window);
+        if (!seen && !p.told) continue;  // not worth taking it over
+        if (!conn_) {
+            if (process_) return;  // on its way: hello()
+            if (now < retryMs_) return later(uint32_t(retryMs_ - now));
+            const std::string exe = needs_.program();
+            if (exe.empty()) return;
+            startedMs_ = now;
+            process_ = host_.processSpawn("exec '" + exe + "'", "spatial");
+            return;
+        }
+        const sound::Place to = seen ? sound::tuned(*seen, prefs_.strength, prefs_.away) : sound::Place{.plain = true};
+        if (p.told == to) continue;
+        char line[96];
+        if (to.plain) std::snprintf(line, sizeof line, "EVENT:SPATIAL_PLAIN %u %.2f", p.node, double(to.quieter));
+        else std::snprintf(line, sizeof line, "EVENT:SPATIAL %u %.4f %.4f %.2f", p.node, double(to.left), double(to.right), double(to.quieter));
+        host_.sendLine(conn_, line);
+        p.told = to, toldMs_ = now;
+    }
+}
+
+bool SpatialPart::background(uint32_t pid) const {
+    return std::any_of(playing_.begin(), playing_.end(), [&](const auto &p) { return pid && p.second.item.stream.pid == pid && p.second.item.match.why == sound::kNoWindow; });
+}
+
+bool SpatialPart::hello(ms_handle conn, const std::string &exe, bool verified) {
+    if (!verified || exe.empty() || exe != needs_.program() || (conn_ && conn_ != conn)) return false;
+    conn_ = conn;
+    ending_ = false;
+    toldMs_ = 0, mode_.clear();
+    tell();
+    return true;
+}
+
+void SpatialPart::closed(ms_handle conn) {
+    if (conn != conn_) return;
+    conn_ = 0;
+    for (auto &[index, p] : playing_) p.told.reset(), p.state.clear();
+}
+
+bool SpatialPart::said(ms_handle conn, const std::string &cmd, std::istream &args) {
+    if (cmd == "SPATIAL_PHONES") {
+        std::string why;
+        std::getline(args >> std::ws, why);
+        if (conn == conn_ && why != "ok") {
+            fault_ = why.empty() ? "it can't be done" : why.substr(0, 200);
+            host_.warn("spatial: not on headphones: " + fault_);
+            tell();
+        }
+        return true;
+    }
+    if (cmd != "SPATIAL_STATE") return false;
+    uint32_t node = 0;
+    std::string what;
+    if (conn != conn_ || !(args >> node >> what)) return true;
+    for (auto &[index, p] : playing_) {
+        if (p.node != node) continue;
+        p.state = what == "placed" || what == "free" || what == "taken" || what == "gone" ? what : "failed";
+        // "free" also follows "taken", once its sink is gone.
+        if (what == "taken" || what == "failed") p.left = true, p.told.reset();
+        else if (p.left) p.state = "taken";
+    }
+    return true;
+}
+
+bool SpatialPart::processExit(ms_handle process) {
+    if (!process || process != process_) return false;
+    process_ = 0;
+    closed(conn_);
+    const uint64_t now = host_.timeMs();
+    if (ending_) failed_ = 0, retryMs_ = 0;
+    else {
+        if (now - startedMs_ > 60'000) failed_ = 0;
+        retryMs_ = now + (1000u << std::min(failed_++, 6));  // 1 s .. a minute
+        host_.warn("spatial: stillwater-spatial ended by itself; again in " + std::to_string((retryMs_ - now) / 1000) + " s");
+    }
+    ending_ = false;
+    tell();
+    return true;
+}
+
+bool SpatialPart::timer(ms_handle t) {
+    if (!t || t != timer_) return false;
+    timer_ = 0;
+    if (on() && settleAt_) rematch();
+    tell();
+    return true;
+}
+
+void SpatialPart::stash(std::ostream &o) const {
+    if (process_) o << "spatial\tprocess " << process_ << ' ' << ending_ << '\n';
+    for (const auto &[index, p] : playing_)
+        if (p.told) o << "spatial\ton " << p.node << ' ' << p.item.match.window << ' ' << p.item.stream.own << '\n';
+}
+
+void SpatialPart::restore(std::istream &in) {
+    std::string what;
+    in >> what;
+    if (what == "process") in >> process_ >> ending_;
+    uint32_t node = 0;
+    uint64_t win = 0;
+    if (what != "on" || !(in >> node >> win)) return;
+    bool own = false;
+    in >> own;  // (an older version's stash has none)
+    had_[node] = {win, own};
+}
+
+std::string SpatialPart::status() const {
+    std::ostringstream o;
+    o << (wanted() ? "on" : "off") << " output=" << (present_ ? outKind_ : "none") << " speakers=" << (prefs_.speakers ? "on" : "off") << " headphones=" << (prefs_.headphones ? "on" : "off") << (fault_.empty() ? "" : " (" + fault_ + ")") << " program="
+      << (conn_ ? ending_ ? "ending" : "running" : process_ ? "starting" : "no") << '\n';
+    for (const auto &[index, p] : playing_) {
+        o << p.app << " node=" << p.node << " pid=" << p.item.stream.pid << " window=" << p.item.match.window << " (" << p.item.match.why << ')';
+        if (p.told) o << " at " << p.told->left << ' ' << p.told->right << " -" << p.told->quieter << "dB" << (p.told->plain ? " as it is" : "");
+        if (!p.state.empty()) o << ' ' << p.state;
+        if (prefs_.out.count(p.id)) o << " taken out";
+        o << '\n';
+    }
+    return o.str();
+}
+
+}  // namespace stillwater::iface

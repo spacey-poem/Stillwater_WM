@@ -1,0 +1,188 @@
+package stillwater:plugin@1.0.0;
+
+/// Editing video and sound, for standalone apps (docs/plugins.md, "Montage"). Permission `media`. The app says what plays
+/// where, as a `timeline`; the system decodes, shows and saves it with the machine's own FFmpeg and mpv. The app never names a
+/// filter or a codec: what an effect or a blend is made of is the system's.
+///
+/// Everything slow is done apart from the app, and told through the exported `plugin.setting-changed`:
+///   "montage:source:<n>"  boolean(it can be used)   an `open` was read: `about(n)` says what it is
+///   "montage:still:<n>"   boolean(ok)               `take-still(n)` has the picture
+///   "montage:peaks:<n>"   boolean(ok)               `take-peaks(n)` has the sound's loudness
+///   "montage:frame"       integer                   there is a new picture to show: draw `frame()`
+///   "montage:status"      integer                   something of `status()` changed (while playing: the position, many times a second)
+///   "montage:listening"   boolean                   a `listen` began or ended
+///   "montage:save"        integer                   something of `saving()` changed
+interface montage {
+    use draw.{image};
+
+    /// A file as `files` names it: a folder's id and a path in it, a handed-over file's id ("opened:0") and "", or
+    /// "package" and a file of the package's own assets/ ("library/rain.opus").
+    record file {
+        id: string,
+        path: string,
+    }
+
+    record info {
+        /// Seconds.
+        duration: f64,
+        /// The picture as it is shown (a phone's turned video is turned already); 0 without one.
+        width: u32,
+        height: u32,
+        fps: f64,
+        has-video: bool,
+        has-audio: bool,
+        /// A picture (PNG, JPEG, WebP, BMP): a clip of it may be as long as wanted, within `duration` (an hour).
+        still: bool,
+    }
+
+    /// Opens a video, a sound or a picture and reads what it is ("montage:source:<n>"). At most 256 at a time. The file stays open:
+    /// moving or renaming it does no harm.
+    open: func(f: file) -> result<u32, string>;
+    /// None while it is being read; then what it is, or why it can't be used.
+    about: func(source: u32) -> option<result<info, string>>;
+    /// Not used any more: what shows or plays it goes on until it is replaced.
+    close: func(source: u32);
+
+    /// The picture at `seconds`, `height` px high (at most 1080), on its own time ("montage:still:<n>").
+    still: func(source: u32, seconds: f64, height: u32) -> result<u32, string>;
+    take-still: func(ticket: u32) -> result<image, string>;
+    /// How loud it is, `per-second` numbers (1..100) of 0..255 for each second ("montage:peaks:<n>").
+    peaks: func(source: u32, per-second: u32) -> result<u32, string>;
+    take-peaks: func(ticket: u32) -> result<list<u8>, string>;
+    /// Not wanted any more: one that hasn't begun isn't made.
+    forget: func(ticket: u32);
+
+    // ---- a timeline ----
+
+    enum effect-kind {
+        none,
+        /// Out of a blur, or into one, fading.
+        blur,
+        /// Growing from its middle, or shrinking into it.
+        shrink,
+        /// In from a side, or out to one.
+        slide,
+    }
+    enum side { left, right, up, down }
+    record effect {
+        kind: effect-kind,
+        seconds: f64,
+        side: side,
+    }
+
+    /// In px of the picture as shown, even numbers.
+    record area {
+        x: u32,
+        y: u32,
+        w: u32,
+        h: u32,
+    }
+
+    record clip {
+        source: u32,
+        /// The part of the source that plays, in seconds.
+        %from: f64,
+        to: f64,
+        /// Where in the section it starts. Clips are given in order; one may begin before the last is over (both have an
+        /// effect there).
+        at: f64,
+        crop: option<area>,
+        entrance: effect,
+        exit: effect,
+        /// Lies over the clip before it where they overlap (else under it: that one is going away).
+        over-previous: bool,
+    }
+
+    enum blend {
+        cut, fade, dissolve, fade-black, fade-white, wipe-left, wipe-right, slide-left, slide-right, smooth-left,
+        circle-open, circle-close, radial, pixelize, zoom-in, blur, squeeze,
+    }
+
+    /// Clips on a background; sections play one after another.
+    record section {
+        /// 0xRRGGBB.
+        background: u32,
+        muted: bool,
+        clips: list<clip>,
+        /// How it comes in over the end of the section before it, and for how long (0: it just follows; at most half of either).
+        join: blend,
+        join-seconds: f64,
+    }
+
+    /// A sound over the sections.
+    record sound {
+        source: u32,
+        %from: f64,
+        to: f64,
+        at: f64,
+        /// 1 as it is; at most 4.
+        volume: f64,
+        fade-in: f64,
+        fade-out: f64,
+    }
+
+    record timeline {
+        /// The picture's size, even numbers, 16 to 7680. Clips are fitted into it.
+        width: u32,
+        height: u32,
+        /// 1 to 120.
+        fps: f64,
+        /// At most 500 clips and sounds in all.
+        sections: list<section>,
+        sounds: list<sound>,
+        /// Without sections: what the sounds' wave is drawn in, 0xRRGGBB (shown only; sounds alone can't be saved).
+        wave-color: u32,
+    }
+
+    // ---- showing it ----
+
+    /// Shows a timeline from `at` on, in place of what is shown. It is small (540 px high at most) but otherwise what `save`
+    /// writes. Call it again after every change.
+    show: func(t: timeline, at: f64, playing: bool) -> result<_, string>;
+    /// Shows one source; the part `from`..`to` plays over and over. A picture is only shown.
+    show-source: func(source: u32, %from: f64, to: f64, at: f64, playing: bool) -> result<_, string>;
+    /// Only the part that plays, of the source shown.
+    set-range: func(%from: f64, to: f64);
+    /// Nothing is shown.
+    hide: func();
+    play: func();
+    pause: func();
+    seek: func(seconds: f64);
+    set-muted: func(muted: bool);
+
+    record show-status {
+        /// Seconds of the timeline, or of the source.
+        position: f64,
+        duration: f64,
+        playing: bool,
+        /// The picture isn't the position's yet.
+        loading: bool,
+        /// Why it can't be shown; "" when it can.
+        error: string,
+    }
+    status: func() -> show-status;
+    /// The picture now, to draw in this paint (don't keep it: the next one takes its place). None before the first.
+    frame: func() -> option<image>;
+
+    /// Plays a sound by itself, without a picture, beside what is shown (which is paused).
+    listen: func(source: u32) -> result<_, string>;
+    stop-listening: func();
+
+    // ---- saving it ----
+
+    enum container { mp4, mkv, webm }
+
+    /// Writes the timeline as a new file: in a folder granted for writing, or beside a handed-over file (its id, and a new
+    /// name). Never over one that is there ("already exists"). One at a time.
+    save: func(t: timeline, to: file, kind: container) -> result<_, string>;
+    record save-status {
+        running: bool,
+        /// 0..1.
+        done: f64,
+        /// Why the last one failed; "" when it didn't (or was cancelled).
+        error: string,
+    }
+    saving: func() -> save-status;
+    /// Stops it; what was written goes.
+    cancel-save: func();
+}

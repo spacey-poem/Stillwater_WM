@@ -19,8 +19,8 @@ if [[ ${1:-} != --inside ]]; then
     # Copies: the test's accounts can't reach into a home folder.
     cp "$b/stillwater-wasm-compiler" "$lib/libstillwater_wasm.so" "$T/" && chmod 755 "$T"/*
     mkdir "$T/wasm"
-    (($#)) || set -- "$root"/build/plugin-pkg/*/app.wasm
-    for w; do install -m 644 "$w" "$T/wasm/$(basename "$(dirname "$w")").wasm"; done
+    (($#)) || set -- "$root"/build/plugin-pkg/*/{app,lock}.wasm
+    for w; do n=$(basename "$(dirname "$w")"); [[ $w == */lock.wasm ]] && n+=-lock; install -m 644 "$w" "$T/wasm/$n.wasm"; done
     unshare --map-root-user --map-auto --mount --fork "$0" --inside "$T"
     exit $?
 fi

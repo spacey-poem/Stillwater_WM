@@ -68,9 +68,9 @@ typedef struct {
     int count;     // ranked candidates, best first, case matched to the
                    // typed word — guesses to offer when !changed
     char words[MAX_SUGGESTIONS][SUGGESTION_MAX_WORD];
+    double confidence[MAX_SUGGESTIONS]; // the first's over the second, the others' over the first
     bool runOn;    // some candidate is two words: a missed space, not a
                    // word of the user's own
-
 } Suggestions;
 
 // Analyzes `original` exactly as typed, under the same rules as
@@ -94,3 +94,43 @@ bool analyzeTypedWord(const char *original, bool sentenceStart, Suggestions *s);
 void correctorSetKeyboard(const char *jsonPath);
 
 bool correctTypedWord(const char *original, bool sentenceStart, char *out, size_t outSize);
+
+// --- a question and its answer ---------------------------------------------
+//
+// What decide.c asks about a finished word: of this engine, or of the
+// pack's own (sdk/wit/corrector.wit, im_bridge.cpp). It says whether the
+// word is one and what it may have been; whether to change the text, and
+// how, is decide.c's.
+
+typedef struct {
+    const char *before; // the sentence so far, at most CHECK_MAX_BEFORE bytes of it
+    const char *word;   // as typed, with straight apostrophes
+    const char *after;  // what ended it: a space, punctuation
+    bool sentenceStart;
+} CheckRequest;
+#define CHECK_MAX_BEFORE 200
+
+typedef struct {
+    bool known; // a real word, or nothing to be said about it
+    int count;  // else what it may have been, best first; may be none
+    struct {
+        char text[SUGGESTION_MAX_WORD]; // as it should be written
+        double confidence;              // 0 to 1, see correctorConfident()
+    } suggestions[MAX_SUGGESTIONS];
+} Verdict;
+
+// This engine's answer.
+void correctorCheck(const CheckRequest *req, Verdict *v);
+
+// Whether the first suggestion is sure enough to change the text by itself.
+// A Capitalized word may be a name, so it takes more.
+bool correctorConfident(double confidence, bool capitalized);
+
+// The lexicon's words nearest to lowercase `word`, best first, itself left out.
+typedef struct {
+    const char *word;
+    float logProb, cost;
+    double confidence;
+} NearWord;
+#define CORRECTOR_MAX_NEAREST 16
+int correctorNearest(const char *word, NearWord *out, int max);

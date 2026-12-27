@@ -148,6 +148,9 @@ impl State {
     pub fn probe_read(&mut self, id: u64, scale: f64) -> Option<(Vec<u8>, i32, i32)> {
         use smithay::backend::allocator::Fourcc;
         use smithay::backend::renderer::{Bind, ExportMem, Texture};
+        if self.wm.capture_hidden.contains(&id) {
+            return None;
+        }
         let w = self.wm.get(id)?;
         let surface = w.toplevel().wl_surface().clone();
         let geo = w.window.geometry();

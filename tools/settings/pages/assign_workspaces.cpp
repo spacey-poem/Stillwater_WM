@@ -92,6 +92,9 @@ std::string procWineDetail(uint32_t pid, const std::string &appId) {
     return out;
 }
 
+}  // namespace
+
+// The answer to `cmd`: the line that starts with eventPrefix, without it ("": none came). Also sound.cpp's.
 std::string askWmLine(const std::string &cmd, const std::string &eventPrefix, int timeoutMs = 400) {
     const int fd = connectWm();
     if (fd < 0) return {};
@@ -126,6 +129,8 @@ std::string askWmLine(const std::string &cmd, const std::string &eventPrefix, in
     ::close(fd);
     return out;
 }
+
+namespace {
 
 std::vector<Segment> numberedWorkspaceSegments(int start, int end) {
     std::vector<Segment> opts;
@@ -162,9 +167,6 @@ void drawDivider(Ui &ui, float x, float y, float w) {
 }  // namespace
 
 void App::refreshWorkspaceAssignments() {
-    if (!wsApps_) wsApps_ = std::make_unique<stillwater::svc::Apps>();
-    else wsApps_->poll();
-
     const std::string reply = askWmLine("GET_WORKSPACE_ASSIGNMENTS", "EVENT:WORKSPACE_ASSIGNMENTS ");
     if (!reply.empty()) {
         bool ok = false;
@@ -187,6 +189,13 @@ void App::refreshWorkspaceAssignments() {
     if (!reserved.empty()) wsReserved_ = stillwater::util::parseReservedWorkspacesJson(reserved, &reservedOk);
     if (!reservedOk)
         wsReserved_ = stillwater::util::loadReservedWorkspaces(stillwater::iface::configPath("workspace_reserved.json"));
+
+    refreshRunningWindows();
+}
+
+void App::refreshRunningWindows() {
+    if (!wsApps_) wsApps_ = std::make_unique<stillwater::svc::Apps>();
+    else wsApps_->poll();
 
     wsRunningWindows_.clear();
     const std::string winJson = askWmLine("GET_WINDOWS", "");

@@ -1,4 +1,4 @@
-# A sample bar widget that publishes snapshots for offline bars (docs/plugins.md "Bar widgets in an offline bar").
+# A sample bar widget that publishes snapshots for confined bars (docs/plugins.md "Bar widgets in a confined bar").
 # The probe: scripts/probe/plugin_bar_widgets.sh.
 [package]
 name = "tidegauge-plugin"

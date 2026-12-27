@@ -24,7 +24,8 @@
             "autocorrect": {
               "freq": "ac/fr.freq",
               "fixes": "ac/fixes.txt",
-              "keyboard": "ac/keyboard.json"
+              "keyboard": "ac/keyboard.json",
+              "rules": "ac/rules.json"
             }
           }
         ]

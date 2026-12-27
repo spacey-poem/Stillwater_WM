@@ -21,10 +21,12 @@
 pub mod abi;
 pub mod bridge;
 mod host;
+mod outer;
 pub mod sockets;
 
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::c_void;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -50,6 +52,9 @@ const POLL: Duration = Duration::from_millis(300);
 #[derive(Default)]
 pub struct Handles {
     next: u64,
+    /// The plugin's own number for the next thing it makes (handle_next), and the highest it has used.
+    picked: Option<Handle>,
+    picked_last: Handle,
     by_obj: HashMap<ObjectId, Handle>,
     objs: HashMap<Handle, ObjectId>,
     by_client: HashMap<ClientId, Handle>,
@@ -60,6 +65,25 @@ impl Handles {
     pub fn fresh(&mut self) -> Handle {
         self.next += 1;
         self.next
+    }
+
+    /// The plugin's number for what it makes next. Its numbers are above PICKED and only go up, so
+    /// one never means two things, the last version's included; any other is refused.
+    pub fn pick(&mut self, h: Handle) -> bool {
+        let ok = h > self.picked_last.max(abi::PICKED);
+        self.picked = ok.then_some(h);
+        self.picked_last = if ok { h } else { self.picked_last };
+        ok
+    }
+
+    pub fn take_picked(&mut self) -> Option<Handle> {
+        self.picked.take()
+    }
+
+    /// `h` is the object's handle from now on (it must not have one yet).
+    pub fn name_object(&mut self, id: &ObjectId, h: Handle) {
+        self.by_obj.insert(id.clone(), h);
+        self.objs.insert(h, id.clone());
     }
 
     pub fn object(&mut self, id: &ObjectId) -> Handle {
@@ -112,6 +136,8 @@ struct WinSnap {
     pid: u32,
     parent: u64,
     output: u32,
+    identifier: String,
+    min: (i32, i32), // its client's own smallest size
 }
 
 #[derive(Clone, PartialEq)]
@@ -134,26 +160,41 @@ struct World {
 
 struct Loaded {
     _lib: libloading::os::unix::Library,
-    copy: PathBuf,
+    /// The sealed copy it was loaded from: open as long as it is loaded, so
+    /// no other version gets its descriptor's path. (Dropped after _lib.)
+    _image: OwnedFd,
     module: MsModule,
     init: InitFn,
 }
 
-impl Drop for Loaded {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.copy);
-    }
-}
-
 pub struct PluginHost {
+    /// Whose desk it is of (desks.rs); without a display manager the compositor's account, whoever is on screen.
+    pub uid: u32,
+    /// Its desk is to go (desk_remove).
+    pub going: bool,
     /// The library to load and watch.
     pub path: Option<PathBuf>,
     loaded: Option<Loaded>,
     /// The vtable the plugin holds a pointer to (so: boxed, never moved).
     host: Box<MsHost>,
+    /// What the plugin reads instead of asking (plugin.h ms_now), and its region's rectangles.
+    now: Box<MsNow>,
+    now_region: Vec<MsRect>,
     depth: u32,
     /// When module `activity` was last called (its rate limit).
     last_activity: Option<std::time::Instant>,
+    /// node_follow: the plugin's grab is on (nodes go with the pointer), and the pointer as last told
+    /// (main output px; the pointer itself can't be asked from within a grab).
+    pub grabbed: bool,
+    pub pointer_at: (f64, f64),
+    /// Where it was when the grab ended: what is still to come was worked out before that.
+    pub let_go: (f64, f64),
+    /// camera_follow: the swipe's travel so far, what the next camera_set is for, and, while the camera
+    /// goes with the fingers, that with the position and zoom as given.
+    pub fingers: (f64, f64),
+    pub camera_next: Option<MsCameraFollow>,
+    pub camera_goes: Option<(MsCameraFollow, f32, f32)>,
+    pub swipe_serial: u64,
     pub reload_pending: bool,
     pub stash: Vec<u8>,
     generation: u64,
@@ -199,12 +240,48 @@ pub struct Process {
 pub type ComposeFn =
     unsafe extern "C" fn(*mut std::ffi::c_void, Handle, *const abi::MsCanvasTarget, *const abi::MsCanvasBackdrop) -> std::ffi::c_int;
 
+/// How long the camera waits, after a swipe, to be told where to settle.
+const CAMERA_SETTLES: Duration = Duration::from_millis(400);
+
+/// `r`, worked out for the pointer at `from`: for `at`. By whole px, as the plugin rounds, but for one
+/// given with fractions.
+fn moved(r: [f32; 4], from: (f64, f64), at: (f64, f64), exact: bool) -> [f32; 4] {
+    let (dx, dy) = (at.0 - from.0, at.1 - from.1);
+    let (dx, dy) = if exact { (dx, dy) } else { (dx.round(), dy.round()) };
+    [r[0] + dx as f32, r[1] + dy as f32, r[2], r[3]]
+}
+
+/// The camera for the fingers at `at`, given it for where `f` says.
+fn followed(f: &MsCameraFollow, at: (f64, f64), position: f32, zoom: f32) -> (f32, f32) {
+    let (dx, dy) = ((at.0 - f.x) as f32, (at.1 - f.y) as f32);
+    (
+        (position + f.position_x * dx + f.position_y * dy).min(f.position_max).max(f.position_min),
+        (zoom + f.zoom_x * dx + f.zoom_y * dy).min(f.zoom_max).max(f.zoom_min),
+    )
+}
+
 impl PluginHost {
+    /// The pointer for what comes with a node_follow.
+    pub fn follow_at(&self) -> (f64, f64) {
+        if self.grabbed { self.pointer_at } else { self.let_go }
+    }
+
     pub fn new(path: Option<PathBuf>) -> PluginHost {
+        // Numbers of its own: the core goes by them in places where the desks' things meet (the effects' slots).
+        static HOSTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let nth = HOSTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         PluginHost {
+            uid: crate::users::primary_uid(),
+            going: false,
             path,
             loaded: None,
             host: Box::new(host::vtable()),
+            now: Box::new(MsNow {
+                size: std::mem::size_of::<MsNow>() as u32,
+                // Safety: numbers and a pointer nobody follows while region_count is 0.
+                ..unsafe { std::mem::zeroed() }
+            }),
+            now_region: Vec::new(),
             depth: 0,
             last_activity: None,
             reload_pending: false,
@@ -212,7 +289,7 @@ impl PluginHost {
             generation: 0,
             file_sig: None,
             candidate: None,
-            handles: Handles::default(),
+            handles: Handles { next: (nth % 1024) << 40, ..Handles::default() },
             bridge: bridge::Bridge::default(),
             sockets: sockets::Sockets::default(),
             timers: HashMap::new(),
@@ -225,11 +302,23 @@ impl PluginHost {
             processes: BTreeMap::new(),
             painting: false,
             dead_fbos: Vec::new(),
+            grabbed: false,
+            pointer_at: (0.0, 0.0),
+            let_go: (0.0, 0.0),
+            fingers: (0.0, 0.0),
+            camera_next: None,
+            camera_goes: None,
+            swipe_serial: 0,
             frame_wanted: false,
             dead_syncs: Vec::new(),
             async_wanted: false,
             worker_contexts: HashMap::new(),
         }
+    }
+
+    /// Inside one of its calls.
+    pub fn busy(&self) -> bool {
+        self.depth > 0
     }
 
     pub fn is_loaded(&self) -> bool {
@@ -248,7 +337,33 @@ fn runtime_dir() -> PathBuf {
     std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir)
 }
 
-/// The private copies a compositor that was killed (no unload) left behind.
+/// The library's bytes in memory nobody can change any more, this process
+/// included: what runs is what was read. (A copy in a folder could be
+/// rewritten by any program of this account, under the mapping too.) In C
+/// terms: memfd_create, write, fcntl(F_ADD_SEALS).
+fn sealed_image(path: &Path) -> std::io::Result<OwnedFd> {
+    use std::io::{Error, Write};
+    const MFD_EXEC: libc::c_uint = 0x10; // Linux 6.3; an older kernel says EINVAL
+    let flags = libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING;
+    let make = |flags| unsafe { libc::memfd_create(c"stillwater-interface".as_ptr(), flags) };
+    let mut fd = make(flags | MFD_EXEC);
+    if fd < 0 && Error::last_os_error().raw_os_error() == Some(libc::EINVAL) {
+        fd = make(flags);
+    }
+    if fd < 0 {
+        return Err(Error::last_os_error());
+    }
+    // Safety: a fresh descriptor of ours.
+    let mut file = std::fs::File::from(unsafe { OwnedFd::from_raw_fd(fd) });
+    file.write_all(&std::fs::read(path)?)?;
+    let seals = libc::F_SEAL_WRITE | libc::F_SEAL_GROW | libc::F_SEAL_SHRINK | libc::F_SEAL_SEAL;
+    if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_ADD_SEALS, seals) } < 0 {
+        return Err(Error::last_os_error());
+    }
+    Ok(file.into())
+}
+
+/// The copies an older compositor that was killed (no unload) left behind.
 fn remove_stale_copies() {
     let Ok(dir) = std::fs::read_dir(runtime_dir()) else { return };
     for entry in dir.flatten() {
@@ -301,13 +416,48 @@ impl State {
     /// host function, which gets `self` back through the context.
     fn call_module<R>(&mut self, module: MsModule, f: impl FnOnce(&MsModule) -> R) -> R {
         self.plugin.host.ctx = self as *mut State as *mut c_void;
+        self.plugin_now();
         self.plugin.depth += 1;
+        let at = crate::crash::in_interface();
         let r = f(&module);
+        drop(at);
         self.plugin.depth -= 1;
         if self.plugin.depth == 0 {
             self.plugin.scratch.clear();
         }
         r
+    }
+
+    /// Brings what the plugin reads instead of asking up to date (before each call into it).
+    fn plugin_now(&mut self) {
+        let idle_inhibited = self.idle_inhibited();
+        let px = self.primary_output().and_then(|o| o.current_mode().map(|m| o.current_transform().transform_size(m.size))).unwrap_or_default();
+        let scale = self.primary_output().map_or(1.0, |o| o.current_scale().fractional_scale());
+        let popups = self.wm.focus.and_then(|id| self.wm.get(id)).map_or(0, |w| crate::users::popup_count(w.toplevel().wl_surface()));
+        let typed = self.key_typed();
+        let now = &mut *self.plugin.now;
+        (now.popups_of, now.popups) = (self.wm.focus.unwrap_or(0), popups);
+        now.locked = self.wm.locked as u32;
+        now.idle_inhibited = idle_inhibited as u32;
+        now.dnd_active = self.dnd_on as u32;
+        now.owner = self.wm.owner;
+        now.desk = self.plugin.uid;
+        now.repeat_rate = self.config.keyboard.repeat_rate;
+        now.repeat_delay = self.config.keyboard.repeat_delay;
+        now.remote_input = self.remote.now as u32;
+        now.key_char = typed;
+        (now.output_px_w, now.output_px_h, now.output_scale) = (px.w, px.h, scale);
+        now.strip = self.wm.strip_now();
+        now.core_pid = std::process::id();
+        now.glass_sigma = if self.wm.effects.blur { crate::render::blur::window_sigma(self.fx.blur_cfg.passes, self.fx.blur_cfg.radius) } else { 0.0 };
+    }
+
+    /// The same for what is under the pointer: before the callbacks about it only, as it takes the
+    /// pointer's lock (held through grab_end(): asked there, the compositor would hang).
+    pub(crate) fn plugin_now_pointer(&mut self) {
+        let focus = self.plugin_pointer_focus();
+        let node = self.node_under(self.pointer.current_location());
+        (self.plugin.now.pointer_focus, self.plugin.now.pointer_node) = (focus, node);
     }
 
     /// Calls into the loaded plugin, if there is one.
@@ -323,7 +473,7 @@ impl State {
         remove_stale_copies();
         self.plugin_reload_now();
         let _ = self.loop_handle.insert_source(Timer::from_duration(POLL), |_, _, state: &mut State| {
-            state.plugin_poll();
+            state.every_desk(|s| s.plugin_poll());
             TimeoutAction::ToDuration(POLL)
         });
     }
@@ -355,17 +505,20 @@ impl State {
         let Some(path) = self.plugin.path.clone() else { return };
         self.plugin.file_sig = file_sig(&path);
         self.plugin.generation += 1;
-        let copy = runtime_dir().join(format!("myshell-core-plugin-{}-{}.so", std::process::id(), self.plugin.generation));
-        if let Err(e) = std::fs::copy(&path, &copy) {
-            tracing::error!("plugin {}: {e}", path.display());
-            return;
-        }
-        // Its own path every time: dlopen() would hand back the old one.
+        let image = match sealed_image(&path) {
+            Ok(fd) => fd,
+            Err(e) => {
+                tracing::error!("plugin {}: {e}", path.display());
+                return;
+            }
+        };
+        // Its own path every time: dlopen() would hand back the old one. (The
+        // number may come round again: the dots keep the names apart.)
+        let copy = format!("/proc/self/fd/{}{}", "./".repeat(self.plugin.generation as usize % 1000), image.as_raw_fd());
         let lib = match unsafe { libloading::os::unix::Library::open(Some(&copy), libc::RTLD_NOW | libc::RTLD_LOCAL) } {
             Ok(l) => l,
             Err(e) => {
                 tracing::error!("plugin {}: {e}; keeping the running version", path.display());
-                let _ = std::fs::remove_file(&copy);
                 return;
             }
         };
@@ -373,7 +526,6 @@ impl State {
             Ok(sym) => *sym,
             Err(e) => {
                 tracing::error!("plugin {}: no myshell_module_init ({e}); keeping the running version", path.display());
-                let _ = std::fs::remove_file(&copy);
                 return;
             }
         };
@@ -381,14 +533,13 @@ impl State {
         let old = self.plugin_unload_current();
         match self.plugin_init(init) {
             Some(module) => {
-                self.plugin.loaded = Some(Loaded { _lib: lib, copy, module, init });
+                self.plugin.loaded = Some(Loaded { _lib: lib, _image: image, module, init });
                 drop(old);
                 tracing::info!("plugin: loaded {} (generation {})", path.display(), self.plugin.generation);
                 self.plugin_replay();
             }
             None => {
                 drop(lib);
-                let _ = std::fs::remove_file(&copy);
                 tracing::error!("plugin {}: init failed; keeping the running version", path.display());
                 if let Some(mut old) = old {
                     if let Some(module) = self.plugin_init(old.init) {
@@ -406,23 +557,46 @@ impl State {
     fn plugin_unload_current(&mut self) -> Option<Loaded> {
         let loaded = self.plugin.loaded.take()?;
         self.plugin.stash.clear();
-        self.remote_release_all(); // the sessions it allowed end with it
+        if !self.desk_away {
+            self.remote_release_all(); // the sessions it allowed end with it
+        }
         self.call_module(loaded.module, |m| {
             if let Some(f) = m.unload {
                 unsafe { f(m.this) }
             }
         });
+        self.plugin_forget();
         self.plugin.timers.clear();
         self.plugin_fd_unwatch_all();
-        self.screencopy.plugin_drop();
-        self.plugin.last = World::default();
         Some(loaded)
+    }
+
+    /// What it had said for as long as it runs goes with it; the next one says again.
+    fn plugin_forget(&mut self) {
+        self.key_rules_clear();
+        self.asks.rules = None;
+        if !self.desk_away {
+            self.set_secure_input(0); // its cards went with it
+            self.screencopy.plugin_drop();
+        }
+        self.plugin.last = World::default();
+    }
+
+    /// ms_host.replay: the interface behind the plugin (plugin/split/relay.cpp) is a new one, told
+    /// everything as after a load.
+    pub fn plugin_replay_now(&mut self) {
+        if !self.desk_away {
+            self.remote_release_all();
+        }
+        self.plugin_forget();
+        self.plugin_replay();
     }
 
     fn plugin_init(&mut self, init: InitFn) -> Option<MsModule> {
         let mut out = MsModule::zeroed();
         let stash = std::mem::take(&mut self.plugin.stash);
         let host: *const MsHost = &*self.plugin.host;
+        self.plugin.now.test_input = self.test_input_allowed() as u32;
         let rc = self.call_module(MsModule::zeroed(), |_| unsafe {
             init(host, stash.as_ptr() as *const c_void, stash.len(), &mut out)
         });
@@ -475,7 +649,9 @@ impl State {
             });
         }
         // The old version's named cursor (a handle it was over) is its own.
-        self.cursor_named = None;
+        if !self.desk_away {
+            self.cursor_named = None;
+        }
         // The new version's GPU state (a Skia context) is new: it paints
         // every canvas whole (the textures and their contents are kept).
         // Async canvases are plain again (the new version asks anew): the
@@ -534,6 +710,9 @@ impl State {
     }
 
     pub fn plugin_paint_canvases(&mut self) {
+        self.desk_pictures_draw();
+        crate::render::blur::time_again();
+        self.plugin_canvas_told();
         self.plugin_frame();
         use smithay::backend::allocator::Fourcc;
         use smithay::backend::renderer::gles::{ffi, GlesTexture};
@@ -561,7 +740,7 @@ impl State {
             return;
         }
         let pending: Vec<Handle> =
-            self.wm.nodes.iter().filter(|(_, n)| n.canvas.as_ref().is_some_and(|c| c.pending())).map(|(h, _)| *h).collect();
+            self.wm.nodes.iter().filter(|(h, n)| n.canvas.as_ref().is_some_and(|c| c.pending()) && !self.fx.node_covered(**h)).map(|(h, _)| *h).collect();
         for &h in &pending {
             if self.wm.nodes.get(&h).and_then(|n| n.canvas.as_ref()).is_some_and(|c| c.is_async()) {
                 self.plugin_paint_async(h);
@@ -894,17 +1073,100 @@ impl State {
 
     /// Offers a gesture event to the plugin; true if it has the gesture.
     pub fn plugin_gesture(&mut self, g: MsGesture) -> bool {
+        if g.kind == GESTURE_SWIPE {
+            self.camera_goes(&g);
+        }
         if !self.plugin.is_loaded() {
             return false;
         }
         self.plugin_call(|m| m.gesture.map(|f| unsafe { f(m.this, &g) } != 0).unwrap_or(false)).unwrap_or(false)
     }
 
+    /// camera_follow: the camera goes with the fingers, before the plugin hears of them.
+    fn camera_goes(&mut self, g: &MsGesture) {
+        match g.phase {
+            GESTURE_BEGIN => {
+                self.plugin.fingers = (0.0, 0.0);
+                self.plugin.camera_goes = None;
+                self.plugin.swipe_serial += 1;
+            }
+            GESTURE_UPDATE => {
+                self.plugin.fingers.0 += g.dx;
+                self.plugin.fingers.1 += g.dy;
+                if let Some((f, position, zoom)) = self.plugin.camera_goes {
+                    let (p, z) = followed(&f, self.plugin.fingers, position, zoom);
+                    self.wm.set_camera(p, z, true);
+                    self.needs_redraw = true;
+                }
+            }
+            _ if self.plugin.camera_goes.is_some() => {
+                // The plugin says where it settles. Nothing from it (it hangs, it is being started again):
+                // not left between two.
+                let serial = self.plugin.swipe_serial;
+                let uid = self.desk_uid();
+                let _ = self.loop_handle.insert_source(Timer::from_duration(CAMERA_SETTLES), move |_, _, state: &mut State| {
+                    state.on_desk(uid, |state| {
+                        if state.plugin.swipe_serial == serial && state.plugin.camera_goes.take().is_some() {
+                            let at = state.wm.camera.target.round();
+                            state.wm.set_camera(at, 1.0, false);
+                            state.needs_redraw = true;
+                        }
+                    });
+                    TimeoutAction::Drop
+                });
+            }
+            _ => {}
+        }
+    }
+
+    /// camera_set.
+    pub fn plugin_camera(&mut self, position: f32, zoom: f32, follow: bool) {
+        let next = self.plugin.camera_next.take();
+        self.plugin.camera_goes = None;
+        match next {
+            Some(f) if follow => {
+                self.plugin.camera_goes = Some((f, position, zoom));
+                let (p, z) = followed(&f, self.plugin.fingers, position, zoom);
+                self.wm.set_camera(p, z, true);
+            }
+            _ => self.wm.set_camera(position, zoom, follow),
+        }
+    }
+
+    /// node_follow on a window's surface.
+    pub fn plugin_item_follow(&mut self, h: Handle, x: f64, y: f64) -> bool {
+        let Some(id) = self.plugin.handles.object_id(h) else { return false };
+        let Some(p) = self.wm.items.get_mut(&id) else { return false };
+        p.follow_from = Some((x, y));
+        true
+    }
+
     /// The pointer moved (output-local logical px of the primary output).
     pub fn plugin_pointer(&mut self, x: f64, y: f64) {
+        let was = std::mem::replace(&mut self.plugin.pointer_at, (x, y));
+        let (dx, dy) = ((x - was.0) as f32, (y - was.1) as f32);
+        if self.plugin.grabbed && (dx, dy) != (0.0, 0.0) {
+            for n in self.wm.nodes.values_mut().filter(|n| n.follows) {
+                n.shift(dx, dy);
+                self.needs_redraw = true;
+            }
+            let mut windows = false;
+            for i in self.wm.items.values_mut() {
+                if let Some((given, from)) = i.follow {
+                    i.rect = Some(moved(given, from, (x, y), i.rect_exact));
+                    i.instant = true;  // (whatever it was last set with: no spring behind the pointer)
+                    windows = true;
+                }
+            }
+            if windows {
+                self.wm.relayout();
+                self.needs_redraw = true;
+            }
+        }
         if !self.plugin.is_loaded() {
             return;
         }
+        self.plugin_now_pointer();
         self.plugin_call(|m| {
             if let Some(f) = m.pointer {
                 unsafe { f(m.this, x, y) }
@@ -937,7 +1199,21 @@ impl State {
         self.plugin_reap();
         self.plugin_captured();
         self.record_wake();
+        if std::mem::take(&mut self.fx.uncovered) {
+            self.needs_redraw = true;
+        }
         self.plugin_sync();
+        self.ask_monitors();
+    }
+
+    /// The same for a desk that isn't on screen (desks.rs): what is taken of the screen isn't its.
+    pub fn plugin_iteration_away(&mut self) {
+        if self.plugin.reload_pending && self.plugin.depth == 0 {
+            self.plugin_reload_now();
+        }
+        self.plugin_reap();
+        self.plugin_sync();
+        self.ask_monitors();
     }
 
     fn plugin_world(&mut self) -> World {
@@ -966,6 +1242,9 @@ impl State {
             if w.ssd {
                 flags |= WIN_SSD;
             }
+            if self.wm.capture_hidden.contains(&w.id) {
+                flags |= WIN_CAPTURE_HIDDEN;
+            }
             {
                 use smithay::wayland::keyboard_shortcuts_inhibit::KeyboardShortcutsInhibitorSeat;
                 use smithay::wayland::pointer_constraints::{with_pointer_constraint, PointerConstraint};
@@ -986,10 +1265,19 @@ impl State {
                 pid: client_pid_cached(&mut self.plugin.pids, &dh, surface.client().map(|c| c.id())),
                 parent: w.toplevel().parent().and_then(|p| self.wm.find_toplevel(&p)).unwrap_or(0),
                 output: self.wm.win_output(w),
+                identifier: self.window_toplevel_identifier(w.id).unwrap_or_default(),
+                min: self.wm.min_size(w.id).map_or((0, 0), |m| (m.w.max(0), m.h.max(0))),
             };
             world.wins.insert(w.id, snap);
         }
-        for o in &self.outputs {
+        if self.desk_away {
+            // Its layer surfaces are off the outputs: as it knew them, until it is back.
+            let handles = &self.plugin.handles;
+            let bh = dh.backend_handle();
+            world.layers = self.plugin.last.layers.clone();
+            world.layers.retain(|h, _| handles.object_id(*h).is_some_and(|id| bh.object_info(id).is_ok()));
+        }
+        for o in self.outputs.iter().filter(|_| !self.desk_away) {
             let map = layer_map_for_output(o);
             for l in map.layers() {
                 let surface = l.wl_surface();
@@ -1037,6 +1325,7 @@ impl State {
         let cur = self.plugin_world();
         let last = std::mem::take(&mut self.plugin.last);
         let window = |state: &mut State, what: u32, id: u64, w: &WinSnap| {
+            let sandbox = state.plugin_window_sandbox(id).unwrap_or_default();
             let mw = MsWindow {
                 id,
                 surface: w.surface,
@@ -1048,6 +1337,10 @@ impl State {
                 pid: w.pid,
                 output: w.output,
                 parent: w.parent,
+                sandbox: MsStr::new(&sandbox),
+                identifier: MsStr::new(&w.identifier),
+                min_w: w.min.0,
+                min_h: w.min.1,
             };
             state.plugin_call(|m| {
                 if let Some(f) = m.window {
@@ -1152,7 +1445,8 @@ impl State {
         let generation = self.plugin.generation;
         let every = Duration::from_millis(ms.max(1) as u64);
         self.plugin.timers.insert(h, ());
-        let _ = self.loop_handle.insert_source(Timer::from_duration(every), move |_, _, state: &mut State| {
+        let uid = self.desk_uid();
+        let fire = move |state: &mut State| {
             if state.plugin.generation != generation || !state.plugin.timers.contains_key(&h) {
                 return TimeoutAction::Drop;
             }
@@ -1169,6 +1463,9 @@ impl State {
             } else {
                 TimeoutAction::Drop
             }
+        };
+        let _ = self.loop_handle.insert_source(Timer::from_duration(every), move |_, _, state: &mut State| {
+            state.on_desk(uid, fire).unwrap_or(TimeoutAction::Drop)
         });
         h
     }
@@ -1192,9 +1489,10 @@ impl State {
         let interest = Interest { readable: events & 1 != 0, writable: events & 2 != 0 };
         let h = self.plugin.handles.fresh();
         let generation = self.plugin.generation;
-        let token = self.loop_handle.insert_source(Generic::new(dup, interest, Mode::Level), move |ready, _, state: &mut State| {
+        let uid = self.desk_uid();
+        let ready_ = move |state: &mut State, ready: smithay::reexports::calloop::Readiness| {
             if state.plugin.generation != generation || !state.plugin.fd_watches.contains_key(&h) {
-                return Ok(PostAction::Remove);
+                return PostAction::Remove;
             }
             let what = (ready.readable as u32) | ((ready.writable as u32) << 1) | ((ready.error as u32) << 2);
             state.plugin.fd_dispatch = Some((h, false));
@@ -1204,7 +1502,10 @@ impl State {
                 }
             });
             let gone = matches!(state.plugin.fd_dispatch.take(), Some((_, true)));
-            Ok(if gone { PostAction::Remove } else { PostAction::Continue })
+            if gone { PostAction::Remove } else { PostAction::Continue }
+        };
+        let token = self.loop_handle.insert_source(Generic::new(dup, interest, Mode::Level), move |ready, _, state: &mut State| {
+            Ok(state.on_desk(uid, |s| ready_(s, ready)).unwrap_or(PostAction::Remove))
         });
         match token {
             Ok(t) => {
@@ -1249,6 +1550,9 @@ impl State {
     }
 
     pub fn plugin_button(&mut self, button: u32, pressed: bool) {
+        if self.plugin.is_loaded() {
+            self.plugin_now_pointer();
+        }
         self.plugin_call(|m| {
             if let Some(f) = m.button {
                 unsafe { f(m.this, button, pressed as u32) }
@@ -1257,6 +1561,14 @@ impl State {
     }
 
     pub fn plugin_grab_end(&mut self, cancelled: bool) {
+        self.plugin.grabbed = false;
+        self.plugin.let_go = self.plugin.pointer_at;
+        for n in self.wm.nodes.values_mut() {
+            n.follows = false;
+        }
+        for i in self.wm.items.values_mut() {
+            i.follow = None;
+        }
         self.plugin_call(|m| {
             if let Some(f) = m.grab_end {
                 unsafe { f(m.this, cancelled as u32) }
@@ -1320,11 +1632,10 @@ impl State {
 
     /// A window asks to be activated with a good token: the plugin's call
     /// whether it gets focus (true when there's no plugin or it doesn't say).
-    pub fn plugin_window_activation(&mut self, id: u64, kind: u32, token: &str) -> bool {
+    pub fn plugin_window_activation(&mut self, id: u64, kind: u32, token: MsStr) -> bool {
         if !self.plugin.is_loaded() {
             return true;
         }
-        let token = MsStr::new(token);
         self.plugin_call(|m| match m.window_activation {
             Some(f) => unsafe { f(m.this, id, kind, token) != 0 },
             None => true,
@@ -1437,6 +1748,27 @@ impl State {
         self.plugin_call(|m| m.closing.map(|f| unsafe { f(m.this, id, node) } != 0).unwrap_or(false)).unwrap_or(false)
     }
 
+    /// A question (asks.rs). None: it answers with ms_host.answer. Some: a plugin without `ask`
+    /// (or none at all), by the callback of its own the question had.
+    pub fn plugin_ask(&mut self, serial: u64, a: &MsAsk) -> Option<bool> {
+        if self.plugin_has_ask() {
+            self.plugin_call(|m| m.ask.map(|f| unsafe { f(m.this, serial, a) }));
+            return None;
+        }
+        Some(match a.what {
+            ASK_MOVE => self.plugin_move_request(a.window),
+            ASK_RESIZE => self.plugin_resize_request(a.window, a.arg),
+            ASK_DECORATION => self.plugin_decoration(a.window, true),
+            ASK_CLOSING => self.plugin_closing(a.window, a.node),
+            ASK_ACTIVATION => self.plugin_window_activation(a.window, a.arg, a.token),
+            _ => false,
+        })
+    }
+
+    pub fn plugin_has_ask(&self) -> bool {
+        self.plugin.loaded.as_ref().is_some_and(|l| l.module.ask.is_some())
+    }
+
     /// A new luminance grid of the primary output, to the plugin.
     pub fn plugin_luminance(&mut self) {
         let Some(g) = self.luminance.grid.take() else { return };
@@ -1492,6 +1824,7 @@ impl State {
         if !self.plugin.is_loaded() {
             return false;
         }
+        self.plugin_now_pointer();
         self.plugin_call(|m| m.axis.map(|f| unsafe { f(m.this, dx, dy, v120_x, v120_y, source) } != 0).unwrap_or(false)).unwrap_or(false)
     }
 
@@ -1532,7 +1865,7 @@ impl State {
         });
     }
 
-    fn plugin_key_event(&mut self, keysym: u32, mods: &ModifiersState, pressed: u32) -> bool {
+    pub(crate) fn plugin_key_event(&mut self, keysym: u32, mods: &ModifiersState, pressed: u32) -> bool {
         if !self.plugin.is_loaded() {
             return false;
         }
@@ -1566,40 +1899,70 @@ impl State {
         if !self.plugin.is_loaded() {
             return false;
         }
-        self.plugin_call(|module| module.key.map(|f| unsafe { f(module.this, keysym, mods, pressed) } != 0).unwrap_or(false))
+        let miss = pressed == 1 && self.key_rules_miss(keysym, mods);
+        let taken = self
+            .plugin_call(|module| module.key.map(|f| unsafe { f(module.this, keysym, mods, pressed) } != 0).unwrap_or(false))
             .unwrap_or(false)
-            && pressed == 1
+            && pressed == 1;
+        if taken && miss {
+            tracing::error!("key rules: taken, and no rule names it: {keysym:#x} mods {mods:#x}");
+        }
+        taken
+    }
+
+    /// A key one of its rules names (key_rules.rs): it answers with key_answer. False: nobody to ask.
+    pub fn plugin_key_ask(&mut self, serial: u64, keysym: u32, mods: u32) -> bool {
+        self.plugin_call(|m| m.key_ask.map(|f| unsafe { f(m.this, serial, keysym, mods) }).is_some()).unwrap_or(false)
     }
 
     /// `myshell-core msg plugin ...`: "reload" and "status" are the
     /// compositor's; anything else goes to the plugin.
     pub fn plugin_command(&mut self, command: &str) -> String {
         match command.trim() {
+            "reload" if self.plugin_asks_commands() => self.plugin_command_now("reload"), // the interface behind it
             "reload" => {
                 self.plugin_reload_now();
                 self.plugin_status()
             }
+            "status" if self.plugin_asks_commands() => format!("{}\n{}", self.plugin_status(), self.plugin_command_now("status")),
             "status" => self.plugin_status(),
-            cmd => {
-                let mut out = String::new();
-                let ptr = &mut out as *mut String as *mut c_void;
-                let done = self.plugin_call(|m| {
-                    if let Some(f) = m.command {
-                        unsafe { f(m.this, MsStr::new(cmd), Some(collect_reply), ptr) }
-                    }
-                });
-                if done.is_none() {
-                    return "no plugin loaded".into();
-                }
-                out
-            }
+            cmd => self.plugin_command_now(cmd),
         }
+    }
+
+    /// Its commands are answered later (ms_module.command_ask).
+    fn plugin_asks_commands(&self) -> bool {
+        self.plugin.loaded.as_ref().is_some_and(|l| l.module.command_ask.is_some())
+    }
+
+    /// The same for an IPC client. None: the answer comes with `serial` (ipc_command_answer).
+    pub fn plugin_command_ask(&mut self, serial: u64, command: &str) -> Option<String> {
+        let cmd = command.trim();
+        if matches!(cmd, "reload" | "status") || !self.plugin_asks_commands() {
+            return Some(self.plugin_command(cmd));
+        }
+        self.plugin_call(|m| m.command_ask.map(|f| unsafe { f(m.this, serial, MsStr::new(cmd)) }));
+        None
+    }
+
+    fn plugin_command_now(&mut self, cmd: &str) -> String {
+        let mut out = String::new();
+        let ptr = &mut out as *mut String as *mut c_void;
+        let done = self.plugin_call(|m| {
+            if let Some(f) = m.command {
+                unsafe { f(m.this, MsStr::new(cmd), Some(collect_reply), ptr) }
+            }
+        });
+        if done.is_none() {
+            return "no plugin loaded".into();
+        }
+        out
     }
 
     fn plugin_status(&self) -> String {
         let p = &self.plugin;
         format!(
-            "plugin: {}\nloaded: {} (generation {})\nglobals: {}\nprotocol objects: {}\nsocket listeners: {}, connections: {}\ntimers: {}",
+            "plugin: {}\nloaded: {} (generation {})\nglobals: {}\nprotocol objects: {}\nsocket listeners: {}, connections: {}\ntimers: {}\ncanvases: {}, held under a full-screen window: {}{}",
             p.path.as_deref().map_or("(none)".into(), |p| p.display().to_string()),
             p.is_loaded(),
             p.generation,
@@ -1608,6 +1971,10 @@ impl State {
             p.sockets.listeners.len(),
             p.sockets.conns.len(),
             p.timers.len(),
+            self.wm.nodes.values().filter(|n| n.canvas.is_some()).count(),
+            self.wm.nodes.iter().filter(|(h, n)| self.fx.node_covered(**h) && n.canvas.as_ref().is_some_and(|c| c.held())).count(),
+            // (Why the desktop was drawn under a full-screen window, since the start: render/cover.rs.)
+            self.fx.misses().iter().map(|(why, n)| format!("\nfull screen, not covering ({n} frames): {why}")).collect::<String>(),
         )
     }
 
@@ -1697,6 +2064,10 @@ impl State {
         };
         props.firm = item.firm != 0;
         let instant = props.instant || !self.wm.effects.animations;
+        let from = props.follow_from.take();
+        if (set | clear) & ITEM_RECT != 0 {
+            props.follow = None;
+        }
 
         if clear & ITEM_RECT != 0 {
             props.rect = None;
@@ -1727,6 +2098,7 @@ impl State {
         }
         if clear & ITEM_INPUT != 0 {
             props.passthrough = None;
+            props.keyless = false;
         }
         if clear & ITEM_CONFIGURE != 0 {
             props.configure = None;
@@ -1742,6 +2114,13 @@ impl State {
         let rect = match exact {
             Some(e) => [e[0], e[1], e[2].max(1.0), e[3].max(1.0)],
             None => [r.x as f32, r.y as f32, r.w.max(1) as f32, r.h.max(1) as f32],
+        };
+        let rect = match from {
+            Some(from) if set & ITEM_RECT != 0 => {
+                props.follow = self.plugin.grabbed.then_some((rect, from));
+                moved(rect, from, self.plugin.follow_at(), exact.is_some())
+            }
+            _ => rect,
         };
         if set & ITEM_RECT != 0 {
             props.rect = Some(rect);
@@ -1781,10 +2160,13 @@ impl State {
             props.content_opacity = Some(item.content_opacity.clamp(0.0, 1.0));
         }
         if set & ITEM_INPUT != 0 {
-            props.passthrough = Some(item.input == 1);
+            props.passthrough = Some(item.input == INPUT_PASSTHROUGH);
+            props.keyless = item.input == INPUT_KEYLESS;
         }
         if set & ITEM_CONFIGURE != 0 {
-            props.configure = Some((item.configure_w, item.configure_h));
+            // (An app makes a picture of the size it is told: no wild one.)
+            let most = self.outputs.iter().filter_map(|o| o.current_mode()).fold(4096, |m, d| m.max(2 * d.size.w.max(d.size.h)));
+            props.configure = Some((item.configure_w.min(most), item.configure_h.min(most)));
         }
         if set & ITEM_SHADOW != 0 {
             props.shadow = Some(item.shadow != 0);
@@ -1843,7 +2225,9 @@ impl State {
         let Some(renderer) = self.backend.renderer() else { return false };
         let Some(texture) = crate::render::snapshot(renderer, &surface, geo, scale) else { return false };
         let serial = self.wm.next_snapshot_serial();
+        let of = self.window_of(&surface);
         if let Some(n) = self.wm.nodes.get_mut(&node) {
+            n.picture_win = of;
             n.picture = Some((texture, serial));
         }
         self.needs_redraw = true;
@@ -1859,14 +2243,44 @@ impl State {
             return false;
         }
         let Some(renderer) = self.backend.renderer() else { return false };
+        if !crate::render::blur::room_for(w, h) {
+            return false;
+        }
         let Ok(texture) = renderer.import_memory(rgba, Fourcc::Abgr8888, (w, h).into(), false) else { return false };
         crate::render::blur::set_clamp(renderer, &texture);
         let serial = self.wm.next_snapshot_serial();
         if let Some(n) = self.wm.nodes.get_mut(&node) {
+            n.picture_win = None;
             n.picture = Some((texture, serial));
         }
         self.needs_redraw = true;
         true
+    }
+
+    /// The window a surface is part of: its own, a subsurface's or a pop-up's.
+    fn window_of(&self, surface: &WlSurface) -> Option<u64> {
+        let mut root = crate::state::root_surface(surface);
+        if let Some(popup) = self.popups.find_popup(&root) {
+            root = smithay::desktop::find_popup_root_surface(&popup).ok()?;
+        }
+        self.wm.find_toplevel(&root)
+    }
+
+    /// window_capture_hide(): a window (and its dialogs) out of every screen
+    /// capture, or back in.
+    pub fn plugin_window_capture_hide(&mut self, id: u64, on: bool) -> bool {
+        match self.wm.set_capture_hidden(id, on) {
+            None => return false,
+            Some(true) => self.capture_hidden_changed(),
+            Some(false) => {}
+        }
+        true
+    }
+
+    /// Wm::capture_hidden changed: the captures that run show it at once.
+    pub fn capture_hidden_changed(&mut self) {
+        self.screencopy.set_hidden(&self.wm.capture_hidden, self.outputs.iter());
+        self.needs_redraw = true;
     }
 
     /// A window's (or any surface tree's) picture as it is now, read back
@@ -1874,11 +2288,17 @@ impl State {
     pub fn plugin_surface_capture(&mut self, h: Handle) -> Option<crate::plugin::abi::MsCapture> {
         use smithay::backend::allocator::Fourcc;
         use smithay::backend::renderer::{Bind, ExportMem, Texture};
+        if self.wm.locked {
+            return None;
+        }
         let id = self.plugin.handles.object_id(h)?;
         if id.interface().name != "wl_surface" {
             return None;
         }
         let surface = WlSurface::from_id(&self.display_handle, id).ok()?;
+        if self.window_of(&surface).is_some_and(|w| self.wm.capture_hidden.contains(&w)) {
+            return None;
+        }
         let geo = match self.wm.wins.iter().find(|w| w.toplevel().wl_surface() == &surface) {
             Some(w) => w.window.geometry(),
             None => smithay::desktop::utils::bbox_from_surface_tree(&surface, (0, 0)),
@@ -1921,7 +2341,26 @@ impl State {
     /// frames written to it (record.rs) until record_stop() or it goes away. The
     /// handle is a process handle (process_exit, replayed with `tag`).
     pub fn plugin_record_start(&mut self, region: Option<abi::MsRect>, cursor: bool, fps: u32, command: &str, tag: Vec<u8>) -> Handle {
-        if self.plugin.painting || self.wm.locked {
+        let picked = self.plugin.handles.take_picked();
+        let h = self.record_start(region, cursor, fps, command, tag, picked);
+        // The plugin has its number already: a recording that didn't start is one that ended.
+        if let (0, Some(p)) = (h, picked) {
+            let uid = self.desk_uid();
+            self.loop_handle.insert_idle(move |state| {
+                state.on_desk(uid, |s| {
+                    s.plugin_call(|m| {
+                        if let Some(f) = m.process_exit {
+                            unsafe { f(m.this, p, -1) }
+                        }
+                    })
+                });
+            });
+        }
+        h
+    }
+
+    fn record_start(&mut self, region: Option<abi::MsRect>, cursor: bool, fps: u32, command: &str, tag: Vec<u8>, picked: Option<Handle>) -> Handle {
+        if self.plugin.painting || self.wm.locked || self.desk_away {
             return 0;
         }
         let Some((output, r)) = self.capture_region(region) else { return 0 };
@@ -1930,7 +2369,7 @@ impl State {
             let _ = child.kill();
             return 0;
         };
-        let handle = self.plugin.handles.fresh();
+        let handle = picked.unwrap_or_else(|| self.plugin.handles.fresh());
         self.plugin.processes.insert(handle, Process { child, tag });
         tracing::info!("recording {handle}: {}x{} at {},{} ({fps} fps)", r.size.w, r.size.h, r.loc.x, r.loc.y);
         self.screencopy.recordings.push(crate::record::Recording::start(handle, output, r, cursor, fps, stdin));
@@ -1970,7 +2409,7 @@ impl State {
     /// output_capture(): the primary output's `region` (logical px; None:
     /// all of it), served after its next frame (screencopy.rs).
     pub fn plugin_output_capture(&mut self, region: Option<abi::MsRect>, cursor: bool) -> Handle {
-        if self.plugin.painting || self.wm.locked {
+        if self.plugin.painting || self.wm.locked || self.desk_away {
             return 0;
         }
         let Some((output, r)) = self.capture_region(region) else { return 0 };
@@ -1981,7 +2420,7 @@ impl State {
     }
 
     /// Captures served since the last look, to the plugin.
-    fn plugin_captured(&mut self) {
+    pub fn plugin_captured(&mut self) {
         if self.screencopy.plugin_done.is_empty() {
             return;
         }
@@ -2056,6 +2495,27 @@ impl State {
         }
         let changed = self.wm.items.get(&id) != before.as_ref();
         self.asked("item_glass_boxes", changed);
+        true
+    }
+
+    /// item_frame: the plugin's titlebar is `top` px over a window, whose content and glass are cut to a
+    /// radius per corner; None: one radius again.
+    pub fn plugin_item_frame(&mut self, h: Handle, top: f32, corners: Option<[f32; 4]>) -> bool {
+        use crate::scene::ItemProps;
+        let Some(id) = self.plugin.handles.object_id(h) else { return false };
+        if !self.wm.wins.iter().any(|w| w.toplevel().wl_surface().id() == id) {
+            return false;
+        }
+        let changed = self.wm.items.get(&id).map_or((0.0, None), |p| (p.frame_top, p.corners)) != (top, corners);
+        if changed {
+            let props = self.wm.items.entry(id.clone()).or_insert_with(ItemProps::default);
+            props.corners = corners;
+            props.frame_top = top;
+            if props.is_empty() && !props.animating() {
+                self.wm.items.remove(&id);
+            }
+        }
+        self.asked("item_frame", changed);
         true
     }
 
@@ -2372,4 +2832,27 @@ pub fn canvas_syncs(c: &mut crate::scene::Canvas) -> Vec<u64> {
         }
     }
     v
+}
+
+#[cfg(test)]
+mod sealed_tests {
+    use super::*;
+
+    /// The copy the plugin runs from holds the file's bytes and can't be changed.
+    #[test]
+    fn sealed_image_is_sealed() {
+        use std::io::{Read, Seek, Write};
+        let path = std::env::current_exe().unwrap();
+        let mut file = std::fs::File::from(sealed_image(&path).unwrap());
+        let seals = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GET_SEALS) };
+        let want = libc::F_SEAL_WRITE | libc::F_SEAL_GROW | libc::F_SEAL_SHRINK | libc::F_SEAL_SEAL;
+        assert_eq!(seals & want, want);
+        file.rewind().unwrap();
+        assert!(file.write_all(b"x").is_err());
+        assert!(file.set_len(0).is_err());
+        let mut copy = Vec::new();
+        file.rewind().unwrap();
+        file.read_to_end(&mut copy).unwrap();
+        assert!(copy == std::fs::read(&path).unwrap());
+    }
 }

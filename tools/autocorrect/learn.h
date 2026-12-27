@@ -24,7 +24,7 @@
 // backups) from seeing what rare words were typed; it is not protection
 // from someone who can read the salt and guess candidate words.
 //
-// Files, all in the MyShell autocorrect data directory:
+// Files, all in the language's own folder (personal.h):
 //   learning.tsv     this module's counters (private)
 //   suggestions.tsv  "word<TAB>undo|repeat<TAB>unix-time", written only here
 //   decisions.txt    "word<TAB>added|never|dismissed", appended by the

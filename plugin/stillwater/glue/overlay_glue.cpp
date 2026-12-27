@@ -1,4 +1,4 @@
-// The critical overlay (ui/critical_overlay.hpp): the one place for overlay cards, shared by
+// The critical overlay (shell_ui/prompts/critical_overlay.hpp): the one place for overlay cards, shared by
 // the polkit prompt (ui/polkit_glue.cpp) and any process on myshell-wm.sock (myshell-overlay,
 // tools/overlay, is the command line's way in):
 //
@@ -29,14 +29,14 @@
 //                                        button or Escape), "timeout", "client" (OVERLAY_CLOSE),
 //                                        "reload" (the plugin reloaded: show it again)
 // A button or the close button takes the card down; to go on to another step, show again.
-// Every client card has the close button (the emergency exit): no process is trusted to hold
-// the screen. A connection that closes takes its cards with it. Hiding a card (non-modal) is
+// Every client card says which program asked for it, and has the close button (the emergency exit):
+// no process is trusted to hold the screen. A connection that closes takes its cards with it. Hiding a card (non-modal) is
 // not an answer: the client hears nothing until it is answered.
 #include "interface.hpp"
 
 #if defined(MYSHELL_HAVE_SKIA)
 
-#include "ui/critical_overlay.hpp"
+#include "shell_ui/prompts/critical_overlay.hpp"
 #include "ui/kit/controls.hpp"
 #include "ui/skia_gpu.hpp"
 #include "util/json.hpp"
@@ -48,6 +48,8 @@
 #include <unistd.h>
 
 namespace stillwater::iface {
+
+std::string exeOfPid(uint32_t pid, bool *verified = nullptr);  // cast_pick_glue.cpp
 
 namespace {
 bool validName(const std::string &n) {
@@ -98,7 +100,7 @@ void Interface::overlaySync(const ui::Theme &theme, double scale) {
     c.scale = scale;
     c.z = heights_.zFor(3.f) + 0.2f;  // over the banners: it covers everything
     // A non-modal column starts under the top bar; with the sidebar, at the top.
-    c.topInset = topBarLayout() ? 56.f : 16.f;
+    c.topInset = topBarLayout() || styleStripPx() ? 56.f : 16.f;
     // Hiding needs a way back: the full Skia bar, where the `overlay` status icon shows.
     c.canHide = skiaBar_ && uiService_;
     overlay_->update(c);
@@ -170,6 +172,18 @@ void Interface::overlayClientAction(ms_handle conn, std::string name, std::strin
     reply(conn, "EVENT:OVERLAY_CLOSED " + name + " " + action);
 }
 
+// The program behind a connection, for its card: its file's name as it was when it connected (not
+// what it says of itself, nor what it became since).
+std::string Interface::overlayRequester(ms_handle conn) const {
+    const auto c = clients_.find(conn);
+    if (c == clients_.end() || c->second.exe.empty()) return "an unknown program";
+    const std::string &exe = c->second.exe;
+    std::string name = exe.substr(exe.rfind('/') + 1);
+    for (char &ch : name)
+        if (static_cast<unsigned char>(ch) < 0x20) ch = ' ';
+    return clip(name, 64);
+}
+
 // A card from JSON (a client's, or `msg plugin overlay show` with conn 0): "" or the error.
 std::string Interface::overlayShowJson(ms_handle conn, const std::string &name, const std::string &text) {
     if (!overlay_) return "unavailable";
@@ -222,6 +236,7 @@ std::string Interface::overlayShowJson(ms_handle conn, const std::string &name, 
         spec.password = pw && pw->kind == json::Value::Bool && pw->b;
     }
     if (spec.title.empty() && spec.body.empty() && spec.items.empty()) return "empty";
+    if (conn) spec.requester = overlayRequester(conn);
     const int timeoutMs = int(std::clamp(v.num("timeout", 0), 0.0, 3600.0) * 1000);
 
     auto &o = clientOverlays_[{conn, name}];
@@ -307,6 +322,9 @@ void Interface::overlayClientGone(ms_handle conn) {
 // hide | reveal]`: cards without a client (conn 0), for headless runs; with no argument, the stack.
 std::string Interface::overlayMsg(std::string_view arg) {
     if (!overlay_) return "no critical overlay (the Skia bar is off)";
+    // A card nobody asked for, or a client's taken down: test runs only, never a live session.
+    if (!host.testInput() && (arg.rfind("test", 0) == 0 || arg.rfind("show ", 0) == 0 || arg.rfind("close", 0) == 0))
+        return "test runs only (MYSHELL_CORE_TEST_INPUT=1)";
     if (arg.rfind("test", 0) == 0) {
         std::string mode(arg.size() > 5 ? arg.substr(5) : std::string_view{"translucent"});
         ui::Backdrop b;
@@ -334,9 +352,13 @@ std::string Interface::overlayMsg(std::string_view arg) {
     }
     if (arg == "hide") return overlay_->hideNonModal(), "hid the non-modal cards (" + std::to_string(overlay_->hiddenCount()) + " hidden)";
     if (arg == "reveal") return overlay_->reveal(), "revealed";
-    return overlay_->describe() + "\n" + std::to_string(clientOverlays_.size()) + " from clients";
+    std::string o = overlay_->describe() + "\n" + std::to_string(clientOverlays_.size()) + " from clients";
+    for (const auto &[key, c] : clientOverlays_)
+        if (key.first) o += "\n" + key.second + ": asked for by " + overlayRequester(key.first);
+    return o;
 }
 
+bool Interface::overlayHasKeys() const { return overlay_ && overlay_->focused() != 0; }
 // A remote desktop session's input (overlayRemoteHeld) stops here: no card takes an answer from it.
 bool Interface::overlayPointer(double x, double y) { return overlay_ && overlay_->pointer(x, y); }
 bool Interface::overlayButton(uint32_t button, bool pressed) {
@@ -388,6 +410,7 @@ size_t Interface::overlayHidden(bool *urgent) const {
     return 0;
 }
 void Interface::overlayReveal() {}
+bool Interface::overlayHasKeys() const { return false; }
 }  // namespace stillwater::iface
 
 #endif

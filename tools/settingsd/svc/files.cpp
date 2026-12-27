@@ -6,6 +6,10 @@
 //   { "app_name": comm, "exe": path, "flatpak_id": id, "pid": n, "timestamp": ISO,
 //     "chrome_app_id"/"chrome_profile_dir" | "firefox_profile_ulid" (a PWA), "inferred": true,
 //     "desktop_id", "source_url", "attributed_by": "history" (the browser's own records) }
+// Each entry is also written onto its file (user.stillwater.source, the same JSON; the link into
+// user.xdg.origin.url when the browser left none), so it survives moves out of the watched folders.
+// Each takeover, after the history backfill, a stamp pass writes every entry already in the database
+// onto its file (100 at a time, 50 ms apart; one already equal is only read).
 //
 // fanotify (FAN_REPORT_DFID_NAME, unprivileged since 5.13) marks Downloads flat and Documents and
 // Pictures two folders deep (hidden folders, git checkouts and Pictures/Screenshots left out). It
@@ -65,6 +69,7 @@
 #include <sys/fanotify.h>
 #include <sys/file.h>
 #include <sys/stat.h>
+#include <sys/xattr.h>
 #include <unistd.h>
 
 #ifndef FAN_RENAME
@@ -365,13 +370,32 @@ private:
         // Downloads missed while nobody tracked (or lost to the race) are in the browsers' records.
         backfillTimer_ = d_.loop.timer(kBackfillDelayMs, [this] {
             submit({Job::Since, {}, 0, {}, 0, wallMs() - kBackfillDays * 86400 * 1000});
+            // Then every entry already in the database goes onto its file (those from before files
+            // were stamped, and any the shell's tracker wrote), a slice at a time
+            stampQueue_.clear();
+            for (const auto &kv : db_.o) stampQueue_.push_back(kv.first);
+            stampNext();
         });
         changed();
+    }
+
+    // The stamp pass: kStampSlice entries, then the loop's turn. An entry stamped already is only read
+    // (stamp() writes nothing that's equal); a file gone, or on a drive without user attributes, is passed.
+    void stampNext() {
+        size_t n = 0;
+        while (!stampQueue_.empty() && n < kStampSlice) {
+            const std::string path = std::move(stampQueue_.back());
+            stampQueue_.pop_back();
+            if (const json::Value *e = db_.get(path); e && e->isObject()) stamp(path, *e), ++n;
+        }
+        if (!stampQueue_.empty()) stampTimer_ = d_.loop.timer(kStampGapMs, [this] { stampNext(); });
     }
 
     void deactivate() {
         if (fan_ < 0) return;
         d_.loop.cancel(backfillTimer_);
+        d_.loop.cancel(stampTimer_);
+        stampQueue_.clear();
         for (uint64_t t : historyTimers_) d_.loop.cancel(t);
         historyTimers_.clear();
         // The shell's notifier takes over from here: ours go.
@@ -620,9 +644,30 @@ private:
             e.o.emplace_back("inferred", b);
         }
         e.o.emplace_back("timestamp", str(isoNow()));
+        stamp(path, e);
         erase(path);
         db_.o.emplace_back(path, std::move(e));
         scheduleSave();
+    }
+
+    // The entry goes onto the file too, so it travels with it: a move out of the watched folders
+    // (or a copy by Files, which carries user.* attributes) keeps "Downloaded by" and the link.
+    // user.stillwater.source is the entry as this database has it; the link also goes into the
+    // freedesktop attributes browsers use, only where the browser didn't set them itself.
+    // A filesystem without user attributes (FAT, most network drives) just says no.
+    static void stamp(const std::string &path, const json::Value &entry) {
+        auto get = [&](const char *name) {
+            char buf[4096];
+            const ssize_t n = ::getxattr(path.c_str(), name, buf, sizeof buf);
+            return n > 0 ? std::string(buf, size_t(n)) : std::string();
+        };
+        auto set = [&](const char *name, const std::string &v) {
+            if (get(name) != v) ::setxattr(path.c_str(), name, v.data(), v.size(), 0);
+        };
+        const std::string doc = json::dump(entry);
+        if (doc.size() <= 2048) set("user.stillwater.source", doc);
+        const std::string url = entry.str("source_url");
+        if (!url.empty() && get("user.xdg.origin.url").empty()) set("user.xdg.origin.url", url);
     }
 
     void scheduleSave() {
@@ -779,6 +824,7 @@ private:
         entry.o.emplace_back("attributed_by", jstr("history"));
         if (!entry.get("timestamp")) entry.o.emplace_back("timestamp", jstr(isoAt(dl.endMs)));
         if (json::dump(entry) == json::dump(before)) return false;
+        stamp(path, entry);
         erase(path);
         db_.o.emplace_back(path, std::move(entry));
         scheduleSave();
@@ -939,7 +985,10 @@ private:
     std::string dbPath_, lockPath_, downloadsRoot_, screenshots_;
     json::Value db_;
     int fan_ = -1, watch_ = -1;
-    uint64_t pollTimer_ = 0, saveTimer_ = 0, backfillTimer_ = 0, tickTimer_ = 0;
+    uint64_t pollTimer_ = 0, saveTimer_ = 0, backfillTimer_ = 0, tickTimer_ = 0, stampTimer_ = 0;
+    std::vector<std::string> stampQueue_;  // the stamp pass's paths still to do
+    static constexpr size_t kStampSlice = 100;
+    static constexpr int kStampGapMs = 50;
     std::vector<uint64_t> historyTimers_;
     std::shared_ptr<int> life_ = std::make_shared<int>(0);  // callbacks after stop() see it gone
 

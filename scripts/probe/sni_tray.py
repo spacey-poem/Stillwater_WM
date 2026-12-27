@@ -6,7 +6,10 @@ serves a 24x24 ARGB32 IconPixmap + IconName, and exposes a com.canonical.dbusmen
 context menu (including a toggle item, a submenu, and a Quit item).
 
 Usage:
-    ./scripts/probe/sni_tray.py
+    ./scripts/probe/sni_tray.py [teal|white|black|clear [NeedsAttention]]
+
+The word picks the icon: the teal disc, or one colour only, as many programs have
+theirs (clear: nothing in it).
 """
 
 import signal
@@ -27,6 +30,11 @@ MENU_PATH = "/MenuBar"
 MENU_IFACE = "com.canonical.dbusmenu"
 
 
+LOOK = sys.argv[1] if len(sys.argv) > 1 else "teal"
+OUTER = {"white": b"\xff\xff\xff\xff", "black": b"\xff\x10\x10\x10", "clear": b"\x00\x00\x00\x00"}.get(LOOK, b"\xff\x26\xa6\x9a")
+INNER = b"\xff\xff\xff\xff" if LOOK == "teal" else b"\x00\x00\x00\x00"
+
+
 def make_pixmap(size=24):
     """Build a 24x24 ARGB32 (big-endian) rounded-square badge pixmap."""
     buf = bytearray(size * size * 4)
@@ -39,11 +47,9 @@ def make_pixmap(size=24):
             dist2 = dx * dx + dy * dy
             idx = (y * size + x) * 4
             if dist2 <= r_inner * r_inner:
-                # White inner dot
-                buf[idx : idx + 4] = b"\xff\xff\xff\xff"
+                buf[idx : idx + 4] = INNER
             elif dist2 <= r_outer * r_outer:
-                # Teal outer ring (ARGB)
-                buf[idx : idx + 4] = b"\xff\x26\xa6\x9a"
+                buf[idx : idx + 4] = OUTER
             else:
                 buf[idx : idx + 4] = b"\x00\x00\x00\x00"
     return dbus.Struct(
@@ -159,7 +165,7 @@ class TestSni(dbus.service.Object):
     def __init__(self, bus, loop):
         super().__init__(bus, SNI_PATH)
         self.loop = loop
-        self.status = "Active"
+        self.status = sys.argv[2] if len(sys.argv) > 2 else "Active"
         self.pixmap = make_pixmap(24)
 
     def set_status(self, status):
@@ -173,8 +179,8 @@ class TestSni(dbus.service.Object):
             return {}
         return {
             "Category": "ApplicationStatus",
-            "Id": "stillwater-test-tray",
-            "Title": "Stillwater Test Tray",
+            "Id": "stillwater-test-tray" + ("" if LOOK == "teal" else "-" + LOOK),
+            "Title": "Stillwater Test Tray" + ("" if LOOK == "teal" else " " + LOOK),
             "Status": self.status,
             "IconName": "network-wireless",
             "IconPixmap": dbus.Array([self.pixmap], signature="(iiay)"),

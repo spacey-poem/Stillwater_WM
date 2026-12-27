@@ -37,7 +37,11 @@ std::string shellQuote(const std::string &s);
 // `scope`, when given, gets the systemd scope unit the command will run in ("" without a user
 // manager): every process it starts stays in it, so a window's pid finds its launch (appScopeOf).
 // `token`, when given, is an xdg-activation token for it (XDG_ACTIVATION_TOKEN, DESKTOP_STARTUP_ID).
-std::string appCommand(const std::string &command, bool terminal, std::string *scope = nullptr, const std::string &token = "");
+std::string appCommand(const std::string &command, std::string *scope = nullptr, const std::string &token = "");
+// A terminal running `command` (Terminal=true entries), for appCommand.
+std::string inTerminal(const std::string &command);
+// Whether `scope` was made by appCommand for this command line (behind the go-between or not).
+bool isScopeOf(const std::string &scope, const std::string &exec);
 // The same for a program and its arguments (no shell parsing of them).
 std::string programCommand(const std::string &program, const std::vector<std::string> &args, std::string *scope = nullptr);
 // The app-*.scope `pid` runs in ("" if none), from /proc/<pid>/cgroup: the launch it belongs to,
@@ -54,11 +58,19 @@ bool isPinned(const std::string &desktopId);
 // [Dock] pinPlacements: "new" | "offscreen", anything else removes it.
 bool setPinPlacement(const std::string &desktopId, const std::string &placement);
 std::string pinPlacement(const std::string &desktopId);
-// [Launcher] quickPins: into the first empty slot (false when full or there), or out of its slot.
+// [Launcher] quickPins: after the others (false when full or there), or out of its slot.
 bool addQuickPin(const std::string &desktopId);
 bool removeQuickPin(const std::string &desktopId);
 // [TopBar] quickPins: a quick action pinned to the bar or taken off it.
 bool toggleBarAction(const std::string &action);
+// The items of the control menu that have an icon on the bar, and when that icon shows: "always",
+// "needed" (`when` says when) or "hidden". [TopBar] statusIcon_<id>. The menu keeps every item.
+struct StatusItem {
+    const char *id, *name, *icon, *when, *shipped;
+};
+const std::vector<StatusItem> &statusItems();
+std::string statusIconMode(const std::string &id);
+bool setStatusIconMode(const std::string &id, const std::string &mode);
 // [TopBar] quickPins as stored (the default {"settings", "clipboard"} until set), in bar order.
 std::vector<std::string> barActions();
 // Is `action` pinned (the old built-in scratchpad's "scratchpad" counts as the plugin's shortcut)?

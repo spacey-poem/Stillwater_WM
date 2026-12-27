@@ -1,8 +1,9 @@
 // Tiled windows and where new windows go (the original's
-// workspace_manager.cpp + layout/dwindle.hpp), as item rects:
+// workspace_manager.cpp + roles/lanes.hpp), as item rects:
 //  - workspace 0 is the desktop and stays empty: a window opening there
 //    gets a fresh workspace right after it;
-//  - a workspace holding the spawn limit (SET_SPAWN_LIMIT) is full for new
+//  - a workspace with no room (its monitor's limit, or the windows'
+//    smallest sizes: roles/capacity.cpp) is full for new
 //    windows: the window gets a fresh workspace right after it, which
 //    becomes active (the core inserts it without moving anything on screen);
 //  - empty workspaces go (never 0, never while on screen: the camera moves
@@ -13,7 +14,7 @@
 //    has gone (the original's restoreMinimizedWindow), else as a new one;
 //  - workspace 0 never holds a tiled window: one that lands there (a move
 //    to it, a restore) is placed as a new one;
-//  - each workspace tiles its windows dwindle-style; fullscreen fills the
+//  - each workspace tiles its windows in lanes (roles/lanes.hpp); fullscreen fills the
 //    output; maximized is the original's pseudo-fullscreen: the window alone
 //    on its own workspace (pushed out of a shared one into a new one right
 //    after, its tile remembered), covering the screen, the camera going
@@ -36,9 +37,7 @@
 namespace stillwater::iface {
 
 namespace {
-constexpr int kGap = 10;    // between tiles (dwindle.hpp's kGap)
 constexpr int kMargin = 5;  // between the tiles and the usable area's edge
-constexpr int kMaxTiles = 4;  // the most a workspace holds (the original's kMaxWindowsPerWorkspaceCap)
 constexpr uint32_t kFollowNewMs = 150;  // before the view goes to a new window's workspace (placeNewWindow)
 }  // namespace
 
@@ -51,22 +50,15 @@ uint32_t Interface::tiledWorkspaceOf(uint64_t id) const {
     return kNoWorkspace;
 }
 
-// The trees' primary axis is side by side (the original's landscape).
-bool Interface::landscape() const {
-    const ms_rect a = tileArea();
-    if (a.w > 0) return a.w >= a.h;
-    return world.output.rect.w >= world.output.rect.h;
-}
-
 // The window back in the very tile it left (the original's
-// restoreMinimizedWindow, not alone): its workspace still there, its tree
-// untouched since (same generation), under `cap` windows. Placed in the tree
+// restoreMinimizedWindow, not alone): its workspace still there, its tiles
+// untouched since (same generation), with room for it still. Placed in the tree
 // only; the caller moves and lays it out.
-bool Interface::restoreExact(uint64_t id, const RestorePoint &p, int cap) {
-    if (p.alone || p.gone || p.together || p.ws < 1 || p.ws >= world.workspaces.count) return false;
+bool Interface::restoreExact(uint64_t id, const RestorePoint &p) {
+    if (p.alone || p.gone || p.together || p.before.empty() || p.ws < 1 || p.ws >= world.workspaces.count) return false;
     auto t = tiles_.find(p.ws);
-    if (t == tiles_.end() || t->second.generation() != p.generation || static_cast<int>(t->second.count()) >= cap) return false;
-    return t->second.restoreWindow(id, p.slot);
+    if (t == tiles_.end() || t->second.generation() != p.generation) return false;
+    return tileTree(p.ws).take(id, p.before[0]);
 }
 
 void Interface::tilingWindow(uint32_t what, const Window &w) {
@@ -116,7 +108,7 @@ void Interface::tilingWindow(uint32_t what, const Window &w) {
                 p.ws = was;
                 p.fixed = fixedOf(was);
                 p.alone = tiles_[was].count() == 1;
-                tiles_[was].remove(w.id, &p.slot);
+                tiles_[was].remove(w.id, &p.before);
                 p.generation = tiles_[was].generation();
                 restorePoints_[w.id] = p;
             }
@@ -168,7 +160,7 @@ void Interface::tilingWindow(uint32_t what, const Window &w) {
                 const uint32_t cur = tiledWorkspaceOf(w.id);
                 const uint32_t at = ensureFixed(rule->workspace);
                 if (at != kNoWorkspace && at != cur &&
-                    static_cast<int>(tiles_[at].count()) < mainLimit()) {
+                    roomOn(at, w.id)) {
                     const bool wasActive = cur == world.workspaces.active;
                     if (cur != kNoWorkspace) {
                         tiles_[cur].remove(w.id);
@@ -202,7 +194,7 @@ bool Interface::maximizeChanged(const Window &w) {
             if (ws > 0) {
                 RestorePoint p;
                 p.ws = ws;
-                tiles_[ws].remove(w.id, &p.slot);
+                tiles_[ws].remove(w.id, &p.before);
                 p.generation = tiles_[ws].generation();
                 maximizeOrigins_[w.id] = p;
                 layoutWorkspace(ws);
@@ -222,7 +214,7 @@ bool Interface::maximizeChanged(const Window &w) {
     // Back into its very tile (the original's restoreWindowToWorkspace):
     // that workspace still there, untouched since, with room, and this
     // one holding nothing else. Else it stays, tiled alone.
-    if (p.ws == ws || tiles_[ws].count() != 1 || !restoreExact(w.id, p, mainLimit())) return false;
+    if (p.ws == ws || tiles_[ws].count() != 1 || !restoreExact(w.id, p)) return false;
     tiles_[ws].remove(w.id);
     layoutWorkspace(ws);
     host.moveToWorkspace(w.id, p.ws);
@@ -241,7 +233,7 @@ void Interface::placeRestored(const Window &w) {
     if (auto it = restorePoints_.find(w.id); it != restorePoints_.end()) {
         const RestorePoint p = it->second;
         restorePoints_.erase(it);
-        if (!p.alone && restoreExact(w.id, p, kMaxTiles)) {
+        if (!p.alone && restoreExact(w.id, p)) {
             target = p.ws;  // already in its tree
         } else if (const OutputInfo *o = fixedMonitor(p.fixed); o && moveToOutput(w.id, o->id)) {
             // Its number is a monitor. The core's restore has just taken the strip to where it
@@ -255,11 +247,11 @@ void Interface::placeRestored(const Window &w) {
             // A game back on the game workspace is the newest: the others there go out.
             if (p.fixed == kGameFixed) gameEvict(w);
             const uint32_t at = ensureFixed(p.fixed);
-            if (at != kNoWorkspace && static_cast<int>(tiles_[at].count()) < mainLimit()) {
+            if (at != kNoWorkspace && roomOn(at, w.id)) {
                 tileTree(at).addWindow(w.id);
                 target = at;
             }
-        } else if (p.together && p.ws >= 1 && p.ws < count && static_cast<int>(tiles_[p.ws].count()) < mainLimit()) {
+        } else if (p.together && p.ws >= 1 && p.ws < count && roomOn(p.ws, w.id)) {
             tileTree(p.ws).addWindow(w.id);
             target = p.ws;
         } else if (p.alone && !p.gone && p.ws >= 1 && p.ws < count && tiles_[p.ws].empty()) {
@@ -280,13 +272,12 @@ void Interface::placeRestored(const Window &w) {
         }
     }
     if (target == kNoWorkspace) {
-        // As a new window: the active workspace up to the spawn limit (not
+        // As a new window: the active workspace while it has room (not
         // a reserved one it isn't assigned to), else a fresh one right after
         // it (past a fixed one: at the dynamic ones' end).
         const uint32_t active = world.workspaces.active;
-        const int limit = std::min(settings_.spawnLimit, mainLimit());
         uint32_t at = active + 1;
-        if (active >= 1 && active < count && static_cast<int>(tiles_[active].count()) < limit &&
+        if (active >= 1 && active < count && roomOn(active, w.id) &&
             !reservedAgainst(active, assignedFixedOf(w)))
             target = active;
         else if (insertWorkspace(at)) target = at;
@@ -322,10 +313,11 @@ void Interface::shiftRestorePoints(uint32_t at, bool inserted) {
 }
 
 void Interface::placeNewWindow(const Window &w) {
+    if (comebackPlace(w)) return;  // it was open on a core before this one: where it was
     const uint32_t count = world.workspaces.count;
     uint32_t target = world.workspaces.active;
-    // Its launch's placement (roles/launches.cpp; its first window only): here = up to the
-    // workspace's room, new = always a fresh one; otherwise the spawn limit.
+    // Its launch's placement (roles/launches.cpp; its first window only): new = always a fresh one;
+    // otherwise here, up to the workspace's room.
     const LaunchMatch launch = takeLaunch(w);
     const Placement placement = launch.placement;
     bool quiet = launch.quiet;
@@ -362,7 +354,7 @@ void Interface::placeNewWindow(const Window &w) {
         // Its first window floats (an installer's or a splash's dialog): where that is.
         if (auto f = world.windows.find(launch.with); ws == kNoWorkspace && f != world.windows.end() && f->second.floating() && !f->second.output)
             ws = f->second.workspace;
-        if (ws != kNoWorkspace && ws >= 1 && ws < count && static_cast<int>(tiles_[ws].count()) < mainLimit())
+        if (ws != kNoWorkspace && ws >= 1 && ws < count && roomOn(ws, w.id))
             target = ws, quiet = true, joined = true;
     }
     bool forceMove = false;
@@ -371,7 +363,7 @@ void Interface::placeNewWindow(const Window &w) {
         const uint32_t at = ensureFixed(assignedFixed);
         if (at != kNoWorkspace) {
             target = at;
-            joined = static_cast<int>(tiles_[at].count()) < mainLimit();
+            joined = roomOn(at, w.id);
             forceMove = !wasShown;
         }
     }
@@ -389,16 +381,15 @@ void Interface::placeNewWindow(const Window &w) {
             if (quiet) outQuiet_.insert(w.id);
             return;
         }
-    // A fixed workspace (roles/fixed_workspaces.cpp) takes new windows by the
-    // spawn limit too; past it, the fresh one goes at the dynamic ones' end
+    // A fixed workspace (roles/fixed_workspaces.cpp) takes new windows while
+    // it has room too; past that, the fresh one goes at the dynamic ones' end
     // (insertWorkspace), before the fixed ones.
     // A reserved one takes only the windows a rule assigns there (or one joining its launch's
     // first window there): any other is full to it.
     auto full = [&](uint32_t ws) {
         if (firstOnlyBlockedWs && fixedOf(ws) == firstOnlyBlockedWs) return true;
         if (reservedAgainst(ws, assignedFixed)) return true;
-        const int n = static_cast<int>(tiles_[ws].count());
-        return placement == Placement::New || n >= (placement == Placement::Here ? mainLimit() : std::min(settings_.spawnLimit, mainLimit()));
+        return placement == Placement::New || !roomOn(ws, w.id);
     };
     bool inserted = false;
     // The active workspace's index once any insert is in (one before it moves it along).
@@ -450,26 +441,17 @@ ms_rect Interface::tileArea() const {
     return {u.x + kMargin, u.y + kMargin, std::max(1, u.w - 2 * kMargin), std::max(1, u.h - 2 * kMargin)};
 }
 
-std::vector<std::pair<uint64_t, ms_rect>> Interface::tileRects(const Dwindle &t) const {
-    const ms_rect area = tileArea();
-    if (area.w <= 0) return {};
-    return t.layout(area, kGap, landscape());
+TileRects Interface::tileRects(const TileTree &t) const {
+    const tiling::Space s = mainSpace();
+    return s.area.w > 0 ? t.lanes().layout(s) : TileRects{};
 }
 
 // The workspace's draggable dividers, in its space (the tiles' area).
-std::vector<SplitHandle> Interface::tileHandles(uint32_t ws) const {
+std::vector<tiling::Handle> Interface::tileHandles(uint32_t ws) const {
     auto t = tiles_.find(ws);
-    const ms_rect area = tileArea();
-    if (t == tiles_.end() || area.w <= 0) return {};
-    return t->second.handles(area, kGap, landscape());
-}
-
-// The divider h follows the pointer at (x, y); its kind from here on.
-SplitHandle::Kind Interface::tileDragHandle(uint32_t ws, const SplitHandle &h, double x, double y) {
-    auto t = tiles_.find(ws);
-    const ms_rect area = tileArea();
-    if (t == tiles_.end() || area.w <= 0) return h.kind;
-    return t->second.dragHandle(h.kind, h.index, area, kGap, landscape(), x, y);
+    const tiling::Space s = mainSpace();
+    if (t == tiles_.end() || s.area.w <= 0) return {};
+    return t->second.lanes().handles(s);
 }
 
 void Interface::layoutWorkspace(uint32_t ws, uint64_t moved) {
@@ -486,8 +468,8 @@ void Interface::layoutWorkspace(uint32_t ws, uint64_t moved) {
         if (w.workspace != ws && id != moved) continue;
         ms_rect box = r;
         // Fullscreen and maximized (pseudo-fullscreen) cover the screen.
-        if (w.fullscreen() || w.maximized()) box = {0, 0, world.output.rect.w, world.output.rect.h};
-        else if (decorated(w)) box = decorationContent(box);  // the frame around it is the plugin's
+        if (w.fullscreen() || w.maximized()) box = coverBox(w);
+        if (decorated(w)) box = decorationContent(box);  // the frame around it is the plugin's
         layoutBoxes_[id] = box;
         // A tile drag, a minimize or a restore draws its window itself
         // (zoomed about the card or the tray tile): it takes the box from
@@ -529,9 +511,9 @@ void Interface::saveTiles(std::ostream &o) const {
     // window as a new one.
     auto point = [&](const char *kind, uint64_t id, const RestorePoint &p) {
         o << kind << '\t' << id << ' ' << p.ws << ' ' << p.alone << ' ' << p.gone << ' ' << p.together << ' ' << p.generation << ' '
-          << p.slot.alongPrimary << ' ' << p.slot.path.size();
-        for (bool b : p.slot.path) o << ' ' << b;
-        o << ' ' << p.fixed << '\n';
+          << "0 0 " << p.fixed;  // (the dwindle tree's path once: its split's axis, its length)
+        if (!p.before.empty()) o << std::setprecision(12), p.before[0].save(o);
+        o << '\n';
     };
     for (auto &[id, p] : restorePoints_) point("restore", id, p);
     for (auto &[id, p] : maximizeOrigins_) point("max-origin", id, p);
@@ -544,7 +526,7 @@ void Interface::saveTiles(std::ostream &o) const {
 void Interface::loadTiles(std::istream &line) {
     uint32_t ws = 0;
     if (!(line >> ws)) return;
-    Dwindle d;
+    TileTree d;
     if (d.load(line)) tiles_[ws] = std::move(d);
 }
 
@@ -562,14 +544,15 @@ void Interface::loadRestorePoint(const std::string &kind, std::istream &line) {
         return;
     }
     RestorePoint p;
-    size_t n = 0;
-    if (!(line >> p.ws >> p.alone >> p.gone >> p.together >> p.generation >> p.slot.alongPrimary >> n) || n > 64) return;
+    size_t axis = 0, n = 0;
+    if (!(line >> p.ws >> p.alone >> p.gone >> p.together >> p.generation >> axis >> n) || n > 64) return;
     for (size_t i = 0; i < n; ++i) {
         bool b = false;
         if (!(line >> b)) return;
-        p.slot.path.push_back(b);
     }
     if (!(line >> p.fixed)) p.fixed = 0;  // a stash from before the fixed workspaces
+    Lanes before;
+    if (char k = 0; line >> k && k == 'N' && before.load(line)) p.before = {before};
     (kind == "restore" ? restorePoints_ : maximizeOrigins_)[id] = p;
 }
 
@@ -588,13 +571,14 @@ bool Interface::insertWorkspaceAt(uint32_t at) {
     // Into the drag's open slot (taken as open all the way): the core lands
     // the new workspace there and clears it.
     const float slot = drag_.slot && drag_.slot == at ? 1.f : 0.f;
-    if (!host.workspaceInsert(at)) return false;
+    if (wsCount() >= kMaxWorkspaces) return false;  // (the core has the same limit)
+    host.workspaceInsert(at);
     workspaceUidsSplice(at, true);
     if (slot > 0.f) drag_.slot = drag_.slotShut = 0;
     // The core's camera move with it (Wm::insert_workspace), mirrored for
     // onScreen() until the next camera() report.
     cameraPos_ += cameraPos_ >= static_cast<float>(at) - 0.5f ? 1.f - slot / 2.f : slot / 2.f;
-    std::map<uint32_t, Dwindle> moved;
+    std::map<uint32_t, TileTree> moved;
     for (auto &[ws, t] : tiles_) moved[ws >= at ? ws + 1 : ws] = std::move(t);
     tiles_ = std::move(moved);
     shiftRestorePoints(at, true);
@@ -616,8 +600,12 @@ void Interface::cleanupWorkspaces() {
     settleNumbered();
     // Minimized windows off their workspaces, onto the home workspace (once
     // their flight into the tray has landed: it's drawn in their space).
+    std::set<uint64_t> home;  // moved there now; the world hears of it next loop
     for (auto &[id, w] : world.windows)
-        if (w.minimized() && w.workspace > 0 && !inMotion(id)) host.moveToWorkspace(id, 0);
+        if (w.minimized() && w.workspace > 0 && !inMotion(id)) {
+            host.moveToWorkspace(id, 0);
+            home.insert(id);
+        }
     for (int64_t i = static_cast<int64_t>(world.workspaces.count) - 1; i >= 1; --i) {
         const uint32_t ws = static_cast<uint32_t>(i);
         if (workspaceOccupied(ws) || !tiles_[ws].empty()) continue;
@@ -633,10 +621,14 @@ void Interface::cleanupWorkspaces() {
         // Still on screen (the camera not yet off it): removing it now would
         // shift the camera a whole workspace in one frame.
         if (std::fabs(cameraPos_ - static_cast<float>(ws)) < 0.999f) continue;
-        if (!host.workspaceRemove(ws)) continue;
+        // The core takes no workspace away that still has a window, a minimized one on its way home too.
+        if (wsCount() <= 1 || ws >= wsCount() ||
+            std::ranges::any_of(world.windows, [&](const auto &e) { return e.second.workspace == ws && !home.count(e.first); }))
+            continue;
+        host.workspaceRemove(ws);
         fixedRemoved(ws);
         workspaceUidsSplice(ws, false);
-        std::map<uint32_t, Dwindle> moved;
+        std::map<uint32_t, TileTree> moved;
         for (auto &[k, t] : tiles_)
             if (k != ws) moved[k > ws ? k - 1 : k] = std::move(t);
         tiles_ = std::move(moved);

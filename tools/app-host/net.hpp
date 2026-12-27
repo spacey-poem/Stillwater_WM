@@ -10,10 +10,12 @@
 //         (setting-changed "http:<id>"), which then takes the answer (SWR_HTTP_TAKE).
 #pragma once
 
+#include "net/client.hpp"
 #include "plugins/package.hpp"
 #include "stillwater/swr.h"
 
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -26,11 +28,17 @@ namespace swapp {
 
 // Shared URL/header validation against approved manifest `net` rules.
 bool validateNetUrl(const std::vector<stillwater::plugins::NetRule> &rules, const std::string &url, std::string &why);
+// Its scheme, host (lower case, IPv6 without brackets) and port, or why not.
+bool splitNetUrl(const std::string &url, std::string &scheme, std::string &host, uint16_t &port, std::string &why);
+// curl's socket for `a`, if `rule` may connect there (plugins::netAddressAllowed); else CURL_SOCKET_BAD, and why.
+curl_socket_t openAllowed(const stillwater::plugins::NetRule &rule, const std::string &host, const curl_sockaddr &a, std::string &error);
 bool validateNetHeader(const std::string &name, const std::string &value, std::string &why);
 
 class Net {
 public:
-    Net(std::vector<stillwater::plugins::NetRule> rules, std::string cacheDir = {});
+    // `pkgId`: whose requests these are, for the network broker (libs/net). Where there is one it connects, and checks the
+    // address too; else curl does.
+    Net(std::vector<stillwater::plugins::NetRule> rules, std::string pkgId, std::string cacheDir = {});
     ~Net();  // stops the worker, drops what is in flight
     Net(const Net &) = delete;
     Net &operator=(const Net &) = delete;
@@ -63,6 +71,7 @@ private:
     void ended(Job *j, int code);  // worker: a transfer ended: redirect, or publish it
 
     std::vector<stillwater::plugins::NetRule> rules_;
+    std::string pkgId_;
     std::string cacheDir_;
     int wake_ = -1;
     void *multi_ = nullptr;   // CURLM*

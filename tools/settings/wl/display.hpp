@@ -28,13 +28,15 @@ public:
     wl_display *display = nullptr;
     wl_compositor *compositor = nullptr;
     wl_seat *seat = nullptr;
+    uint32_t seatCaps = 0;                      // what the seat has, as last said: it may be said before there is an Input
+    std::function<void(uint32_t)> seatChanged;  // Input's
     wl_surface *surface = nullptr;
     xdg_toplevel *toplevel = nullptr;
     wp_cursor_shape_manager_v1 *cursors = nullptr;
     zwp_text_input_manager_v3 *texts = nullptr;
     int width = 1000, height = 680;
     float scale = 1;
-    bool running = true, configured = false, maximized = false, ready = true, blur = false;
+    bool running = true, configured = false, maximized = false, activated = false, ready = true, blur = false;
     std::function<void()> changed;
     void frame();
     void geometry(bool sidebarGlass, int sidebarWidth, bool titlebarGlass, int titlebarHeight);

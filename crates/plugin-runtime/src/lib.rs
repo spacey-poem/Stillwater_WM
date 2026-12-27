@@ -12,6 +12,7 @@
 pub mod bindings;
 pub mod engine;
 pub mod ffi;
+pub mod kv_crypto;
 pub mod plugin;
 pub mod state;
 
@@ -76,6 +77,18 @@ macro_rules! with_plugin_iface {
                 let $g = s.stillwater_plugin_plugin();
                 $body
             }
+            Inst::Lock(s) => {
+                let $g = s.stillwater_plugin_plugin();
+                $body
+            }
+            Inst::Corrector(s) => {
+                let $g = s.stillwater_plugin_plugin();
+                $body
+            }
+            Inst::Archive(s) => {
+                let $g = s.stillwater_plugin_plugin();
+                $body
+            }
         }
     };
 }
@@ -110,6 +123,13 @@ fn app(inst: &Inst) -> wasmtime::Result<&bindings::standalone::Standalone> {
     }
 }
 
+fn lock(inst: &Inst) -> wasmtime::Result<&bindings::lock::Lock> {
+    match inst {
+        Inst::Lock(s) => Ok(s),
+        _ => Err(wasmtime::Error::msg("not a lock screen")),
+    }
+}
+
 fn settings(inst: &Inst) -> wasmtime::Result<&bindings::settings_ui::SettingsUi> {
     match inst {
         Inst::Settings(s) => Ok(s),
@@ -128,6 +148,13 @@ fn files_inst(inst: &Inst) -> wasmtime::Result<&bindings::files_plugin::FilesPlu
     match inst {
         Inst::Files(s) => Ok(s),
         _ => Err(wasmtime::Error::msg("not a files plugin")),
+    }
+}
+
+fn archive_inst(inst: &Inst) -> wasmtime::Result<&bindings::files_archive::FilesArchive> {
+    match inst {
+        Inst::Archive(s) => Ok(s),
+        _ => Err(wasmtime::Error::msg("not an archive plugin")),
     }
 }
 
@@ -470,12 +497,19 @@ pub unsafe extern "C" fn swr_plugin_load(
     err: *mut swr_buf,
 ) -> *mut swr_plugin {
     let r = catch_unwind(AssertUnwindSafe(|| -> anyhow::Result<*mut swr_plugin> {
-        let cfg = cfg.as_ref().ok_or_else(|| anyhow::anyhow!("no config"))?;
-        if cfg.struct_size < std::mem::size_of::<swr_plugin_config>() {
-            anyhow::bail!("swr_plugin_config too old (struct_size {})", cfg.struct_size);
+        if cfg.is_null() {
+            anyhow::bail!("no config");
         }
+        let size = std::ptr::addr_of!((*cfg).struct_size).read();
+        if size < std::mem::offset_of!(swr_plugin_config, downloads_dir) {
+            anyhow::bail!("swr_plugin_config too old (struct_size {size})");
+        }
+        // (A host from before the last fields has a shorter one: never read past it.)
+        let mut whole = std::mem::MaybeUninit::<swr_plugin_config>::zeroed();
+        std::ptr::copy_nonoverlapping(cfg.cast::<u8>(), whole.as_mut_ptr().cast::<u8>(), size.min(std::mem::size_of::<swr_plugin_config>()));
+        let cfg = whole.assume_init();
         let data_dir = string(cfg.data_dir);
-        if data_dir.is_empty() {
+        if data_dir.is_empty() && cfg.world != plugin::WORLD_LOCK {
             anyhow::bail!("no data_dir");
         }
         let c = plugin::Config {
@@ -489,6 +523,7 @@ pub unsafe extern "C" fn swr_plugin_load(
             storage_mib: cfg.storage_mib,
             deadline_ms: cfg.deadline_ms,
             slow_ms: cfg.slow_ms,
+            downloads_dir: opt_string(cfg.downloads_dir).filter(|s| !s.is_empty()).map(PathBuf::from),
         };
         let p = Plugin::load(c, swr_host::copy_from(host), ctx)?;
         Ok(Box::into_raw(Box::new(swr_plugin(p))))
@@ -928,6 +963,23 @@ pub unsafe extern "C" fn swr_window_new(p: *mut swr_plugin, window_id: swr_str, 
     })
 }
 
+/// A lock screen's picture on one monitor (lock.wasm).
+#[no_mangle]
+pub unsafe extern "C" fn swr_screen_new(p: *mut swr_plugin, screen_id: swr_str, surf: swr_cookie, out: *mut swr_obj) -> u32 {
+    guard(SWR_BAD_ARG, || {
+        let Some(p) = plugin(p) else { return SWR_BAD_ARG };
+        if p.world() != plugin::WORLD_LOCK {
+            return SWR_BAD_ARG;
+        }
+        let id = string(screen_id);
+        let Ok(s) = surface(p, surf) else { return SWR_BAD_ARG };
+        let r = p.call("screen", |store, inst| {
+            lock(inst)?.stillwater_plugin_lock_screen().screen().call_constructor(store, &id, s)
+        });
+        made(p, Kind::Screen, r, out)
+    })
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn swr_window_close_requested(p: *mut swr_plugin, w: swr_obj, close: *mut i32) -> u32 {
     guard(SWR_BAD_ARG, || {
@@ -1009,6 +1061,7 @@ pub unsafe extern "C" fn swr_obj_frame(p: *mut swr_plugin, o: swr_obj, now_ms: u
             Kind::Bar => shell(inst)?.stillwater_plugin_bar_style().bar().call_frame(store, r, now_ms),
             Kind::Page => with_settings_page!(inst, |sp| sp.page().call_frame(store, r, now_ms)),
             Kind::Window => app(inst)?.stillwater_plugin_app().window().call_frame(store, r, now_ms),
+            Kind::Screen => lock(inst)?.stillwater_plugin_lock_screen().screen().call_frame(store, r, now_ms),
         }))
     })
 }
@@ -1030,6 +1083,7 @@ pub unsafe extern "C" fn swr_obj_paint(p: *mut swr_plugin, o: swr_obj, canvas: s
                 Kind::Bar => shell(inst)?.stillwater_plugin_bar_style().bar().call_paint(store, r, c2),
                 Kind::Page => with_settings_page!(inst, |sp| sp.page().call_paint(store, r, c2)),
                 Kind::Window => app(inst)?.stillwater_plugin_app().window().call_paint(store, r, c2),
+                Kind::Screen => lock(inst)?.stillwater_plugin_lock_screen().screen().call_paint(store, r, c2),
             }
         });
         // The canvas was lent for this call only.
@@ -1055,6 +1109,7 @@ pub unsafe extern "C" fn swr_obj_pointer(
             Kind::Bar => shell(inst)?.stillwater_plugin_bar_style().bar().call_pointer(store, r, ev),
             Kind::Page => with_settings_page!(inst, |sp| sp.page().call_pointer(store, r, ev)),
             Kind::Window => app(inst)?.stillwater_plugin_app().window().call_pointer(store, r, ev),
+            Kind::Screen => lock(inst)?.stillwater_plugin_lock_screen().screen().call_pointer(store, r, ev),
         });
         match res {
             Ok(h) => {
@@ -1081,6 +1136,7 @@ pub unsafe extern "C" fn swr_obj_key(p: *mut swr_plugin, o: swr_obj, e: *const s
             Kind::Bar => shell(inst)?.stillwater_plugin_bar_style().bar().call_key(store, r, &ev),
             Kind::Page => with_settings_page!(inst, |sp| sp.page().call_key(store, r, &ev)),
             Kind::Window => app(inst)?.stillwater_plugin_app().window().call_key(store, r, &ev),
+            Kind::Screen => lock(inst)?.stillwater_plugin_lock_screen().screen().call_key(store, r, &ev),
         });
         match res {
             Ok(h) => {
@@ -1107,6 +1163,7 @@ pub unsafe extern "C" fn swr_obj_control(p: *mut swr_plugin, o: swr_obj, id: swr
             Kind::Bar => Ok(()),
             Kind::Page => with_settings_page!(inst, |sp| sp.page().call_control(store, r, &id, &v)),
             Kind::Window => app(inst)?.stillwater_plugin_app().window().call_control(store, r, &id, &v),
+            Kind::Screen => lock(inst)?.stillwater_plugin_lock_screen().screen().call_control(store, r, &id, &v),
         }))
     })
 }
@@ -1405,6 +1462,46 @@ pub unsafe extern "C" fn swr_ime_pick(
         }) {
             Ok(o) => {
                 emit_ime_outcome(&o, cb, ud);
+                SWR_OK
+            }
+            Err(s) => s,
+        }
+    })
+}
+
+// ---- corrector ----------------------------------------------------------------------------------
+
+#[no_mangle]
+pub unsafe extern "C" fn swr_corrector_check(
+    p: *mut swr_plugin,
+    r: *const swr_check_request,
+    deadline_ms: u32,
+    cb: swr_check_fn,
+    ud: *mut c_void,
+) -> u32 {
+    guard(SWR_BAD_ARG, || {
+        let (Some(p), Some(r), Some(cb)) = (plugin(p), r.as_ref(), cb) else { return SWR_BAD_ARG };
+        if p.world() != plugin::WORLD_CORRECTOR {
+            return SWR_BAD_ARG;
+        }
+        let req = bindings::corrector_types::Request {
+            before: string(r.before),
+            word: string(r.word),
+            after: string(r.after),
+            sentence_start: r.sentence_start != 0,
+        };
+        match p.call_within("check", deadline_ms, |store, inst| match inst {
+            Inst::Corrector(c) => c.stillwater_plugin_corrector_engine().call_check(store, &req),
+            _ => Err(wasmtime::Error::msg("not a corrector")),
+        }) {
+            Ok(bindings::corrector_types::Verdict::Correct) => {
+                cb(ud, 1, std::ptr::null(), 0);
+                SWR_OK
+            }
+            Ok(bindings::corrector_types::Verdict::Unknown(l)) => {
+                let all: Vec<swr_check_suggestion> =
+                    l.iter().take(16).map(|s| swr_check_suggestion { text: borrow(&s.text), confidence: s.confidence }).collect();
+                cb(ud, 0, all.as_ptr(), all.len());
                 SWR_OK
             }
             Err(s) => s,
@@ -1849,6 +1946,354 @@ pub unsafe extern "C" fn swr_files_settings_pages(
                     cb(ud, items.as_ptr(), items.len());
                 }
                 SWR_OK
+            }
+            Err(s) => s,
+        }
+    })
+}
+
+// ---- files-archive (archive.wasm, world files-archive) -----------------------------------------
+
+#[no_mangle]
+pub unsafe extern "C" fn swr_archive_extensions(
+    p: *mut swr_plugin,
+    cb: Option<unsafe extern "C" fn(*mut c_void, *const swr_str, usize)>,
+    ud: *mut c_void,
+) -> u32 {
+    guard(SWR_BAD_ARG, || {
+        let Some(p) = plugin(p) else { return SWR_BAD_ARG };
+        if p.world() != plugin::WORLD_FILES_ARCHIVE {
+            return SWR_BAD_ARG;
+        }
+        match p.call("archive-extensions", |store, inst| {
+            archive_inst(inst)?.stillwater_plugin_archive_provider().call_extensions(store)
+        }) {
+            Ok(list) => {
+                if let Some(cb) = cb {
+                    let exts: Vec<swr_str> = list.iter().map(|s| borrow(s)).collect();
+                    cb(ud, exts.as_ptr(), exts.len());
+                }
+                SWR_OK
+            }
+            Err(s) => s,
+        }
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn swr_archive_open(
+    p: *mut swr_plugin,
+    handle: u32,
+    archive_name: swr_str,
+    password: swr_str,
+    cb: Option<unsafe extern "C" fn(*mut c_void, *const swr_archive_meta)>,
+    ud: *mut c_void,
+    err: *mut swr_buf,
+) -> u32 {
+    guard(SWR_BAD_ARG, || {
+        let Some(p) = plugin(p) else { return SWR_BAD_ARG };
+        if p.world() != plugin::WORLD_FILES_ARCHIVE {
+            return SWR_BAD_ARG;
+        }
+        let name = string(archive_name);
+        let pw = opt_string(password);
+        match p.call("archive-open", |store, inst| {
+            archive_inst(inst)?
+                .stillwater_plugin_archive_provider()
+                .call_open_archive(store, handle, &name, pw.as_deref())
+        }) {
+            Ok(Ok(m)) => {
+                if let Some(cb) = cb {
+                    let meta = swr_archive_meta {
+                        format: borrow(&m.format),
+                        method: borrow(&m.method),
+                        one_folder: borrow(&m.one_folder),
+                        file_count: m.file_count,
+                        folder_count: m.folder_count,
+                        unpacked_bytes: m.unpacked_bytes,
+                        encrypted: m.encrypted as i32,
+                        has_unsafe_paths: m.has_unsafe_paths as i32,
+                    };
+                    cb(ud, &meta);
+                }
+                SWR_OK
+            }
+            Ok(Err(e)) => {
+                put_buf(err, e.as_bytes());
+                SWR_ERR
+            }
+            Err(s) => s,
+        }
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn swr_archive_close(p: *mut swr_plugin, handle: u32) -> u32 {
+    guard(SWR_BAD_ARG, || {
+        let Some(p) = plugin(p) else { return SWR_BAD_ARG };
+        if p.world() != plugin::WORLD_FILES_ARCHIVE {
+            return SWR_BAD_ARG;
+        }
+        unit(p.call("archive-close", |store, inst| {
+            archive_inst(inst)?.stillwater_plugin_archive_provider().call_close_archive(store, handle)
+        }))
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn swr_archive_list_dir(
+    p: *mut swr_plugin,
+    handle: u32,
+    inner_path: swr_str,
+    show_hidden: i32,
+    cb: Option<unsafe extern "C" fn(*mut c_void, *const swr_archive_entry, usize)>,
+    ud: *mut c_void,
+    err: *mut swr_buf,
+) -> u32 {
+    guard(SWR_BAD_ARG, || {
+        let Some(p) = plugin(p) else { return SWR_BAD_ARG };
+        if p.world() != plugin::WORLD_FILES_ARCHIVE {
+            return SWR_BAD_ARG;
+        }
+        let inner = string(inner_path);
+        match p.call("archive-list-dir", |store, inst| {
+            archive_inst(inst)?
+                .stillwater_plugin_archive_provider()
+                .call_list_dir(store, handle, &inner, show_hidden != 0)
+        }) {
+            Ok(Ok(list)) => {
+                if let Some(cb) = cb {
+                    let items: Vec<swr_archive_entry> = list
+                        .iter()
+                        .map(|x| swr_archive_entry {
+                            name: borrow(&x.name),
+                            path: borrow(&x.path),
+                            is_dir: x.is_dir as i32,
+                            is_hidden: x.is_hidden as i32,
+                            encrypted: x.encrypted as i32,
+                            size_bytes: x.size_bytes,
+                            packed_bytes: x.packed_bytes,
+                            mtime_sec: x.mtime_sec,
+                        })
+                        .collect();
+                    cb(ud, items.as_ptr(), items.len());
+                }
+                SWR_OK
+            }
+            Ok(Err(e)) => {
+                put_buf(err, e.as_bytes());
+                SWR_ERR
+            }
+            Err(s) => s,
+        }
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn swr_archive_peek_entry(
+    p: *mut swr_plugin,
+    handle: u32,
+    inner_path: swr_str,
+    max_bytes: u32,
+    out: *mut swr_buf,
+    err: *mut swr_buf,
+) -> u32 {
+    guard(SWR_BAD_ARG, || {
+        let Some(p) = plugin(p) else { return SWR_BAD_ARG };
+        if p.world() != plugin::WORLD_FILES_ARCHIVE {
+            return SWR_BAD_ARG;
+        }
+        let inner = string(inner_path);
+        match p.call("archive-peek-entry", |store, inst| {
+            archive_inst(inst)?
+                .stillwater_plugin_archive_provider()
+                .call_peek_entry(store, handle, &inner, max_bytes)
+        }) {
+            Ok(Ok(bytes)) => {
+                put_buf(out, &bytes);
+                SWR_OK
+            }
+            Ok(Err(e)) => {
+                put_buf(err, e.as_bytes());
+                SWR_ERR
+            }
+            Err(s) => s,
+        }
+    })
+}
+
+fn deliver_archive_job(
+    res: bindings::files_archive_exp::JobResult,
+    cb: Option<unsafe extern "C" fn(*mut c_void, *const swr_archive_job_result)>,
+    ud: *mut c_void,
+) {
+    if let Some(cb) = cb {
+        let created: Vec<swr_str> = res.created.iter().map(|s| borrow(s)).collect();
+        let skipped: Vec<swr_str> = res.skipped.iter().map(|s| borrow(s)).collect();
+        let out = swr_archive_job_result {
+            ok: res.ok as i32,
+            created: created.as_ptr(),
+            n_created: created.len(),
+            skipped: skipped.as_ptr(),
+            n_skipped: skipped.len(),
+            message: borrow(&res.message),
+        };
+        unsafe { cb(ud, &out) };
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn swr_archive_extract(
+    p: *mut swr_plugin,
+    handle: u32,
+    inner_path: swr_str,
+    job: u32,
+    cb: Option<unsafe extern "C" fn(*mut c_void, *const swr_archive_job_result)>,
+    ud: *mut c_void,
+) -> u32 {
+    guard(SWR_BAD_ARG, || {
+        let Some(p) = plugin(p) else { return SWR_BAD_ARG };
+        if p.world() != plugin::WORLD_FILES_ARCHIVE {
+            return SWR_BAD_ARG;
+        }
+        let inner = string(inner_path);
+        match p.call("archive-extract", |store, inst| {
+            archive_inst(inst)?
+                .stillwater_plugin_archive_provider()
+                .call_extract(store, handle, &inner, job)
+        }) {
+            Ok(res) => {
+                deliver_archive_job(res, cb, ud);
+                SWR_OK
+            }
+            Err(s) => s,
+        }
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn swr_archive_verify(
+    p: *mut swr_plugin,
+    handle: u32,
+    job: u32,
+    cb: Option<unsafe extern "C" fn(*mut c_void, *const swr_archive_job_result)>,
+    ud: *mut c_void,
+) -> u32 {
+    guard(SWR_BAD_ARG, || {
+        let Some(p) = plugin(p) else { return SWR_BAD_ARG };
+        if p.world() != plugin::WORLD_FILES_ARCHIVE {
+            return SWR_BAD_ARG;
+        }
+        match p.call("archive-verify", |store, inst| {
+            archive_inst(inst)?
+                .stillwater_plugin_archive_provider()
+                .call_verify(store, handle, job)
+        }) {
+            Ok(res) => {
+                deliver_archive_job(res, cb, ud);
+                SWR_OK
+            }
+            Err(s) => s,
+        }
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn swr_archive_inspect(
+    p: *mut swr_plugin,
+    handle: u32,
+    cb: Option<unsafe extern "C" fn(*mut c_void, *const swr_inspector_doc)>,
+    ud: *mut c_void,
+    err: *mut swr_buf,
+) -> u32 {
+    guard(SWR_BAD_ARG, || {
+        let Some(p) = plugin(p) else { return SWR_BAD_ARG };
+        if p.world() != plugin::WORLD_FILES_ARCHIVE {
+            return SWR_BAD_ARG;
+        }
+        match p.call("archive-inspect", |store, inst| {
+            archive_inst(inst)?
+                .stillwater_plugin_archive_provider()
+                .call_inspect(store, handle)
+        }) {
+            Ok(Ok(doc)) => {
+                if let Some(cb) = cb {
+                    let stats: Vec<swr_inspector_stat> = doc
+                        .stats
+                        .iter()
+                        .map(|s| swr_inspector_stat { label: borrow(&s.label), value: borrow(&s.value) })
+                        .collect();
+                    let actions: Vec<swr_inspector_action> = doc
+                        .actions
+                        .iter()
+                        .map(|a| swr_inspector_action {
+                            id: borrow(&a.id),
+                            label: borrow(&a.label),
+                            icon: borrow(&a.icon),
+                            primary: a.primary as i32,
+                        })
+                        .collect();
+                    let card_rows: Vec<Vec<swr_inspector_row>> = doc
+                        .cards
+                        .iter()
+                        .map(|c| {
+                            c.rows
+                                .iter()
+                                .map(|r| swr_inspector_row {
+                                    label: borrow(&r.label),
+                                    value: borrow(&r.value),
+                                    tone: borrow(&r.tone),
+                                })
+                                .collect()
+                        })
+                        .collect();
+                    let card_actions: Vec<Vec<swr_inspector_action>> = doc
+                        .cards
+                        .iter()
+                        .map(|c| {
+                            c.actions
+                                .iter()
+                                .map(|a| swr_inspector_action {
+                                    id: borrow(&a.id),
+                                    label: borrow(&a.label),
+                                    icon: borrow(&a.icon),
+                                    primary: a.primary as i32,
+                                })
+                                .collect()
+                        })
+                        .collect();
+                    let cards: Vec<swr_inspector_card> = doc
+                        .cards
+                        .iter()
+                        .enumerate()
+                        .map(|(i, c)| swr_inspector_card {
+                            title: borrow(&c.title),
+                            icon: borrow(&c.icon),
+                            tone: borrow(&c.tone),
+                            body: borrow(&c.body),
+                            rows: card_rows[i].as_ptr(),
+                            n_rows: card_rows[i].len(),
+                            actions: card_actions[i].as_ptr(),
+                            n_actions: card_actions[i].len(),
+                        })
+                        .collect();
+                    let out = swr_inspector_doc {
+                        format: borrow(&doc.format),
+                        subtitle: borrow(&doc.subtitle),
+                        stats: stats.as_ptr(),
+                        n_stats: stats.len(),
+                        cards: cards.as_ptr(),
+                        n_cards: cards.len(),
+                        actions: actions.as_ptr(),
+                        n_actions: actions.len(),
+                    };
+                    cb(ud, &out);
+                }
+                SWR_OK
+            }
+            Ok(Err(e)) => {
+                put_buf(err, e.as_bytes());
+                SWR_ERR
             }
             Err(s) => s,
         }

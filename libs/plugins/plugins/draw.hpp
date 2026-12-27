@@ -308,6 +308,14 @@ void imePreedit(Surface &s, const std::string &text, int cursor);
 // (delete_surrounding_text), then the text inserted; the plugin hears the edit.
 void imeCommit(Surface &s, const std::string &text, uint32_t before, uint32_t after);
 
+// Triangles of a plugin's (canvas.draw-mesh; window-motion.draw-window, whose picture the plugin never holds):
+// checked, false when refused. `tn`: a blinded plugin's colours (empty: as they are).
+bool drawMesh(SkCanvas *c, const swr_vertex *vertices, size_t nVertices, const uint16_t *indices, size_t nIndices, const sk_sp<SkImage> &img,
+              float alpha, uint32_t blend, uint32_t sampling, const std::function<swr_color(swr_color)> &tn);
+
+// The host's own picture handed to the plugin (a cover): its cookie, 0 with too many images.
+swr_cookie giveImage(Owner &o, sk_sp<SkImage> img);
+
 // swr_str helpers.
 inline swr_str S(const std::string &s) { return {s.data(), s.size()}; }
 inline std::string str(swr_str s) { return s.ptr ? std::string(s.ptr, s.len) : std::string(); }

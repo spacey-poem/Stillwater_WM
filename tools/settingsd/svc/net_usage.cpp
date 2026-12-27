@@ -3,6 +3,7 @@
 #include "util.hpp"
 #include "wm_client.hpp"
 
+#include "plugins/net_name.hpp"
 #include "util/json.hpp"
 
 #include <algorithm>
@@ -31,7 +32,10 @@ void NetUsage::start() {
     jsonPath_ = telemetryDataDir() + "/netusage.json";
     base_ = load(jsonPath_);
     connect();
-    retry_ = d_.loop.timer(kRetryMs, [this] { if (fd_ < 0) connect(); }, kRetryMs);
+    retry_ = d_.loop.timer(kRetryMs, [this] {
+        if (fd_ < 0) connect();
+        else watchBroker();
+    }, kRetryMs);
 }
 
 void NetUsage::stop() {
@@ -52,11 +56,31 @@ void NetUsage::connect() {
     }
     fd_ = fd;
     watch_ = d_.loop.watch(fd_, POLLIN, [this](short) { onReadable(); });
+    watchBroker();
     changed();
+}
+
+void NetUsage::watchBroker() {
+    if (broker_.fd() >= 0 || !broker_.open()) return;
+    brokerWatch_ = d_.loop.watch(broker_.fd(), POLLIN, [this](short) {
+        const int id = brokerWatch_;
+        if (broker_.read(brokered_)) return;
+        d_.loop.unwatch(id);  // it was restarted, say
+        brokerWatch_ = -1;
+        d_.loop.timer(1000, [this] { if (fd_ >= 0) watchBroker(); });  // then with retry_
+    });
+}
+
+void NetUsage::unwatchBroker() {
+    if (broker_.fd() >= 0) d_.loop.unwatch(brokerWatch_);
+    brokerWatch_ = -1;
+    broker_.close();
+    brokered_.clear();
 }
 
 void NetUsage::disconnect() {
     if (fd_ < 0) return;
+    unwatchBroker();
     d_.loop.unwatch(watch_);
     ::close(fd_);
     fd_ = -1;
@@ -121,6 +145,10 @@ Owner NetUsage::ownerFor(const Delta &d) {
         o.key = "proc:" + comm;
         o.name = Owners::friendlyName(comm);
         o.iconName = comm;
+        if (comm == "stillwater-netd") {  // not watched just now: at least not a stranger's name
+            const auto n = stillwater::plugins::netName({});
+            o.key = n.key, o.name = n.name, o.iconName = n.icon;
+        }
     }
     // Looked up before the compositor's window list came: try again soon.
     const bool guess = d_.wm->connected() && !d_.wm->hasWindows();
@@ -128,27 +156,42 @@ Owner NetUsage::ownerFor(const Delta &d) {
     return o;
 }
 
+void NetUsage::count(const Owner &o, double rx, double tx, std::map<std::string, std::pair<double, double>> &moved) {
+    auto &m = moved[o.key];
+    m.first += rx;
+    m.second += tx;
+    Total &t = unsaved_[dayKey()][o.key];
+    t.name = o.name;
+    t.appId = o.appId;
+    t.icon = o.iconName;
+    t.rx += rx;
+    t.tx += tx;
+    if (!active_.count(o.key)) active_[o.key].owner = o;
+}
+
 void NetUsage::sweep(int intervalMs) {
     const double seconds = std::max(intervalMs, 1) / 1000.0;
     std::map<std::string, std::pair<double, double>> moved;
-    auto &today = unsaved_[dayKey()];
     const auto deltas = std::move(pending_);
     pending_.clear();
     for (const Delta &d : deltas) {
+        if (d.pid == broker_.pid()) continue;  // brokered_ has it, by name
         const Owner o = ownerFor(d);
         if (d.gone) pids_.erase(d.pid);
-        auto &m = moved[o.key];
-        m.first += d.rx;
-        m.second += d.tx;
-        Total &t = today[o.key];
-        t.name = o.name;
-        t.appId = o.appId;
-        t.icon = o.iconName;
-        t.rx += d.rx;
-        t.tx += d.tx;
-        if (!active_.count(o.key)) active_[o.key].owner = o;
+        count(o, d.rx, d.tx, moved);
     }
-    if (!deltas.empty() && !saveTimer_) saveTimer_ = d_.loop.timer(kSaveDelayMs, [this] {
+    const auto through = std::move(brokered_);
+    brokered_.clear();
+    for (const auto &b : through) {
+        auto &[o, at] = brokeredBy_[b.who];
+        if (o.key.empty() || monoMs() - at >= kReresolveMs) {
+            const auto n = stillwater::plugins::netName(b.who);
+            o.key = n.key, o.name = n.name, o.appId = n.appId, o.iconName = n.icon;
+            at = monoMs();
+        }
+        count(o, double(b.down), double(b.up), moved);
+    }
+    if (!moved.empty() && !saveTimer_) saveTimer_ = d_.loop.timer(kSaveDelayMs, [this] {
         saveTimer_ = 0;
         save();
     });

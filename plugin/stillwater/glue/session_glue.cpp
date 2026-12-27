@@ -1,4 +1,4 @@
-// The power menu and the session end on the critical overlay (ui/session_end.hpp draws it), in
+// The power menu and the session end on the critical overlay (shell_ui/prompts/session_end.hpp draws it), in
 // place of the shell's SessionManager + SessionEndOverlay.qml (told to stay shut:
 // EVENT:SHELL_FLAG skia_session 1; the shell sends SESSION_MENU / SESSION_END <action> instead).
 //
@@ -14,7 +14,7 @@
 
 #if defined(MYSHELL_HAVE_SKIA)
 
-#include "ui/session_end.hpp"
+#include "shell_ui/prompts/session_end.hpp"
 
 #include <algorithm>
 #include <filesystem>
@@ -69,6 +69,7 @@ void Interface::sessionShow() {
     v.countdown = se_.countdown;
     v.confirmSeconds = kConfirmSeconds;
     v.uploads = se_.uploads;
+    v.canSwitch = canSwitchScreen();
     for (const auto &g : se_.groups)
         v.rows.push_back({g.key, g.name, g.appId, std::max<int>(1, int(g.live.size())), g.status, g.hung});
     const bool changed = !(v == se_.content->view());
@@ -122,6 +123,18 @@ bool Interface::sessionRequest(const std::string &action) {
 
 void Interface::sessionAction(const std::string &a) {
     if (a == "cancel") return sessionCancel();
+    if (a == "lock") {  // the menu's corner button
+        if (se_.phase != "menu") return;
+        sessionStop();
+        lockSession(0);
+        return;
+    }
+    if (a == "switch") {  // the login screen; the apps stay open
+        if (se_.phase != "menu") return;
+        sessionStop();
+        if (canSwitchScreen()) switchScreen();
+        return;
+    }
     if (a == "confirm") return sessionConfirm();
     if (a == "now") return sessionNow();
     if (a == "retry") return sessionRetry();
@@ -147,7 +160,7 @@ void Interface::sessionSync() {
     std::map<std::string, Seen> current;
     std::vector<std::string> order;
     for (const auto &[id, w] : world.windows) {
-        if (!w.mapped() || w.pid <= 1 || w.pid == uint32_t(getpid()) || components.count(w.pid)) continue;
+        if (!w.mapped() || w.pid <= 1 || w.pid == host.corePid() || components.count(w.pid)) continue;
         const std::string key = w.appId.empty() ? "pid:" + std::to_string(w.pid) : w.appId;
         auto [it, fresh] = current.try_emplace(key);
         if (fresh) {

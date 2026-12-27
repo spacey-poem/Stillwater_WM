@@ -32,6 +32,9 @@ bool unwrap(const std::string &file, uint32_t uid, const std::string &password, 
 bool randomMaster(Master &out);
 // The key of app `id`'s image, as 128 hex digits (what cryptsetup reads from its key file).
 std::string imageKeyHex(const Master &master, const std::string &id);
+// 32-byte key for plugin `id`'s KV storage under `cls` ("confined" or "connected").
+// Domain-separated from app image keys and across classes.
+bool kvKey(const Master &master, const std::string &cls, const std::string &id, Master &out);
 // Overwrites memory the compiler may not optimise away.
 void wipe(void *p, size_t n);
 inline void wipe(std::string &s) { wipe(s.data(), s.size()), s.clear(); }

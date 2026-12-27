@@ -1,0 +1,17 @@
+[package]
+name = "stillwater-capture"
+description = "The capture pipeline's program: scroll capture, screenshots (cut, blended, encoded, saved, read), recordings"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+# A program only: nothing here is meant to be loaded or linked by anything else.
+[[bin]]
+name = "stillwater-capture"
+path = "src/main.rs"
+
+[dependencies]
+# No unsafe in it, nor in what it packs with (fdeflate, miniz_oxide).
+png = "0.18"
+rustix = { version = "1.1", features = ["event", "fs", "net", "process", "thread"] }

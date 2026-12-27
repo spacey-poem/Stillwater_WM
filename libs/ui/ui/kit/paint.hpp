@@ -13,6 +13,7 @@
 #include "ui/kit/ui.hpp"
 #include "util/i18n.hpp"
 
+#include <include/core/SkFont.h>
 #include <include/core/SkImage.h>
 #include <string>
 #include <vector>
@@ -51,6 +52,9 @@ float pixelOffset(Ui &ui, float v);
 SkPoint devicePoint(Ui &ui, float x, float y);
 // The canvas's matrix to device pixels: its own, times Ui::pixelScale (a logical recording).
 SkMatrix deviceMatrix(Ui &ui);
+
+// The font kit text is drawn with (`smooth`: under a scale that moves, unhinted). Measuring for it goes by this too.
+SkFont skFont(Gpu &gpu, Font f, bool smooth);
 
 float textWidth(Ui &ui, const std::string &s, Font f);
 // The baseline at `baseline`, `x` its left, centre or right.

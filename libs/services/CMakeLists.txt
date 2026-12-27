@@ -1,4 +1,13 @@
 add_library(sw_services STATIC
+    services/app_menu.cpp
+    services/app_menu_config.cpp
+    services/app_menu_gen.cpp
+    services/app_menu_keys.cpp
+    services/app_menu_runner.cpp
+    services/app_menu_scanner.cpp
+    services/app_menu_snapshot.cpp
+    services/internal_menu.cpp
+    services/internal_menu_client.cpp
     services/app_automation.cpp
     services/browser_tabs.cpp
     services/calculator.cpp
@@ -31,6 +40,7 @@ if(SDBUS_FOUND)
         services/apps.cpp
         services/art_cache.cpp
         services/atspi_reader.cpp
+        services/atspi_rules.cpp
         services/calendar.cpp
         services/dbusmenu.cpp
         services/files.cpp
@@ -63,7 +73,7 @@ if(SDBUS_FOUND)
 
     pkg_check_modules(CURL QUIET IMPORTED_TARGET libcurl)
     if(CURL_FOUND)
-        target_link_libraries(sw_services PUBLIC PkgConfig::CURL)
+        target_link_libraries(sw_services PUBLIC PkgConfig::CURL sw::net)
         target_compile_definitions(sw_services PUBLIC MYSHELL_HAVE_CURL)
     endif()
 endif()
@@ -92,6 +102,33 @@ if(BUILD_TESTING OR MYSHELL_TESTS)
     target_compile_options(app_automation_test PRIVATE -Wall -Wextra)
     set_target_properties(app_automation_test PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON)
     add_test(NAME app_automation COMMAND app_automation_test)
+
+    add_executable(atspi_rules_test
+        tests/atspi_rules_test.cpp
+        services/atspi_rules.cpp
+    )
+    target_include_directories(atspi_rules_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    target_compile_options(atspi_rules_test PRIVATE -Wall -Wextra)
+    set_target_properties(atspi_rules_test PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON)
+    add_test(NAME atspi_rules COMMAND atspi_rules_test)
+
+    add_executable(app_menu_test
+        tests/app_menu_test.cpp
+        services/app_menu.cpp
+        services/app_menu_config.cpp
+        services/app_menu_gen.cpp
+        services/app_menu_keys.cpp
+        services/app_menu_runner.cpp
+        services/app_menu_scanner.cpp
+        services/app_menu_snapshot.cpp
+        services/internal_menu.cpp
+        services/atspi_rules.cpp
+    )
+    target_include_directories(app_menu_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    target_link_libraries(app_menu_test PRIVATE sw::util pthread)
+    target_compile_options(app_menu_test PRIVATE -Wall -Wextra)
+    set_target_properties(app_menu_test PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON)
+    add_test(NAME app_menu COMMAND app_menu_test)
 
     add_executable(notify_store_test
         tests/notify_store_test.cpp

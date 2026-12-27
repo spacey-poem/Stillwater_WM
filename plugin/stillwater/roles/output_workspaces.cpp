@@ -193,6 +193,51 @@ bool Interface::placeOnOutput(uint64_t id, const OutputInfo &o) {
     return true;
 }
 
+// The core gives a floating window the main monitor's size for full screen: on another one its own.
+void Interface::floatFullOnOutput(const Window &w, const OutputInfo &o) {
+    const auto was = outFull_.find(w.id);
+    if (w.fullscreen() == (was != outFull_.end())) return;
+    ms_rect r{0, 0, o.rect.w, o.rect.h};
+    if (w.fullscreen()) {
+        const int cw = std::min(w.rect.w, o.rect.w), ch = std::min(w.rect.h, o.rect.h);
+        outFull_[w.id] = {(o.rect.w - cw) / 2, (o.rect.h - ch) / 2, cw, ch};
+    } else {
+        r = was->second;
+        outFull_.erase(was);
+    }
+    host.item(w.surface, Item().space(MS_SPACE_OUTPUT(o.id)).rect(r.x, r.y, r.w, r.h).configure(r.w, r.h));
+}
+
+// A program (a game's own "monitor" setting) asked for full screen on another monitor.
+bool Interface::onFullscreenMonitor(uint64_t id, uint32_t output) {
+    const auto it = world.windows.find(id);
+    if (it == world.windows.end() || drag_.phase != Drag::Idle) return false;
+    const Window &w = it->second;
+    if (w.minimized() || pips_.count(id) || extraOutputOf(w) == output) return false;
+    const bool here = w.focused() || !w.mapped();
+    if (output) {
+        const OutputInfo *o = world.extraOutput(output);
+        if (!o || (tiles(w) && !placeOnOutput(id, *o))) return false;
+        if (!tiles(w)) {
+            if (w.workspace != 0) host.moveToWorkspace(id, 0);
+            floatFullOnOutput(w, *o);
+            scheduleCleanup();
+        }
+        if (here) host.pointerWarp(o->rect.x + o->rect.w / 2.0, o->rect.y + o->rect.h / 2.0);
+        return true;
+    }
+    uint32_t at = firstFixed();
+    if (!insertWorkspace(at)) return false;
+    outputToWorkspace(id, at);
+    if (here) {
+        host.activateWorkspace(at);
+        host.activate(id);
+        pointerToMain();
+    }
+    scheduleCleanup();
+    return true;
+}
+
 bool Interface::moveToNumberedOutput(uint64_t id, const OutputInfo &o) {
     const Window &w = world.windows.at(id);
     const uint32_t from = extraOutputOf(w), to = o.id;
@@ -268,7 +313,7 @@ bool Interface::moveToMonitor(int dx, int dy) {
     // The main one: the workspace in view if it has room, else a new one after it.
     uint32_t at = world.workspaces.active;
     const bool alone = f->fullscreen() || f->maximized();
-    if (at == 0 || fixedOf(at) == kGameFixed || (tiles(*f) && (alone ? !tiles_[at].empty() : static_cast<int>(tiles_[at].count()) >= mainLimit()))) {
+    if (at == 0 || fixedOf(at) == kGameFixed || (tiles(*f) && (alone ? !tiles_[at].empty() : !roomOn(at, id)))) {
         ++at;
         if (!insertWorkspace(at)) return false;
     }
@@ -307,6 +352,7 @@ const OutputInfo *Interface::outputForNew(const LaunchMatch &launch, uint32_t as
     }
     const uint32_t n = outputFixed(id);
     if (!n || n == blocked || (workspaceReserved_ & stillwater::util::reservedBit(n))) return nullptr;
+    if (auto t = outTiles_.find(id); t != outTiles_.end() && holdsMaximized(t->second)) return nullptr;
     return world.extraOutput(id);
 }
 
@@ -335,8 +381,8 @@ void Interface::settleNumbered() {
                 if (focused) host.activate(wid);
                 continue;
             }
-            // Full: what is left, together on a new workspace at the dynamic ones' end.
-            if (over == kNoWorkspace) {
+            // Full: what is left, together on new workspaces at the dynamic ones' end.
+            if (over == kNoWorkspace || !roomOn(over, wid)) {
                 uint32_t ins = firstFixed();
                 if (!insertWorkspace(ins)) break;
                 over = ins;
@@ -345,8 +391,8 @@ void Interface::settleNumbered() {
             if (was != kNoWorkspace) tiles_[was].remove(wid);
             tileTree(over).addWindow(wid);
             host.moveToWorkspace(wid, over);
+            layoutWorkspace(over, wid);
         }
-        if (over != kNoWorkspace) layoutWorkspace(over);
         host.info("workspace " + std::to_string(n) + " is on output " + std::to_string(id) + " now");
     }
 }

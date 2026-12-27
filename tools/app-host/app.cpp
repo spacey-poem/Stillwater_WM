@@ -1,6 +1,7 @@
 #include "app.hpp"
 #include "compiled.hpp"
 #include "plugins/lang_config.hpp"
+#include "plugins/storage_client.hpp"
 #include "util/i18n.hpp"
 #include "util/json.hpp"
 
@@ -59,16 +60,6 @@ uint64_t monoMs() {
 
 App &A(void *ctx) { return static_cast<App &>(*static_cast<draw::Owner *>(ctx)); }
 
-// A child that runs on its own (SIGCHLD is ignored: nothing to reap). "" or why not.
-std::string spawnDetached(const std::vector<std::string> &argv) {
-    std::vector<char *> a;
-    for (const auto &s : argv) a.push_back(const_cast<char *>(s.c_str()));
-    a.push_back(nullptr);
-    pid_t pid = 0;
-    const int r = posix_spawnp(&pid, a[0], nullptr, nullptr, a.data(), environ);
-    return r == 0 ? std::string() : argv[0] + ": " + std::strerror(r);
-}
-
 sd_bus *userBus() {
     static sd_bus *bus = [] {
         sd_bus *b = nullptr;
@@ -121,9 +112,13 @@ uint32_t cbTimerStart(void *ctx, uint32_t ms, int32_t repeat) {
 
 void cbTimerCancel(void *ctx, uint32_t id) { A(ctx).timers.erase(id); }
 
+// A background run (docs/plugins.md "Background apps") shows nothing: only what the person started may.
+constexpr const char *kNoScreen = "not from the background: no window of the app is open";
+
 int32_t cbOpenUrl(void *ctx, swr_str url, swr_out *err) {
-    const std::string why = spawnDetached({"xdg-open", str(url)});
-    if (why.empty()) return 0;
+    if (!A(ctx).mayShow()) return swr_out_str(err, S(std::string(kNoScreen))), 1;
+    std::string why;
+    if (A(ctx).outside().start({"xdg-open", str(url)}, -1, why) > 0) return 0;
     swr_out_str(err, S(why));
     return 1;
 }
@@ -173,12 +168,13 @@ void cbNotifyWithdraw(void *ctx, uint32_t id) {
 }
 
 int32_t cbLaunchApp(void *ctx, swr_str desktopId, swr_out *err) {
+    if (!A(ctx).mayShow()) return swr_out_str(err, S(std::string(kNoScreen))), 1;
     std::string id = str(desktopId);
     if (id.size() > 8 && id.compare(id.size() - 8, 8, ".desktop") == 0) id.resize(id.size() - 8);
     const bool ok = !id.empty() && id.size() <= 255 && id[0] != '-' &&
                     std::all_of(id.begin(), id.end(), [](char c) { return std::isalnum((unsigned char)c) || c == '.' || c == '_' || c == '-'; });
-    std::string why = ok ? spawnDetached({"gtk-launch", id}) : "not a desktop id";
-    if (why.empty()) return 0;
+    std::string why = "not a desktop id";
+    if (ok && A(ctx).outside().start({"gtk-launch", id}, -1, why) > 0) return 0;
     swr_out_str(err, S(why));
     return 1;
 }
@@ -193,11 +189,14 @@ int32_t cbOpenWindow(void *ctx, swr_str windowId, swr_out *err) {
         swr_out_str(err, S("no window '" + id + "' in the manifest"));
         return 1;
     }
+    if (!a.mayShow()) return swr_out_str(err, S(std::string(kNoScreen))), 1;
     if (std::find(a.pendingOpen.begin(), a.pendingOpen.end(), id) == a.pendingOpen.end()) a.pendingOpen.push_back(id);
     return 0;
 }
 
-void cbQuit(void *ctx) { A(ctx).quitAsked = true; }
+void cbQuit(void *ctx) { A(ctx).quitFromApp(); }
+
+int32_t cbFeeds(void *ctx, uint32_t op, swr_bytes in, swr_out *) { return A(ctx).feedsCall(op, in); }
 
 int32_t cbFiles(void *ctx, const swr_files_call *c, swr_out *out, swr_out *err) {
     App &a = A(ctx);
@@ -216,6 +215,7 @@ int32_t cbFiles(void *ctx, const swr_files_call *c, swr_out *out, swr_out *err) 
 }
 
 int32_t cbClipboard(void *ctx, uint32_t op, swr_bytes data, swr_out *out, swr_out *err) {
+    if (!A(ctx).mayShow()) return swr_out_str(err, S(std::string(kNoScreen))), -1;
     return A(ctx).clipboardCall(op, data, out, err);
 }
 
@@ -228,6 +228,32 @@ void cbHostLocale(void *, swr_out *out) {
 
 int32_t cbHostIsRtl(void *) { return stillwater::i18n::activeRtl() ? 1 : 0; }
 
+int32_t cbStorageKey(void *ctx, uint8_t *out) { return out ? A(ctx).kvStorageKey(out) : 0; }
+
+}  // namespace
+
+int32_t App::kvStorageKey(uint8_t *out) {
+    if (!haveKvKey_) {
+        const uint64_t now = nowMs();
+        if (now < kvRetryAt_) return 0;
+        std::string why;
+        if (!stillwater::storage::kvKey(pkg_.manifest.id, false, kvKey_, why)) {
+            kvRetryAt_ = now + 10000;
+            if (why != kvWhy_) {
+                kvWhy_ = why;
+                log(2, "KV storage locked: " + why);
+            }
+            return 0;
+        }
+        haveKvKey_ = true;
+        kvWhy_.clear();
+    }
+    std::memcpy(out, kvKey_, sizeof kvKey_);
+    return 1;
+}
+
+namespace {
+
 int32_t cbHttp(void *ctx, const swr_http_call *c, swr_out *out, swr_out *err) {
     App &a = A(ctx);
     if (!c) return -1;
@@ -236,6 +262,14 @@ int32_t cbHttp(void *ctx, const swr_http_call *c, swr_out *out, swr_out *err) {
         return -1;
     }
     return a.net->call(*c, out, err);
+}
+
+int64_t cbSockets(void *ctx, uint32_t op, uint32_t id, uint32_t n, swr_bytes in, swr_out *out) {
+    App &a = A(ctx);
+    if (!a.sockets) return swr_out_str(out, S("not allowed")), -1;
+    if (op == SWR_SOCKET_ASK && !a.mayShow()) return swr_out_str(out, S(std::string(kNoScreen))), -1;
+    if (op == SWR_SOCKET_ASK && a.asksEndpoint()) return swr_out_str(out, S("it is being asked already")), -1;
+    return a.sockets->call(op, id, n, in, out);
 }
 
 int32_t cbFrame(void *ctx, const swr_frame_call *c, swr_out *out) { return c ? A(ctx).frameCall(*c, out) : -1; }
@@ -257,7 +291,20 @@ int32_t cbVideo(void *ctx, const swr_video_call *c, swr_out *err) {
         swr_out_str(err, S("video playback isn't available"));
         return -1;
     }
+    if (c->op == SWR_VIDEO_PLAY && !a.mayShow()) return swr_out_str(err, S(std::string(kNoScreen))), -1;
     return a.video->call(*c, err);
+}
+
+int64_t cbMontage(void *ctx, uint32_t op, uint32_t id, double x, double y, swr_bytes in, swr_out *out) {
+    App &a = A(ctx);
+    if (!a.montage) return swr_out_str(out, S(std::string("editing isn't available"))), -1;
+    if ((op == SWR_MONTAGE_SHOW || op == SWR_MONTAGE_SHOW_SOURCE || op == SWR_MONTAGE_LISTEN) && !a.mayShow()) return swr_out_str(out, S(std::string(kNoScreen))), -1;
+    return a.montage->call(op, id, x, y, in, out);
+}
+
+int64_t cbPlayer(void *ctx, uint32_t op, double a, swr_str text, swr_out *out) {
+    App &app = A(ctx);
+    return app.player ? app.player->call(op, a, str(text), out) : -1;
 }
 
 int32_t cbResolver(void *ctx, const swr_resolve_call *c, swr_out *out, swr_out *err) {
@@ -267,6 +314,7 @@ int32_t cbResolver(void *ctx, const swr_resolve_call *c, swr_out *out, swr_out *
         swr_out_str(err, S("no hosts were approved for this app"));
         return -1;
     }
+    if (c->op == SWR_RESOLVE_SIGN_IN && !a.mayShow()) return swr_out_str(err, S(std::string(kNoScreen))), -1;
     return a.resolver->call(*c, out, err);
 }
 
@@ -280,14 +328,14 @@ int64_t stampOf(const std::string &path) {
 
 // ---- App ----
 
-App::App(Display &d, plugins::Package pkg, uint32_t perms) : d_(d), pkg_(std::move(pkg)), perms_(perms) {
+App::App(Display &d, plugins::Package pkg, uint32_t perms, Outside &outside) : outside_(outside), d_(d), pkg_(std::move(pkg)), perms_(perms) {
     packageDir = pkg_.dir;
     stillwater::ui::loadTheme(theme_);
     stillwater::plugins::syncGlobalUiLanguage();
     langConfigStamp_ = stampOf(plugins::LanguageConfig::path());
     uiLocale_ = stillwater::i18n::activeLocale();
     themeStamp_ = stillwater::ui::themeStamp();
-    d_.gpu().setUiFamily(theme_.font);
+    d_.setUiFamily(theme_.font);
     settings = std::make_unique<plugins::SettingsStore>(pkg_.manifest, plugins::settingsPath(pkg_.manifest.id));
     settings->load();
 
@@ -308,29 +356,31 @@ App::App(Display &d, plugins::Package pkg, uint32_t perms) : d_(d), pkg_(std::mo
     folders = std::make_unique<Folders>(pkg_.manifest);
     folders->refresh();  // what is granted now (later changes are told to the app)
     table_.http = cbHttp;
+    table_.sockets = cbSockets;
+    if (perms_ & plugins::PermSockets) sockets = std::make_unique<Sockets>(pkg_.manifest, outside_);
     table_.frame = cbFrame;
     table_.media = cbMedia;
     table_.video = cbVideo;
+    table_.montage = cbMontage;
+    table_.player = cbPlayer;
+    if (pkg_.system && plugins::videoWindow(pkg_.manifest.apps)) player = std::make_unique<SystemPlayer>(*this);
     table_.web_resolver = cbResolver;
     table_.clipboard = cbClipboard;
     table_.stacks = cbStacks;
+    table_.feeds = cbFeeds;
     table_.locale = cbHostLocale;
     table_.is_rtl = cbHostIsRtl;
-    std::vector<plugins::NetRule> netHosts;
-    if (perms_ & plugins::PermNet) {
-        plugins::EnabledList list;
-        list.load();
-        if (auto hosts = list.hosts(pkg_.manifest); !hosts.empty()) {
-            netHosts = hosts;
-            resolver = std::make_unique<Resolver>(hosts, pkg_.manifest.id);
-            const std::string httpCache = []() {
-                const char *xdg = std::getenv("XDG_CACHE_HOME");
-                if (xdg && *xdg) return std::string(xdg) + "/stillwater/http/";
-                const char *home = std::getenv("HOME");
-                return (home && *home ? std::string(home) : std::string("/tmp")) + "/.cache/stillwater/http/";
-            }() + pkg_.manifest.id;
-            net = std::make_unique<Net>(std::move(hosts), httpCache);
-        }
+    table_.storage_key = cbStorageKey;
+    if (const auto &hosts = outside_.hosts(); !hosts.empty()) {
+        for (const auto &h : hosts) hostsText_ += h.text + ' ';
+        resolver = std::make_unique<Resolver>(outside_, pkg_.manifest.id);
+        const std::string httpCache = []() {
+            const char *xdg = std::getenv("XDG_CACHE_HOME");
+            if (xdg && *xdg) return std::string(xdg) + "/stillwater/http/";
+            const char *home = std::getenv("HOME");
+            return (home && *home ? std::string(home) : std::string("/tmp")) + "/.cache/stillwater/http/";
+        }() + pkg_.manifest.id;
+        net = std::make_unique<Net>(hosts, pkg_.manifest.id, httpCache);
     }
     if (perms_ & plugins::PermMedia) {
         Media::Hooks hooks;
@@ -338,23 +388,29 @@ App::App(Display &d, plugins::Package pkg, uint32_t perms) : d_(d), pkg_(std::mo
             const std::string app = currentApp.empty() && !pkg_.manifest.apps.empty() ? pkg_.manifest.apps.front().id : currentApp;
             if (!app.empty()) activate(app, {});
         };
-        hooks.quit = [this] { quitAsked = true; };
-        media = std::make_unique<Media>(*folders, pkg_.manifest, std::move(netHosts), std::move(hooks));
-        video = std::make_unique<Video>(pkg_.manifest);
+        hooks.quit = [this] { quitFromApp(); };
+        media = std::make_unique<Media>(*folders, pkg_.manifest, outside_, std::move(hooks));
+        video = std::make_unique<Video>(pkg_.manifest, outside_);
+        montage = std::make_unique<montage::Montage>(*folders, *this);
     }
     enabledStamp_ = stampOf(plugins::enabledPath());
     wireInput();
 }
 
 App::~App() {
+    clearStacks();
     for (auto &w : windows_)
         if (w->s.obj && alive()) swr_obj_drop(p, w->s.obj);
     windows_.clear();
     if (p) swr_plugin_free(p);
     p = nullptr;
     media.reset();  // after the plugin: its last calls may still reach it
+    montage.reset();
     video.reset();
+    player.reset();
     resolver.reset();
+    ::explicit_bzero(kvKey_, sizeof kvKey_);
+    haveKvKey_ = false;
 }
 
 std::string App::load() {
@@ -386,11 +442,14 @@ std::string App::load() {
     const uint64_t t1 = nowMs();
     const bool compiled = swr_plugin_compiled(p) != 0;
     if (compiled) requestCompiledLater(wasm);  // for the next start
+    clearStacks();
     swr_buf ierr{};
     const swr_status st = call("init", [&] { return swr_plugin_init(p, nullptr, &ierr); });
     const std::string why = take(ierr);
     if (st == SWR_ERR) return "init failed: " + why;
     if (st != SWR_OK) return deadWhy_.empty() ? "init failed" : deadWhy_;
+    if (player)
+        if (std::string no; !player->start(no)) return no;
     log(1, "loaded in " + std::to_string(nowMs() - t0) + " ms (" + (compiled ? "compiled here" : "compiled ahead") + ", " + std::to_string(t1 - t0) + " ms)");
     return {};
 }
@@ -416,6 +475,8 @@ std::vector<std::string> App::openedArgs(const std::vector<std::string> &args) {
 }
 
 bool App::activate(const std::string &appId, const std::vector<std::string> &rawArgs) {
+    if (rawArgs.size() == 1 && rawArgs[0] == "--background") return activateBackground();
+    personUntil_ = nowMs() + 30000;
     currentApp = appId;
     const bool offer = std::find(rawArgs.begin(), rawArgs.end(), "--offer") != rawArgs.end();
     const std::vector<std::string> args = offer ? offerArgs(rawArgs) : openedArgs(rawArgs);
@@ -429,6 +490,83 @@ bool App::activate(const std::string &appId, const std::vector<std::string> &raw
     afterCall();
     offersDue(nowMs());
     return !dead_;
+}
+
+// ---- the background run (docs/plugins.md "Background apps") ----
+
+bool App::activateBackground() {
+    const auto &bg = pkg_.manifest.background;
+    if (!bg || !(perms_ & plugins::PermBackground)) {
+        log(2, "a background run was asked for: not in the manifest, or not granted");
+        return !dead_;
+    }
+    if (background_ == Background::Always) return !dead_;  // it runs
+    background_ = bg->always ? Background::Always : Background::Interval;
+    backgroundUntil_ = nowMs() + 120000;
+    const std::string appId = pkg_.manifest.apps.empty() ? std::string() : pkg_.manifest.apps.front().id;
+    const swr_str args[] = {{"--background", 12}, bg->always ? swr_str{"always", 6} : swr_str{"interval", 8}};
+    call("activate", [&] { return swr_app_activate(p, S(appId), args, 2); });
+    afterCall();
+    return !dead_;
+}
+
+bool App::mayShow() const { return background_ == Background::None || !windows_.empty() || nowMs() < personUntil_; }
+
+// app-host.quit. With a window open and a background run under it: the person's own quit (just after
+// their press or key), or any of an app that always runs, closes the windows only; else it is the
+// interval run saying that it is done.
+void App::quitFromApp() {
+    if (!edits_.empty()) {  // something is being edited in another app: the windows go, this stays for it
+        pendingOpen.clear();
+        for (auto &w : windows_)
+            if (std::find(pendingClose_.begin(), pendingClose_.end(), w.get()) == pendingClose_.end()) pendingClose_.push_back(w.get());
+    } else if (background_ == Background::None || windows_.empty()) {
+        quitAsked = true;
+    } else if (background_ == Background::Always || nowMs() < lastInputMs + 1000) {
+        pendingOpen.clear();
+        for (auto &w : windows_)
+            if (std::find(pendingClose_.begin(), pendingClose_.end(), w.get()) == pendingClose_.end()) pendingClose_.push_back(w.get());
+    } else {
+        background_ = Background::None;
+    }
+}
+
+// feeds.wit: an app part publishes; reading is the shell parts' (docs/plugins.md "Feeds"). What it says
+// goes into a file the interface layer watches (plugins/feeds.hpp), written by flushFeeds.
+int32_t App::feedsCall(uint32_t op, swr_bytes in) {
+    if (op != SWR_FEEDS_PUBLISH) return -1;
+    const std::string_view b(reinterpret_cast<const char *>(in.ptr), in.len);
+    size_t at = 0;
+    std::string kind, why, note;
+    plugins::FeedData data, kept;
+    if (!plugins::unpackText(b, at, kind, 32) || !plugins::unpackPairs(b, at, data)) return 0;
+    auto noted = [&](const std::string &s) {
+        if (feedNoted_.size() < 16 && feedNoted_.insert(kind + ": " + s).second) log(2, "feed '" + kind + "': " + s);
+    };
+    const auto &may = pkg_.manifest.publishes;
+    if (std::find(may.begin(), may.end(), kind) == may.end()) return noted("dropped: the manifest's \"publishes\" doesn't list it"), 0;
+    if (!feedsRead_) feeds_ = plugins::readAppFeeds(pkg_.manifest.id, may), feedsRead_ = true;  // an earlier run's other kinds
+    if (data.empty()) {
+        if (!feeds_.erase(kind)) return 0;
+    } else {
+        if (!plugins::checkFeed(kind, data, kept, why, note)) return noted("dropped: " + why), 0;
+        if (!note.empty()) noted("left out: " + note);
+        plugins::FeedSnapshot &f = feeds_[kind];
+        f.published = int64_t(std::time(nullptr));
+        f.data = std::move(kept);
+    }
+    if (!feedsDue_) feedsDue_ = std::max(nowMs(), feedsWritten_ + 250);
+    return 0;
+}
+
+void App::flushFeeds(bool now) {
+    if (!feedsDue_ || (!now && nowMs() < feedsDue_)) return;
+    feedsDue_ = 0;
+    feedsWritten_ = nowMs();
+    plugins::EnabledList list;
+    list.load();
+    if (!list.enabled(pkg_.manifest.id)) return;  // turned off: the interface layer took the file away
+    if (!plugins::writeAppFeeds(pkg_.manifest.id, feeds_)) log(2, "couldn't write its feeds");
 }
 
 draw::Surface *App::surface(uint64_t cookie) const {
@@ -796,7 +934,9 @@ void App::closeWindow(AppWindow *w) {
         const swr_obj obj = w->s.obj;
         call("drop", [&] { return swr_obj_drop(p, obj); });
     }
+    if (player && w->decl.layer == "video") player->stop("user");  // (nothing when the film's end closed it)
     windows_.erase(it);
+    if (windows_.empty()) personUntil_ = 0;
 }
 
 void App::afterCall() {
@@ -812,6 +952,11 @@ void App::afterCall() {
         pendingClose_.erase(pendingClose_.begin());
         closeWindow(w);  // surface.close: no close-requested
     }
+    if ((!folderRequest.empty() || fileRequest) && !mayShow()) {
+        log(2, std::string("no picker: ") + kNoScreen);
+        folderRequest.clear();
+        fileRequest.reset();
+    }
     if (!folderRequest.empty()) {
         const std::string id = folderRequest;
         folderRequest.clear();
@@ -823,7 +968,59 @@ void App::afterCall() {
         openFilePicker(std::move(mode));
     }
     if (pickerDone_) pickerAnswered();
+    if (sockets && !sockets->request.empty()) openCard(std::exchange(sockets->request, {}));
+    if (cardAnswer_) cardAnswered();
 }
+
+// The window of the host's own that `w` is (nullptr: the app's).
+HostWindow *App::hostWindow(const Window *w) const {
+    for (HostWindow *h : {static_cast<HostWindow *>(picker_.get()), static_cast<HostWindow *>(card_.get())})
+        if (h && h->wl() == w) return h;
+    return nullptr;
+}
+
+// ---- sockets (docs/plugins.md "Sockets") ----
+
+// sockets.ask: the host's card, over the app's window.
+void App::openCard(const std::string &endpoint) {
+    const plugins::EndpointDecl *e = pkg_.manifest.endpoint(endpoint);
+    if (card_ || !e) return;
+    try {
+        card_ = std::make_unique<EndpointCard>(d_, theme_, pkg_.manifest.name.empty() ? pkg_.manifest.id : pkg_.manifest.name, *e, sockets->address(endpoint), sockets->search(*e));
+    } catch (const std::exception &ex) {
+        log(3, std::string("address card: ") + ex.what());
+        endpointChanged(endpoint, !sockets->address(endpoint).empty());
+        return;
+    }
+    if (!windows_.empty()) card_->wl()->setParent(windows_.front()->wl.get());
+    card_->paste = [this] { return pasteText(); };
+    card_->done = [this](const std::string &address) { cardAnswer_ = address; };
+    log(1, "asks for the address of '" + endpoint + "'");
+}
+
+// From the loop, so that the card isn't destroyed in its own callback.
+void App::cardAnswered() {
+    const std::string address = *cardAnswer_, endpoint = card_ ? card_->endpoint() : std::string();
+    cardAnswer_.reset();
+    card_.reset();
+    if (endpoint.empty()) return;
+    std::string why;
+    if (!address.empty()) why = sockets->give(endpoint, address);
+    if (!why.empty()) log(2, "endpoint '" + endpoint + "': " + why);
+    bool told = false;
+    for (const auto &[id, has] : sockets->refresh()) endpointChanged(id, has), told = told || id == endpoint;
+    if (!told) endpointChanged(endpoint, !sockets->address(endpoint).empty());  // cancelled, or the same again: still an answer
+}
+
+void App::tellBoolean(const std::string &key, bool yes) {
+    swr_value v{};
+    v.kind = SWR_VALUE_BOOLEAN;
+    v.boolean = yes ? 1 : 0;
+    call("setting-changed", [&] { return swr_plugin_setting_changed(p, S(key), &v); });
+    afterCall();
+}
+
+void App::endpointChanged(const std::string &endpoint, bool has) { tellBoolean("endpoint:" + endpoint, has); }
 
 // ---- folders (docs/plugins.md "Access") ----
 
@@ -860,9 +1057,11 @@ void App::openFilePicker(FolderPicker::FileMode mode) {
         filesPicked("");  // one at a time: the app hears nothing was picked
         return;
     }
-    bool images = !mode.types.empty();
-    for (const auto &t : mode.types) images = images && (t.rfind("image/", 0) == 0 || t[0] == '.');
-    const std::string start = xdgUserDir(images ? "PICTURES" : "");
+    // Where such files are: all of one kind (a bare suffix counts for any).
+    auto all = [&](const char *kind) {
+        return !mode.types.empty() && std::all_of(mode.types.begin(), mode.types.end(), [&](const std::string &t) { return t.rfind(kind, 0) == 0 || t[0] == '.'; });
+    };
+    const std::string start = xdgUserDir(all("image/") ? "PICTURES" : all("video/") ? "VIDEOS" : all("audio/") ? "MUSIC" : "");
     const std::string name = pkg_.manifest.name.empty() ? pkg_.manifest.id : pkg_.manifest.name;
     try {
         picker_ = std::make_unique<FolderPicker>(d_, theme_, name, std::move(mode), start);
@@ -978,6 +1177,10 @@ void App::paint(AppWindow &w) {
     SkCanvas *c = w.wl->record();
     const float W = float(w.wl->width), H = float(w.wl->height);
     w.s.w = W, w.s.h = H;
+    if (player && w.decl.layer == "video") {
+        const float k = w.wl->scale;
+        player->window(std::max(1, int(std::ceil(W * k))), std::max(1, int(std::ceil(H * k))), k, w.wl->fullscreen);
+    }
     w.ui.begin(c, d_.gpu(), theme_, nowMs(), windowRadius(), W, H);
     const kit::Palette &P = w.ui.pal();
     // A frame: its glass and opaque parts under the app, its chrome over it (frame.hpp).
@@ -1002,6 +1205,10 @@ void App::paint(AppWindow &w) {
     }
     w.ui.end();
     if (d_.logProfile) std::fprintf(stderr, "stillwater-app: profile record %.2f\n", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+    if (player && w.decl.layer == "video") {
+        w.wl->keepAwake(player->playing());
+        w.wl->setRegions(false, {});  // all of it is opaque
+    }
     w.wl->present([&](SkSurface *s) { draw::flushScrollTiles(w.s, s); });
     if (w.ui.moving() || w.s.wantsFrame) w.dirty = true;
     w.blinkAt = w.s.focusedField.empty() ? 0 : nowMs() + 500;
@@ -1113,11 +1320,12 @@ void App::pointerEvent(AppWindow &w, uint32_t kind, float x, float y, float dy, 
 // The resize edge at (x, y) in a resizable window: a band along each side, wider at the corners
 // so a corner is easy to catch. 0 inside (and for a window that doesn't resize).
 uint32_t App::resizeEdge(const AppWindow &w, double x, double y) const {
-    constexpr double kBand = 6, kCorner = 16;
+    const bool film = w.decl.layer == "video";  // its edges: it has no frame, and keeps its shape
+    const double kBand = film ? 8 : 6, kCorner = film ? 20 : 16;
     if (!w.decl.resizable || !w.wl->resizable || w.wl->maximized) return 0;
     const double W = w.wl->width, H = w.wl->height;
     if (x < 0 || y < 0 || x > W || y > H) return 0;
-    if (!kAllowWindowEdgeResize)
+    if (!kAllowWindowEdgeResize && !film)
         return x > W - kGrip && y > H - kGrip ? XDG_TOPLEVEL_RESIZE_EDGE_BOTTOM | XDG_TOPLEVEL_RESIZE_EDGE_RIGHT : 0;
     const bool l = x < kBand, r = x > W - kBand, t = y < kBand, b = y > H - kBand;
     if (!l && !r && !t && !b) return 0;
@@ -1191,8 +1399,8 @@ void App::wireInput() {
         afterCall();
     };
     d_.motion = [this](Window *wl, double x, double y) {
-        if (picker_ && picker_->owns(wl)) {
-            picker_->motion(x, y);
+        if (HostWindow *h = hostWindow(wl)) {
+            h->motion(x, y);
             return;
         }
         AppWindow *w = find(wl);
@@ -1219,7 +1427,8 @@ void App::wireInput() {
         w->inside = true;
         // The app's own shape over its drawing (frame.set-cursor, which `pointerEvent` may just have
         // changed), a hand over a control.
-        d_.cursor(overApp(*w) ? w->cursor : WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_POINTER);
+        const bool hidden = player && !player->pointerShown() && w == playerWindow();
+        d_.cursor(hidden ? Display::kNoCursor : overApp(*w) ? w->cursor : WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_POINTER);
         if (w->ui.takeDirty()) w->dirty = true;
         afterCall();
     };
@@ -1251,8 +1460,8 @@ void App::wireInput() {
         for (auto &w : windows_) draw::surfaceDragEnded(w->s);
     };
     d_.leave = [this](Window *wl) {
-        if (picker_ && picker_->owns(wl)) {
-            picker_->leave();
+        if (HostWindow *h = hostWindow(wl)) {
+            h->leave();
             return;
         }
         AppWindow *w = find(wl);
@@ -1270,8 +1479,8 @@ void App::wireInput() {
     };
     d_.button = [this](Window *wl, uint32_t button, bool down, uint32_t serial) {
         if (find(wl)) lastInputMs = nowMs();
-        if (picker_ && picker_->owns(wl)) {
-            picker_->button(button, down);
+        if (HostWindow *h = hostWindow(wl)) {
+            h->button(button, down);
             afterCall();  // its answer
             return;
         }
@@ -1332,8 +1541,8 @@ void App::wireInput() {
     d_.scroll = [this](Window *wl, double dx, double dy, int v120, uint32_t source) {
         const double sy = kit::scrollDelta(dy, v120, source);
         const double sx = kit::scrollDelta(dx, 0, source);
-        if (picker_ && picker_->owns(wl)) {
-            if (sy) picker_->scroll(sy);
+        if (HostWindow *h = hostWindow(wl)) {
+            if (sy) h->scroll(sy);
             return;
         }
         AppWindow *w = find(wl);
@@ -1345,8 +1554,8 @@ void App::wireInput() {
     };
     d_.key = [this](Window *wl, uint32_t sym, uint32_t mods, const std::string &utf8) {
         if (find(wl)) lastInputMs = nowMs();
-        if (picker_ && picker_->owns(wl)) {
-            picker_->key(sym);
+        if (HostWindow *h = hostWindow(wl)) {
+            h->key(sym, mods, utf8);
             afterCall();
             return;
         }
@@ -1395,17 +1604,32 @@ void App::tick() {
     }
     for (auto &w : windows_)
         if (w->blinkAt && w->blinkAt <= now) w->dirty = true, w->blinkAt = 0;
+    if (leaveAsked && background_ != Background::None) {  // the interface layer's SIGUSR1: not wanted any more
+        log(1, "the background run was ended");
+        background_ = Background::None;
+    }
+    if (background_ == Background::Interval && now >= backgroundUntil_) {
+        log(2, "the background run took 2 minutes: ended (call app-host.quit when done)");
+        background_ = Background::None;
+    }
+    if (regranted_ && background_ != Background::None && windows_.empty() && edits_.empty()) {
+        log(1, "its permissions changed: starting again");
+        exitCode_ = 76;  // ext_background.cpp kAgain
+        quitAsked = true;
+        return;
+    }
+    flushFeeds(false);
     if (now >= nextFileCheck_) {
-        nextFileCheck_ = now + 1000;
+        nextFileCheck_ = now + (windows_.empty() && background_ != Background::None ? 5000 : 1000);
         if (const int64_t st = stillwater::ui::themeStamp(); st != themeStamp_) {
             themeStamp_ = st;
             stillwater::ui::loadTheme(theme_);
-            d_.gpu().setUiFamily(theme_.font);
+            d_.setUiFamily(theme_.font);
             for (auto &w : windows_) w->dirty = true;
         }
         auto syncLang = [&] {
             stillwater::plugins::syncGlobalUiLanguage();
-            d_.gpu().invalidateTextCache();
+            if (d_.drawing()) d_.gpu().invalidateTextCache();
             if (const std::string loc = stillwater::i18n::activeLocale(); loc != uiLocale_) {
                 uiLocale_ = loc;
                 swr_value sv{};
@@ -1426,6 +1650,13 @@ void App::tick() {
                 quitAsked = true;
                 return;
             }
+            std::string hosts;
+            const uint32_t perms = pkg_.manifest.permissions & list.granted(pkg_.manifest.id);
+            if (perms & plugins::PermNet)
+                for (const auto &h : list.hosts(pkg_.manifest)) hosts += h.text + ' ';
+            regranted_ = perms != perms_ || hosts != hostsText_;
+            if (sockets)
+                for (const auto &[id, has] : sockets->refresh()) endpointChanged(id, has);
             syncLang();
         }
         if (const int64_t st = stampOf(plugins::LanguageConfig::path()); st != langConfigStamp_) {
@@ -1460,10 +1691,12 @@ void App::accept(int listenFd) {
         if (n <= 0) break;
         msg.append(buf, size_t(n));
     }
-    // An offer to a stack (stacks.cpp): the sender waits on this connection for the answers.
+    // An offer to a stack, or word of an item edited elsewhere (stacks.cpp): the sender waits on this
+    // connection for the answers.
+    const bool stack = msg.find(std::string("\0--stack\0", 9)) == msg.find('\0') && msg.find('\0') != std::string::npos;
     const bool offer = msg.find(std::string("\0--offer\0", 9)) != std::string::npos;
     if (offer) offerReplyFd = fd;
-    else ::close(fd);
+    else if (!stack) ::close(fd);
     std::vector<std::string> parts;
     size_t at = 0;
     while (at <= msg.size()) {
@@ -1473,13 +1706,18 @@ void App::accept(int listenFd) {
         at = end + 1;
     }
     if (!parts.empty() && parts.back().empty()) parts.pop_back();
+    if (parts.size() == 2 && parts[0].empty() && parts[1] == "--background") {  // stillwater-app --service
+        activateBackground();
+        return;
+    }
     if (parts.empty() || !pkg_.manifest.app(parts[0])) {
         log(2, "activation for an unknown app ignored");
-        if (offer) ::close(fd), offerReplyFd = -1;
+        if (offer || stack) ::close(fd), offerReplyFd = -1;
         return;
     }
     const std::string appId = parts[0];
     parts.erase(parts.begin());
+    if (stack) return stackAsked(parts, fd);
     activate(appId, parts);
 }
 
@@ -1544,6 +1782,49 @@ void App::videoEvents() {
     }
 }
 
+void App::montageEvents() {
+    if (!montage) return;
+    for (const auto &e : montage->takeEvents()) {
+        swr_value v{};
+        v.kind = e.isBool ? SWR_VALUE_BOOLEAN : SWR_VALUE_INTEGER;
+        v.boolean = e.n != 0, v.integer = e.n;
+        call("setting-changed", [&] { return swr_plugin_setting_changed(p, S(e.key), &v); });
+        afterCall();
+    }
+}
+
+AppWindow *App::playerWindow() const {
+    for (auto &w : windows_)
+        if (w->decl.layer == "video") return w.get();
+    return nullptr;
+}
+
+void App::playerEvents() {
+    if (dead_) {  // the package stopped: its owner hears of it, and the next film gets a new process
+        player->stop("crashed");
+        quitAsked = true;
+        return;
+    }
+    for (const auto &e : player->takeEvents()) tellBoolean(e.key, e.yes);
+    AppWindow *w = playerWindow();
+    if (!w) return;
+    if (player->takeRepaint()) w->dirty = true;
+    if (const auto full = player->takeFullscreenWish(); full && *full != w->wl->fullscreen) w->wl->setFullscreen(*full);
+    // The film's shape is said by the smallest size: whoever sizes the window goes by that (roles/pip.cpp). Of the sizes
+    // about as small, the one whose whole px come nearest to it.
+    if (const auto [fw, fh] = player->shape(); fw > 0 && fh > 0) {
+        const double shape = std::clamp(double(fw) / fh, 0.3, 4.0);
+        int bw = 0, bh = 0;
+        double off = 1e9;
+        for (int h = shape < 1 ? 200 : 113; h <= (shape < 1 ? 400 : 226); ++h) {
+            const int at = int(std::lround(h * shape));
+            if (const double o = std::abs(double(at) / h - shape); o < off - 1e-9) bw = at, bh = h, off = o;
+        }
+        w->wl->setMinSize(bw, bh);
+    }
+    if (d_.pointerWindow() == w->wl.get() && w->inside && !w->edge) d_.cursor(!player->pointerShown() ? Display::kNoCursor : w->cursor);
+}
+
 void App::resolverEvents() {
     if (!resolver) return;
     for (const auto &ev : resolver->finished()) {
@@ -1570,32 +1851,41 @@ bool App::keepForMedia(uint64_t now) {
 }
 
 int App::run(int listenFd) {
-    auto keep = [&] { return !windows_.empty() || !offers_.empty() || picker_ || keepForMedia(nowMs()) || (video && video->open() && !dead_); };
+    auto keep = [&] { return !windows_.empty() || !offers_.empty() || (!edits_.empty() && !dead_) || picker_ || card_ || keepForMedia(nowMs()) || (video && video->open() && !dead_) || player || (montage && montage->saving() && !dead_) || (background_ != Background::None && !dead_); };
     while (!quitAsked && keep()) {
         tick();
         for (size_t i = 0; i < windows_.size(); ++i) {
             AppWindow &w = *windows_[i];
             if (w.dirty && w.wl->ready(nowMs())) paint(w);
         }
-        if (picker_ && picker_->dirty() && picker_->ready(nowMs())) picker_->paint();
+        for (HostWindow *h : {static_cast<HostWindow *>(picker_.get()), static_cast<HostWindow *>(card_.get())})
+            if (h && h->dirty() && h->ready(nowMs())) h->paint();
         if (media) {
             mediaEvents();
             media->flush();
         }
         if (video) videoEvents();
+        if (montage) montageEvents();
+        if (player) {
+            playerEvents();
+            if (windows_.empty() && player->idle(nowMs())) break;
+        }
         if (resolver) resolverEvents();
         if (quitAsked || !keep()) break;
 
         // How long to sleep: the next timer, a caret blink, the next file check.
         uint64_t next = std::min(nextFileCheck_, nextOfferDue());
         for (auto &[id, t] : timers) next = std::min(next, t.due);
+        if (feedsDue_) next = std::min(next, feedsDue_);
+        if (background_ == Background::Interval) next = std::min(next, backgroundUntil_);
         for (auto &w : windows_) {
             if (w->blinkAt) next = std::min(next, w->blinkAt);
             if (w->dirty && !w->wl->framePending) next = std::min(next, w->wl->restUntil);  // a frame that changed nothing
         }
-        if (picker_ && picker_->dirty()) next = std::min(next, picker_->restUntil());
+        for (HostWindow *h : {static_cast<HostWindow *>(picker_.get()), static_cast<HostWindow *>(card_.get())})
+            if (h && h->dirty()) next = std::min(next, h->restUntil());
         const uint64_t now = nowMs();
-        int timeout = next <= now ? 0 : int(std::min<uint64_t>(next - now, 1000));
+        int timeout = next <= now ? 0 : int(std::min<uint64_t>(next - now, windows_.empty() && background_ != Background::None ? 5000 : 1000));
         if (media) {
             if (const int t = media->timeoutMs(); t >= 0) timeout = std::min(timeout, t);
             if (media->hasEvents()) timeout = 0;  // what a call just changed: tell the app now
@@ -1604,7 +1894,13 @@ int App::run(int listenFd) {
             if (const int t = video->timeoutMs(); t >= 0) timeout = std::min(timeout, t);
             if (video->hasEvents()) timeout = 0;
         }
+        if (montage && montage->hasEvents()) timeout = 0;
+        if (player) {
+            if (const int t = player->timeoutMs(nowMs()); t >= 0) timeout = std::min(timeout, t);
+            if (player->hasEvents()) timeout = 0;
+        }
         if (resolver && resolver->hasFinished()) timeout = 0;
+        if (!stackSay_.empty()) timeout = 0;
 
         while (wl_display_prepare_read(d_.display) != 0) wl_display_dispatch_pending(d_.display);
         if (wl_display_flush(d_.display) < 0 && errno != EAGAIN) {
@@ -1612,10 +1908,12 @@ int App::run(int listenFd) {
             log(3, "lost the Wayland connection");
             return 1;
         }
-        pollfd fds[12] = {{wl_display_get_fd(d_.display), POLLIN, 0}, {d_.repeatFd(), POLLIN, 0}, {listenFd, POLLIN, 0},
+        pollfd fds[22] = {{wl_display_get_fd(d_.display), POLLIN, 0}, {d_.repeatFd(), POLLIN, 0}, {listenFd, POLLIN, 0},
                           {net ? net->fd() : -1, POLLIN, 0}, {-1, POLLIN, 0}, {-1, POLLIN, 0}, {-1, POLLIN, 0}, {-1, POLLIN, 0},
                           {video ? video->fd() : -1, POLLIN, 0}, {-1, POLLIN, 0}, {-1, POLLIN, 0},
-                          {decoder ? decoder->fd() : -1, POLLIN, 0}};  // a negative fd is skipped by poll
+                          {decoder ? decoder->fd() : -1, POLLIN, 0}, {sockets ? sockets->fd() : -1, POLLIN, 0}, {card_ ? card_->fd() : -1, POLLIN, 0},
+                          {-1, POLLIN, 0}, {-1, POLLIN, 0}, {-1, POLLIN, 0},
+                          {-1, POLLIN, 0}, {-1, POLLIN, 0}, {-1, POLLIN, 0}, {-1, POLLIN, 0}, {-1, POLLIN, 0}};  // a negative fd is skipped by poll
         if (media) {
             const std::vector<int> mf = media->fds();
             for (size_t i = 0; i < mf.size() && i < 4; ++i) fds[4 + i].fd = mf[i];
@@ -1624,7 +1922,15 @@ int App::run(int listenFd) {
             const std::vector<int> rf = resolver->fds();
             for (size_t i = 0; i < rf.size() && i < 2; ++i) fds[9 + i].fd = rf[i];
         }
-        const int r = poll(fds, 12, timeout);
+        if (montage) {
+            const std::vector<int> mf = montage->fds();
+            for (size_t i = 0; i < mf.size() && i < 3; ++i) fds[14 + i].fd = mf[i];
+        }
+        if (player) {
+            const auto pf = player->fds();
+            for (size_t i = 0; i < pf.size(); ++i) fds[17 + i].fd = pf[i];
+        }
+        const int r = poll(fds, 22, timeout);
         if (r > 0 && (fds[0].revents & POLLIN)) {
             if (wl_display_read_events(d_.display) < 0) {
                 log(3, "lost the Wayland connection");
@@ -1642,13 +1948,20 @@ int App::run(int listenFd) {
         if (r > 0 && listenFd >= 0 && (fds[2].revents & POLLIN)) accept(listenFd);
         if (r > 0 && net && (fds[3].revents & POLLIN)) netFinished();
         if (r > 0 && decoder && (fds[11].revents & POLLIN)) imagesDecoded();
+        if (r > 0 && sockets && (fds[12].revents & POLLIN))
+            for (const auto &[id, open] : sockets->changed()) tellBoolean("socket:" + std::to_string(id), open);
+        if (r > 0 && card_ && fds[13].revents) card_->readable();
         if (media) media->dispatch();  // mpv, the workers, the bus: cheap when nothing is there
         if (video) video->dispatch();
+        if (montage) montage->dispatch();
+        if (player) player->dispatch(nowMs());
         if (resolver) resolver->dispatch();
         afterCall();
         offersDue(nowMs());
+        stackEvents();
     }
     offersDue(nowMs(), true);
+    flushFeeds(true);
     return exitCode_;
 }
 

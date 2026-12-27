@@ -161,25 +161,34 @@ fi
 # time, and myshell-autocorrect detects that itself (an "unavailable" event)
 # and exits quietly rather than fighting for it.
 #
-# Respects the same on/off toggle as Settings > Input > Autocorrect —
-# InputManager (inputmanager.cpp) writes this file on every change and
-# toggles the running process directly for an on-the-fly effect; this is
-# just what makes an "off" also stick across the next login. Default is
-# enabled, so a config that hasn't been written yet still starts it.
-INPUT_CONF="${MYSHELL_INPUT_CONF:-$HOME/.config/myshell/input.conf}"
-MYSHELL_AUTOCORRECT_ENABLED=1
-if [ -f "$INPUT_CONF" ]; then
-    # shellcheck disable=SC1090
-    . "$INPUT_CONF"
-fi
+# Settings > Input > Autocorrect off is the daemon's own to heed (it reads
+# input.conf): it also closes brackets and runs packages' input methods.
+# Only an external input method (Fcitx5, IBus) takes its place.
 LANG_JSON="${XDG_CONFIG_HOME:-$HOME/.config}/stillwater/languages.json"
 IME_EXTERNAL=0
 if [ -f "$LANG_JSON" ] && grep -q '"imeMode"[[:space:]]*:[[:space:]]*"external"' "$LANG_JSON" 2>/dev/null; then
     IME_EXTERNAL=1
 fi
-if [ "$MYSHELL_AUTOCORRECT_ENABLED" = 1 ] && [ "$IME_EXTERNAL" = 0 ] && command -v myshell-autocorrect >/dev/null 2>&1; then
-    myshell-autocorrect &
-fi
+# Started again if it crashes; it ends with 0 when stopped, told to step aside or the session ends.
+keep_autocorrect() {
+    local n=0 s
+    while :; do
+        s=$SECONDS
+        myshell-autocorrect && break
+        [ $((SECONDS - s)) -gt 60 ] && n=0
+        n=$((n + 1))
+        [ "$n" -ge 5 ] && break
+        sleep "$n"
+    done
+}
+AUTOCORRECT_KEEPER=""
+start_autocorrect() {
+    [ "$IME_EXTERNAL" = 0 ] && command -v myshell-autocorrect >/dev/null 2>&1 || return 0
+    [ -n "$AUTOCORRECT_KEEPER" ] && kill -0 "$AUTOCORRECT_KEEPER" 2>/dev/null && return 0
+    keep_autocorrect &
+    AUTOCORRECT_KEEPER=$!
+}
+start_autocorrect
 
 # The file manager and picker is files-neo, a supervised component of the session
 # (data/myshell-core-session), not started here.
@@ -374,6 +383,21 @@ EOF
         # the Stay awake settings timer writes it): that tier is left out.
         # swayidle rejects a 0 timeout and exits, which would take every
         # other tier down with it.
+        # Presence: one look through the IR camera a few seconds before the first
+        # step of the ladder (dim, else lock, else screens off). Your face there
+        # counts as activity, so a person reading never gets dimmed or locked; no
+        # face, no daemon, no enrolled faces: nothing happens and the ladder goes
+        # on. Never a way to unlock (the lock only looks after a key press).
+        FACE_LEAD="${MYSHELL_FACE_PRESENCE_LEAD:-10}"
+        FACE_FIRST=0
+        for _t in "$DIM_TIMEOUT" "$LOCK_TIMEOUT" "$DPMS_TIMEOUT"; do
+            [ "$_t" -gt 0 ] && { [ "$FACE_FIRST" -eq 0 ] || [ "$_t" -lt "$FACE_FIRST" ]; } && FACE_FIRST="$_t"
+        done
+        FACE_BIN="$(dirname "$MYSHELL_LOCK")/stillwater-face-presence"
+        FACE_CORE="$(command -v stillwater-core 2>/dev/null || echo "$(dirname "$(readlink -f "$0")")/stillwater-core")"
+        if [ -x "$FACE_BIN" ] && [ "${MYSHELL_FACE_PRESENCE:-1}" != 0 ] && [ "$FACE_FIRST" -gt "$FACE_LEAD" ]; then
+            IDLE_ARGS+=(timeout "$((FACE_FIRST - FACE_LEAD))" "'$FACE_BIN' && '$FACE_CORE' msg activity >/dev/null 2>&1")
+        fi
         if [ "$HAS_SCREEN_BACKLIGHT_ROLL" = 1 ] && [ "$DIM_TIMEOUT" -gt 0 ]; then
             # Screen rolls down to the dim level (partial rather than full-off);
             # `dim`, unlike roll-to, leaves a screen that is already dimmer alone.
@@ -421,7 +445,8 @@ EOF
         # Others hold it the same way, each in a file of its own ($SUSPEND_HOLD-*):
         # Intelligence's running job (-intel), Files while its viewer plays
         # audio (-files), a vault still uploading (-vault-*, myshell-vault).
-        SUSPEND_CMD="held=; for h in '$SUSPEND_HOLD' '$SUSPEND_HOLD'-*; do [ -e \"\$h\" ] && kill -0 \"\$(head -n1 \"\$h\")\" 2>/dev/null && held=1; done; if [ -n \"\$held\" ]; then touch '$SUSPEND_DEFERRED'; else systemctl suspend; fi"
+        # (With several people signed in: only for who has the screen.)
+        SUSPEND_CMD="[ -z \"\${STILLWATER_PERSON:-}\" ] || [ \"\$(cat /run/myshell/on-screen 2>/dev/null)\" = \"\$(id -un)\" ] || exit 0; held=; for h in '$SUSPEND_HOLD' '$SUSPEND_HOLD'-*; do [ -e \"\$h\" ] && kill -0 \"\$(head -n1 \"\$h\")\" 2>/dev/null && held=1; done; if [ -n \"\$held\" ]; then touch '$SUSPEND_DEFERRED'; else systemctl suspend; fi"
         [ "$SUSPEND_TIMEOUT" -gt 0 ] && IDLE_ARGS+=(timeout "$SUSPEND_TIMEOUT" "$SUSPEND_CMD" resume "rm -f '$SUSPEND_DEFERRED'")
         # before-sleep takes a logind delay inhibitor and holds suspend
         # until swaylock reports the screen is locked (swaylock -f forks
@@ -482,7 +507,17 @@ elif [ -n "$MYSHELL_COMPOSITOR_PID" ]; then
     # it exits the session target has to be stopped, or
     # graphical-session.target — and the portal, still pointing at a dead
     # WAYLAND_DISPLAY — outlives the session.
-    tail --pid="$MYSHELL_COMPOSITOR_PID" -f /dev/null
+    # USR1, from stillwater-person: the desktop is on another core than before. What here lives by its Wayland
+    # connection went with the last one; the idle daemon's watcher starts it again for a power.conf written anew.
+    on_new_core() {
+        start_autocorrect
+        [ -z "${POWER_CONF:-}" ] || touch "$POWER_CONF"
+    }
+    trap on_new_core USR1
+    tail --pid="$MYSHELL_COMPOSITOR_PID" -f /dev/null &
+    SESSION_LASTS=$!
+    while kill -0 "$SESSION_LASTS" 2>/dev/null; do wait "$SESSION_LASTS"; done
+    trap - USR1
 fi
 rm -f "$READY_MARKER"
 if [ -n "$MYSHELL_SESSION_TARGET" ]; then

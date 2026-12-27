@@ -1,15 +1,15 @@
 #!/usr/bin/env bash
-# Bar widgets in an offline bar, headless (docs/plugins.md "Bar widgets in an offline bar"):
-# Driftdock (sdk/examples/layout-bar: an offline laid-out bar) and Tidegauge (sdk/examples/bar-feed: a bar
+# Bar widgets in a confined bar, headless (docs/plugins.md "Bar widgets in a confined bar"):
+# Driftdock (sdk/examples/layout-bar: a confined laid-out bar) and Tidegauge (sdk/examples/bar-feed: a bar
 # widget with the network permission that publishes a reading each second, "shareWithBars": true), both
 # in the person's own folder. Checks:
-#   - the offline bar finds the widget's slot with its snapshot, and the snapshot moves on;
+#   - the confined bar finds the widget's slot with its snapshot, and the snapshot moves on;
 #   - Driftdock's frames (the launcher's backdrop, the popout's outline) are painted with the bar, never on
 #     opening (its frames counts don't move when the launcher or a popout opens);
 #   - the widget slot keeps the host's size however the bar places it (Driftdock asks for 36 px);
 #   - a click on the slot (the host's routing) opens the widget's popout and reaches it;
 #   - the widget's publish without "shareWithBars" is dropped (a manifest flipped to false);
-#   - a bar that isn't offline (Driftdock given "net") is told only "widget", no snapshot.
+#   - a bar that isn't confined (Driftdock given "net") is told only "widget", no snapshot.
 # Answers and screenshots in /tmp/msc-bar-widgets/.
 #   scripts/probe/plugin_bar_widgets.sh [PLUGIN.so]
 set -euo pipefail
@@ -46,7 +46,7 @@ sleep 2
 m barstyle $style
 sleep 3
 m pkg list
-echo "--- the offline bar's widget slot, twice 2.5 s apart"
+echo "--- the confined bar's widget slot, twice 2.5 s apart"
 widget; sleep 2.5; widget
 echo "--- its size: the host's, wherever the bar put it"
 echo "status:ext:dev.example.tidegauge/gauge: \$(q skiabar target status:ext:dev.example.tidegauge/gauge)"
@@ -72,6 +72,8 @@ cx=\$((x + w / 2)); cy=\$((y + h / 2))
 "\$MSC_BIN" msg pointer \$cx \$cy; sleep 0.3; "\$MSC_BIN" msg pointer \$cx \$cy press; sleep 0.1; "\$MSC_BIN" msg pointer \$cx \$cy release; sleep 1.5
 m pkg popout
 m pkg run dev.example.tidegauge/status
+m pkg run dev.example.tidegauge/notify
+m notify
 echo "popout open: \$(q pkg run dev.example.driftdock/frames)"
 } >>\$run/answers.txt 2>&1
 shot popout
@@ -84,7 +86,7 @@ q pkg disable dev.example.tidegauge >/dev/null; sleep 1; m pkg enable dev.exampl
 sleep 3
 widget
 m pkg log dev.example.tidegauge
-echo "--- Driftdock asks for the network: not offline, told only \"widget\""
+echo "--- Driftdock asks for the network: not confined, told only \"widget\""
 sed -i 's/"shareWithBars": false/"shareWithBars": true/' "\$plugins/dev.example.tidegauge/manifest.json"
 q pkg disable dev.example.tidegauge >/dev/null; sleep 1; q pkg enable dev.example.tidegauge >/dev/null
 python3 - "\$plugins/dev.example.driftdock/manifest.json" <<'PY'

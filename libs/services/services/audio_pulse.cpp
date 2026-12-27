@@ -4,7 +4,7 @@
 // Its own thread: a pa_mainloop, woken for commands and stop by
 // pa_mainloop_wakeup() (safe from other threads). Subscribed to sinks,
 // sources, streams and the server; each burst of events is one re-read
-// (four async introspection calls), published when all have answered.
+// (five async introspection calls), published when all have answered.
 #include "services/backends.hpp"
 #include "services/launcher.hpp"
 
@@ -35,6 +35,8 @@ struct AudioState {
     std::vector<AudioStream> streams;
     std::map<std::string, uint8_t> sinkChannels, sourceChannels;
     std::map<uint32_t, uint8_t> streamChannels;
+    std::map<uint32_t, uint32_t> clientPids;            // by the client's index
+    std::vector<uint32_t> streamClients;                // of `streams`, in their order
     // the last complete one's channel counts (commands set every channel)
     std::map<std::string, uint8_t> sinkCh, sourceCh;
     std::map<uint32_t, uint8_t> streamCh;
@@ -124,8 +126,17 @@ void classifySink(const pa_proplist *pl, const char *portName, int portType, con
     }
 }
 
+// stillwater-spatial's own (tools/spatial): the app's stream is the one to show.
+bool followsWindow(const pa_proplist *pl) { return pa_proplist_contains(pl, "stillwater.spatial") == 1; }
+
 void finish(AudioState &a) {
     if (--a.pending > 0) return;
+    for (size_t i = 0; i < a.streams.size(); ++i) {
+        AudioStream &s = a.streams[i];
+        if (!s.pid)
+            if (const auto c = a.clientPids.find(a.streamClients[i]); c != a.clientPids.end()) s.pid = c->second;
+        s.scope = launcher::appScopeOf(s.pid);
+    }
     Audio out;
     out.present = true;
     for (AudioDevice &d : a.sinks) {
@@ -154,7 +165,7 @@ void onServer(pa_context *, const pa_server_info *i, void *ud) {
 void onSink(pa_context *, const pa_sink_info *i, int eol, void *ud) {
     auto &a = *static_cast<AudioState *>(ud);
     if (eol) return finish(a);
-    if (!i) return;
+    if (!i || followsWindow(i->proplist)) return;
     AudioDevice d;
     d.name = str(i->name);
     d.description = str(i->description);
@@ -183,34 +194,49 @@ void onSource(pa_context *, const pa_source_info *i, int eol, void *ud) {
     a.sources.push_back(d);
 }
 
-void onStream(pa_context *, const pa_sink_input_info *i, int eol, void *ud) {
+// Whose a stream is when it doesn't say: mpv's own PipeWire output (Files, Music, the video player) names no process, but its connection has one.
+void onClient(pa_context *, const pa_client_info *i, int eol, void *ud) {
     auto &a = *static_cast<AudioState *>(ud);
     if (eol) return finish(a);
     if (!i) return;
+    auto number = [&](const char *key) { return uint32_t(std::atoi(str(pa_proplist_gets(i->proplist, key)).c_str())); };
+    // The kernel's word for who connected; over the PulseAudio API that is pipewire-pulse itself, so there the app's claim.
+    uint32_t pid = str(pa_proplist_gets(i->proplist, "client.api")) == "pipewire-pulse" ? 0 : number("pipewire.sec.pid");
+    if (!pid) pid = number(PA_PROP_APPLICATION_PROCESS_ID);
+    if (pid) a.clientPids[i->index] = pid;
+}
+
+void onStream(pa_context *, const pa_sink_input_info *i, int eol, void *ud) {
+    auto &a = *static_cast<AudioState *>(ud);
+    if (eol) return finish(a);
+    if (!i || followsWindow(i->proplist)) return;
     AudioStream s;
     s.index = i->index;
     s.app = str(pa_proplist_gets(i->proplist, PA_PROP_APPLICATION_NAME));
     s.title = str(pa_proplist_gets(i->proplist, PA_PROP_MEDIA_NAME));
     s.icon = str(pa_proplist_gets(i->proplist, PA_PROP_APPLICATION_ICON_NAME));
-    // The app's own claim (on the PulseAudio API pipewire.sec.pid is pipewire-pulse itself);
-    // its scope groups an app's streams, whichever of its processes plays them.
+    // The app's own claim, else its connection's (finish(), as is its scope).
     s.pid = uint32_t(std::atoi(str(pa_proplist_gets(i->proplist, PA_PROP_APPLICATION_PROCESS_ID)).c_str()));
-    s.scope = launcher::appScopeOf(s.pid);
+    s.node = uint32_t(std::strtoul(str(pa_proplist_gets(i->proplist, "object.id")).c_str(), nullptr, 10));
+    s.channels = i->volume.channels;
     s.volume = percent(i->volume);
     s.muted = i->mute;
     s.corked = i->corked;
     if (s.app.empty()) s.app = str(i->name);
     a.streamChannels[s.index] = i->volume.channels;
     a.streams.push_back(s);
+    a.streamClients.push_back(i->client);
 }
 
 void reread(AudioState &a) {
     a.dirty = false;
     a.sinks.clear(), a.sources.clear(), a.streams.clear();
     a.sinkChannels.clear(), a.sourceChannels.clear(), a.streamChannels.clear();
-    a.pending = 4;
+    a.clientPids.clear(), a.streamClients.clear();
+    a.pending = 5;
     for (pa_operation *op : {pa_context_get_server_info(a.ctx, onServer, &a), pa_context_get_sink_info_list(a.ctx, onSink, &a),
-                             pa_context_get_source_info_list(a.ctx, onSource, &a), pa_context_get_sink_input_info_list(a.ctx, onStream, &a)}) {
+                             pa_context_get_source_info_list(a.ctx, onSource, &a), pa_context_get_sink_input_info_list(a.ctx, onStream, &a),
+                             pa_context_get_client_info_list(a.ctx, onClient, &a)}) {
         if (op) pa_operation_unref(op);
         else --a.pending;  // the context broke: its state callback follows
     }

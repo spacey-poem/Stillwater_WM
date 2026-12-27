@@ -123,13 +123,12 @@ pub fn init(event_loop: &mut EventLoop<'static, State>, state: &mut State) -> an
         state.create_virtual_output(&name, w, h, 0, saved.or(extra_scale)).map_err(|e| anyhow::anyhow!("{name}: {e}"))?;
     }
 
-    let interval = state.frame_interval();
-    let mut deadline = Instant::now() + interval;
+    let mut deadline = Instant::now() + state.frame_interval();
     event_loop
         .handle()
         .insert_source(Timer::from_deadline(deadline), move |_, _, state: &mut State| {
             state.headless_render();
-            deadline += interval;
+            deadline += state.frame_interval();
             let now = Instant::now();
             if deadline < now {
                 deadline = now;
@@ -142,6 +141,7 @@ pub fn init(event_loop: &mut EventLoop<'static, State>, state: &mut State) -> an
 
 impl State {
     fn headless_render(&mut self) {
+        let _at = crate::crash::drawing();
         self.tick_animations();
         self.headless_shots();
         if !self.headless_plugged() {
@@ -214,7 +214,11 @@ impl State {
             damage_check(&mut hd.renderer, &mut hd.target, &output, &elements);
         }
         let t_check = t0.elapsed() - t_submit;
-        screencopy.serve(&mut hd.renderer, &output, &elements, damaged, now);
+        if damaged {
+            record_frame(&mut hd.renderer, &mut hd.target);
+        }
+        let redacted = crate::render::compose_redacted(&mut hd.renderer, fx, wm, cursors, input, screencopy.wants(&output, damaged, now));
+        screencopy.serve(&mut hd.renderer, &output, redacted.as_ref().unwrap_or(&elements), damaged, now);
         if primary {
             luminance.sample(&mut hd.renderer, &output, &elements, wm.is_moving());
         }
@@ -224,6 +228,9 @@ impl State {
             crate::render::gputime::frame_end(damaged);
         });
         self.stats.record_gpu(crate::render::gputime::take());
+        if damaged {
+            self.count_covered(&output, None);
+        }
         let cpu = t0.elapsed();
         if damaged {
             // The damage check's renders aren't the frame's.
@@ -242,6 +249,7 @@ impl State {
     /// MYSHELL_CORE_HEADLESS_UNPLUG: unplugs or plugs in the main output as
     /// its file comes and goes; whether it's there.
     fn headless_plugged(&mut self) -> bool {
+        crate::watchdog::test_stuck();
         let Some(file) = stillwater_common::ipc::env_var("HEADLESS_UNPLUG") else { return true };
         let want = !std::path::Path::new(&file).exists();
         let Backend::Headless(hd) = &mut self.backend else { return true };
@@ -292,6 +300,31 @@ impl State {
                 None => tracing::warn!("headless shot {name}: bad size"),
             }
         }
+    }
+}
+
+/// MYSHELL_CORE_HEADLESS_RECORD=DIR: while DIR/on exists every frame that
+/// changed something goes to DIR/<ms>.rgb, every second pixel of every second
+/// row (RGB bytes; DIR/size says "W H"): what a motion shows frame by frame,
+/// which a screenshot tool is too slow to see (scripts/probe/drag_glass.sh).
+fn record_frame(renderer: &mut GlesRenderer, target: &mut GlesTexture) {
+    static DIR: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
+    static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    let Some(dir) = DIR.get_or_init(|| stillwater_common::ipc::env_var("HEADLESS_RECORD").map(Into::into)) else { return };
+    let t = START.get_or_init(Instant::now).elapsed();
+    if !dir.join("on").exists() {
+        return;
+    }
+    let size = smithay::backend::renderer::Texture::size(&*target);
+    let Ok(fb) = renderer.bind(target) else { return };
+    let Ok(m) = renderer.copy_framebuffer(&fb, Rectangle::from_size((size.w, size.h).into()), Fourcc::Abgr8888) else { return };
+    drop(fb);
+    let Ok(px) = renderer.map_texture(&m) else { return };
+    let row = size.w as usize * 4;
+    let out: Vec<u8> = px.chunks_exact(row).step_by(2).flat_map(|r| r.chunks_exact(4).step_by(2).flat_map(|p| [p[0], p[1], p[2]])).collect();
+    let _ = std::fs::write(dir.join("size"), format!("{} {}\n", (size.w + 1) / 2, (size.h + 1) / 2));
+    if let Err(err) = std::fs::write(dir.join(format!("{:07}.rgb", t.as_millis())), out) {
+        tracing::warn!("headless record: {err}");
     }
 }
 

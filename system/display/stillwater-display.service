@@ -1,0 +1,42 @@
+# Stillwater's login screen and compositor, on a virtual terminal of its own (8), in its own account, beside
+# the machine's display manager: `stillwater-system-setup display try`. (`display on` is that manager's own autologin.)
+[Unit]
+Description=Stillwater display (login screen and compositor)
+Documentation=man:systemd-logind.service(8)
+Wants=myshell-userswitch.socket
+After=myshell-userswitch.socket systemd-logind.service systemd-user-sessions.service plymouth-quit.service getty@tty8.service
+Conflicts=getty@tty8.service
+# Five in a minute and it stops trying.
+StartLimitIntervalSec=60
+StartLimitBurst=5
+# Then its terminal is an empty screen that takes no keys: back to where the person was.
+OnFailure=stillwater-display-back.service
+
+[Service]
+User=stillwater
+PAMName=stillwater-display
+Environment=XDG_SEAT=seat0 XDG_VTNR=8 XDG_SESSION_TYPE=wayland XDG_SESSION_CLASS=greeter XDG_SESSION_DESKTOP=Stillwater
+TTYPath=/dev/tty8
+TTYReset=yes
+TTYVHangup=yes
+TTYVTDisallocate=yes
+StandardInput=tty-fail
+StandardOutput=journal
+StandardError=journal
+# The screen is this one's from the start (its session is active when the core asks for the display card).
+ExecStartPre=+-/usr/bin/env chvt 8
+ExecStart=@LIBEXECDIR@/stillwater/stillwater-display
+Restart=on-failure
+RestartSec=1
+# 78: something isn't installed.
+RestartPreventExitStatus=78
+KillMode=mixed
+TimeoutStopSec=15
+# Frames before builds; what it starts is born at 0 again.
+Nice=-15
+CPUSchedulingResetOnFork=yes
+OOMScoreAdjust=-500
+# Nothing of a person's is any of its business.
+InaccessiblePaths=-/home -/root
+ProtectSystem=full
+NoNewPrivileges=yes

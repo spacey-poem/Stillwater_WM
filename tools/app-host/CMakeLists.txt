@@ -25,6 +25,7 @@ foreach(xml
     ${APPHOST_WL_PROTOCOLS}/stable/tablet/tablet-v2.xml
     ${APPHOST_WL_PROTOCOLS}/unstable/xdg-decoration/xdg-decoration-unstable-v1.xml
     ${APPHOST_WL_PROTOCOLS}/unstable/text-input/text-input-unstable-v3.xml
+    ${APPHOST_WL_PROTOCOLS}/unstable/idle-inhibit/idle-inhibit-unstable-v1.xml
     ${CMAKE_CURRENT_SOURCE_DIR}/../../protocols/ext-background-effect-v1.xml)
     get_filename_component(base ${xml} NAME_WE)
     add_custom_command(OUTPUT ${_gen}/${base}-client-protocol.h ${_gen}/${base}-protocol.c
@@ -35,16 +36,34 @@ foreach(xml
 endforeach()
 
 set(_ext ${CMAKE_CURRENT_SOURCE_DIR}/../../plugin/stillwater)
-add_executable(stillwater-app main.cpp app.cpp stacks.cpp wl.cpp dnd.cpp frame.cpp folders.cpp net.cpp media.cpp media_tags.cpp mpris.cpp video.cpp resolver.cpp installer.cpp compiled.cpp ${_ext}/ext/swr_dl.cpp ${_proto})
+add_executable(stillwater-app main.cpp app.cpp stacks.cpp wl.cpp dnd.cpp frame.cpp folders.cpp endpoint_card.cpp net.cpp sockets.cpp outside.cpp media.cpp media_tags.cpp montage.cpp montage_graph.cpp mpris.cpp player.cpp video.cpp resolver.cpp installer.cpp compiled.cpp ${_ext}/ext/swr_dl.cpp ${_proto})
 target_include_directories(stillwater-app PRIVATE ${_gen} ${CMAKE_CURRENT_SOURCE_DIR} ${_ext}
     ${CMAKE_CURRENT_SOURCE_DIR}/../../crates/plugin-runtime/include
     ${CMAKE_CURRENT_SOURCE_DIR}/../../plugin/include
     ${APPHOST_MPV_INCLUDE_DIRS} ${APPHOST_MEDIA_INCLUDE_DIRS})
 target_compile_definitions(stillwater-app PRIVATE MYSHELL_WASM_LIB="${MYSHELL_WASM_LIB}" MYSHELL_FFMPEG_SUFFIX="${MYSHELL_FFMPEG_SUFFIX}" MYSHELL_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
 target_compile_options(stillwater-app PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-Wall;-Wextra;-Wno-unused-parameter;-Wno-missing-field-initializers>)
-target_link_libraries(stillwater-app PRIVATE sw::plugin_draw sw::plugins sw::ui_kit sw::util sw::video PkgConfig::APPHOST_DEPS ${CMAKE_DL_LIBS})
+target_link_libraries(stillwater-app PRIVATE sw::net sw::services sw::plugin_draw sw::plugin_preview sw::plugins sw::ui_kit sw::util sw::video PkgConfig::APPHOST_DEPS ${CMAKE_DL_LIBS})
 set(_apphost_rpath "${MYSHELL_SKIA_RPATH}")
 if(MYSHELL_FFMPEG_RPATH)
     list(APPEND _apphost_rpath "${MYSHELL_FFMPEG_RPATH}")
 endif()
 set_target_properties(stillwater-app PROPERTIES BUILD_WITH_INSTALL_RPATH ON INSTALL_RPATH "${_apphost_rpath}")
+
+# What an app's process may reach (outside.hpp), tried by itself: tests/outside.py runs it.
+add_executable(app-outside-test EXCLUDE_FROM_ALL tests/outside_test.cpp outside.cpp net.cpp resolver.cpp ${_ext}/ext/swr_dl.cpp)
+target_include_directories(app-outside-test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${_ext} ${CMAKE_CURRENT_SOURCE_DIR}/../../crates/plugin-runtime/include
+    ${APPHOST_MPV_INCLUDE_DIRS})
+target_compile_definitions(app-outside-test PRIVATE MYSHELL_WASM_LIB="${MYSHELL_WASM_LIB}" MYSHELL_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+target_link_libraries(app-outside-test PRIVATE sw::net sw::plugins sw::util sw::video PkgConfig::APPHOST_DEPS ${CMAKE_DL_LIBS})
+
+# A timeline's filter graph (montage_graph.hpp), what is refused and real ffmpeg over the rest.
+if(BUILD_TESTING)
+    add_executable(montage_graph_test tests/montage_graph_test.cpp montage_graph.cpp)
+    target_link_libraries(montage_graph_test PRIVATE sw::util)
+    add_test(NAME app-montage-graph COMMAND montage_graph_test)
+    # Files played by descriptor, and lists of other files refused (Player::serveFiles).
+    add_executable(serve_files_test tests/serve_files_test.cpp)
+    target_link_libraries(serve_files_test PRIVATE sw::video)
+    add_test(NAME app-serve-files COMMAND serve_files_test)
+endif()

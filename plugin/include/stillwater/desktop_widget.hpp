@@ -1,6 +1,6 @@
 #pragma once
 
-// Desktop widgets as the desktop (ui/desktop.hpp) draws them: the interface layer's own interface,
+// Desktop widgets as the desktop (shell_ui/desktop/desktop.hpp) draws them: the interface layer's own interface,
 // which WASM plugins' cards implement (ext/ext_draw.cpp). No .so is loaded for a widget.
 
 #include "services/ui_service.hpp"

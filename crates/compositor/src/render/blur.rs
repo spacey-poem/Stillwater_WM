@@ -44,7 +44,50 @@ pub fn set_clamp(renderer: &mut GlesRenderer, tex: &GlesTexture) {
     });
 }
 
+// The sizes of shadows, blurs and snapshots come from the interface layer, and graphics memory
+// counts against no process: a rect gone wild must not take the machine's. Without its texture
+// an effect is drawn live or left out.
+/// Texels of one texture at most (an 8K output and some).
+const MOST_TEXELS: i64 = 40 << 20;
+/// Texels in all our textures at most (2 GiB).
+const MOST_TEXELS_ALIVE: i64 = 512 << 20;
+/// Texels the pool keeps unused at most (256 MiB).
+const MOST_TEXELS_KEPT: i64 = 64 << 20;
+
+/// Texels of effects' textures drawn from one frame to the next at most (60 screens of 1080p).
+const MOST_TEXELS_A_FRAME: i64 = 128 << 20;
+thread_local!(static DRAWN: std::cell::Cell<i64> = const { std::cell::Cell::new(0) });
+
+/// Whether an effect's texture of this size may still be drawn in this frame: hundreds of
+/// screen-sized shadows made anew would hold it up for seconds.
+pub fn time_for(size: Size<i32, Buffer>) -> bool {
+    let n = DRAWN.get() + size.w.max(0) as i64 * size.h.max(0) as i64;
+    DRAWN.set(n);
+    n <= MOST_TEXELS_A_FRAME
+}
+/// Another frame begins.
+pub fn time_again() { DRAWN.set(0) }
+
+/// Whether a texture of this size may be made now.
+pub fn room_for(w: i32, h: i32) -> bool {
+    let n = w.max(0) as i64 * h.max(0) as i64;
+    let alive = smithay::backend::renderer::gles::live_texels();
+    let ok = n <= MOST_TEXELS && alive + n <= MOST_TEXELS_ALIVE;
+    if !ok {
+        static SAID: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+        let mut said = SAID.lock().unwrap();
+        if said.is_none_or(|t| t.elapsed().as_secs() >= 5) {
+            *said = Some(std::time::Instant::now());
+            tracing::warn!("no texture of {w}x{h} for an effect: {} MB are in use", alive >> 18);
+        }
+    }
+    ok
+}
+
 pub fn new_texture(renderer: &mut GlesRenderer, size: Size<i32, Buffer>) -> Option<GlesTexture> {
+    if !room_for(size.w, size.h) {
+        return None;
+    }
     let tex: GlesTexture = renderer.create_buffer(Fourcc::Abgr8888, size).ok()?;
     set_clamp(renderer, &tex);
     Some(tex)
@@ -56,6 +99,7 @@ pub fn new_texture(renderer: &mut GlesRenderer, size: Size<i32, Buffer>) -> Opti
 pub struct TexturePool {
     free: std::collections::HashMap<(i32, i32), Vec<GlesTexture>>,
     count: usize,
+    texels: i64,
 }
 
 impl TexturePool {
@@ -67,6 +111,7 @@ impl TexturePool {
         if let Some(list) = self.free.get_mut(&key) {
             if let Some(tex) = list.pop() {
                 self.count -= 1;
+                self.texels -= size.w as i64 * size.h as i64;
                 blur_trace::pool_event(true);
                 return Some(tex);
             }
@@ -76,15 +121,21 @@ impl TexturePool {
     }
 
     pub fn release(&mut self, tex: GlesTexture) {
-        if self.count >= Self::MAX_TOTAL {
+        let s = tex.size();
+        let texels = s.w as i64 * s.h as i64;
+        if self.count >= Self::MAX_TOTAL || self.texels + texels > MOST_TEXELS_KEPT {
             blur_trace::pool_release(false, self.count);
             return;
         }
-        let s = tex.size();
         let list = self.free.entry((s.w, s.h)).or_default();
+        if list.iter().any(|t| t.tex_id() == tex.tex_id()) {
+            tracing::error!("a texture given back twice ({}x{})", s.w, s.h);
+            return;
+        }
         if list.len() < Self::MAX_PER_SIZE {
             list.push(tex);
             self.count += 1;
+            self.texels += texels;
             blur_trace::pool_release(true, self.count);
         } else {
             blur_trace::pool_release(false, self.count);
@@ -157,6 +208,12 @@ fn draw_part(renderer: &mut GlesRenderer, target: &mut GlesTexture, used: Size<i
     let ok = frame.clear(Color32F::TRANSPARENT, &[dst]).is_ok()
         && frame.render_texture_from_to(texture, src, dst, &[dst], &[], Transform::Normal, 1.0, program, uniforms).is_ok();
     frame.finish().is_ok() && ok
+}
+
+/// All of `from` over all of `to`, half its size.
+pub fn halve(renderer: &mut GlesRenderer, from: &GlesTexture, to: &mut GlesTexture) -> bool {
+    let size = to.size();
+    draw_part(renderer, to, size, from, from.size(), None, &[])
 }
 
 /// One gaussian pass along `dir` (1, 0 or 0, 1) over the used part.
@@ -371,7 +428,7 @@ impl DesktopPicture {
 /// captured at CAPTURE_FACTOR and blurred; redone only when damage reaches
 /// the region. Textures are pooled (`bucket`), so a glass changing size
 /// doesn't allocate every frame.
-#[derive(Default, Clone)]
+#[derive(Default)]
 pub struct LiveBlur {
     capture: Option<GlesTexture>,
     chain: Vec<GlesTexture>,
@@ -442,6 +499,21 @@ impl LiveBlur {
         done
     }
 
+    /// For the others of a group that share this blur: its picture only. The working textures stay this one's: had
+    /// each of them too, each would give them back to the pool, which then hands one out twice, and a pass that
+    /// reads the texture it draws into waits for itself for ever.
+    pub fn view(&self) -> LiveBlur {
+        LiveBlur {
+            capture: None,
+            chain: Vec::new(),
+            out: self.out.clone(),
+            serial: self.serial,
+            region: self.region,
+            signature: self.signature.clone(),
+            params: self.params,
+        }
+    }
+
     pub fn recycle(&mut self, pool: &mut TexturePool) {
         if let Some(c) = self.capture.take() {
             pool.release(c);
@@ -467,6 +539,11 @@ impl LiveBlur {
 
 // ---- the slidebox ----
 
+/// What the slidebox's blur is on the screen: its sigma, physical px (see `blur`).
+pub fn window_sigma(passes: u32, radius: f32) -> f32 {
+    (radius * (1u32 << passes.clamp(1, 6)) as f32 * 0.25).max(0.1) / WINDOW_FACTOR as f32
+}
+
 /// The windows layer (or its screen-fixed part, at origin 0) as the glass
 /// above it sees it: drawn at WINDOW_FACTOR into a transparent texture kept
 /// in camera space, and blurred. A glass crops it at the camera's offset, so
@@ -491,9 +568,15 @@ pub struct WindowPicture {
     /// Camera-space damage outside `needed`, deferred until a `needed` glass overlaps it.
     pending_damage: Vec<Rect>,
     pub serial: u64,
+    /// Its elements come blurred: laid together, no blur pass.
+    plain: bool,
 }
 
 impl WindowPicture {
+    pub fn plain() -> Self {
+        WindowPicture { plain: true, ..Default::default() }
+    }
+
     /// Brings it up to date: `elements` its layer (bottom first), `damage`
     /// that layer's tracker (run this frame), `origin` the camera's origin on
     /// screen, `coverage` (screen) what glass may read. Some(true) redone,
@@ -561,7 +644,9 @@ impl WindowPicture {
             let f = |v: i32| ((v as f64 * WINDOW_FACTOR).ceil() as i32).max(1);
             let size = Size::<i32, Buffer>::from((f(c.size.w), f(c.size.h)));
             if self.capture.as_ref().map(|t| t.size()) != Some(size) || self.out.is_none() {
-                (self.capture, self.out, rects) = (new_texture(renderer, size), new_texture(renderer, size), None);
+                self.capture = new_texture(renderer, size);
+                self.out = if self.plain { self.capture.clone() } else { new_texture(renderer, size) };
+                rects = None;
             }
             // Camera rects to texels, out a texel for the rounding.
             let full = Rect::from_size((size.w, size.h).into());
@@ -575,7 +660,7 @@ impl WindowPicture {
             let parts: Option<Vec<Rect>> = rects.map(|r| r.iter().filter_map(to_tex).collect());
             let (cap, out) = (self.capture.as_mut()?, self.out.as_mut()?);
             capture(renderer, cap, Rect::new(c.loc + o, c.size), WINDOW_FACTOR, elements, scale, parts.as_deref())?;
-            if !blur(renderer, shaders, cap, size, &mut self.chain, out, passes.max(1), radius, pool) {
+            if !self.plain && !blur(renderer, shaders, cap, size, &mut self.chain, out, passes.max(1), radius, pool) {
                 self.valid = false;
                 return None;
             }

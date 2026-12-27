@@ -1,6 +1,8 @@
 #include "corrector.h"
 #include "dict.h"
 #include "fixes.h"
+#include "rules.h"
+#include "utf8.h"
 
 #include <string.h>
 #include <stdint.h>
@@ -58,6 +60,9 @@ static bool g_adjacentReady = false;
 static char g_soundAlike[16][2];
 static size_t g_soundAlikeCount = 0;
 static bool g_soundAlikeCustom = false;
+// The keys over the space bar, hit instead of it (see addSplits()).
+#define ABOVE_SPACE "xcvbnm"
+static char g_aboveSpace[16] = ABOVE_SPACE;
 
 static void initAdjacencyFromRows(const char *const *rows, const float *offsets, int nrows) {
     float x[26] = {0}, y[26] = {0};
@@ -93,6 +98,7 @@ void correctorSetKeyboard(const char *jsonPath) {
     g_adjacentReady = false;
     g_soundAlikeCustom = false;
     g_soundAlikeCount = 0;
+    snprintf(g_aboveSpace, sizeof(g_aboveSpace), "%s", ABOVE_SPACE);
     if (!jsonPath || !*jsonPath) {
         initAdjacency();
         return;
@@ -169,6 +175,12 @@ void correctorSetKeyboard(const char *jsonPath) {
             }
         }
     }
+    const char *ap = strstr(buf, "\"aboveSpace\"");
+    const char *a1 = ap ? strchr(ap + strlen("\"aboveSpace\""), '"') : NULL;
+    const char *a2 = a1 ? strchr(a1 + 1, '"') : NULL;
+    if (a2 && (size_t)(a2 - a1) <= sizeof(g_aboveSpace)) {
+        snprintf(g_aboveSpace, sizeof(g_aboveSpace), "%.*s", (int)(a2 - a1 - 1), a1 + 1);
+    }
     if (nrows > 0) initAdjacencyFromRows(rows, offsets, nrows);
     else initAdjacency();
 }
@@ -200,9 +212,15 @@ static bool soundAlike(char a, char b) {
     return false;
 }
 
+// The same letter but for its mark: é typed as e.
+#define ACCENT_COST 0.3f
+
 // The intended letter `want` came out as `got`.
 static float substituteCost(char want, char got) {
     if (want == got) return 0.0f;
+    want = dictBase(want);
+    got = dictBase(got);
+    if (want == got) return ACCENT_COST;
     if (areNeighbours(want, got)) return 0.6f;
     if (isVowel(want) && isVowel(got)) return 0.7f;
     if (soundAlike(want, got)) return 0.8f;
@@ -225,7 +243,7 @@ static float deleteCost(const char *want, size_t m, size_t k) {
     char c = want[k];
     if (c == '\'') return 0.3f; // "dont"
     if ((k > 0 && want[k - 1] == c) || (k + 1 < m && want[k + 1] == c)) return 0.5f; // "ocasion"
-    if (isVowel(c)) return 0.8f;
+    if (isVowel(dictBase(c))) return 0.8f;
     return 1.0f;
 }
 
@@ -253,6 +271,7 @@ static float editCost(const char *typed, size_t n, const float *insCosts,
             if (sub > 0.0f && i == 1 && j == 1 && areNeighbours(want[0], typed[0])) {
                 edgeCost = firstLetterSlipCost; // a slip, not a wrong first letter
             }
+            if (sub == ACCENT_COST) edgeCost = 0.0f; // the right letter
             float best = d[i - 1][j - 1] + sub + (sub > 0.0f ? edgeCost : 0.0f);
             float ins = d[i - 1][j] + insCosts[i - 1] + first;
             if (ins < best) best = ins;
@@ -280,23 +299,23 @@ static float maxCostFor(size_t len) {
     return p->maxCostLong;
 }
 
-// Scores every lexicon word near `word` (lowercase) and keeps the best
-// `max` as dictionary indices with their scores, best first. Returns how
-// many were kept; 0 if `word` is already a real word or isn't plain.
-static int rankCandidates(const char *word, int *idxOut, float *scoreOut, int max) {
+// Scores every lexicon word near `typed` (lowercase) and keeps the best
+// `max` as dictionary indices with their scores (and costs, if asked), best
+// first (the word itself too). Returns how many were kept; 0 if `typed`
+// isn't plain.
+static int rankCandidates(const char *typed, int *idxOut, float *scoreOut, float *costOut, int max) {
     const CorrectorParams *p = &g_correctorParams;
-    size_t n = strlen(word);
-    if (n < (size_t)p->minLength || n > MAX_WORD_LEN) return 0;
-    if (dictIsWord(word)) return 0; // already a real word — nothing to fix
+    char word[MAX_WORD_LEN + 1]; // its key: a byte a letter
+    size_t n = dictEncode(typed, word, sizeof(word));
+    if (n < (size_t)p->minLength) return 0;
     if (!g_adjacentReady) initAdjacency();
 
     uint8_t hist[DICT_HIST_SIZE] = {0};
-    const bool utf8 = dictIsUtf8Mode();
     for (size_t i = 0; i < n; ++i) {
-        unsigned char c = (unsigned char)word[i];
+        unsigned char c = (unsigned char)dictBase(word[i]);
         if (c == '\'') hist[26]++;
         else if (c >= 'a' && c <= 'z') hist[c - 'a']++;
-        else if (utf8 && c >= 0x80) hist[c % 26]++;
+        else if (c >= 0x80) hist[c % 26]++;
         else return 0; // not a plain lowercase word
     }
     float insCosts[MAX_WORD_LEN];
@@ -331,19 +350,53 @@ static int rankCandidates(const char *word, int *idxOut, float *scoreOut, int ma
             while (at > 0 && scoreOut[at - 1] < score) {
                 scoreOut[at] = scoreOut[at - 1];
                 idxOut[at] = idxOut[at - 1];
+                if (costOut) costOut[at] = costOut[at - 1];
                 at--;
             }
             scoreOut[at] = score;
             idxOut[at] = idx;
+            if (costOut) costOut[at] = cost;
         }
     }
     return count;
 }
 
+// How sure `score` is against `other`, both in nats: near 1 far ahead of it,
+// 1/2 level with it.
+static double confidenceOver(float score, float other) {
+    return 1.0 / (1.0 + exp((double)(other - score)));
+}
+
+bool correctorConfident(double confidence, bool capitalized) {
+    float margin = g_correctorParams.margin;
+    if (capitalized) margin += g_correctorParams.sentenceStartMargin;
+    return confidence >= confidenceOver(margin, 0.0f);
+}
+
+int correctorNearest(const char *word, NearWord *out, int max) {
+    int idx[CORRECTOR_MAX_NEAREST + 2];
+    float score[CORRECTOR_MAX_NEAREST + 2], cost[CORRECTOR_MAX_NEAREST + 2];
+    if (max > CORRECTOR_MAX_NEAREST) max = CORRECTOR_MAX_NEAREST;
+    if (max < 1) return 0;
+    // Two more than asked for: the word itself, and what the first is measured against.
+    int found = rankCandidates(word, idx, score, cost, max + 2), count = 0;
+    for (int i = 0; i < found; ++i) {
+        if (strcmp(dictWord(idx[i]), word) == 0) continue;
+        idx[count] = idx[i], score[count] = score[i], cost[count++] = cost[i];
+    }
+    for (int i = 0; i < count && i < max; ++i) {
+        out[i].word = dictWord(idx[i]);
+        out[i].logProb = dictLogProb(idx[i]);
+        out[i].cost = cost[i];
+        out[i].confidence = i ? confidenceOver(score[i], score[0]) : count > 1 ? confidenceOver(score[0], score[1]) : 1.0;
+    }
+    return count < max ? count : max;
+}
+
 bool correctWord(const char *word, char *out, size_t outSize) {
     int idx[2];
     float score[2];
-    int count = rankCandidates(word, idx, score, 2);
+    int count = dictIsWord(word) ? 0 : rankCandidates(word, idx, score, NULL, 2); // a real word: nothing to fix
     if (count == 0) return false;
     if (count == 2 && score[0] - score[1] < g_correctorParams.margin) return false; // too close to call
     const char *best = dictWord(idx[0]);
@@ -373,70 +426,40 @@ static int addCandidate(Candidate *list, int count, int max, const char *text, f
     return count;
 }
 
-// The only one- and two-letter words a run-on splits into. The lexicon has
-// many more ("re", "ll", "s", "t": subtitle tokenizers split "you're"), and
-// a rare short half is a bad sign anyway ("ac" + "cross" for "accross").
-static const char *const kShortWords[] = {
-    "a", "i", "am", "an", "as", "at", "be", "by", "do", "go", "he", "if", "in", "is", "it",
-    "me", "my", "no", "of", "oh", "ok", "on", "or", "so", "to", "up", "us", "we",
-};
-
-// First halves that are mostly prefixes: an unknown word starting with one
-// is far likelier a compound ("intranodal", "antecolic", "multivessel")
-// than two words.
-static const char *const kPrefixes[] = {
-    "anti", "ante", "auto", "bio", "endo", "extra", "hemi", "hyper", "hypo", "infra", "inter",
-    "intra", "macro", "micro", "mini", "multi", "neo", "non", "para", "peri", "poly", "post",
-    "pre", "pseudo", "quasi", "retro", "semi", "sub", "super", "supra", "trans", "tri", "ultra",
-};
-
-// Second halves that are mostly suffixes: "imageless", "injectability".
-static const char *const kSuffixes[] = {
-    "ability", "able", "ably", "fold", "ful", "hood", "less", "like", "ment", "ness", "ship",
-    "ward", "wards", "wise",
-};
-
-// Words that also make closed compounds ("overfitting", "underexpansion",
-// "photoacoustic"): as a first half, only before a function word
-// ("overthe", "outof").
-static const char *const kCompoundHeads[] = {
-    "back", "counter", "cross", "down", "out", "over", "photo", "self", "under",
-};
-static const char *const kFunctionWords[] = {
-    "a", "all", "an", "and", "any", "at", "by", "for", "her", "his", "i", "in", "it", "its",
-    "me", "my", "of", "on", "our", "that", "the", "their", "them", "there", "these", "this",
-    "those", "to", "us", "we", "you", "your",
-};
-
-#define COUNT(list) (sizeof(list) / sizeof((list)[0]))
-
-static bool inList(const char *const *list, size_t n, const char *w) {
-    for (size_t i = 0; i < n; ++i) if (strcmp(list[i], w) == 0) return true;
-    return false;
+static size_t countLetters(const char *s, size_t len) {
+    size_t letters = 0;
+    for (size_t i = 0, n; i < len; i += n, ++letters) utf8At(s + i, &n);
+    return letters;
 }
 
 // One half of a split: its log probability in *logProb and how it's
 // written in `out`, or false if it can't stand as a word of its own.
 // `nameOk`: the half may be a name ("Tomsaid" typed capitalized).
-static bool splitHalf(const char *half, size_t len, bool first, bool nameOk, float *logProb, char *out, size_t outSize) {
-    if (len == 0 || half[0] == '\'' || half[len - 1] == '\'') return false;
-    char key[MAX_SPLIT_LEN + 1];
-    memcpy(key, half, len);
-    key[len] = '\0';
-    if (len <= 2 && !inList(kShortWords, COUNT(kShortWords), key)) return false;
-    if (first && inList(kPrefixes, COUNT(kPrefixes), key)) return false;
-    if (!first && inList(kSuffixes, COUNT(kSuffixes), key)) return false;
-    int idx = dictFind(key);
+static bool splitHalf(const char *text, size_t len, bool first, bool nameOk, float *logProb, char *out, size_t outSize) {
+    if (len == 0 || text[0] == '\'' || text[len - 1] == '\'') return false;
+    char half[MAX_SPLIT_LEN + 1], key[MAX_SPLIT_LEN + 1];
+    memcpy(half, text, len);
+    half[len] = '\0';
+    // A lexicon has many short "words" ("re", "ll", "s", "t": subtitle
+    // tokenizers split "you're"), and a rare short half is a bad sign anyway
+    // ("ac" + "cross" for "accross"). An unknown word that starts with a
+    // prefix or ends in a suffix is far likelier a compound ("intranodal",
+    // "imageless").
+    const size_t letters = countLetters(half, len);
+    if (letters <= 2 && !rulesHas(RULE_SPLIT_SHORT, half)) return false;
+    if (rulesHas(first ? RULE_SPLIT_PREFIXES : RULE_SPLIT_SUFFIXES, half)) return false;
+    int idx = dictEncode(half, key, sizeof(key)) ? dictFind(key) : -1;
     if (idx < 0) return false;
     *logProb = dictLogProb(idx);
-    if (len > 2 && *logProb < g_correctorParams.splitMinLogProb) return false;
-    if (strcmp(key, "i") == 0) {
-        snprintf(out, outSize, "I");
+    if (letters > 2 && *logProb < g_correctorParams.splitMinLogProb) return false;
+    const char *fix = letters == 1 ? fixesLookup(half) : NULL; // "i"
+    if (fix) {
+        snprintf(out, outSize, "%s", fix);
         return true;
     }
     // A name typed in lowercase inside a run-on is far likelier part of a
     // compound ("downstaging" is not "Dow staging").
-    if (!nameOk && strcmp(dictWord(idx), key) != 0) return false;
+    if (!nameOk && strcmp(dictWord(idx), half) != 0) return false;
     snprintf(out, outSize, "%s", dictWord(idx));
     return true;
 }
@@ -447,31 +470,34 @@ static bool splitHalf(const char *half, size_t len, bool first, bool nameOk, flo
 // typed with a capital, so the first word may be a name.
 static int addSplits(const char *word, size_t n, bool capitalized, Candidate *list, int count, int max) {
     const CorrectorParams *p = &g_correctorParams;
-    for (size_t i = 0; i < n; ++i) {
-        unsigned char c = (unsigned char)word[i];
-        if (!(c >= 'a' && c <= 'z') && c != '\'') return count;
+    if (!rulesSplit()) return count;
+    for (size_t i = 0, len; i < n; i += len) {
+        uint32_t cp = utf8At(word + i, &len);
+        if (cp != '\'' && (!utf8IsLetter(cp) || (cp >= 0x80 && rulesPlainLetters()))) return count;
     }
-    for (size_t k = 1; k < n; ++k) {
+    const size_t letters = countLetters(word, n);
+    size_t k, before = 1, len; // the first word's bytes and letters
+    for (utf8At(word, &k); k < n; utf8At(word + k, &len), k += len, ++before) {
         for (int slip = 0; slip < 2; ++slip) {
             size_t rest = k + (size_t)slip; // where the second word starts
             // A slip needs a word of 2+ letters on each side ("imageless"
             // is not "I ageless"), and the slipped letter mustn't finish a
             // prefix ("nonradiation" is not "no radiation").
             if (slip) {
-                if (k < 2 || rest + 2 > n || !strchr("xcvbnm", word[k])) continue;
+                if (before < 2 || before + 3 > letters || !strchr(g_aboveSpace, word[k])) continue;
                 char withSlip[SUGGESTION_MAX_WORD];
                 snprintf(withSlip, sizeof(withSlip), "%.*s", (int)(k + 1), word);
-                if (inList(kPrefixes, COUNT(kPrefixes), withSlip)) continue;
+                if (rulesHas(RULE_SPLIT_PREFIXES, withSlip)) continue;
             }
             float lpA, lpB;
             char a[SUGGESTION_MAX_WORD], b[SUGGESTION_MAX_WORD];
             if (!splitHalf(word, k, true, capitalized, &lpA, a, sizeof(a))) break; // the slip reading shares it
             if (!splitHalf(word + rest, n - rest, false, false, &lpB, b, sizeof(b))) continue;
-            char headKey[SUGGESTION_MAX_WORD], tailKey[SUGGESTION_MAX_WORD];
-            snprintf(headKey, sizeof(headKey), "%.*s", (int)k, word);
-            snprintf(tailKey, sizeof(tailKey), "%s", word + rest);
-            if (inList(kCompoundHeads, COUNT(kCompoundHeads), headKey) &&
-                !inList(kFunctionWords, COUNT(kFunctionWords), tailKey)) continue;
+            // Words that also make closed compounds ("overfitting",
+            // "photoacoustic"): only before a function word ("overthe").
+            char head[SUGGESTION_MAX_WORD];
+            snprintf(head, sizeof(head), "%.*s", (int)k, word);
+            if (rulesHas(RULE_SPLIT_HEADS, head) && !rulesHas(RULE_SPLIT_FUNCTION, word + rest)) continue;
             char both[SUGGESTION_MAX_WORD];
             if (snprintf(both, sizeof(both), "%s %s", a, b) >= (int)sizeof(both)) continue;
             float cost = slip ? p->spaceSlipCost : p->splitCost;
@@ -508,7 +534,7 @@ static void applyCase(char *w, size_t len, CasePattern pat) {
     if (pat == CASE_UPPER) {
         for (size_t i = 0; i < len; ++i) w[i] = (char)toupper((unsigned char)w[i]);
     } else if (pat == CASE_TITLE) {
-        if (len > 0) w[0] = (char)toupper((unsigned char)w[0]);
+        utf8CaseFirst(w, true, w, SUGGESTION_MAX_WORD);
     }
 }
 
@@ -525,14 +551,15 @@ bool analyzeTypedWord(const char *original, bool sentenceStart, Suggestions *s) 
     s->runOn = false;
     size_t len = strlen(original);
     if (len < 1 || len > MAX_SPLIT_LEN) return false;
-    for (size_t i = 1; i < len; ++i) {
-        if (isupper((unsigned char)original[i])) return false;
+    size_t firstLen;
+    const bool capital = utf8IsUpper(utf8At(original, &firstLen));
+    for (size_t i = firstLen, n; i < len; i += n) {
+        if (utf8IsUpper(utf8At(original + i, &n))) return false;
     }
-    CasePattern casePattern = detectCase(original, len);
+    CasePattern casePattern = capital && firstLen > 1 ? CASE_TITLE : detectCase(original, len);
 
-    char lower[MAX_SPLIT_LEN + 1];
-    for (size_t i = 0; i < len; ++i) lower[i] = (char)tolower((unsigned char)original[i]);
-    lower[len] = '\0';
+    char lower[MAX_SPLIT_LEN + 1]; // only the first letter can be a capital
+    if (!utf8CaseFirst(original, false, lower, sizeof(lower))) return false;
 
     // Known fixes first: unambiguous, so no sentence-position or
     // real-word check ("i" is a word to hunspell; "Dont" mid-sentence is
@@ -544,39 +571,53 @@ bool analyzeTypedWord(const char *original, bool sentenceStart, Suggestions *s) 
         if (strcmp(s->words[0], original) == 0) return false;
         s->changed = true;
         s->count = 1;
+        s->confidence[0] = 1.0;
         s->runOn = strchr(fix, ' ') != NULL; // "alot" -> "a lot"
         return true;
     }
 
     if (len < 2) return false;
-    if (isupper((unsigned char)original[0]) &&
+    if (capital && !rulesCorrectCapitalized() &&
         (!sentenceStart || !g_correctorParams.scoreSentenceStartCapitals)) return false;
     if (dictIsWord(original)) return false;
 
     // Single words and two-word readings, ranked together.
     int idx[MAX_SUGGESTIONS];
     float score[MAX_SUGGESTIONS];
-    int found = rankCandidates(lower, idx, score, MAX_SUGGESTIONS);
+    int found = rankCandidates(lower, idx, score, NULL, MAX_SUGGESTIONS);
     Candidate cands[MAX_SUGGESTIONS];
     int count = 0;
     for (int i = 0; i < found; ++i) count = addCandidate(cands, count, MAX_SUGGESTIONS, dictWord(idx[i]), score[i]);
-    count = addSplits(lower, len, isupper((unsigned char)original[0]) != 0, cands, count, MAX_SUGGESTIONS);
+    count = addSplits(lower, len, capital, cands, count, MAX_SUGGESTIONS);
     if (count == 0) return false;
 
     // Correct only on a clear win. A Capitalized word opening a sentence
     // may well be a name the dictionary doesn't know ("Sami"), so it needs
     // a clearer one.
-    float margin = g_correctorParams.margin;
-    if (isupper((unsigned char)original[0])) margin += g_correctorParams.sentenceStartMargin;
-    s->changed = count == 1 || cands[0].score - cands[1].score >= margin;
-
     for (int i = 0; i < count; ++i) {
+        s->confidence[i] = i ? confidenceOver(cands[i].score, cands[0].score)
+                         : count > 1 ? confidenceOver(cands[0].score, cands[1].score) : 1.0;
         copyWord(s->words[i], cands[i].text);
         applyCase(s->words[i], strlen(s->words[i]), casePattern);
         if (strchr(s->words[i], ' ')) s->runOn = true;
     }
     s->count = count;
+    s->changed = correctorConfident(s->confidence[0], capital);
     return true;
+}
+
+void correctorCheck(const CheckRequest *req, Verdict *v) {
+    Suggestions s;
+    v->count = 0;
+    v->known = !analyzeTypedWord(req->word, req->sentenceStart, &s);
+    if (v->known) {
+        v->known = dictIsWord(req->word);
+        return;
+    }
+    for (; v->count < s.count; ++v->count) {
+        copyWord(v->suggestions[v->count].text, s.words[v->count]);
+        v->suggestions[v->count].confidence = s.confidence[v->count];
+    }
 }
 
 bool correctTypedWord(const char *original, bool sentenceStart, char *out, size_t outSize) {

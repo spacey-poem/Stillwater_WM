@@ -66,7 +66,10 @@ sw_done() {
     printf '%s\n' "${_sw_files[@]}" | sort -u >"$tmp"
     _sw_install 644 "$tmp" "$MANIFEST_DIR/system-$svc"
     _sw_install 755 "$SYSTEM_SRC/setup.sh" "$SETUP"
-    printf '%s\n' "$SETUP" >"$tmp"
+    # The command by its name: that folder is on nobody's PATH.
+    printf '#!/usr/bin/bash\nexec %q "$@"\n' "$SETUP" >"$tmp"
+    _sw_install 755 "$tmp" "$BINDIR/stillwater-system-setup"
+    printf '%s\n' "$SETUP" "$BINDIR/stillwater-system-setup" >"$tmp"
     _sw_install 644 "$tmp" "$MANIFEST_DIR/system-setup"
     rm -f "$tmp"
     if sw_live; then

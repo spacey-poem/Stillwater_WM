@@ -157,8 +157,21 @@ void applyShellIni(Theme &t) {
         std::string v = line.substr(eq + 1);
         if (group == "Blur" && key == "bar") {
             t.glassBar = v == "true" || v == "1";
-        } else if (group == "Blur" && key == "experimentalSkiaUi") {
-            t.skiaUi = v == "true" || v == "1";
+        } else if (group == "Blur" && (key == "lensBandPx" || key == "lensBendPx" || key == "lensCurveTenths")) {
+            // The plugin's ranges (protocols/settings.cpp).
+            const int n = std::atoi(v.c_str());
+            if (key == "lensBandPx") t.lensBand = float(std::clamp(n, 0, 64));
+            else if (key == "lensBendPx") t.lensBend = float(std::clamp(n, 0, 40));
+            else t.lensCurve = std::clamp(n, 10, 80) / 10.f;
+        } else if (group == "Frame" && key.rfind("bloom", 0) == 0 && key.size() > 3 && key.compare(key.size() - 3, 3, "Pct") == 0) {
+            const float f = std::max(0, std::atoi(v.c_str())) / 100.f;
+            if (key == "bloomStrengthPct") t.bloomStrength[0] = t.bloomStrength[1] = std::min(f, 3.f);  // legacy: both
+            else if (key == "bloomStrengthLightPct") t.bloomStrength[0] = std::min(f, 3.f);
+            else if (key == "bloomStrengthDarkPct") t.bloomStrength[1] = std::min(f, 3.f);
+            else if (key == "bloomReflectLightPct") t.bloomReflect[0] = std::min(f, 3.f);
+            else if (key == "bloomReflectDarkPct") t.bloomReflect[1] = std::min(f, 3.f);
+        } else if (group == "Blur" && key == "lensRgbSplit") {
+            t.lensRgbSplit = v == "true" || v == "1";
         } else if (group == "Theme" && key == "surfaceOpacity") {
             // A quoted JSON object, its quotes escaped: "{\"dock\":40}".
             if (v.size() >= 2 && v.front() == '"' && v.back() == '"') {
@@ -171,16 +184,18 @@ void applyShellIni(Theme &t) {
             }
             Reader r(v);
             if (!r.eat('{')) continue;
-            float dock = -1;
+            float dock = -1, bar = -1;
             while (!r.eat('}')) {
                 std::string name;
                 float n = 0;
                 if (!r.string(name) || !r.eat(':') || !r.number(n)) break;
                 if (name == "dock") dock = n;
+                if (name == "bar") bar = n;
                 r.eat(',');
             }
             // Absent: automatic (the shell's Theme.dockOpacity default).
             t.dockOpacity = dock < 0 ? 0.6f : std::clamp(dock / 100.f, 0.f, 1.f);
+            t.barOpacity = bar < 0 ? -1.f : std::clamp(bar / 100.f, 0.f, 1.f);
         }
     }
 }
@@ -264,8 +279,6 @@ bool loadTheme(Theme &out) {
             if (!r.literal(t.glassDock)) return false;
         } else if (key == "blurBar") {
             if (!r.literal(t.glassBar)) return false;
-        } else if (key == "experimentalSkiaUi") {
-            if (!r.literal(t.skiaUi)) return false;
         } else if (key == "glassStyle" && r.peek('"')) {
             std::string v;
             if (!r.string(v)) return false;
@@ -280,6 +293,7 @@ bool loadTheme(Theme &out) {
                 if (name == "card") t.cardOpacity = std::clamp(v / 100.f, 0.f, 1.f);
                 else if (name == "dock") t.dockOpacity = std::clamp(v / 100.f, 0.f, 1.f);
                 else if (name == "shelf") t.sheetOpacity = std::clamp(v / 100.f, 0.f, 1.f);
+                else if (name == "bar") t.barOpacity = std::clamp(v / 100.f, 0.f, 1.f);
                 r.eat(',');
             }
         } else if (key == "font" && r.peek('"')) {

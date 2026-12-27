@@ -8,14 +8,13 @@
 //   ipc/        the myshell-wm.sock protocol (server.cpp: commands and
 //               events; windows_json.cpp: GET_WINDOWS)
 //   protocols/  the custom Wayland protocols, through the core's bridge
-//   roles/      what a window is: tiled (dwindle), ...
+//   roles/      what a window is: tiled (lanes), ...
 //   policy/     rules for layer surfaces and windows
 //   util/       config files, JSON
 #pragma once
 
 #include "services/settingsd_client.hpp"
 #include "services/color_scheme.hpp"
-#include "services/clipboard_history.hpp"
 #include "services/scratch_store.hpp"
 #include "ext/ext_host.hpp"
 #include "util/session_apps.hpp"
@@ -24,10 +23,17 @@
 #include "plugins/lang_config.hpp"
 #include "display/adaptive_brightness.hpp"
 #include "display/monitor_brightness.hpp"
-#include "roles/dwindle.hpp"
+#include "roles/tile_tree.hpp"
 #include "services/app_automation.hpp"
 #include "services/apps.hpp"
 #include "services/art_cache.hpp"
+#include "services/app_menu.hpp"
+#include "services/app_menu_config.hpp"
+#include "services/app_menu_gen.hpp"
+#include "services/app_menu_keys.hpp"
+#include "services/app_menu_runner.hpp"
+#include "services/app_menu_scanner.hpp"
+#include "services/internal_menu.hpp"
 #include "services/atspi_reader.hpp"
 #include "services/browser_tabs.hpp"
 #include "services/dbusmenu.hpp"
@@ -48,13 +54,13 @@
 #include "util/shortcuts.hpp"
 #include "util/workspace_assignments.hpp"
 #include "util/usage.hpp"
-#include "video/player.hpp"
-#include "video/thumbs.hpp"
-#include "ui/critical_overlay.hpp"
-#include "ui/hero.hpp"
-#include "ui/video_action.hpp"
+#include "shell_ui/prompts/critical_overlay.hpp"
+#include "shell_ui/base/hero.hpp"
 #include "ui/kit/palette.hpp"
 
+#include <functional>
+#include <initializer_list>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -64,6 +70,14 @@
 #include <memory>
 
 #include "glue/x11_clients.hpp"
+#include "parts/bar_part.hpp"
+#include "parts/bar_right.hpp"
+#include "parts/clipboard_part.hpp"
+#include "parts/spatial_part.hpp"
+#include "parts/comeback.hpp"
+#include "parts/icon_menu_part.hpp"
+#include "parts/media_line.hpp"
+#include "parts/shortcuts_part.hpp"
 #include <mutex>
 #include <set>
 #include <string>
@@ -84,17 +98,21 @@ class Env;
 namespace stillwater::ui {
 struct Theme;
 struct PopoutFrame;
+struct BarModel;
+struct TrayMenuAction;
 struct Rgba;
 class Gpu;
+struct FrameSpec;
 class WindowFrame;
 class CarryIcon;
 class BarView;
 class CalendarPopout;
 class MediaPopout;
+struct PopoutPlayer;
 class ControlPopout;
-namespace xp {
-class Stage;
-}
+struct ControlAction;
+struct ControlConfig;
+struct PopoutFrame;
 namespace water {
 class Stage;
 }
@@ -102,7 +120,6 @@ class WidgetsPopout;
 class ScreenshotEditor;
 class ScreenshotMenu;
 class NotifyBanners;
-class VideoControls;
 class PolkitPrompt;
 class CriticalOverlay;
 class NoticeContent;
@@ -114,11 +131,14 @@ class ScrollCaptureOverlay;
 struct ShotAction;
 class Dnd;
 class MenuPill;
+struct MenuAction;
 class StartPanel;
 class BuiltinDisplayOsd;
 class ModifierHint;
 class SwitcherUi;
 class CommandPalette;
+struct DockWindow;
+struct ShellAction;
 class Desktop;
 struct DesktopAction;
 }  // namespace stillwater::ui
@@ -130,7 +150,7 @@ struct PolkitView;
 }  // namespace stillwater::svc
 
 namespace stillwater::ui { class SessionEndContent; }
-namespace sw::vision { struct Image; }
+namespace stillwater::iface::capture { struct Fd; struct Picture; struct Heard; }
 namespace stillwater::iface {
 
 // xwayland-satellite or Xwayland: the process behind every X11 window (glue/x11_glue.cpp).
@@ -144,6 +164,8 @@ struct Client {
     std::string component;   // the supervised component it belongs to
     uint32_t uid = 0;        // its account (roles/user_switch.cpp)
     uint32_t peerPid = 0;    // the socket's own pid, as the core saw it connect (not HELLO's word)
+    std::string exe;         // that process's program, read as it connected (kept over a reload)
+    bool exeVerified = false;  // `exe` is the kernel's word (its exe link), not the process's own argv[0]
     // SHELL_CAPS compositor_input: it runs its bar's handlers on the core's
     // EVENT:SHELL_OPEN, so the Skia bar may take the pointer (ui/topbar_glue.cpp).
     bool compositorInput = false;
@@ -182,6 +204,7 @@ struct PendingSwitch {
 // SET_LOCK_PIN's password check, run on a thread (ipc/session.cpp).
 struct PinJob {
     ms_handle conn = 0;
+    uint32_t uid = 0;  // whose PIN
     std::string result;
     std::atomic<bool> done{false};
 };
@@ -191,6 +214,7 @@ struct HelperJob {
     enum Kind { Start, Logout } kind = Start;
     uint32_t uid = 0;
     std::string name;
+    std::string token;  // userTokens_'s
     bool ok = false;
     std::string answer;
     std::vector<int> fds;
@@ -215,11 +239,13 @@ struct Component {
 // The settings the shell sets and reads back (persisted like the
 // original's, in $XDG_CONFIG_HOME/myshell, so both compositors share them).
 struct Settings {
-    int dockWidth = 42;
+    int islandIcon = 32;  // the islands' app icons (px, 20-44): the column is as wide as they need
+    int sideIcon = 42;    // the side bar's (px, 28-64): the bar is 12 px more
+    int dockWidth = 42;   // the bottom bar's breadth
     std::string shellLayout = "sidebar";  // sidebar | topbar | bottombar
     int shellCompact = 0;                 // 0, 1 compact, 2 ultra
     // The sidebar layout's look (shell_layout.conf's words after the layout): its islands, or one
-    // edge-to-edge bar on the right or left edge (ui/sidebar.cpp).
+    // edge-to-edge bar on the right or left edge (shell_ui/bar/sidebar.cpp).
     std::string sideStyle = "islands";    // islands | bar
     std::string barEdge = "right";        // right | left (the sidebar bar's)
     // An installable bar style's id (styles/bar_style_registry.hpp); empty: the built-in the
@@ -227,8 +253,9 @@ struct Settings {
     // so everything that asks topBarLayout() and the like treats it as that family.
     std::string barStyle;
     int barStyleHeight = 0;  // the height the person chose for barStyle (0: its own; `height=` on the line)
-    int maxWindowsPerWorkspace = 2;
-    int spawnLimit = 2;
+    bool barShrink = false;      // windows shrink straight to their icon, whatever the bar draws (`shrink` on the line)
+    std::string barBuiltin;       // the built-in in force before the plugin style: "islands:right" (SET_BAR_STYLE builtin goes back to it)
+    bool barStyleFloat = false;  // it floats (a style that can; `float` on the line)
     int uiDark = -1;
     std::map<std::string, std::string> input;  // InputPrefs key=value
     // The keyboard backlight's idle tier (policy/kbd_idle.cpp).
@@ -368,6 +395,8 @@ struct CardHero {
     ms_rect from{}, to{};  // the card and the window's box, in its workspace's px
     float iconPx = 0;      // the icon's size on the card
     double start = 0;      // steady clock, ms: when the current motion (emerge or hero) began
+    float had = 0;         // a drop: how much it was still the window (picked up a moment before), 0 the card
+    ms_rect pic{};         // ...and where all of the window's picture was then (w 0: as from the card)
     bool heroing = false;  // growing into the window (else: the card, waiting for it to map)
     bool mapped = false;   // splash: mapped while the card was still emerging (the hero waits for it)
     std::string app;       // splash: the app its icon was made for
@@ -375,16 +404,17 @@ struct CardHero {
 
 struct Drag {
     enum Phase { Idle, Armed, Dragging, Landing } phase = Idle;
-    enum Target { None, Swap, Split, Minimize, Workspace, Gap, Desktop, Output } target = None;
+    enum Target { None, Arrange, Minimize, Workspace, Gap, Desktop, Output } target = None;
     // Carried off an extra output (its id; roles/extra_outputs.cpp), 0: off the strip.
     uint32_t fromOutput = 0;
     bool fromPreview = false;  // ...off its preview in the overview (roles/output_previews.cpp)
     // Output: the extra output the drop puts it on (the pointer on that
     // monitor, or over its symbol in the overview).
     uint32_t targetOutput = 0;
-    // Split (its own workspace) and Workspace: where in the tree it goes.
-    DwindleSlot place{};
-    uint64_t win = 0, other = 0;
+    // Arrange (its own workspace), Workspace and Output: the tiles as the drop leaves them, the
+    // outlines' and what it commits (none: back to its own tile).
+    std::vector<Lanes> place;
+    uint64_t win = 0;
     uint32_t ws = 0;
     std::pair<double, double> press{};
     ms_handle card = 0, icon = 0, landTimer = 0;
@@ -396,8 +426,9 @@ struct Drag {
     bool carry = false;
     ms_handle pickTimer = 0;
     double pickStart = 0;  // steady clock, ms
-    float pickT = 0;
+    float pickT = 0, pickFromT = 0;  // pickFromT: where it began (picked up again as it landed), 0 the window
     std::pair<float, float> pickG{};  // where in the window it was picked up (the symbolic's start)
+    float pickW = 0;     // the window's width on screen then
     ms_rect pickFrom{};  // the window's box on screen when picked up (the canvas's size)
     // Picking up: the window's own box still closing in on the card (the
     // card node takes over when it lands).
@@ -535,7 +566,7 @@ struct RestorePoint {
     bool alone = false;       // the only window there
     bool gone = false;        // that workspace has been removed since
     uint64_t generation = 0;  // its tree's, just after it left: unchanged since, the exact tile is still there
-    DwindlePath slot;         // where it was in that tree
+    std::vector<Lanes> before;  // the tiles as they stood with it (none: not kept)
     // Its workspace went and another window that was there with it has
     // brought a new one back in its place: it joins that one (a plain
     // placement, the tree there being new).
@@ -565,16 +596,26 @@ struct WinMotion {
     std::shared_ptr<ui::hero::Sheet> sheet;
     ui::hero::Spec spec;  // the sheet's (a restore re-aims it when the window's box changes)
     ms_handle snap = 0;
-    // Islands mode: down into water where it is / up out of it (ui/water.hpp, as the popouts beside
+    // Islands mode: down into water where it is / up out of it (shell_ui/bar/water.hpp, as the popouts beside
     // the islands), the stage drawing it; it lands when the stage says (waterLanded).
     bool water = false;
+    // Drawn by a plugin's bar (WIT window-motion): its canvas; ticked as the carry is, over `flightMs`.
+    ms_handle flight = 0;
+    uint32_t flightMs = 0;
+};
+
+// A server-side decoration (roles/decoration.cpp): the titlebar's canvas, and the slab under it and
+// the window that casts their shadow.
+struct Decoration {
+    ms_handle bar = 0, slab = 0;
+    uint64_t openUntil = 0;  // host.timeMs() its window's open motion runs to: the frame keeps riding it
 };
 
 // A closed window's last picture shrinking and fading out
 // (roles/window_motion.cpp): the SNAPSHOT node the core handed over.
 struct WinClosing {
     ms_handle timer = 0;    // gone by then even if the fade's tail is still going
-    ms_handle frame = 0;  // its server-side frame's canvas, fading with it
+    Decoration frame;       // its server-side frame, fading with it
 };
 
 // r scaled by k about (cx, cy) (roles/decoration.cpp).
@@ -605,16 +646,9 @@ struct Capture {
     uint64_t window = 0;  // an ext-image-copy-capture of one window: its id
 };
 
-// A server-side decoration: one Skia canvas (ui/window_frame.cpp) holding the
-// glass slab and the bar's drawing.
-struct Decoration {
-    ms_handle node = 0;
-    uint64_t openUntil = 0;  // host.timeMs() its window's open motion runs to: the frame keeps riding it
-};
-
 // The plugin's own state of an account that isn't on screen.
 struct UserState {
-    std::map<uint32_t, Dwindle> tiles;
+    std::map<uint32_t, TileTree> tiles;
     std::map<uint64_t, RestorePoint> restorePoints, maximizeOrigins;
     std::set<uint64_t> maximized, tiledMapped;
     std::map<std::string, LayerGlass> glass;
@@ -632,6 +666,47 @@ public:
     void onWorkspaces(const ms_workspaces &ws) override;
     void onOutput(const ms_output &o) override;
     bool onKey(uint32_t sym, uint32_t mods) override;
+    // policy/key_rules.cpp: which keys onKey() may take, told to the core as that changes.
+    void onKeyPassed(uint32_t sym, uint32_t mods) override;
+    void onHookDone() override;
+    void keyRulesSync();
+    std::string keysMsg() const;  // msg plugin keys: what the rules go by now (tests)
+    uint32_t keyHas() const;
+    std::array<uint32_t, 4> keyRulesSaid_{};
+    uint32_t shortcutsGen_ = 0;  // shortcuts.conf read again
+    bool keyRulesOff_ = false;   // unloading
+    void stashSync();                          // interface.cpp
+    void stashState(std::ostream &o) const;
+    // The windows of a core that is gone (glue/comeback_glue.cpp).
+    void comebackSave(std::ostream &o) const;
+    bool comebackLine(const std::string &kind, std::istream &in);
+    void comebackStart();
+    void comebackWindow(uint32_t what, const Window &w);
+    bool comebackPlace(const Window &w);
+    void comebackMoving(const Window &w);
+    bool comebackTimer(ms_handle t);
+    bool comebackAct(uint32_t note, const std::string &key);
+    std::string comebackMsg() const;
+    // An app that ended with the last core may have left programs of its own running. True: they are being stopped, then it is launched.
+    bool comebackClears(const svc::AppEntry &app, const std::string &placement, const std::string &more);
+    bool comebackProcessExit(ms_handle p);
+    void crashTell();  // what brought it down, as a notification
+    std::string crash_;
+    Comeback comeback_;
+    bool comebackOn_ = false, comebackShown_ = false;
+    std::map<uint32_t, uint64_t> comebackWs_;  // its workspaces then: their uid now
+    std::set<uint64_t> comebackDue_;           // to be minimized or focused once shown
+    std::map<uint64_t, std::pair<uint64_t, std::chrono::steady_clock::time_point>> comebackTile_;  // on their way to a workspace (its uid), until when
+    ms_handle comebackTimer_ = 0;
+    int comebackTries_ = 0;
+    uint32_t comebackNote_ = 0;
+    struct ProcOf { uint32_t pid = 0; uint64_t start = 0; std::vector<std::string> scopes; };
+    mutable std::map<uint64_t, ProcOf> procStarts_;  // a window's process, its start and its scopes
+    std::map<ms_handle, std::array<std::string, 3>> comebackStops_;  // what is stopped first: the app, placement and arguments to launch then
+    std::string stashed_;
+    uint64_t stashedAt_ = 0;
+    ms_handle stashTimer_ = 0;
+    bool stashNow_ = false;  // its timer has fired
     void onKeyRelease(uint32_t sym, uint32_t mods) override;
     void onKeyUp(uint32_t sym, uint32_t mods) override;
     void onKeyGesture(uint32_t what, uint32_t mods) override;
@@ -640,7 +715,9 @@ public:
     void onDndLeave(ms_handle node) override;
     void onDndDrop(ms_handle node, double x, double y, std::string_view mime, std::string_view data, uint32_t action, bool own) override;
     void onDndEnd(bool dropped, uint32_t action) override;
-    // Drag and drop for the plugin's UI (ui/dnd.hpp): every canvas's drops and drags go through it.
+    void onDndChanged(bool active) override;
+    bool dndOn_ = false;  // a drag and drop is going on, anyone's
+    // Drag and drop for the plugin's UI (shell_ui/base/dnd.hpp): every canvas's drops and drags go through it.
     ui::Dnd &dnd();
     // Such a drag held over a bar icon: its workspace, or its popout (glue/drag_hover_glue.cpp).
     class BarDrop;
@@ -652,6 +729,21 @@ public:
     // The workspace of the window whose bar icon is there (0: the home icon's desktop), -1: none.
     int iconWorkspaceAt(double x, double y) const;
     void onActivity() override { kbdActivity(); usageActivity(); }
+    // Another person's desk came on screen, or ours is back (a core that is the display manager): policy/coming_going.cpp.
+    void onDeskShown(bool on) override;
+    bool deskShown_ = true;
+    bool awayHeld_ = false;            // password requests wait (awaySync)
+    void lockTellShown();              // EVENT:ON_SCREEN to our lock
+    void awaySync();                   // the desk is away, a lock came or went
+    ms_handle deskBackTimer_ = 0;
+    bool deskBackTimer(ms_handle t);
+    static bool canSwitchScreen();  // there are others to switch to: the login screen has them
+    void switchScreen();
+    // This person's look for the login screen there (glue/login_look_glue.cpp).
+    ms_handle loginLookTimer_ = 0;
+    std::string loginLookStamp_;
+    void loginLookStart();
+    bool loginLookTimer(ms_handle t);
     void onSettled(ms_handle item) override;
     void onFrame(uint64_t nowUs) override;  // emerging sheets (ui::hero::frameAll), one frame on
     void onPointer(double x, double y) override;
@@ -677,6 +769,7 @@ public:
     void onProcessOpen(ms_handle process, uint32_t pid, std::string_view tag) override;
     void onProcessExit(ms_handle process, int32_t status) override;
     void onCanvasPaint(ms_handle node, const ms_canvas_target &t) override;
+    void onCanvasShown(ms_handle node) override { skiaBar_.shown(node); }
     // msg plugin paints: canvas paints (and the px they redrew) and timer firings per owner, since
     // the last call (ui/topbar_glue.cpp, interface.cpp). Counting only; nothing changes behaviour.
     struct PaintStat { uint64_t n = 0, px = 0; };
@@ -690,6 +783,7 @@ public:
     void onOutputCaptured(ms_handle request, const ms_capture *cap) override;
     void onClipboardOwner(std::string_view appId) override;
     void onWindowIcon(uint64_t window, std::string_view name, const uint8_t *rgba, int size) override;
+    bool onFullscreenMonitor(uint64_t window, uint32_t output) override;  // roles/output_workspaces.cpp
     bool onWindowActivation(uint64_t window, uint32_t kind, std::string_view token) override;  // roles/launches.cpp
     void onFdReady(ms_handle watch, uint32_t events) override;
 
@@ -872,10 +966,10 @@ private:
 
     // ---- roles/tiling.cpp ----
     static constexpr uint32_t kNoWorkspace = 0xffffffffu;
+    static constexpr uint32_t kMaxWorkspaces = 32;  // the core's (wm.rs MAX_WORKSPACES)
     bool tiles(const Window &w) const;
     uint32_t tiledWorkspaceOf(uint64_t id) const;
-    bool landscape() const;
-    bool restoreExact(uint64_t id, const RestorePoint &p, int cap);
+    bool restoreExact(uint64_t id, const RestorePoint &p);
     void tilingWindow(uint32_t what, const Window &w);
     void placeNewWindow(const Window &w);
     bool followNewTimer(ms_handle t);
@@ -884,9 +978,8 @@ private:
     void shiftRestorePoints(uint32_t at, bool inserted);
     void layoutWorkspace(uint32_t ws, uint64_t moved = 0);
     ms_rect tileArea() const;
-    std::vector<std::pair<uint64_t, ms_rect>> tileRects(const Dwindle &t) const;
-    std::vector<SplitHandle> tileHandles(uint32_t ws) const;
-    SplitHandle::Kind tileDragHandle(uint32_t ws, const SplitHandle &h, double x, double y);
+    std::vector<std::pair<uint64_t, ms_rect>> tileRects(const TileTree &t) const;
+    std::vector<tiling::Handle> tileHandles(uint32_t ws) const;
     void layoutAll();
     void pruneTiles();
     void saveTiles(std::ostream &o) const;
@@ -894,13 +987,20 @@ private:
     void loadRestorePoint(const std::string &kind, std::istream &line);
 
     // ---- roles/capacity.cpp ----
-    DwindleGrid gridIn(ms_rect area) const;   // the 640x480 logical cells an area holds, by its long axis
     const OutputInfo *mainOutputInfo() const;
     int mainLimit() const;                     // the most a strip workspace tiles: the main monitor's
-    Dwindle &tileTree(uint32_t ws);            // tiles_[ws], told the main monitor's grid
-    Dwindle &outTree(uint32_t id);             // outTiles_[id], told its monitor's grid
-    void syncGrids();
-    void enforceLimits();                      // workspaces over their limit: the newest out onto the strip
+    tiling::Space tileSpace(ms_rect area, int limit) const;  // that room, with every smallest size
+    tiling::Space mainSpace() const { return tileSpace(tileArea(), mainLimit()); }
+    tiling::Space outSpace(const OutputInfo &o) const { return tileSpace(outTileArea(o), outLimit(o)); }
+    TileTree &tileTree(uint32_t ws);           // tiles_[ws], told the main monitor's room
+    TileTree &outTree(uint32_t id);            // outTiles_[id], told its monitor's room
+    bool holdsMaximized(const TileTree &t) const;
+    bool roomOn(uint32_t ws, uint64_t win) const;  // the workspace tiles `win` too (or has it)
+    void syncSpaces();
+    void ownSize(uint32_t what, const Window &w);  // the window's own smallest size, as it changes
+    void enforceLimits();                      // workspaces over their limit or sizes: rearranged, else the newest out onto the strip
+    std::map<uint64_t, tiling::Size> ownSizes_;  // tiles' px, only those over the usual smallest
+    bool limitsDue_ = false;                   // to enforce once the drag is over
     bool enforcing_ = false;
 
     // ---- roles/extra_outputs.cpp ----
@@ -908,18 +1008,16 @@ private:
     bool offMainAt(double x, double y) const;              // (x, y) (main px) is on an extra output
     ms_rect outTileArea(const OutputInfo &o) const;        // its tiles' area, its own px
     int outLimit(const OutputInfo &o) const;               // how many it tiles
-    std::vector<std::pair<uint64_t, ms_rect>> outTileRects(uint32_t id, const Dwindle &t) const;
+    std::vector<std::pair<uint64_t, ms_rect>> outTileRects(uint32_t id, const TileTree &t) const;
     uint32_t outputOf(uint64_t win) const;                 // the extra output whose tree holds it, 0 if none
     uint32_t winSpace(const Window &w) const;              // its rect's item space: MS_SPACE_OUTPUT(id) or its workspace
     void layoutOutput(uint32_t id);
     void layoutOutputs();
     bool outputWindow(uint32_t what, const Window &w);     // tilingWindow's part: true if it was an extra output's
-    bool moveToOutput(uint64_t win, uint32_t id, const DwindleSlot *slot = nullptr);
+    bool moveToOutput(uint64_t win, uint32_t id, const Lanes *as = nullptr);
     void releaseFromOutput(uint64_t win, uint32_t ws);     // off its output, onto workspace ws (the caller tiles it)
     void outputToStrip(uint64_t win);                      // alone on a new workspace at the dynamic ones' end
-    bool outSlotAt(const OutputInfo &o, double lx, double ly, DwindleSlot &slot) const;
-    std::vector<std::pair<uint64_t, ms_rect>> outPreview(uint32_t id, Drag::Target target, uint64_t other, const DwindleSlot &slot) const;
-    uint64_t outWindowAt(uint32_t id, double lx, double ly) const;
+    TileRects outPreview(uint32_t id) const;               // the outlines there for the drag as it stands
     void onOutputs() override;
     // The overview's symbolic of the monitors (top right).
     ms_rect outSymbolsBox() const;                         // where it sits (main px), empty without extra outputs
@@ -995,6 +1093,9 @@ private:
 
     // ---- roles/pip.cpp ----
     bool pipMatches(const Window &w) const;
+    double filmShape(const Window &w) const;
+    void filmFull(const Window &w, bool full);
+    void pipOutput();
     uint64_t pipVideoFor(const Window &w) const;
     std::string pipConfPath() const;
     ms_rect pipBox(const Window &w) const;
@@ -1006,6 +1107,7 @@ private:
     bool pipSettled(const Window &w);
     bool pipMoveRequest(uint64_t id);
     void pipMovePointer();
+    ms_rect pipHeld(uint64_t id, ms_handle surface, const ms_rect &r);
     void pipResizePointer();
     void hotCorner();
     void edges();
@@ -1016,24 +1118,41 @@ private:
     std::string pipMsg() const;  // msg plugin pip: each PiP window, app or video, and its box
     void loadPip();
 
+    // ---- roles/float_containers.cpp ----
+    void onTopCheck(const Window &w);                // small X11 windows that ask for always-on-top: into a container
+    bool onTopApp(const std::string &appId);         // not one the person took back out
+    void onTopAppSet(const std::string &appId, bool on);
+    bool floatContainersOn() const;                  // input.conf float_containers (default on)
+    bool inContainer(uint64_t id) const;             // a PiP-layer app's or a person's floating window, in its container
+    bool canFloatContain(const Window &w) const;     // may go in (a floating window of its own, main output)
+    bool containerIn(uint64_t id);
+    bool containerOut(uint64_t id);
+    bool containerToggle(uint64_t id);               // the bar icon: show + focus, focus, or hide
+    std::string containersMsg(std::string_view args);  // msg plugin containers [toggle|in|out <id>]
+
     // ---- roles/decoration.cpp ----
     bool decorated(const Window &w) const;
     ms_rect decorationContent(const ms_rect &outer) const;
     ms_rect decorationOuter(const ms_rect &content) const;
-    void decorationButtons(const ms_rect &outer, ms_rect out[3]) const;
     // MS_CURVE_WINDOW_OPEN: the window has just started the core's open
     // motion; the frame grows and fades in with it.
     void applyDecoration(const Window &w, uint32_t curve = MS_CURVE_DEFAULT);
     std::map<uint64_t, Decoration>::iterator makeDecoration(const Window &w);
-    bool decorationRide(const Window &w, const ms_rect &box, float radius, uint32_t curve, ms_rect &inner, float &innerRadius);
+    bool decorationRide(const Window &w, const ms_rect &content, float radius, uint32_t curve);
     void decorationLand(const Window &w);
     void decorationDrop(uint64_t id);
-    void decorationFxFade(uint64_t id);
-    void decorationDraw(const Window &w, ms_handle node);
-    void decorationDestroyNode(ms_handle node);
+#ifdef MYSHELL_HAVE_SKIA
+    ui::FrameSpec decorationSpec(const Window &w, int width) const;
+#endif
+    void decorationCarry(const Window &w, ms_handle node, float h);
+    void decorationDraw(const Window &w, ms_handle bar, int width);
+    void decorationsThemed();
+    void decorationMaximized(const Window &w);
+    void decorationDestroy(const Decoration &d);
     void decorationsUnload();
-    float decorationContentRadius() const;
-    ms_handle takeDecoration(uint64_t id);
+    Decoration takeDecoration(uint64_t id);
+    const Window *decorationAt(float &x, float &y) const;
+    void decorationPointer();
     bool decorationButton(uint32_t button, bool pressed);
 
     // ---- roles/window_motion.cpp ----
@@ -1076,6 +1195,23 @@ private:
     // The top bar's strip (logical px from the top edge): the shell's compact strip, or an
     // installed top style's own thickness. 0 in any other layout.
     int topStripPx() const { return topBarLayout() ? (styleThickness_ > 0 ? styleThickness_ : kCompactStrip) : 0; }
+    // A plugin bottom bar's part along the screen's top (BarStyleSpec::strip), else 0.
+    int styleStripPx() const { return bottomBarLayout() && !settings_.barStyle.empty() ? styleStrip_ : 0; }
+    // What a full-screen window covers, and a maximized one: all but that strip, which stays.
+    ms_rect coverBox(const Window &w) const {
+        const int s = w.fullscreen() ? 0 : styleStripPx();
+        return {0, s, world.output.rect.w, world.output.rect.h - s};
+    }
+    int styleStrip_ = 0;
+    // The plugin bar in force floats (BarStyleSpec::floats, the person's choice): it keeps no room.
+    bool barFloats() const { return !settings_.barStyle.empty() && styleFloats_; }
+    bool styleFloats_ = false;
+    bool setBarStyleFloat(bool on);
+    bool setBarStyleShrink(bool on);
+    // A floating bar comes out for this long (a window on its way into it).
+    void barSummon(uint32_t ms);
+    uint64_t barSummonUntil_ = 0;
+    ms_handle barSummonTimer_ = 0;
     // The workspaces run in a row (the overview, swipes, the camera): under the top bar, and
     // beside the bottom bar; an installed style says for itself (BarStyleSpec::horizontalWorkspaces).
     bool horizontal() const {
@@ -1096,9 +1232,12 @@ private:
     // The thin bottom bar (ui::SideBar::thin): a dock icon's menu is the start panel's Dock tab.
     bool thinBottomBar() const { return bottomBarLayout(); }
     int sideBarEdge() const { return bottomBarLayout() ? 2 : settings_.barEdge == "left" ? 1 : 0; }
+    // The sidebar as islands (the built-in bar's).
+    bool islandsLayout() const { return !topBarLayout() && !sideBarStyle(); }
     int effectiveDockWidth() const {
         if (styleThickness_ > 0 && !topBarLayout()) return styleThickness_;
-        return bottomBarLayout() ? std::clamp(settings_.dockWidth, 32, 42) : std::clamp(settings_.dockWidth, 54, 76);
+        if (islandsLayout()) return std::max(46, settings_.islandIcon + 14) + 8;  // (the islands' gap each side)
+        return bottomBarLayout() ? std::clamp(settings_.dockWidth, 32, 42) : settings_.sideIcon + 12;
     }
     // Bar styles (styles/bar_style_registry.hpp, glue/bar_style_glue.cpp): the registry (built on
     // first use, the installable ones loaded then; it goes after the bar in skiaBarUnload), the
@@ -1131,7 +1270,15 @@ private:
     // frame (false once it has faded out).
     double springAt(uint32_t curve, double ms) const;
     double springTimeTo(uint32_t curve, double fraction) const;
-    void heroFromCard(const Window &w, const ms_rect &to, const ms_rect &card, float cardRadius);
+    void heroFromCard(const Window &w, const ms_rect &to, const ms_rect &card, float cardRadius, const ms_rect *picture = nullptr);
+    // What the bars' glass shows of a window growing into its place (roles/glass_stills.cpp).
+    void growthStart(const Window &w, uint32_t space, const ms_rect &clip, float radius, const ms_rect &pic, const ms_rect &to, bool opens, uint32_t curve);
+    void growthCard(uint64_t id, ms_handle node, const ms_rect &r, float radius, const float fill[4]);
+    void growthStop(uint64_t id);
+    bool growthTimer(ms_handle t);
+    void growthDrew(ms_handle surface);  // a window's surface, or a part of it, has a new picture
+    bool growthPaint(ms_handle node, const ms_canvas_target &t);
+    void growthUnload();
     bool heroIconTick(CardHero &h);
     // The launch splash: the card with the app's icon in a new tiled window's tile from its first
     // commit, growing into the window when it maps (the original's Window splash, minus its hold).
@@ -1161,7 +1308,7 @@ private:
 
     // ---- roles/tile_drag.cpp ----
     void dragPointer();
-    void dragBegin();
+    void dragBegin(float from = 0.f);
     void placeCard(uint32_t curve);
     void dragTarget();
     bool dragKey(uint32_t sym);
@@ -1169,14 +1316,23 @@ private:
     void dragHandOver();
     void dragExpand();
     ms_handle carryIcon(const std::string &appId);
-    bool carryPickup(const Window &w, const ms_rect &screenBox);
+    bool carryPickup(const Window &w, const ms_rect &screenBox, float from);
+    ms_handle pictureOf(const Window &w);
+    void landLook();
     ms_handle carryCanvas(const Window &w, const ms_rect &screenBox, float gx, float gy, float cardW, float cardH, float cardRadius,
                           float iconPx, const float fill[4]);
     bool minimizeCarry(const Window &w, const ms_rect &box, const MinTile &t);
+    bool flightStart(const Window &w, const ms_rect &box, const MinTile &t, bool minimizing);
+    void flightTick(uint64_t id);
+    ms_handle barFlight(const Window &w, const ms_rect &box, const MinTile &t, bool minimizing);  // glue/bar_menu_glue.cpp
+    uint32_t barFlightMs(bool minimizing) const;
+    bool barFlightStep(ms_handle flight, float t);
+    void barFlightAim(ms_handle flight, const ms_rect &box, const ms_rect &tile);
+    void barFlightClose(ms_handle flight);
     bool minimizeBreak(const Window &w, const ms_rect &box, const MinTile &t);
     bool restoreBreak(const Window &w, const ms_rect &box, const MinTile &t);
     bool restoreFollow(uint64_t id, const ms_rect &box);  // a restore out of the bar: aimed at its new box
-    // Islands mode (ui/water.hpp): a window going under / coming up in place, from and toward
+    // Islands mode (shell_ui/bar/water.hpp): a window going under / coming up in place, from and toward
     // `from` (its tile, its button). False where it can't (another layout, framed, fullscreen...).
     bool waterSpec(const Window &w, const ms_rect &box, const ms_rect &from, ui::hero::Spec &s) const;
     bool minimizeWater(const Window &w, const ms_rect &box, const MinTile &t);
@@ -1205,10 +1361,8 @@ private:
     void dragSlot(uint32_t before);
     void slotSymbolic(uint32_t gap, ms_handle &frame, ms_handle &fill, bool open, uint32_t curve);
     uint32_t dragGapAt(double &gapPx) const;
-    Drag::Target dragOwnTarget(uint32_t ws, double lx, double ly, uint64_t &other, DwindleSlot &slot) const;
-    bool dragSlotAt(uint32_t ws, double lx, double ly, DwindleSlot &slot) const;
-    uint64_t dragWindowAt(uint32_t ws, double lx, double ly) const;
-    std::vector<std::pair<uint64_t, ms_rect>> dragPreview(Drag::Target target, uint32_t ws, uint64_t other, const DwindleSlot &slot) const;
+    std::vector<Lanes> dragPlace(const TileTree *t, const tiling::Space &s, double lx, double ly) const;
+    TileRects dragPreview(const TileTree *t, const tiling::Space &s, bool own) const;
     ms_rect cardIn(uint32_t ws, const ms_rect &box) const;
 
     // ---- roles/overview.cpp ----
@@ -1243,6 +1397,7 @@ private:
     void overviewStep(int dir);
     void overviewSwipeBegin();
     void overviewSwipeMove(double d);
+    void overviewSwipeCamera();
     void overviewSwipeEnd();
     void overviewChrome();
     void overviewLayer(const LayerSurface &l);
@@ -1252,8 +1407,19 @@ private:
     float viewProgress() const;
     bool onAxis(double dx, double dy, int32_t v120x, int32_t v120y, uint32_t source) override;
 
+    // ---- ipc/lock_controls.cpp ---- (what the lock screen shows and does through the plugin)
+    bool lockClient(ms_handle conn) const {  // the lock screen, of the compositor's own account
+        auto c = clients_.find(conn);
+        return c != clients_.end() && c->second.role == "lock" && c->second.uid == primaryUid();
+    }
+    bool lockControlCommand(ms_handle conn, const std::string &cmd, const std::string &rest);
+    void lockAppsSync(ms_handle only = 0);   // EVENT:LOCK_APPS likewise, to the locks that asked
+    void lockMediaSync(ms_handle only = 0);  // EVENT:LOCK_MEDIA to the lock, when it changed (`only`: to it, always)
+    bool lockPowerProcessExit(ms_handle process, int32_t status);
+    svc::NativeRows paletteSessionRows();
+    void paletteSessionActivate(const std::string &action);
     // ---- ipc/session.cpp ----
-    void lockSession(ms_handle conn);
+    void lockSession(ms_handle conn, bool awake = false);  // awake: "Lock and stay awake"
     bool lockProcessExit(ms_handle process, int32_t status);
     void killApps(uint32_t except);
     void setScale(float scale);
@@ -1282,15 +1448,13 @@ private:
     void startHeartbeat();
     bool heartbeatTimer(ms_handle t);
     void heartbeatCheck(uint64_t id);
+    void onWindowPinged(uint64_t window, int64_t waited) override;
     void heartbeatWindow(uint32_t what, const Window &w);
     void setHang(uint64_t id, bool hung, bool closePending);
     void closeWindow(uint64_t id);      // host.close() and watch for a hung app
     bool forceQuitWindow(uint64_t id);  // SIGKILL to its client
     bool windowHung(uint64_t id) const;
     bool windowClosePending(uint64_t id) const;
-    // ---- policy/shell_watch.cpp ----
-    void startShellWatch();
-    bool shellWatchTimer(ms_handle t);
     std::string componentsText() const;
     void sendComponents(ms_handle conn);
 
@@ -1311,7 +1475,7 @@ private:
     // ---- policy/languages.cpp ----
     void langInit();
     void langWatch();
-    bool langApplyKeymap(const plugins::ResolvedInputSource &src);
+    void langApplyKeymap(const plugins::ResolvedInputSource &src);
     bool langShouldRunAutocorrect() const;
     void langSyncAutocorrectProcess(bool wantRun);
     bool langUse(std::string_view id, bool showOsd = false);
@@ -1377,6 +1541,7 @@ private:
     // GET_CAPTURE, SET_CAPTURE_APPS add|remove <path>, STOP_SHARING (Settings > Screen capture).
     // Adding a tool asks the person on a card first: no process adds itself.
     void captureCommand(ms_handle conn, const std::string &cmd, std::istringstream &args);
+    bool captureListed(ms_handle conn) const;  // may CAPTURE_WINDOW
     std::string captureStateJson() const;
     void captureConfirmAnswer(const std::string &action);
     struct CaptureConfirm {
@@ -1390,6 +1555,8 @@ private:
     std::vector<std::shared_ptr<ui::NoticeContent>> castRetired_;
     std::vector<CastGrant> castGrants_;
     ms_handle castGrantTimer_ = 0;
+    std::vector<std::string> captureApps_;  // capture.conf, as the person allowed it on our card
+    bool captureAppsKnown_ = false;         // read (a session's first load), or carried over a reload
     std::string castPortalExe_;  // xdg-desktop-portal-wlr's path, canonical ("" if not installed)
 
     // ---- glue/remote_desktop_glue.cpp: apps that control the pointer and keyboard ----
@@ -1440,13 +1607,14 @@ private:
     // ---- util/config.cpp ----
     void loadSettings();
     void saveDockWidth() const;
+    void saveIslandIcon() const;
+    void saveSideIcon() const;
     void saveShellLayout() const;
     bool setBarStyleHeight(int px);
     // A plugin style asked for before its package is running (the installer's "Use this bar"):
     // taken when the style joins the registry, within 30 s (barStylesFromPlugins).
     std::string pendingBarStyle_;
     std::chrono::steady_clock::time_point pendingBarStyleUntil_{};
-    void saveWorkspaceLimits() const;
     void saveInput() const;
     void pushInput() const;
 
@@ -1461,7 +1629,9 @@ private:
     void requestSwitch(const std::string &name);
     void requestLogout(const std::string &name);
     void startSwitchLock(const std::string &name, uint32_t uid, bool prompt);
-    void switchReady(ms_handle conn, uint32_t uid);
+    void switchReady(ms_handle conn, uint32_t uid, const std::string &token = {});
+    // "<verb> <name> <token>": what myshell-userswitchd asks for to act as a signed-in account.
+    std::string helperRequest(const char *verb, uint32_t uid) const;
     void switchSocketsReady(bool ok);
     void switchGo();
     void completeSwitch(uint32_t uid);
@@ -1487,10 +1657,10 @@ private:
     bool greeterMode() const;
     void greeterEnsure();
     int64_t greeterSpawnMs_ = 0;
-    std::string lockPinFile(ms_handle conn) const;
+    bool lockPinSet(uint32_t uid);  // asks myshell-userswitchd, which keeps the PINs
     // Settings > Lock screen's sign-in rows (phase 7): GDM's autologin into the compositor's
     // account (through the switch helper; administrators only) and back to GDM's own screen.
-    void signInCommand(ms_handle conn, const std::string &cmd, const std::string &rest);  // the asking account's PIN file ("" for the session's own)
+    void signInCommand(ms_handle conn, const std::string &cmd, const std::string &rest);
     void lockPinCommand(ms_handle conn, const std::string &cmd, const std::string &rest);
     bool lockPinTimer(ms_handle t);
     void loadShellLayout();
@@ -1584,6 +1754,12 @@ private:
     // The real lock's connection (the one lockProcess_ made, checked by its peer pid at HELLO):
     // the only one besides a switch-lock whose SWITCH_READY counts (tools/lock's account tiles).
     ms_handle greeterLockConn_ = 0;
+    std::map<ms_handle, bool> lockApps_;         // the locks told of the open apps; true: by name
+    std::map<ms_handle, std::string> lockAppsLast_;
+    std::string lockMediaBus_, lockMediaLast_;   // the player the lock was told of; the line it got
+    std::string lockArtUrl_, lockArtFile_;       // its cover, and the small PNG of it the lock reads
+    unsigned lockArtSeq_ = 0;
+    ms_handle lockPower_ = 0, lockPowerConn_ = 0;  // the lock's systemctl, and who asked
     std::set<ms_handle> lockWaiters_;  // LOCK askers waiting for "LOCKED"
     // Where a launch's windows go (roles/launches.cpp): here | new (| offscreen: new, not followed).
     enum class Placement { Auto, Here, New };
@@ -1605,6 +1781,8 @@ private:
     void xPidFix(uint32_t what, const Window &w);
     std::unique_ptr<X11Clients> x11_;
     std::map<uint64_t, uint32_t> xPids_;   // window -> its X client's pid
+    std::map<uint64_t, uint32_t> behind_;  // window -> the program behind the go-between
+    std::string keptCommand(const std::string &desktopId, const std::string &exec) const;  // glue/shell_actions.cpp
     std::map<uint64_t, int> xTries_;       // window -> lookups that found nothing
     std::string xPidNote(uint64_t window) const;
     PendingLaunch *anonymousLaunch();      // the bare LAUNCH_PLACEMENT's, if live
@@ -1628,6 +1806,7 @@ private:
         uint64_t parent = 0;               // the xdg parent it was resolved with
         OwnerBy by = OwnerBy::None;
         int tries = 0;                     // lookups that found no owner (the X11 pid may come later)
+        uint64_t hideAsked = 0;            // the owner whose hiding from captures it took over
     };
     std::map<uint64_t, Dialog> dialogs_;
     std::set<uint64_t> windowsDown_;       // minimized windows, as last seen (their dialogs follow)
@@ -1642,6 +1821,7 @@ private:
     bool dialogFocusTimer(ms_handle t);
     uint64_t findDialogOwner(const Window &w, OwnerBy &by);
     uint64_t dialogOwner(uint64_t id) const;
+    bool captureHideWindow(uint64_t id, bool on);  // out of screen captures, with its dialogs (glue/cast_pick_glue.cpp)
     void dialogNote(uint32_t what, const Window &w);
     void placeDialog(uint32_t what, const Window &w, uint32_t wasTiled);
     bool pidUsable(uint32_t pid) const;    // a process of its own: not 0, not the X server's
@@ -1652,16 +1832,19 @@ private:
     float sentScroll_[2] = {-1.f, -1.f};  // the last SCROLL_STATE sent: offset, total
     mutable std::vector<uint64_t> wsUids_;  // per workspace (workspaceUid)
     mutable uint32_t wsUidsSeenCount_ = 0;  // world.workspaces.count they were last matched to
+    mutable std::deque<std::pair<uint32_t, std::chrono::steady_clock::time_point>> wsSpliced_;  // the counts after our own changes, not told back yet
     mutable uint64_t nextWsUid_ = 1;
     float cameraZoom_ = 1.f;    // and its zoom (below 1: the overview)
     float scrollTarget_ = -1.f; // SCROLL in progress: where it's headed
     // A 3-finger swipe in progress (roles/swipe.cpp).
     struct Swipe {
         bool active = false, locked = false, along = false, overview = false, launcher = false, scrolled = false;
+        bool pluginLauncher = false;  // the bar's plugin draws the launcher: it opens or closes, no following
         bool fullscreen = false, exited = false;  // began over a fullscreen window; it's been let out
         double acc[2] = {0, 0};
         float start = 0.f;            // overview: where it began (0 shut, 1 open)
         double travel = 0, heading = 0;
+        double towardX = 0, towardY = 0;  // toward the overview, for each px of the fingers' way
         int startWs = -1;
         int dirLock = 0;              // 0 = unlocked, +1 = locked forward, -1 = locked backward
     } swipe_;
@@ -1683,16 +1866,12 @@ private:
     void kbdRollUp();
     void kbdActivity();
     void kbdIdleChanged(bool mediaFocusWas);
-    // Media focus: the shell's SET_MEDIA_FOCUS (a fullscreen window of a playing MPRIS player), or the plugin's
-    // own player fullscreen and playing (ui/video_glue.cpp: it is no window the shell could match).
-    bool mediaFocusNow() const { return settings_.mediaFocus != 0 || videoFocus_ || mprisFocus_; }
+    // Media focus: the shell's SET_MEDIA_FOCUS, or our own look (a fullscreen window of a playing MPRIS player).
+    bool mediaFocusNow() const { return settings_.mediaFocus != 0 || mprisFocus_; }
     // Without a shell's SET_MEDIA_FOCUS: a playing MPRIS player whose window is fullscreen on the
     // active workspace (the shell's MediaFocusManager, policy/kbd_idle.cpp).
     void mediaFocusSync();
     bool mprisFocus_ = false;
-    bool videoFocusWanted() const;  // the native player: fullscreen and playing
-    bool videoHoldsScreen() const;  // the native player is playing: no idle blank, lock or dim
-    void videoFocusUpdate();        // its state changed: media focus and the screen hold follow
     bool kbdIdleTimer(ms_handle t);
     ms_handle kbdIdleTimer_ = 0;
     bool kbdRolledDown_ = false;
@@ -1748,6 +1927,7 @@ private:
     void enterStrip(uint32_t ws);                      // Super+N/` on the strip: the focus and the pointer come along
     void pointerToMain();                              // from an extra monitor to the main one's centre
     bool moveToNumberedOutput(uint64_t id, const OutputInfo &o);  // Super+Shift+N there
+    void floatFullOnOutput(const Window &w, const OutputInfo &o);  // a floating window there: full screen, or back out of it
     bool placeOnOutput(uint64_t id, const OutputInfo &o);  // tiled there if there is room, floating at its centre
     uint32_t currentOutput() const;                    // the monitor in use: the keyboard's, else the pointer's; 0: the main one
     const OutputInfo *outputBeside(uint32_t from, int dx, int dy) const;  // the next monitor that way, null: none
@@ -1808,7 +1988,7 @@ private:
     std::string pinDesktopId(const std::string &appId) const;  // a bar pin key -> the dock pin's desktop id
     // Focuses the app's open window (most recently focused first) when it has one, else starts
     // it; newInstance (a "New window" command) always starts another.
-    void launchApp(const std::string &desktopId, const std::string &placement, bool newInstance = false);
+    void launchApp(const std::string &desktopId, const std::string &placement, bool newInstance = false, const std::string &more = "");
     uint64_t openWindowOf(const svc::AppEntry &app) const;  // 0 if none
     void launchAppAction(const std::string &desktopId, const std::string &actionId);
     void showAppDetails(const std::string &desktopId);
@@ -1822,6 +2002,9 @@ private:
     // ---- ui/topbar_glue.cpp: the compact top bar drawn with Skia ----
     void skiaBarStart();
     void skiaBarStop();
+    void skiaBarMake();  // glue/bar_part_glue.cpp: the bar without the rest
+    void skiaBarRemake(bool broken = false);
+    void skiaBarLook();
     void skiaBarSync();
     void skiaOpenStartBySwipe();  // the three-finger swipe opens the Skia launcher
     void skiaToggleStart();       // Super+Tab / app_grid toggles the Skia launcher
@@ -1846,7 +2029,45 @@ private:
     void skiaMenuSync(const ui::Theme &theme, float barTop);
     void menuBusTarget();            // the focused window's menu address to the dbusmenu reader
     void menuBusReady();             // its fd fired
+    void paletteAtspiRead();          // the focused window's controls, as the palette opens
+    std::vector<svc::NativeEntry> atspiRows(const std::vector<svc::AtspiItem> &items, const std::set<std::string> &inMenus,
+                                            const std::string &app, svc::NativeRows &r);
+    const svc::AtspiItem *atspiItem(std::string_view key) const;  // listed, or in an open menu
+    void paletteAtspiEntered(const std::string &action);  // into a row that opens the app's menu
+    void paletteAtspiSettle();        // backed out of it with nothing picked: the app's menu closes
     void atspiBusReady();            // the AT-SPI2 reader's fd fired
+    // glue/app_menu_glue.cpp: the focused app's menu, made from all of that
+    std::string appMenuName() const;
+    void appMenuStoreEnsure();
+    bool appMenuBuild();
+    std::string appMenuRun(int id, bool allowConfirm = false);
+    std::string appMenuShellAction(std::string_view action);
+    std::string appMenuScrollAction(std::string_view action);
+    std::string appMenuSendKeys(std::string_view keys);
+    std::string appMenuScanStart(bool deep = false);
+    std::string appMenuGenerateStart();
+    void appMenuMacroUpdated();
+    bool appMenuMacroTimer(ms_handle t);
+    bool appMenuKeysTimer(ms_handle t);
+    bool appMenuScanTimer(ms_handle t);
+    bool appMenuGenTimer(ms_handle t);
+    bool appMenuOpen(int id);
+    void appMenuClose();
+    void appMenuPill(const ui::MenuAction &a);
+    std::string appMenuMsg(std::string_view args);  // msg plugin appmenu
+    // Internal app context-aware helper menus (myshell-wm.sock APP_MENU_STATE / APP_MENU_CLEAR)
+    struct InternalAppMenu {
+        ms_handle conn = 0;
+        uint32_t pid = 0;
+        svc::InternalMenuState state;
+        svc::MenuTree tree;
+        std::vector<std::string> actionIds;
+    };
+    const InternalAppMenu *internalMenuForFocused() const;
+    bool internalMenuCommand(ms_handle conn, const std::string &cmd, std::istringstream &args);
+    void internalMenuClientGone(ms_handle conn);
+    bool internalMenuSendAction(int id);
+    bool internalMenuSendFilter(std::string_view query);
 
     // ---- roles/account_agent.cpp: another account's agent and its file mirror (docs/second-account.md) ----
     struct AgentAccount {
@@ -1950,6 +2171,7 @@ private:
     bool skiaCalendarKey(uint32_t sym, uint32_t mods);  // Escape and the arrows while the clock's popout is up
     void skiaBarUnload(std::ostream &o);
     void skiaBarRestore(std::string_view rest);
+    std::string skiaBarCarried(std::string_view stash) const;
     std::string skiaBarCommand(std::string_view arg);
     // The Skia bar's dock (either layout): a window's minimize target (its cell or tray tile), whether it draws
     // the dock (the shell's tile reports are then ignored), a minimize box landed on its tile.
@@ -1973,29 +2195,25 @@ private:
     void skiaWidgetsCommand(std::string_view args);
     bool skiaWidgetsGrabEnd();
     void skiaWidgetsClipboardOwner();
+    void clipboardGrew();
 
-    // ---- glue/clipboard_glue.cpp: the clipboard history's recorder ----
-    // A client set the clipboard (`appId` its source, "" unknown): read it through data-control
-    // (time-boxed, size-capped child processes) into the history.
-    void clipboardSelectionChanged(const std::string &appId);
-    bool clipboardProcessExit(ms_handle process, int32_t status);
-    // Puts `items` on the clipboard (the core's selection; wl-copy of the first if the core can't)
-    // and, with `source` set ("stillwater.screenshot", ...), records them under that source.
-    void clipboardCopy(const std::vector<Host::DndItem> &items, const std::string &source);
-    void clipboardCopyText(const std::string &text, const std::string &source);
-    void clipboardRecord(const std::vector<Host::DndItem> &items, const std::string &source);
-    struct ClipCapture {
-        ms_handle process = 0;
-        int stage = 0;                          // 1 listing the types, 2 reading the payloads
-        std::string appId;
-        std::vector<svc::clip::Read> reads;
-    };
-    ClipCapture clipCap_;
-    bool clipAgain_ = false;                    // the selection changed during a capture
-    std::string clipAgainApp_;
-    uint64_t clipSelfUntil_ = 0;                // a wl-copy of ours: its owner event isn't recorded
-    uint64_t clipCopySeq_ = 0;
-    // The built-in display's key-aligned OSD (ui/builtin_display_osd.hpp): SHELL_OSD from the shell,
+    // The clipboard history's recorder and our own copies. Another account's clipboard is its own (data-control is the
+    // primary's alone), and the greeter's is nobody's.
+    // Sound follows its window (glue/spatial_glue.cpp).
+    SpatialPart::Needs spatialNeeds();
+    void spatialPrefsLoad();
+    bool spatialSave(const std::string &key, const std::string &raw);
+    bool spatialApp(const std::string &app, bool follows);
+    std::string spatialPlayer(const svc::Player &p, ui::PopoutPlayer &card) const;
+    void spatialPlayerToggle(const std::string &bus);
+    bool spatialSettings(ms_handle conn, const std::string &cmd, std::istringstream &args);
+    uint64_t playerWindow(uint32_t pid, const std::string &title, const std::string &artist = {}, bool sure = false) const;
+    std::string spatialCommand(std::string_view arg);
+    SpatialPart spatial_{host, spatialNeeds()};
+
+    ClipboardPart clipboard_{host, [this] { return ownerUid() == primaryUid() && !greeterMode(); },
+                             [this] { clipboardGrew(); }};  // an open Clipboard tab shows it now, the bar's glyph too
+    // The volume and brightness OSD (shell_ui/prompts/builtin_display_osd.hpp), centred or above the keys: SHELL_OSD from the shell,
     // `msg plugin osd ...` by hand, its config from skiaBarSync.
     void builtinOsdCommand(std::string_view args);
     // No shell claimed the keys: their OSD values read here (ui/topbar_glue.cpp), as the shell's
@@ -2008,7 +2226,7 @@ private:
     bool osdKeyShown_ = false;
     std::string builtinOsdMsg(std::string_view args);
     void builtinOsdSync(const ui::Theme &theme);
-    // Sticky modifiers on screen (ui/modifier_hint.hpp): what the core holds, Caps Lock flipped.
+    // Sticky modifiers on screen (shell_ui/prompts/modifier_hint.hpp): what the core holds, Caps Lock flipped.
     void modHintLatched(uint32_t mods);
     void modHintCaps(bool on);
     std::string modHintMsg() const;  // `msg plugin modhint`: the pill's state, what the core holds, the settings
@@ -2021,9 +2239,25 @@ private:
     void shotCaptureWindow(uint64_t id);  // 0: the focused one (none: the screen)
     void shotCaptureScreen();
     void shotAction(const ui::ShotAction &a);
-    bool shotProcessExit(ms_handle process, int32_t status);
     void shotCommand(std::string_view args);
     std::string shotMsg(std::string_view args);
+    // ---- glue/capture_program.cpp: the program that does what is done with pixels (crates/capture), a job each ----
+    struct CaptureJob {
+        std::shared_ptr<capture::Fd> sock;
+        ms_handle watch = 0;
+        pid_t pid = -1;
+        uint64_t since = 0;
+        std::function<void(capture::Heard &)> done;
+    };
+    std::vector<CaptureJob> captureJobs_;
+    std::vector<std::pair<pid_t, uint64_t>> captureGone_;  // programs let go, and since when (ms)
+    void captureJob(const std::string &line, std::initializer_list<int> files, std::function<void(capture::Heard &)> done);
+    void captureJobEnd(size_t i, capture::Heard &h);
+    bool captureFdReady(ms_handle watch);
+    void captureTick();
+    void captureWait(int ms);
+    void captureReap(bool now = false);
+    void captureStop();
     // ---- glue/scroll_capture_glue.cpp: a tall picture of a window's scrolling area ----
     struct ScrollCaptureFree { void operator()(struct ScrollCapture *c) const; };  // defined in the glue
     std::unique_ptr<struct ScrollCapture, ScrollCaptureFree> scrollCap_;
@@ -2031,15 +2265,13 @@ private:
     std::string scrollCapLast_, scrollCapPath_;  // the last result, the last saved picture
     // Starts one (window-local logical px); "" or why not.
     std::string scrollCapStart(uint64_t win, double x, double y, int cap, bool here, bool ui = false);  // here: no trip to the start; ui: into the screenshot editor
-    void scrollCapFinishUi(const std::string &why, bool keep);
     void scrollCapEditorAction(const std::string &verb);  // the editor's stop / closed while capturing
     void scrollCapPick(double x, double y);  // the picker's click (output px): starts just after it
     ms_handle scrollCapPickTimer_ = 0;
     // After a capture the page goes back where it was: the scroll back, lifted after this timer.
-    ms_handle scrollCapRestoreTimer_ = 0;  // the scroll stream's (capture steps and the way back)
-    std::vector<std::pair<double, double>> scrollCapQueue_;  // the stream's deltas still to send (dx, dy logical px)
+    ms_handle scrollCapRestoreTimer_ = 0;  // a movement's lift (capture steps and the way back)
     std::pair<double, double> scrollCapThen_{0, 0};  // a movement after this one's lift (the way back's second axis)
-    uint64_t scrollCapStreamLast_ = 0, scrollCapStreamDone_ = 1;  // ms: the last delta, the lift
+    uint64_t scrollCapStreamDone_ = 1;  // ms: the lift
     bool scrollCapMove(uint64_t win, double x, double y, double dxLogical, double dyLogical, double thenDx = 0, double thenDy = 0);
     void scrollCapLift();
     uint64_t scrollCapRestoreWin_ = 0;
@@ -2051,17 +2283,20 @@ private:
     void scrollCapUiProgress();
     std::string scrollCapMsg(std::string_view args);
     bool scrollCapTimer(ms_handle t);
-    void scrollCapScroll(double dxLogical, double dyLogical);
-    void scrollCapHome();
-    bool scrollCapHasPicture() const;
-    sw::vision::Image scrollCapPicture();
-    void scrollCapSettled();
+    // What is said between here and the capture's program (crates/capture/src/wire.rs).
+    bool scrollCapSay(const std::string &line, int file = -1);
+    bool scrollCapHear();
+    bool scrollCapFdReady(ms_handle watch);
+    void scrollCapBroke(const std::string &what);
+    void scrollCapEnd(const std::string &why, bool keep, double x, double y, double backX, double backY, const capture::Fd &json);
+    void scrollCapResult(const std::string &why, bool have, const capture::Fd &json);
+    bool scrollCapSaving_ = false;  // over, its picture on the way to its file
     void scrollCapFinish(const std::string &why, bool keep = true);  // keep: save what was stitched
     void scrollCapButton(bool pressed);
     void scrollCapStop();
     bool shotPointer(double x, double y);  // true: the editor is up (nothing under it sees the pointer)
     bool shotButton(uint32_t button, bool pressed);
-    bool shotAxis(double dy, int32_t v120y, uint32_t source);
+    bool shotAxis(double dx, double dy, int32_t v120x, int32_t v120y, uint32_t source);
     bool shotKey(uint32_t sym, uint32_t mods);
     void shotKeyUp(uint32_t sym);
     bool shotTimer(ms_handle t);
@@ -2095,6 +2330,9 @@ private:
     void noteClosed(uint32_t uid, uint32_t id, uint32_t reason);
     void noteAction(uint32_t uid, uint32_t id, const std::string &key);
     bool notifyBusReady() const;
+    void notifyBell(bool &unread, bool &dnd) const;
+    bool notifySyncing_ = false;  // inside skiaBarSync
+    int notifyUnread_ = -1;
     void notifyArrive(uint32_t uid, svc::DaemonEvent &e);
     void notifySwitchAccount();
     ui::NotifyBanners *notifyBanners_ = nullptr;
@@ -2105,6 +2343,7 @@ private:
     std::string notifyKey_;                  // the bar key of the bell ("" none)
     // The polkit prompt (ui/polkit_glue.cpp): the session's authentication agent and its overlay.
     void polkitStart();
+    void polkitHold();
     void polkitStop();
     void polkitDrain();
     void polkitSync();  // EVENT:SHELL_FLAG skia_polkit follows the registration
@@ -2116,7 +2355,7 @@ private:
     ui::PolkitPrompt *polkitPrompt_ = nullptr;
     ms_handle polkitWatch_ = 0;
     bool polkitFlag_ = false;                // EVENT:SHELL_FLAG skia_polkit said 1
-    // The critical overlay (ui/overlay_glue.cpp, ui/critical_overlay.hpp): the full-screen layer
+    // The critical overlay (ui/overlay_glue.cpp, shell_ui/prompts/critical_overlay.hpp): the full-screen layer
     // over everything for the polkit prompt and what clients ask with OVERLAY_SHOW.
     void overlayStart();
     void overlayStop();
@@ -2134,6 +2373,8 @@ private:
     bool overlayProcessExit(ms_handle process, int32_t status);  // a field's wl-paste
     size_t overlayHidden(bool *urgent) const;               // cards waiting in the bar's icon
     void overlayReveal();                                   // the icon clicked: they come back
+    std::string overlayRequester(ms_handle conn) const;  // the program behind a client's card
+    bool overlayHasKeys() const;                         // a card has the keyboard
     std::string overlayShowJson(ms_handle conn, const std::string &name, const std::string &json);  // "" or the error
     void overlayRestartTimeout(ms_handle conn, const std::string &name);
     void overlayPaste(ms_handle conn, const std::string &name);
@@ -2150,12 +2391,13 @@ private:
     ui::ScreenshotMenu *shotMenu_ = nullptr;
     bool shotFlag_ = false;                  // EVENT:SHELL_FLAG skia_screenshot said 1
     ms_handle shotRequest_ = 0;              // an output_capture on its way
-    ms_handle shotOcr_ = 0;                  // tesseract running
+    bool shotOcr_ = false;                   // text is being read
+    std::shared_ptr<capture::Picture> shotSource_;  // what the editor shows: the file the core (or a scroll capture) gave
     std::string shotAppId_;                  // the captured window's app id ("" the screen): the save folder
     std::string shotKey_;                    // the bar key of its pinned button ("" none)
     std::string lastShotPath_;               // the last save (msg plugin shot save)
     // The screencast (ui/screencast_glue.cpp): its overlay (made with the screenshot tool), the
-    // core's recording (a process handle: ffmpeg with the frames on its stdin), its file.
+    // core's recording (a process handle: stillwater-capture record, ffmpeg's keeper), what it tells.
     void castProbe();
     bool castAvailable() const;
     bool castRecording() const;
@@ -2168,108 +2410,24 @@ private:
     void castUnload(std::ostream &o) const;
     void castRestore(std::string_view line);
 
-    // The video player (ui/video_glue.cpp): libmpv drawn into a canvas of its own.
-    void videoUnload(std::ostream &o);
-    void videoRestore(std::string_view line);
-    bool videoFdReady(ms_handle watch);
-    bool videoPaint(ms_handle node, const ms_canvas_target &t);
-    std::string videoMsg(std::string_view args);
-    bool videoPointer(double x, double y);
-    bool videoButton(uint32_t button, bool pressed);
-    bool videoKey(uint32_t sym, uint32_t mods);  // fullscreen only: Esc, arrows, space
-    bool videoTimer(ms_handle t);
-    bool videoSettled(ms_handle node);  // the core's grow/shrink of the picture arrived
-    void videoSync(const ui::Theme &theme, double scale, float windowRadius);
-    void videoUiStop();  // before the GPU state goes (skiaBarUnload)
-    void videoBusStart();  // org.myshell.Player (services/player_bus.hpp), once the interface is up
-    void videoBusStop();
-#ifdef MYSHELL_HAVE_MPV
-    bool videoEnsure();
-    void videoPlace(bool animate = false);
-    void videoApply(ms_rect pic, ms_rect ctl, float radius, float z, float controlsOpacity);  // the nodes, now
-    bool videoFill_ = false;  // crop to fill the screen (mpv panscan 1) while fullscreen
-    float videoPan_ = 0;      // the panscan set in mpv
-    bool videoMoving_ = false;  // the core is animating the picture's node
-    ms_handle videoBack_ = 0;   // black behind a fullscreen picture that doesn't fill the screen
-    ms_rect videoShown_{};  // where the nodes are drawn now (mid-animation: between the two)
-    float videoShownRadius_ = 0;
-    void videoStop();
-    std::unique_ptr<video::Player> video_;
-    std::map<std::string, std::string> videoPrefs_;
-    ms_handle videoNode_ = 0, videoWatch_ = 0;
-    std::pair<int, int> videoPx_{0, 0};
-    ui::VideoControls *videoUi_ = nullptr;
-    bool videoFullscreen_ = false;
-    bool videoFocus_ = false;  // media focus as the native player asked for it (the shell's is settings_.mediaFocus)
-    bool videoStopPending_ = false;  // Close came from inside the controls: stop once they return
-    std::pair<int, int> videoShape_{0, 0};  // the picture's size the box was laid out for
-    void videoActed(int kind, float value, ms_rect rect, const std::string &actionId = {}, const std::string &actionArg = {});
-    ms_rect videoBoxFor(double aspect);
-    ms_rect videoBox_{};  // the PiP box (not fullscreen); w 0: not placed yet
-    void videoBusDrain();
-    void videoBusRequest(const svc::PlayerRequest &r);
-    void videoOpen(const svc::PlayerRequest &r, bool load);
-    void videoReport(const video::State &before, const video::Player::Drained &d);
-    // Seek-bar thumbnails (video/thumbs.hpp): a second mpv, started on the first hover.
-    void videoThumbRequest(double seconds);
-    void videoThumbStop();
-    void videoThumbDrain();
-    std::unique_ptr<video::Thumbnailer> videoThumbs_;
-    std::unique_ptr<svc::ArtCache> videoArtCache_;
-    int videoArtFd_ = -1;
-    ms_handle videoArtWatch_ = 0;
-    // The app's own seek-bar frames (SetInfo's storyboards, services/storyboard.hpp), fetched at once.
-    std::unique_ptr<svc::Storyboards> videoBoards_;
-    ms_handle videoBoardsWatch_ = 0;
-    std::string videoInfo_;  // the last SetInfo, carried over a reload (the sheets are files still)
-    void videoInfoSet(const std::string &json);
-    ms_handle videoThumbWatch_ = 0;
-    std::string videoUrl_;
-    std::vector<std::string> videoOptions_;  // what the stream was opened with (headers, agent): the thumbnails' too
-    std::unique_ptr<svc::PlayerBus> videoBus_;
-    ms_handle videoBusWatch_ = 0;
-    std::string videoOwner_, videoTitle_;  // the stream's owner (a unique bus name) and the title its Open gave
-    // Who the stream plays for, as its MPRIS player says (Open's identity, appId); its own MPRIS (Open's
-    // mprisName): then the player publishes none. videoTrack_: a new number per stream (MPRIS track id).
-    std::string videoIdentity_, videoAppId_;
-    bool videoOwnMpris_ = false;
-    uint64_t videoTrack_ = 0;
-    void videoMprisSync();  // the player bus's MPRIS snapshot, from the stream now
-    bool videoHasPrev_ = false, videoHasNext_ = false;
-    double videoSentPos_ = -1, videoSentDur_ = -1;
-    int videoSentPaused_ = -1;
-    uint64_t videoSentAt_ = 0;
-    void videoView();
-    std::string videoSubtitleLine_;
-    std::vector<ui::VideoActionItem> videoCustomActions_;
-    std::vector<ui::VideoSubtitleChoice> videoSubtitles_;
-    std::string videoActiveSub_;
-    int videoSubIndex_ = 0;
-    ui::VideoTrackCard videoCur_, videoPrev_, videoNext_;
-    std::vector<ui::VideoChapter> videoChapters_;
-    ui::VideoInfoDetails videoInfoDetails_;
-#endif
     std::string castMsg(std::string_view args);
     ui::ScreencastOverlay *castOverlay_ = nullptr;
     ui::ScrollCaptureOverlay *scrollCapUi_ = nullptr;  // glue/scroll_capture_glue.cpp's picker and pill
     ms_handle castProbe_ = 0, castProcess_ = 0, castStopTimer_ = 0;
     std::string castEncoder_;                // "" not asked yet, "-" none, else ffmpeg's encoder
-    int castSignal_ = 0;                     // what the stop timer sends next
-    bool castSignalled_ = false;             // a signal of ours went to ffmpeg
     ms_rect castRegion_{};
     uint64_t castStart_ = 0;
-    std::string castPath_, lastCastPath_;
+    std::string castSaid_, lastCastPath_;    // the file its program tells in, the last video
     ui::Gpu *gpu_ = nullptr;
     // The raster thread's eventfd (async canvases): true when `watch` was it (ui/topbar_glue.cpp).
     bool skiaGpuFdReady(ms_handle watch);
     ui::WindowFrame *frames_ = nullptr;  // the server-side frames' canvases (roles/decoration.cpp)
     ui::CarryIcon *carry_ = nullptr;     // the carried card's symbolic (roles/tile_drag.cpp)
     // The Skia top bar's cell for a window (its tray tile, else its dock cell), bar-local px.
-    ui::BarView *skiaBar_ = nullptr;  // the compact top bar, or the sidebar's islands (ui/sidebar.cpp)
+    BarPart skiaBar_;  // the compact top bar, or the sidebar's islands (shell_ui/bar/sidebar.cpp)
     // The sidebar's bar the popouts beside it drop out of (none: the islands or the top bar).
     ui::hero::BarEdge sideBarEdge_{};
-    ui::xp::Stage *xpStage_ = nullptr;  // experimental: the bar and the control sheet in one canvas (ui/xp/stage.hpp)
-    ui::water::Stage *water_ = nullptr;  // islands-mode popouts coming up out of water (ui/water.hpp)
+    ui::water::Stage *water_ = nullptr;  // islands-mode popouts coming up out of water (shell_ui/bar/water.hpp)
     // Islands mode, for windows going under and coming up the same way (skiaBarSync): the islands'
     // side and inner edge (nothing drawn past it), the output's scale, the water's colour.
     struct WaterIslands {
@@ -2279,21 +2437,53 @@ private:
     } waterIslands_;
     void waterSync(const ui::Theme &theme);
     void waterStop();
-    int xpForce_ = -1;                  // msg plugin skiabar xp on|off: -1 follows the theme
-    void xpSync(const ui::Theme &theme);
-    ui::ControlPopout *skiaControl_ = nullptr;  // the square's and the status icons' sheet (ui/control_popout.hpp)
+    ui::ControlPopout *skiaControl_ = nullptr;  // the square's and the status icons' sheet (shell_ui/bar/control_popout.hpp)
     bool skiaControlWasOpen_ = false;
-    ui::CalendarPopout *skiaCal_ = nullptr;  // the clock's popout (ui/calendar_popout.hpp)
-    ui::MediaPopout *skiaMedia_ = nullptr;   // the media panel (ui/media_popout.hpp)
+    // glue/control_glue.cpp: the Control menu's actions and state, the shortcuts, the bell.
+    bool builtinBar() const;                              // the bar in force isn't a plugin's
+    std::string overflowKey() const;                      // the bar key of what has no button of its own
+    std::string shortcutKey(const std::string &id) const; // a shortcut's pinned button, else overflowKey()
+    int settingNow(const char *key, int fallback);        // one of the palette's settings
+    void settingSet(const char *key, int value);
+    void controlAct(const ui::ControlAction &a);
+    void controlFill(ui::ControlConfig &cc);
+    BarRight barRightNow(const std::map<std::string, std::string> &modes);
+    void recordTick();
+    void shortcutsEnsure();
+    void shortcutsSync(const ui::PopoutFrame &frame, const std::vector<std::string> &shown);
+    void shortcutsOpen(const std::string &key);
+    void shortcutsClicked();
+    void barCardsClose();
+    std::string shortcutsMsg(const std::string &verb);
+    std::string barRightMsg() const;
+    bool shotMenuOpen() const;
+    std::vector<std::string> statusShown_;  // the status keys, as the bar was last given them
+    ShortcutsPart *shortcutsUi_ = nullptr;
+    // An app icon's menu, over the icon (glue/icon_menu_glue.cpp): every bar but the islands.
+    bool iconMenuBar() const;
+    void iconMenuEnsure();
+    void iconMenuSync(const ui::PopoutFrame &frame, bool overview);
+    bool iconMenuOpen(const std::string &key, const std::string &kind, const std::string &id, bool clicked);
+    std::string iconMenuMsg() const;
+    void barPopoutsClose();
+    IconMenuPart *iconMenu_ = nullptr;
+    MediaLine mediaLine_{host};  // how far what plays is (the bottom bar's line)
+    ms_handle recordTimer_ = 0;
+    int warmthK_ = 6500;       // Color/temperatureK, as the settings file has it
+    uint32_t clips_ = 0;       // copies so far (the pinned clipboard's glyph)
+    uint32_t notifyRings_ = 0; // notifications that came (the bell's glyph)
+    bool notifyWasOpen_ = false;
+    ui::CalendarPopout *skiaCal_ = nullptr;  // the clock's popout (shell_ui/popouts/calendar_popout.hpp)
+    ui::MediaPopout *skiaMedia_ = nullptr;   // the media panel (shell_ui/popouts/media_popout.hpp)
     ui::Dnd *dnd_ = nullptr;  // made on first use, gone in onUnload
     BarDrop *barDrop_ = nullptr;
-    ms_handle barDropNode_ = 0, barDropWait_ = 0;
+    ms_handle barDropNode_ = 0, barDropStrip_ = 0, barDropWait_ = 0;
     bool barDropOver_ = false;  // a drag is over the bar
     std::string barDropKey_;    // what barDropWait_ opens
-    ui::WidgetsPopout *skiaWidgets_ = nullptr; // the multiwidget popout (ui/widgets_popout.hpp)
+    ui::WidgetsPopout *skiaWidgets_ = nullptr; // the multiwidget popout (shell_ui/popouts/widgets_popout.hpp)
     bool widgetsFlag_ = false;               // EVENT:SHELL_FLAG skia_widgets said 1
     std::string widgetsKey_;                 // the bar key of its pinned button ("" none)
-    // The desktop (ui/desktop.hpp, ui/desktop_glue.cpp): drawn here, not by the shell.
+    // The desktop (shell_ui/desktop/desktop.hpp, ui/desktop_glue.cpp): drawn here, not by the shell.
     ui::Desktop *desktop_ = nullptr;
     svc::DesktopFiles *desktopFiles_ = nullptr;  // its files, read on a thread
     ms_handle desktopWatch_ = 0, desktopPoll_ = 0;
@@ -2313,6 +2503,10 @@ private:
     void extUnload(std::ostream &o);
     bool extTimer(ms_handle t);
     void extPoll();
+    // Plugins' background app processes (policy/supervisor.cpp hands them on; ext/ext_background.hpp).
+    void extProcessOpen(ms_handle process, const std::string &package);
+    bool extProcessExit(ms_handle process, int32_t status);
+    std::map<ms_handle, std::string> extProcesses_;  // back after a reload, before ext_ is
     void extWindowAdded(const Window &w);  // MS_ADDED, before the tiling: the rules
     void extWindow(uint32_t what, const Window &w);
     void extWorkspaces(uint32_t active);
@@ -2320,6 +2514,42 @@ private:
     bool extTakeRuleWorkspace(uint64_t id, uint32_t &ws);
     bool extKey(uint32_t sym, uint32_t mods);
     bool extPopoutKey(uint32_t sym, uint32_t mods);
+    // glue/system_glue.cpp: the system's state and actions for a bar that draws the system's popouts itself.
+    std::string sysId(const std::string &real) const;
+    std::vector<ext::SystemItem> extSystemRead(const std::string &part);
+    std::string extSystemCover(const std::string &player) const;
+    void extSystemAct(const std::string &action, const std::string &target, double value);
+    void extSystemDiff(const svc::Status &was);
+    bool barPluginPopout(const std::string &key, bool pressed = true);
+    // glue/bar_menu_glue.cpp: the popouts and menus such a bar draws, and what is in the menu.
+    struct BarMenuAbout {
+        std::string name, subtitle, icon;
+        bool hung = false;
+    };
+    struct BarMenuItem {
+        std::string id, kind, label, glyph, parent, shortcut;  // kind: window | action | toggle | separator
+        bool enabled = true, on = false, submenu = false, confirm = false;
+        std::vector<std::string> act;  // a ui::ShellAction's three
+        int tray = -1;                 // the tray icon's own id for it
+    };
+    std::vector<ui::DockWindow> dockWindows() const;
+    void shellAct(const ui::ShellAction &a);  // what the launcher or a menu asked for
+    bool barPluginDraws(const std::string &kind) const;
+    bool barPluginOpen(const std::string &kind, const std::string &tab, const std::string &key, bool pressed);
+    bool barPluginMenu(const std::string &kind, const std::string &id, const std::string &key);
+    void barMenuTarget(const std::string &kind, const std::string &id);
+    std::vector<BarMenuItem> barMenuItems(BarMenuAbout &about) const;
+    void barMenuPick(const std::string &target);
+    void barMenuOpened(const std::string &target);
+    void barMenuSync(const std::string &open);
+    void barMenuTree(const svc::MenuTree &tree);
+    std::string barMenuKind_, barMenuId_;  // window | pin | home | app | tray, and which
+    std::string barMenuSeen_;              // as the plugin was last told
+    std::string barMenuWaits_;             // the bar's button, while its menu is about to open
+    svc::MenuTree barMenuTree_;
+    std::shared_ptr<const svc::AppCatalog> extAppsSeen_;
+    bool showPlayer(uint32_t pid, const std::string &title);  // its window to the front; false: none
+    bool extWifiList_ = false;                                // the networks are listed for the plugin's control popout
     void barStylesFromPlugins();
     static bool pluginBarStyle(const std::string &id);
     std::string builtinBarStyleId() const;
@@ -2338,7 +2568,8 @@ private:
     ms_handle extPaletteTimer_ = 0;
     std::map<std::string, std::string> extPaletteLines_, extPaletteGroups_;  // "ext.<pkg>" -> its line, its group
     std::map<std::string, uint32_t> extPaletteMicros_;                      // how long each took last
-    uint32_t notifyLocal(const std::string &app, const std::string &title, const std::string &body, const std::string &icon);
+    uint32_t notifyLocal(const std::string &app, const std::string &title, const std::string &body, const std::string &icon,
+                         std::vector<svc::NoteAction> actions = {});  // (what they do: noteAction())
     void notifyLocalWithdraw(uint32_t id);
     ext::Host *ext_ = nullptr;
     ext::Env *extEnv_ = nullptr;
@@ -2361,8 +2592,8 @@ private:
     std::string desktopMsg(std::string_view args);
     std::map<std::string, std::string> extShortcutKeys_;  // plugin shortcut id -> its pinned button's bar key
     bool appMenuCorner_ = true;              // [TopBar] appMenuCorner: the top-left corner reveals the pill
-    ui::MenuPill *skiaMenu_ = nullptr;       // the app-menu pill at the top left (ui/menu_pill.hpp)
-    ui::BuiltinDisplayOsd *skiaBuiltinOsd_ = nullptr;  // the brightness/volume cards over the built-in keys
+    ui::MenuPill *skiaMenu_ = nullptr;       // the app-menu pill at the top left (shell_ui/bar/menu_pill.hpp)
+    ui::BuiltinDisplayOsd *skiaBuiltinOsd_ = nullptr;  // the brightness/volume cards
     ui::ModifierHint *modHint_ = nullptr;    // the sticky modifiers' pill at the bottom centre
     ui::SwitcherUi *skiaSwitcher_ = nullptr; // the Alt+Tab window switcher overlay
     ms_handle switcherRing_ = 0;              // its outline round the picked window (MS_NODE_OUTLINE)
@@ -2372,6 +2603,7 @@ private:
     // The keys' step curves (Settings > Desktop > OSD: [Osd] steps\screen|keyboard|volume), as
     // (up to level, step) pairs: the unclaimed keys step by them (policy/keys.cpp).
     std::vector<std::pair<int, int>> osdSteps_[3];
+    bool osdAlignToKeys_ = false;            // [Osd] alignToKeys: above a Chromebook's keys, else centred
     bool osdPreview_ = false;                // SHELL_OSD preview 1: both cards up
     std::unique_ptr<svc::DbusMenu> menuBus_; // the focused app's menus (services/dbusmenu.hpp)
     ms_handle menuWatch_ = 0;
@@ -2379,6 +2611,40 @@ private:
     std::unique_ptr<svc::AtspiReader> atspiBus_;  // constrained AT-SPI2 reader (services/atspi_reader.hpp)
     ms_handle atspiWatch_ = 0;
     svc::AtspiTree atspiTree_;
+    svc::AppMenu appMenu_;          // the menu made of both (services/app_menu.hpp)
+    svc::AppMenuStore appMenuStore_; // per-app JSON configs & class templates (services/app_menu_config.hpp)
+    svc::AppMenuRunner appMenuRunner_; // pass-1 macro runner (services/app_menu_runner.hpp)
+    svc::AppMenuScanner appMenuScanner_; // AT-SPI shortcut map builder (services/app_menu_scanner.hpp)
+    svc::AppMenuGenerator appMenuGen_;   // built-in async `agy -p` menu generator (services/app_menu_gen.hpp)
+    ms_handle appMenuMacroTimer_ = 0;
+    ms_handle appMenuKeysTimer_ = 0;
+    ms_handle appMenuScanTimer_ = 0;
+    ms_handle appMenuGenTimer_ = 0;
+    struct PendingMenuGenJob {
+        std::string appId;
+        std::string appName;
+        bool shortcutsOnly = false;
+        svc::MenuTree dbus;
+        svc::AtspiTree atspi;
+        std::vector<svc::AppMenuShortcutItem> prevShortcuts;
+        bool prevTrusted = false;
+    } appMenuGenJob_;
+    struct PendingMenuKeys {
+        uint64_t windowId = 0;
+        std::vector<svc::KeyStroke> strokes;
+    } pendingAppMenuKeys_;
+    std::map<uint32_t, InternalAppMenu> internalMenus_;  // by verified client pid
+    std::shared_ptr<const svc::AppMenuConfig> appMenuCfg_;
+    uint64_t appMenuOf_ = 0;        // its window
+    bool appMenuDirty_ = true;      // a reader had something new since it was made
+    uint64_t appMenuOpenIn_ = 0;    // the window a menu was opened in for the pill
+    bool appMenuCloseDue_ = false;  // left before it had opened
+    uint64_t atspiOpenOf_ = 0;      // the window a menu was opened in for the palette, until a pick or a way out
+    bool atspiOpenUi_ = false;      // the palette's popout was up then
+    // Controls that brought up a menu or a dialog without saying so, by app id then role + label (this session).
+    std::map<std::string, std::map<std::string, svc::AtspiOutcome::Kind>> atspiLearned_;
+    std::string atspiPressedIn_;    // the app id of the last press
+    std::pair<uint64_t, std::string> atspiReadOf_;  // the window last read, and its title then
     std::unique_ptr<svc::SniWatcher> sniWatcher_;
     ms_handle sniWatch_ = 0;
     std::vector<svc::SniItem> sniItems_;
@@ -2386,10 +2652,55 @@ private:
     std::unique_ptr<svc::DbusMenu> trayMenuBus_;
     ms_handle trayMenuWatch_ = 0;
     ui::TrayMenu *skiaTrayMenu_ = nullptr;
+    // ---- glue/strip_menu_glue.cpp: the focused app's menu titles on a plugin's bar, and the menu under one ----
+    ui::TrayMenu *stripMenu_ = nullptr;
+    void stripMenuStart();
+    void stripMenuStop();
+    void stripMenuModel(ui::BarModel &m);   // the titles, before the bar has its model
+    void stripMenuSync(const ui::PopoutFrame &f);
+    void stripMenuOpen(const std::string &key);  // a title's ("app", "File", "more"); "" closes
+    void stripMenuRequested(int id);        // the app asked for one (a mnemonic)
+    bool stripMenuKey(uint32_t sym);
+    bool stripMenuTimer(ms_handle t);
+    std::string stripMenuMsg();             // msg plugin skiabar menus
+    void stripMenuAct(const ui::TrayMenuAction &a);
+    const svc::MenuItem *stripItem(const std::string &key) const;
+    const svc::MenuTree &stripTree() const;
+    void appMenuBuiltin(int id);            // an entry of the app name's own menu
+    int stripShows_ = 0;                    // ext::Host::menuTitles of the bar in force
+    uint64_t stripOf_ = ~0ull;              // the window the titles are of
+    bool stripFresh_ = false;               // the readers have let go of the window before
+    ms_handle stripTimer_ = 0;
+    int stripStage_ = 0;                    // what stripTimer_ is for
+    uint64_t stripReadAt_ = 0, stripOpenAt_ = 0;
+    bool stripWants(bool asked) const;      // its controls are to be read for the titles
+    void stripMenuHover(const std::string &key);
+    void stripMenuLeave(int id, bool picked);
+    std::string stripNext_;                 // the title about to open, while the one before closes
+    std::vector<std::string> stripTitles_;  // the menus' keys (the name with "#2" if it is there twice), "app" and "more" left out
+    std::map<uint64_t, std::vector<std::string>> stripSeen_;  // a window's titles as last seen: up at once the next time
+    std::string stripWas_;                  // the title whose menu the present press closed
+    int stripId_ = 0;                       // the open title's entry, as the app was told (0 none)
+    int stripPick_ = 0;                     // what was picked, run once its menu has closed
+    // The same menu drawn by the bar's plugin (its popout "app-menu", system.read("app-menu")): the title it is of.
+    std::string stripOwn_;
+    bool stripOpening_ = false, stripWaits_ = false;
+    bool stripOwnUp() const;
+    void stripOwnLeft();                    // it is gone: the app is told, what was picked is run
+    std::string stripOpenKey() const;       // whoever draws it; "" none
+    void stripMenuShut();
+    bool stripMenuBeside(uint32_t sym);     // Left, Right: to the title beside the open one
+    bool stripMenuNow();                    // what is in the open one, into stripShown_; true if it changed
+    std::vector<ext::SystemItem> stripSystemRead() const;
+    void stripSystemAct(const std::string &action, const std::string &target);
+    void stripShield();                     // keeps the pointer off the app until it has taken what was picked
+    ms_handle stripShield_ = 0, stripShieldTimer_ = 0;
+    svc::MenuTree stripShown_;              // what the open menu shows
+    std::vector<svc::MenuItem> stripItems(const std::string &key) const;  // what is in a title's menu
     void sniBusReady();
     void trayMenuBusReady();
     void trayMenuOpen(const std::string &sniKey, const std::string &barTargetKey);
-    ui::StartPanel *skiaStart_ = nullptr;    // the start tile's launcher (ui/start_panel.hpp)
+    ui::StartPanel *skiaStart_ = nullptr;    // the start tile's launcher (shell_ui/launcher/start_panel.hpp)
     std::unique_ptr<svc::Apps> apps_;        // the installed apps (services/apps.hpp)
     // The command palette (ipc/palette.cpp): the shell's providers mirrored (SHELL_PALETTE) and
     // searched here (services/palette_model.hpp), PaletteBody.qml's logic (palette_controller.hpp).
@@ -2486,13 +2797,14 @@ private:
     svc::NativeRows paletteAppsRows();
     void paletteAppsActivate(const std::string &action);
     void browserTabsPaletteActivate(const std::string &action);  // tab:<tabId>:<chromeWindowId>
-    // Its Skia popout (ui/command_palette.hpp; ui/topbar_glue.cpp): made with the bar, drawn while
+    // Its Skia popout (shell_ui/launcher/command_palette.hpp; ui/topbar_glue.cpp): made with the bar, drawn while
     // the shell mirrors its providers and gives the bar's input over (EVENT:SHELL_FLAG skia_palette).
     ui::CommandPalette *skiaPalette_ = nullptr;
     bool paletteFlag_ = false;                      // EVENT:SHELL_FLAG skia_palette said 1
     ms_handle palettePaste_ = 0;                    // wl-paste on its way
     void paletteToggle();                           // a Super tap, SHELL_PALETTE toggle
     bool paletteUiCommand(const std::string &verb, const std::string &text);  // open|close|toggle: false without the popout
+    bool paletteUiOpen() const;
     bool paletteUiClose();                          // the controller said close: false without the popout
     bool paletteUiTimer(const std::string &mode, const std::string &key);  // a `timer` pick: the clock's Timers
     void paletteUiRefresh();                        // the mirror changed
@@ -2547,10 +2859,11 @@ private:
     // The glass's lens (`msg plugin lens`), once set (stashed).
     ms_lens_params lens_{14.f, 10.f, 2.2f, 0};
     bool lensSet_ = false;
-    std::map<uint32_t, Dwindle> tiles_;  // by workspace
+    std::map<uint32_t, TileTree> tiles_;  // by workspace
     // Each extra output's one tiled desktop (roles/extra_outputs.cpp), by output id.
-    std::map<uint32_t, Dwindle> outTiles_;
+    std::map<uint32_t, TileTree> outTiles_;
     std::map<uint32_t, std::string> outNames_;   // the connector of each output id seen
+    std::map<uint64_t, ms_rect> outFull_;       // floating windows in full screen on an extra monitor: their rects before
     std::map<uint64_t, std::string> outHome_;    // windows whose output went: its connector (back on replug)
     struct OutSymbol {
         ms_handle frame = 0, edge = 0;           // the monitor, its outline
@@ -2578,23 +2891,25 @@ private:
     // The split resize handles on the active workspace (roles/split_handles.cpp).
     struct SplitHandles {
         uint32_t ws = 0;                  // where they are (0: none shown)
-        std::vector<SplitHandle> list;    // as shown
+        std::vector<tiling::Handle> list; // as shown
         std::vector<ms_handle> hits, pills;  // per handle: the clear node that catches the gap, the pill
         int shown = -1;                   // the handle in list drawn lit (-1 none)
-        bool hover = false;               // the pointer is on one: which (kind, index)
-        SplitHandle::Kind hoverKind = SplitHandle::Kind::Root;
-        int hoverIndex = 0;
+        bool hover = false;               // the pointer is on one: `at`
+        tiling::Handle at;
         bool dragging = false;
-        SplitHandle grabbed;              // the one being dragged (its kind can change mid-drag)
+        tiling::Handle grabbed;            // the one being dragged (its kind can change mid-drag)
         const char *cursor = "";          // the named cursor set ("" none)
     } split_;
     bool layoutInstant_ = false;  // layoutWorkspace() places without a curve (a divider following the pointer)
     Drag drag_;
+    // The window that is landing, pressed again: picked up from where it is once the pointer moves.
+    struct { uint64_t win = 0; std::pair<double, double> press{}; } again_;
     Overview ov_;
     bool ownsOverview_ = false;  // the core took MS_TAKE_OVERVIEW from us
     bool overviewRestored_ = false;
     StripGeometry strip_;
     int sentZoomed_ = -1;        // the zoomed-out view, as PiP last folded for
+    std::map<uint64_t, std::shared_ptr<struct GlassGrowth>> growths_;
     std::map<uint64_t, WinMotion> motions_;     // windows changing shape
     std::map<uint64_t, CardHero> splashes_;     // launch splashes, by window
     std::map<ms_handle, WinClosing> closings_;  // by node
@@ -2613,10 +2928,17 @@ private:
     ms_handle frame_[4] = {};                    // the display frame's casters (policy/display_frame.cpp)
     int frameW_ = 0, frameH_ = 0;
     std::map<uint64_t, Decoration> decorations_;  // SSD windows (roles/decoration.cpp)
-    float decoIsland_[4] = {0.95f, 0.94f, 0.97f, 0.9f};  // set_decoration_palette
+    uint64_t barPressed_ = 0;            // the window whose bar's button is held down
+    std::set<uint64_t> floatMaximized_;  // maximized out of no tile: placed by decorationMaximized()
     std::pair<uint64_t, uint64_t> lastBarClick_{};       // window, time (double click)
     std::set<uint64_t> pips_;              // PiP windows (roles/pip.cpp)
     std::map<uint64_t, ext::AppPlace> pipApps_;  // plugin apps' windows on the PiP layer (also in pips_)
+    std::map<uint64_t, double> films_;           // the system's video player's windows, their shapes (also in pips_)
+    uint64_t filmFull_ = 0, filmFocus_ = 0;      // the one that covers the screen, and who had the keyboard
+    std::set<uint64_t> floatUser_;               // windows the person put in a floating container (also in pips_)
+    std::map<uint64_t, bool> onTopSeen_;         // windows looked at for "always on top" -> put in one for it (onTopCheck)
+    std::map<uint64_t, int> onTopTries_;         // looks that found nothing yet
+    std::optional<std::set<std::string>> onTopNot_;  // apps whose window the person took back out (on-top-out.conf)
     struct AppMorph {
         ms_rect origin{}, box{};  // the button (screen) and the window's first box (screen)
         float radius = -1;        // the button's corners (< 0: the window's)
@@ -2626,8 +2948,11 @@ private:
         // Breaking out of the bar the button is on (a drop pulled out, flying, growing into the
         // window): the window's item driven by a hero sheet; null: the plain morph.
         std::unique_ptr<ui::hero::Sheet> sheet;
-        bool water = false;  // islands mode: up out of water in place (ui/water.hpp)
+        bool water = false;  // islands mode: up out of water in place (shell_ui/bar/water.hpp)
+        std::string motion = "bar";  // its opener's choice (ext::AppPlace::motion)
     };
+    // Poured out of its button and back by the bar in force (ext::Host::pour); `closing`: the core's picture of it.
+    bool appPour(const Window &w, const AppMorph &m, const ms_rect &box, ms_handle closing);
     std::map<ms_handle, std::unique_ptr<ui::hero::Sheet>> appMorphShut_;  // closing nodes drawn back into their bar
     // The bar's body (the bar, or the island) a button at `origin` (screen) is on.
     bool barAttachAt(const ms_rect &origin, ui::hero::Attach &out) const;
@@ -2660,11 +2985,6 @@ private:
     bool windowsDirty_ = false;
     ms_handle windowsTimer_ = 0;
     int loads_ = 0;
-    // The shell's QML folder (MYSHELL_QML's) and what it held at the last
-    // look (policy/shell_watch.cpp).
-    std::string shellQmlDir_;
-    uint64_t shellQmlStamp_ = 0, shellQmlPending_ = 0;
-    ms_handle shellWatchTimer_ = 0;
     int primaryDark_ = -1;
     std::string darkAdoptedFor_;
     std::string deskBuiltFor_;    // "<uid>/<mirrored>": whose desktop is built  // "<uid>/<mirrored>": whose flag is on screen (roles/account_agent.cpp)  // the primary's light/dark while another account is on screen
@@ -2682,6 +3002,9 @@ private:
         uint64_t window = 0;  // force quit's target
     };
     std::map<uint32_t, HungCard> hungCards_;  // by pid
+    HungCard barAsk_;  // ui/bar_menu_glue.cpp: a plugin's menu picked what loses something: asked by us, never by the plugin
+    std::string barAskName_;
+    void barMenuAsk(uint64_t window, const std::string &name);
     // ui/session_glue.cpp: the accounts quick action's card (the shell's usersMenu): a pick list of
     // the accounts user switching knows (roles/user_switch.cpp), a pick switches.
     bool accountsMenu();
@@ -2746,6 +3069,7 @@ private:
     std::string sessionMsg(std::string_view arg);
     // roles/user_switch.cpp
     std::vector<UserInfo> users_;               // the helper's last LIST
+    std::map<uint32_t, std::string> userTokens_;  // each signed-in account's token, from the lock (never logged)
     bool rememberUsers_ = true, muteBackground_ = true, audioFocusStarted_ = false;
     std::map<uint32_t, ms_handle> userSockets_;  // uid -> their myshell-wm.sock listener
     std::set<uint32_t> userWayland_;             // uids whose Wayland socket the core accepts on

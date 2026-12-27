@@ -13,6 +13,11 @@ struct MonitorMode {
     bool operator==(const MonitorMode &) const = default;
 };
 
+struct TileArea {
+    int x = 0, y = 0, w = 0, h = 0;
+    bool operator==(const TileArea &) const = default;
+};
+
 struct MonitorInfo {
     std::string name;
     std::string make;
@@ -37,6 +42,7 @@ struct MonitorInfo {
     bool primary = false;  // holds the strip, the bars and the overview
     int maxWindows = 0;    // the monitor's tile limit (0: as many as fit, util/tile_capacity.hpp)
     int workspace = 0;     // an extra monitor's numbered workspace (Super+N), 0: none
+    TileArea tiles;        // where it tiles windows, in its own logical px (GET_TILE_AREAS; w 0: not known)
     bool operator==(const MonitorInfo &) const = default;
 };
 
@@ -79,6 +85,8 @@ bool sendWmScale(float scale);
 float fetchWmScale();
 std::vector<MonitorInfo> parseMonitorsJson(const std::string &jsonText);
 std::vector<MonitorInfo> fetchWmMonitors();
+// "EVENT:TILE_AREAS <connector> <x> <y> <w> <h> ..." into the monitors it names.
+void parseTileAreas(const std::string &reply, std::vector<MonitorInfo> &monitors);
 bool sendWmMonitorMode(const std::string &name, int width, int height, int refreshMhz = 0);
 bool sendWmMonitorTransform(const std::string &name, const std::string &transform);
 bool sendWmMonitorScale(const std::string &name, float scale);

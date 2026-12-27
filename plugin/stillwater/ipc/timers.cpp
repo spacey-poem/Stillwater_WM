@@ -54,7 +54,7 @@ void Interface::timersInit() {
         if (owner == primaryUid()) return -2;
         std::vector<std::string> lines;
         std::vector<int> fds;
-        const bool ok = helperCall("SETTINGSD " + userName(owner), lines, &fds, 3000) && !lines.empty() && lines[0].rfind("OK", 0) == 0;
+        const bool ok = helperCall(helperRequest("SETTINGSD", owner), lines, &fds, 3000) && !lines.empty() && lines[0].rfind("OK", 0) == 0;
         if (ok && !fds.empty()) {
             for (size_t i = 1; i < fds.size(); ++i) ::close(fds[i]);
             return fds[0];
@@ -98,6 +98,7 @@ void Interface::timersChanged() {
     timersFeedPalette();
     if (palette_) paletteNativeRefresh("plugin.settings");  // a timer now holds (or let go of) a setting
     skiaBarSync();  // the clock popout's column and the palette's card
+    if (ext_) ext_->systemChanged({"timers"});  // a plugin bar's indicator and its calendar
 }
 
 // The palette's Settings Timer entries: one per setting (`settimer:<key>`, its card), one per

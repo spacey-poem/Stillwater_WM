@@ -6,9 +6,11 @@
 //    screen, which is when the asker gets "LOCKED". A second LOCK while one
 //    is starting just waits for it; one while a user switch prompt is up
 //    makes that prompt the lock (LOCK_REAL).
-//  - the lock PIN (GET/SET/CLEAR_LOCK_PIN): myshell-lock's file
-//    (tools/lock/pin.cpp), the session account's only. SET_LOCK_PIN <pin>
-//    <password...>: the password checked with PAM first, on a thread.
+//    LOCK_AWAKE (the palette's "Lock and stay awake") starts it with --awake.
+//    What the lock asks for while it's up: ipc/lock_controls.cpp.
+//  - the lock PIN (GET/SET/CLEAR_LOCK_PIN) of the asking account:
+//    myshell-userswitchd keeps it. SET_LOCK_PIN <pin> <password...>: the
+//    service checks the password first, on a thread here.
 //  - KILL_APPS <except pid> (the rescue window): every app window's process
 //    SIGKILLed, a scoped app's whole app-*.scope through systemd; the shell's
 //    supervised components are spared.
@@ -71,7 +73,7 @@ void Interface::greeterEnsure() {
     lockSession(0);
 }
 
-void Interface::lockSession(ms_handle conn) {
+void Interface::lockSession(ms_handle conn, bool awake) {
     // The greeter is already the lock: nothing more to lock.
     if (greeterMode() && ownerUid() == primaryUid() && !sw_.lock) {
         bool up = lockProcess_ != 0;
@@ -98,7 +100,7 @@ void Interface::lockSession(ms_handle conn) {
             lockWaiters_.clear();
             return;
         }
-        lockProcess_ = host.processSpawn("exec " + lockCommand() + " --daemonize --greeter", "lock");
+        lockProcess_ = host.processSpawn("exec " + lockCommand() + " --daemonize --greeter" + (awake ? " --awake" : ""), "lock");
         if (!lockProcess_) {
             host.error("greeter: couldn't start myshell-lock");
             lockWaiters_.clear();
@@ -106,7 +108,7 @@ void Interface::lockSession(ms_handle conn) {
         return;
     }
     const std::string cmd = custom && *custom ? std::string(custom)
-                            : haveLock()      ? "exec " + lockCommand() + " --daemonize"
+                            : haveLock()      ? "exec " + lockCommand() + " --daemonize" + (awake ? " --awake" : "")
                                               : std::string("swaylock -f -c 11111b");
     lockProcess_ = host.processSpawn(cmd, "lock");
     if (!lockProcess_) {
@@ -132,7 +134,7 @@ void Interface::killApps(uint32_t except) {
     for (auto &[name, c] : components_)
         if (c.pid) components.insert(c.pid);
     for (auto &[id, w] : world.windows) {
-        if (w.pid <= 1 || w.pid == static_cast<uint32_t>(getpid()) || w.pid == except || components.count(w.pid)) continue;
+        if (w.pid <= 1 || w.pid == host.corePid() || w.pid == except || components.count(w.pid)) continue;
         pids.insert(w.pid);
     }
     std::set<std::string> scopes;
@@ -176,8 +178,14 @@ namespace stillwater::iface {
 // CAPTURE_WINDOW [id]: one window's own content (id 0 or none: the focused
 // one) for the shell's screenshot editor, as a memfd with the line
 // "CAPTURE <id> <w> <h> <stride> <format> <scale> <app id or ?>";
-// CAPTURE_ERROR <id> if there's nothing (the editor then takes the screen).
+// CAPTURE_ERROR <id> if there's nothing (the editor then takes the screen), or the asker isn't
+// on the capture list (Settings > Screen capture): no way round what the capture globals refuse.
 void Interface::captureWindow(ms_handle conn, uint64_t id) {
+    if (!captureListed(conn)) {
+        host.info("capture: CAPTURE_WINDOW refused: " + (clients_.count(conn) ? clients_[conn].exe : std::string("?")) + " isn't on the capture list");
+        reply(conn, "CAPTURE_ERROR " + std::to_string(id));
+        return;
+    }
     const Window *w = nullptr;
     if (id) {
         auto it = world.windows.find(id);
@@ -246,13 +254,9 @@ void Interface::signInCommand(ms_handle conn, const std::string &cmd, const std:
         return reply(conn, std::string("EVENT:POWER ") + (ok ? "ok" : "fallback"));
     }
     if (cmd == "SET_AUTOLOGIN") {
-        if (!isAdmin(from)) return reply(conn, "EVENT:AUTOLOGIN_RESULT denied");
-        std::vector<std::string> lines;
-        const bool on = rest == "1" || rest == "on";
-        const bool ok = helperCall(std::string("AUTOLOGIN ") + (on ? "on" : "off"), lines, nullptr, 5000) && !lines.empty() && lines[0] == "OK";
-        host.info(std::string("sign-in: autologin ") + (on ? "on" : "off") + (ok ? "" : " failed") + " (asked by uid " + std::to_string(from) + ")");
-        reply(conn, std::string("EVENT:AUTOLOGIN_RESULT ") + (ok ? "ok" : "failed"));
-        return state();
+        // Not from here: any program of an administrator's could ask. Settings runs
+        // `stillwater-system-setup autologin on|off` through pkexec, which asks for a password.
+        return reply(conn, "EVENT:AUTOLOGIN_RESULT denied");
     }
     // RETURN_TO_GDM: the compositor's session ends and GDM shows its own screen (it doesn't log
     // in automatically a second time). People's sessions stay signed in, their windows close.
@@ -267,51 +271,47 @@ void Interface::signInCommand(ms_handle conn, const std::string &cmd, const std:
     host.spawn(std::string("sleep 0.5; exec loginctl terminate-session ") + sid);
 }
 
-// A person's PIN (phase 7) is in their own home, which the plugin reaches through their mirror:
-// written there, their agent puts it in their home. The session account's is its own file.
-std::string Interface::lockPinFile(ms_handle conn) const {
-    auto c = clients_.find(conn);
-    if (c == clients_.end() || c->second.uid == primaryUid()) return "";
-    auto a = agents_.find(c->second.uid);
-    if (a == agents_.end() || !a->second.ready) return "-";  // no mirror: nowhere to keep it
-    return a->second.home + "/.config/myshell/lock-pin";
+// The PINs are root's (myshell-userswitchd, system/userswitch/pin_store.*): no program of the
+// account can put its own in or take the hash. No such service (or an older one): no PIN.
+bool Interface::lockPinSet(uint32_t uid) {
+    std::vector<std::string> lines;
+    if (!helperCall("PIN " + userName(uid) + " ?", lines, nullptr, 500) || lines.empty()) return false;
+    return lines[0].rfind("OK ", 0) == 0 && std::atoi(lines[0].c_str() + 3) > 0;
 }
 
 void Interface::lockPinCommand(ms_handle conn, const std::string &cmd, const std::string &rest) {
-    const std::string file = lockPinFile(conn);
-    auto isSet = [file] { return file.empty() ? lockpin::isSet() : lockpin::isSetAt(file); };
+    const uint32_t uid = clients_[conn].uid;
     auto result = [&](const std::string &r) {
         reply(conn, "EVENT:LOCK_PIN_RESULT " + r);
-        if (file.empty()) broadcast(std::string("EVENT:LOCK_PIN ") + (isSet() ? "1" : "0"));
-        else reply(conn, std::string("EVENT:LOCK_PIN ") + (isSet() ? "1" : "0"));
+        const std::string now = std::string("EVENT:LOCK_PIN ") + (lockPinSet(uid) ? "1" : "0");
+        if (uid == primaryUid()) broadcast(now);
+        else reply(conn, now);
     };
-    if (file == "-") return result("invalid");
-    if (cmd == "CLEAR_LOCK_PIN") return result((file.empty() ? lockpin::clear() : lockpin::clearAt(file)) ? "cleared" : "failed");
+    // Where the PIN was kept before, readable by every program of the account.
+    if (uid == primaryUid()) {
+        const char *xdg = std::getenv("XDG_CONFIG_HOME"), *home = std::getenv("HOME");
+        const std::string dir = xdg && *xdg ? xdg : std::string(home ? home : "") + "/.config";
+        ::unlink((dir + "/stillwater/lock-pin").c_str());
+    }
+    if (cmd == "CLEAR_LOCK_PIN") {
+        std::vector<std::string> lines;
+        const bool ok = helperCall("PIN " + userName(uid) + " CLEAR", lines, nullptr, 2000) && !lines.empty() && lines[0] == "OK";
+        return result(ok ? "cleared" : "failed");
+    }
     if (pinThread_.joinable() && !(pinJob_ && pinJob_->done.load())) return result("busy");
     if (pinThread_.joinable()) pinThread_.join();
-    std::string pin = rest.substr(0, rest.find(' '));
-    std::string password = rest.find(' ') == std::string::npos ? "" : rest.substr(rest.find(' ') + 1);
-    if (!lockpin::valid(pin) || password.empty()) {
-        explicit_bzero(password.data(), password.size());
-        return result("invalid");
-    }
+    const size_t sp = rest.find(' ');
+    if (sp == std::string::npos || sp < 4 || sp > 8 || rest.find_first_not_of("0123456789") != sp || sp + 1 == rest.size()) return result("invalid");
     auto job = std::make_shared<PinJob>();
     job->conn = conn;
+    job->uid = uid;
     pinJob_ = job;
-    // Another account's password is checked by the switch helper (its session is open, so
-    // UNLOCK only authenticates); the session account's by PAM here.
-    const std::string user = file.empty() ? std::string() : userName(clients_[conn].uid);
-    pinThread_ = std::thread([job, file, user, pin = std::move(pin), password = std::move(password)]() mutable {
-        bool ok = false;
-        if (file.empty()) {
-            ok = lockpin::checkOwnPassword(password);
-        } else {
-            std::vector<std::string> lines;
-            ok = helperCall("UNLOCK " + user + " " + password, lines, nullptr, 10000) && !lines.empty() && lines[0].rfind("OK", 0) == 0;
-        }
-        job->result = !ok ? "wrong_password" : (file.empty() ? lockpin::store(pin) : lockpin::storeAt(pin, file)) ? "set" : "failed";
-        explicit_bzero(password.data(), password.size());
-        explicit_bzero(pin.data(), pin.size());
+    // The service checks the password: seconds, for a wrong one.
+    pinThread_ = std::thread([job, req = "PIN " + userName(uid) + " SET " + rest]() mutable {
+        std::vector<std::string> lines;
+        helperCall(std::move(req), lines, nullptr, 10000);  // false for an ERR too: the line says which
+        const std::string a = lines.empty() ? "" : lines[0];
+        job->result = a == "OK" ? "set" : a == "ERR auth" ? "wrong_password" : a.rfind("ERR wait ", 0) == 0 ? "wait" : a == "ERR write" ? "failed" : "unavailable";
         job->done.store(true);
     });
     pinPoll_ = host.timerStart(50, false);
@@ -326,15 +326,12 @@ bool Interface::lockPinTimer(ms_handle t) {
     }
     pinThread_.join();
     auto job = std::move(pinJob_);
+    const std::string now = std::string("EVENT:LOCK_PIN ") + (lockPinSet(job->uid) ? "1" : "0");
     if (clients_.count(job->conn)) {
         reply(job->conn, "EVENT:LOCK_PIN_RESULT " + job->result);
-        const std::string file = lockPinFile(job->conn);
-        if (!file.empty() && file != "-") {
-            reply(job->conn, std::string("EVENT:LOCK_PIN ") + (lockpin::isSetAt(file) ? "1" : "0"));
-            return true;
-        }
+        if (job->uid != primaryUid()) reply(job->conn, now);
     }
-    broadcast(std::string("EVENT:LOCK_PIN ") + (lockpin::isSet() ? "1" : "0"));
+    if (job->uid == primaryUid()) broadcast(now);
     return true;
 }
 

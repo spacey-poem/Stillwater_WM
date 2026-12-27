@@ -16,12 +16,8 @@ Input::Input(Display &wl) : wl_(wl) {
     std::setlocale(LC_CTYPE, "");
     composeTable_ = xkb_compose_table_new_from_locale(xkb_, std::setlocale(LC_CTYPE, nullptr), XKB_COMPOSE_COMPILE_NO_FLAGS);
     if (composeTable_) compose_ = xkb_compose_state_new(composeTable_, XKB_COMPOSE_STATE_NO_FLAGS);
-    if (wl.seat) {
-        static const wl_seat_listener listener = {
-            [](void *p, wl_seat *, uint32_t caps) { static_cast<Input *>(p)->capabilities(caps); },
-            [](void *, wl_seat *, const char *) {}};
-        wl_seat_add_listener(wl.seat, &listener, this);
-    }
+    wl.seatChanged = [this](uint32_t caps) { capabilities(caps); };
+    capabilities(wl.seatCaps);  // said already, perhaps
     if (wl.texts && wl.seat) {
         text_ = zwp_text_input_manager_v3_get_text_input(wl.texts, wl.seat);
         static const zwp_text_input_v3_listener listener = {
@@ -163,6 +159,7 @@ void Input::commitFocus() {
     enabled_ = focus_; zwp_text_input_v3_commit(text_); ++commitSerial_;
 }
 Input::~Input() {
+    wl_.seatChanged = nullptr;
     if (text_) zwp_text_input_v3_destroy(text_);
     if (cursor_) wp_cursor_shape_device_v1_destroy(cursor_);
     if (pointer_) wl_pointer_destroy(pointer_);

@@ -3,7 +3,9 @@
 #include "fsguard.hpp"
 #include "util/json.hpp"
 
+#include <signal.h>
 #include <sys/stat.h>
+#include <cerrno>
 #include <unistd.h>
 
 #include <algorithm>
@@ -95,6 +97,20 @@ std::string lowerAscii(std::string s) {
     return s;
 }
 
+std::string readText(const fs::path &p) {
+    std::ifstream f(p);
+    std::stringstream ss;
+    ss << f.rdbuf();
+    return ss.str();
+}
+
+// The process an app's file was written by still runs (one that was killed leaves its file)
+bool running(const json::Value &root) {
+    const json::Value *v = root.get("pid");
+    const pid_t pid = v && v->kind == json::Value::Number ? pid_t(v->n) : 0;
+    return pid > 0 && (::kill(pid, 0) == 0 || errno == EPERM);
+}
+
 }  // namespace
 
 std::string StackStore::defaultFile() {
@@ -112,8 +128,8 @@ std::string StackStore::defaultAppDir() {
 StackStore::StackStore(std::string file, std::string appDir) : file_(std::move(file)), appDir_(std::move(appDir)) {
     load();
     stamp();
-    appStamp_ = appStamp();
     loadApps();
+    appStamp_ = appStamp();
 }
 
 bool StackStore::Stack::takes(const std::string &mime) const {
@@ -138,12 +154,15 @@ int64_t StackStore::appStamp() const {
         for (const char c : name) mix(c);
         mix(int64_t(st.st_mtim.tv_sec) * 1000000000 + st.st_mtim.tv_nsec);
         mix(st.st_size);
+        const auto pid = appPids_.find(name);
+        mix(pid != appPids_.end() && ::kill(pid_t(pid->second), 0) != 0 && errno != EPERM);
     }
     return h;
 }
 
 void StackStore::loadApps() {
     appStacks_.clear();
+    appPids_.clear();
     if (appDir_.empty()) return;
     std::error_code ec;
     std::vector<fs::path> list;
@@ -151,13 +170,12 @@ void StackStore::loadApps() {
         if (it->path().extension() == ".json") list.push_back(it->path());
     std::sort(list.begin(), list.end());
     for (const fs::path &p : list) {
-        std::ifstream f(p);
-        std::stringstream ss;
-        ss << f.rdbuf();
-        const json::Value root = json::parse(ss.str());
+        const json::Value root = json::parse(readText(p));
+        if (!running(root)) continue;
         const std::string pkg = root.str("package");
         // Written by stillwater-app as <package>.json; a package id is [a-z0-9.-] (no '/')
         if (pkg.empty() || p.stem().string() != pkg || pkg.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789.-_") != std::string::npos) continue;
+        appPids_[p.filename().string()] = int64_t(root.get("pid")->n);
         const json::Value *list2 = root.get("stacks");
         if (!list2 || !list2->isArray()) continue;
         for (const json::Value &v : list2->a) {
@@ -179,7 +197,15 @@ void StackStore::loadApps() {
                     Item i;
                     i.path = iv.str("path");
                     i.name = iv.str("name");
-                    if (!i.path.empty() && i.path[0] != '/' && i.path.find("..") == std::string::npos) s.items.push_back(std::move(i));
+                    i.key = iv.str("key");
+                    i.why = iv.str("why");
+                    const auto is = [&](const char *k) { const json::Value *b = iv.get(k); return b && b->kind == json::Value::Bool && b->b; };
+                    i.editable = is("editable") && !i.key.empty();
+                    i.editing = is("editing");
+                    if (const std::string file = iv.str("file"); !file.empty() && file[0] == '/') {
+                        i.path = file;
+                        s.items.push_back(std::move(i));
+                    } else if (!i.path.empty() && i.path[0] != '/' && i.path.find("..") == std::string::npos) s.items.push_back(std::move(i));
                 }
             appStacks_.push_back(std::move(s));
         }
@@ -201,7 +227,7 @@ bool StackStore::reloadIfChanged() {
     stamp();
     bool changed = false;
     if (m != mtimeNs_ || s != size_) load(), changed = true;
-    if (const int64_t a = appStamp(); a != appStamp_) appStamp_ = a, loadApps(), changed = true;
+    if (appStamp() != appStamp_) loadApps(), appStamp_ = appStamp(), changed = true;
     return changed;
 }
 

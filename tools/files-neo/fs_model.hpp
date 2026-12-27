@@ -12,6 +12,7 @@
 
 namespace files {
 
+class ArchiveWasmHost;
 class PluginRegistry;
 class StackStore;
 
@@ -33,6 +34,8 @@ struct FileItem {
     std::string source;
     std::string sourceIcon;
     bool missing = false;     // a stack's item whose file isn't there (stacks.hpp)
+    std::string stackKey;     // an app's stack: its name for an item that another app may edit
+    bool editing = false;     // and it is out for that
 
     const std::string &label() const { return displayName.empty() ? name : displayName; }
 };
@@ -94,10 +97,12 @@ public:
     void removeBookmark(const std::string &path);
     void refreshPlaces();
     const PlaceItem *networkMountFor(const std::string &path) const;
-    std::vector<PlaceItem> mountRoots() const;
+    std::vector<PlaceItem> mountRoots() const;  // the navigation tree's own roots: removable, network, cloud
+    std::string treeRootFor(const std::string &path) const;  // the innermost of those holding path, else ""
 
     void setPluginRegistry(PluginRegistry *reg);
     PluginRegistry *pluginRegistry() const { return registry_; }
+    void setArchiveWasm(ArchiveWasmHost *arch) { archiveWasm_ = arch; }
 
     // File operations
     static bool openWithDefault(const std::string &path);
@@ -170,6 +175,7 @@ private:
     bool showHidden_ = false;
     PluginRegistry *registry_ = nullptr;
     StackStore *stacks_ = nullptr;
+    ArchiveWasmHost *archiveWasm_ = nullptr;
 
     void rebuildCrumbs();
     void initPlaces();

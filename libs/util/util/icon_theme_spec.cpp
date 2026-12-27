@@ -25,6 +25,7 @@ constexpr const char *kDocAliases[]     = {"application-msword", "application-vn
 constexpr const char *kSheetAliases[]   = {"text-csv", "application-vnd.ms-excel", "application-vnd.openxmlformats-officedocument.spreadsheetml.sheet", "application-vnd.oasis.opendocument.spreadsheet", nullptr};
 constexpr const char *kPresAliases[]    = {"application-vnd.ms-powerpoint", "application-vnd.openxmlformats-officedocument.presentationml.presentation", "application-vnd.oasis.opendocument.presentation", nullptr};
 constexpr const char *kExecAliases[]    = {"application-x-sharedlib", "application-x-ms-dos-executable", nullptr};
+constexpr const char *kLinkAliases[]    = {"application-x-ms-shortcut", nullptr};
 constexpr const char *kGenericAliases[] = {"unknown", "application-octet-stream", nullptr};
 
 constexpr const char *kDocsFolderAliases[]  = {"folder-document", nullptr};
@@ -83,6 +84,8 @@ const std::vector<FileIconStyle> &fileIconStyles() {
         // Fonts & Executables
         {"font-x-generic",                       "font_download",  0xf06292, 0xad1457, kNone},
         {"application-x-executable",             "terminal",       0x6fd0e1, 0x1f7a8c, kExecAliases},
+        // Links to elsewhere (.url, .lnk)
+        {"application-x-mswinurl",               "link",           0x64b5f6, 0x1565c0, kLinkAliases},
         // Unknown / Generic
         {"text-x-generic",                       "draft",          0xb5bdc2, 0x758b9a, kGenericAliases},
     };
@@ -126,6 +129,9 @@ const FileIconStyle *findFileIconStyle(const std::string &name) {
     }();
     if (auto it = byName.find(name); it != byName.end()) return it->second;
 
+    // shared-mime-info's generic icon for .url and .lnk. Not an alias: those go into the session's icon
+    // theme too, where this name is the small arrow other programs put on symbolic links.
+    if (name == "emblem-symbolic-link")  return byName.at("application-x-mswinurl");
     if (name.rfind("image-", 0) == 0)    return byName.at("image-x-generic");
     if (name.rfind("video-", 0) == 0)    return byName.at("video-x-generic");
     if (name.rfind("audio-", 0) == 0)    return byName.at("audio-x-generic");

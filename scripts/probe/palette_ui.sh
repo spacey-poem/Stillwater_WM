@@ -3,14 +3,16 @@
 # (palette_feed.py --caps): opened by a Super tap, typed into through the
 # plugin's key hook, a screenshot after each step (palette-<n>.png in the
 # run's folder).
-#   [LAYOUT=topbar] scripts/headless-shell.sh -s true -n palui -t 42 -- "$PWD/scripts/probe/palette_ui.sh"
+#   [LAYOUT=topbar] scripts/probe/palette_ui.sh [PLUGIN.so]        PASS/FAIL lines; the pictures in /tmp/msc-palui/
 here="$(cd "$(dirname "$0")/../.." && pwd)"
-core="$here/target/release/myshell-core"
+. "$here/scripts/probe/in_session.sh" palui 50 true "$@"
 run="$XDG_RUNTIME_DIR"
 n=0
 shot() { sleep "${1:-0.6}"; n=$((n + 1)); grim "$run/palette-$n.png" 2>/dev/null; echo "shot $n: $2"; }
 key() { "$core" msg key "$@" >/dev/null; }
 tap() { key "$1" "${2:-0}"; key "$1" "${2:-0}" release; }
+# Closed and opened again: an empty box, however deep it was.
+fresh() { "$core" msg plugin palette close >/dev/null; "$core" msg plugin palette open >/dev/null; sleep 0.3; }
 typ() {
     local s="$1" i c
     for ((i = 0; i < ${#s}; i++)); do
@@ -28,12 +30,16 @@ typ "fi";            shot 0.5 "typed fi (match highlight)"
 tap 0xff09;          shot 0.6 "Tab: the row's menu"
 tap 0xff1b; tap 0xff1b
 typ "stng"; tap 0x20; shot 0.5 "stng + Space: locked to Settings"
+has "typed keys arrive: locked to Settings" 'in › Settings' "$(now)"
 typ "dark"; tap 0x20; shot 0.6 "dark + Space: the values"
-tap 0xff1b; tap 0xff1b; tap 0xff1b
+has "Space again: the values" 'in › Settings › Dark mode' "$(now)"
+fresh
 typ "dwnl rep"; tap 0xff09; shot 0.6 "Downloads menu, detail row"
-tap 0xff1b; tap 0xff1b; tap 0xff1b
+fresh
 typ "calc"; tap 0x20; typ "2^10*3.75"; shot 0.6 "calculator"
-tap 0xff1b; tap 0xff1b; tap 0xff09; shot 0.6 "Tab on the empty box: categories"
+has "the calculator" 'Answer: 3840' "$(now)"
+fresh; tap 0xff09; shot 0.6 "Tab on the empty box: categories"
+has "Tab: the categories" '^-- Categories' "$(now)"
 tap 0xff1b
 tap 0xffeb;          shot 1.0 "Super again: closed"
 tap 0xffeb; sleep 0.8
@@ -55,3 +61,6 @@ echo "--- the timers (myshell-settingsd's; none without it):"
 "$core" msg plugin autocorrect
 echo "--- the stand-in shell heard:"
 cat "$run/palette-feed.log"
+has "the shell heard it open" "heard opened" "$(cat "$run/palette-feed.log")"
+[ "$(ls "$run"/palette-*.png | wc -l)" = "$n" ] && echo "PASS $n pictures" || echo "FAIL pictures are missing: $(ls "$run"/palette-*.png | wc -l) of $n"
+echo finished

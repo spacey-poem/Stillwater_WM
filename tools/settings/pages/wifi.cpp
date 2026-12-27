@@ -501,6 +501,7 @@ void App::wifi(float x, float &y, float w) {
                 passwordBox_ = b.moved(origin.fX, origin.fY);
                 rect(ui_, b, radiusSm, p.surface, focus_ == 2 ? 2 : 1, focus_ == 2 ? p.primary : p.outlineVariant);
                 ui_.hit("password", b, radiusSm);
+                if (ui_.access()) ui_.describe("password", b, accessOf(password_, "Password", focus_ == 2, true));
                 const auto full = password_.text.substr(0, password_.cursor) + preedit_ + password_.text.substr(password_.cursor);
                 std::string shown = mask(full);
                 label(ui_, shown.empty() ? "Network password" : shown, b.inset(12, 0), type::bodyMedium, shown.empty() ? p.colorOnSurfaceVariant : p.colorOnSurface);

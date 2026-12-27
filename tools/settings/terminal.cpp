@@ -30,7 +30,8 @@ std::string collapseHome(const std::string &path) {
     return path;
 }
 
-std::string runWlPaste() {
+// (`brief`: on the window's thread, so a program that doesn't hand its text over is waited for a second at most.)
+std::string runWlPaste(bool brief = false) {
     int pfd[2];
     if (pipe(pfd) != 0) return {};
     const pid_t pid = fork();
@@ -38,6 +39,7 @@ std::string runWlPaste() {
         close(pfd[0]);
         dup2(pfd[1], STDOUT_FILENO);
         close(pfd[1]);
+        if (brief) execlp("timeout", "timeout", "1", "wl-paste", "-n", "-t", "text", static_cast<char *>(nullptr));
         execlp("wl-paste", "wl-paste", "-n", "-t", "text", static_cast<char *>(nullptr));
         _exit(1);
     }
@@ -63,6 +65,16 @@ std::function<void()> App::termWakeFn() const {
         const uint64_t one = 1;
         (void)!::write(fd, &one, sizeof(one));
     };
+}
+
+// The clipboard's text as one line, for a field.
+std::string App::pasteLine() {
+    std::string s = runWlPaste(true);
+    if (s.size() > 4096) s.clear();  // not something for a field
+    s.erase(std::remove_if(s.begin(), s.end(), [](unsigned char c) { return c < 32 && c != '\t' && c != '\n'; }), s.end());
+    std::replace_if(s.begin(), s.end(), [](char c) { return c == '\t' || c == '\n'; }, ' ');
+    const size_t from = s.find_first_not_of(' ');
+    return from == std::string::npos ? "" : s.substr(from, s.find_last_not_of(' ') - from + 1);
 }
 
 void App::copyText(const std::string &text) {
@@ -126,6 +138,7 @@ void App::openTerminal(const std::string &command) {
 }
 
 void App::terminalOverlay() {
+    const Ui::Group told(ui_, "terminal", kit::Role::Panel, "Terminal");
     const auto &P = ui_.pal();
     const float paneW = std::max(1.f, float(wl_.width) - contentLeft_);
     const float bottomY = float(wl_.height) - std::max(kTermMargin, bottom_);

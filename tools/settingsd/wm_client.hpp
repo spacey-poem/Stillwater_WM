@@ -30,6 +30,14 @@ public:
     // anyone asked within the last minute).
     const std::map<int, std::vector<std::string>> &windowApps();
 
+    // The compositor's share of the GPU (0..1) and its pid (0: not known), as it counts it itself:
+    // its /proc/<pid>/fdinfo is closed to us. Asked with the window list.
+    struct CoreGpu {
+        int pid = 0;
+        double busy = 0;
+    };
+    CoreGpu coreGpu() const { return coreGpu_; }
+
     // A window list has arrived since connecting (an owner looked up before
     // that is only a guess).
     bool hasWindows() const { return haveWindows_; }
@@ -59,6 +67,8 @@ private:
     std::string in_;
     std::map<int, std::vector<std::string>> apps_;
     int64_t askedMs_ = 0;
+    CoreGpu coreGpu_;
+    long long coreGpuMs_ = 0, coreGpuNs_ = 0;
     bool inhibit_ = false;
     bool haveWindows_ = false;
     int dark_ = -1, pendingDark_ = -1;

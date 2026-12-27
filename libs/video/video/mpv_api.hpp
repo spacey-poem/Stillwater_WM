@@ -11,6 +11,7 @@
 #include <mpv/client.h>
 #include <mpv/render.h>
 #include <mpv/render_gl.h>
+#include <mpv/stream_cb.h>
 
 namespace stillwater::video {
 
@@ -36,6 +37,9 @@ struct MpvApi {
     void (*render_context_free)(mpv_render_context *);
     int (*command_ret)(mpv_handle *, const char **, mpv_node *);
     void (*free_node_contents)(mpv_node *);
+    int (*set_property_async)(mpv_handle *, uint64_t, const char *, mpv_format, void *);
+    int (*command_node_async)(mpv_handle *, uint64_t, mpv_node *);
+    int (*stream_cb_add_ro)(mpv_handle *, const char *, void *, mpv_stream_cb_open_ro_fn);
 };
 
 // Loaded once per process (and again, cheaply, by each reloaded version:

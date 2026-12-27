@@ -1,0 +1,7 @@
+# /dev/uhid makes a keyboard the core can't tell from a Bluetooth one, so typing could be made up
+# into a password card (uinput's are told apart: the core's secure_input.rs). Root only, whatever
+# another package opened (Sunshine does, for its PlayStation-like virtual pads). Bluetooth's own
+# service is root and unaffected. After those packages' rules (60-), before 73-seat-late.rules hands
+# out uaccess: keep the number 72.
+# To allow it again on this machine: an empty /etc/udev/rules.d/72-stillwater-input.rules.
+KERNEL=="uhid", SUBSYSTEM=="misc", GROUP:="root", MODE:="0600", TAG-="uaccess"

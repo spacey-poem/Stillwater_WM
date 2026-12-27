@@ -1,7 +1,7 @@
-// The lock PIN (compositor/src/lock_pin.cpp): a crypt(3) yescrypt hash of
-// 4-8 digits in $XDG_CONFIG_HOME/myshell/lock-pin, its digit count on the
-// second line. Only for the account the session runs as. Shared by
-// myshell-lock (checks it) and the interface layer (GET/SET/CLEAR_LOCK_PIN).
+// The lock PIN: 4-8 digits instead of the password, while someone is signed in. Root keeps it
+// (myshell-userswitchd, system/userswitch/pin_store.*), checks it and counts the tries: without that
+// service there is no PIN. The lock asks here; the interface layer (GET/SET/CLEAR_LOCK_PIN) asks the
+// service itself and shares checkOwnPassword.
 #pragma once
 
 #include <cstddef>
@@ -9,20 +9,19 @@
 
 namespace lockpin {
 
-std::string path();
-bool valid(const std::string &pin);
-bool isSet();
-size_t length();  // the digits of the PIN set (0: unknown or none)
-bool check(const std::string &pin);
-bool store(const std::string &pin);
-bool clear();
-// The same for another account's file: the compositor's account reads and writes a person's
-// PIN in their mirror (docs/updates.md, phase 7), which their agent keeps in step with their home.
-bool isSetAt(const std::string &file);
-size_t lengthAt(const std::string &file);
-bool checkAt(const std::string &pin, const std::string &file);
-bool storeAt(const std::string &pin, const std::string &file);
-bool clearAt(const std::string &file);
+struct State {
+    bool known = false;  // the service answered
+    size_t length = 0;   // the PIN's digits, 0: none set
+    int left = 0;        // tries before the password is wanted
+    bool usable() const { return length > 0 && left > 0; }
+};
+enum class Answer { Right, Wrong, PasswordFirst };
+
+std::string ownName();  // the calling process's account
+State state(const std::string &user);
+Answer check(const std::string &user, const std::string &pin);
+// `password` was just right for `user`: the PIN's tries start over (the service checks it itself).
+void passwordWas(const std::string &user, const std::string &password);
 
 // PAM for the calling process's account (myshell-lock, then swaylock, then
 // login): ~2 s on a wrong password, so off the main thread.

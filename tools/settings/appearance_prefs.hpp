@@ -75,7 +75,6 @@ struct AppearanceConfig {
     bool blurPopouts = true;
     bool blurDock = true;
     bool blurBar = false;
-    bool experimentalSkiaUi = false;  // the top bar and its control sheet drawn by Skia in one canvas (plugin ui/xp)
     bool experimentalDamageOverlay = false;  // the core draws its windows-layer damage tracker over the screen
     bool experimentalBlurBoxes = false;  // the core draws the regions its blurs cache over the screen
     int blurRadius = 4;             // 1..20

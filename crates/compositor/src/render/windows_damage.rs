@@ -116,9 +116,16 @@ pub struct WindowsDamage {
     origin: Point<i32, Physical>,
     /// The last frame's damage with each rect's kind, unmerged (camera space).
     kinds: Vec<(Rect, DamageKind)>,
+    /// Its elements are canvases, whose repaints count (`stand_ins`).
+    canvases: bool,
 }
 
 impl WindowsDamage {
+    /// For the stand-ins of what is in flight: each a canvas painted anew as it goes.
+    pub fn stand_ins() -> Self {
+        WindowsDamage { canvases: true, ..Default::default() }
+    }
+
     /// One frame of the windows layer, bottom first, with the camera's
     /// origin on screen now (physical). Marks what changed since the last
     /// frame, in camera space.
@@ -177,7 +184,7 @@ impl WindowsDamage {
                             mark(&mut damage, *g, DamageKind::Moved);
                         } else {
                             keep[i] = *old;
-                            if *commit != e.current_commit() && !is_effect(e) {
+                            if *commit != e.current_commit() && (self.canvases || !is_effect(e)) {
                                 // An effect element (a window's shadow, rim)
                                 // is tracked by its place only: it commits
                                 // when it moves on screen (carried with the

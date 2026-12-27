@@ -266,6 +266,8 @@ impl Bridge {
 }
 
 struct BridgeGlobal {
+    /// Whose interface has it (desks.rs): with a display manager each person's programs see their own only.
+    uid: u32,
     iface: &'static Interface,
     allow: Arc<std::sync::RwLock<Allow>>,
 }
@@ -313,6 +315,9 @@ impl GlobalHandler<State> for BridgeGlobal {
         let cs = data.downcast_ref::<crate::state::ClientState>();
         let pid = cs.map(|c| c.pid).unwrap_or(0);
         let sandboxed = cs.is_some_and(|c| c.security.is_some());
+        if crate::users::display() && cs.is_none_or(|c| c.uid != self.uid) {
+            return false;
+        }
         self.allow.read().map(|a| (!sandboxed || a.sandboxed) && a.permits(pid)).unwrap_or(false)
     }
 
@@ -325,13 +330,16 @@ impl GlobalHandler<State> for BridgeGlobal {
         object: ObjectId,
     ) -> Arc<dyn ObjectData<State>> {
         let version = handle.object_info(object.clone()).map(|i| i.version).unwrap_or(1);
-        let h = state.bridge_adopt(object, self.iface, version, &client);
-        state.bridge_announce(h);
-        Arc::new(BridgeObject { iface: self.iface })
+        state.on_desk(self.uid, |state| {
+            let h = state.bridge_adopt(object, self.iface, version, &client);
+            state.bridge_announce(h);
+        });
+        Arc::new(BridgeObject { uid: self.uid, iface: self.iface })
     }
 }
 
 struct BridgeObject {
+    uid: u32,
     iface: &'static Interface,
 }
 
@@ -343,11 +351,16 @@ impl ObjectData<State> for BridgeObject {
         client: ClientId,
         msg: Message<ObjectId, OwnedFd>,
     ) -> Option<Arc<dyn ObjectData<State>>> {
-        state.bridge_request(self.iface, &client, msg)
+        // (Theirs being gone, so is the client, or it soon is. A new object has to be somebody's all the same.)
+        let made = msg.args.iter().any(|a| matches!(a, Argument::NewId(id) if !id.is_null()));
+        match state.on_desk(self.uid, |s| s.bridge_request(self.iface, &client, msg)) {
+            Some(made) => made,
+            None => made.then(|| Arc::new(BridgeObject { uid: self.uid, iface: stub_interface("<gone>") }) as Arc<dyn ObjectData<State>>),
+        }
     }
 
     fn destroyed(self: Arc<Self>, _handle: &WlHandle, state: &mut State, _client: ClientId, object: ObjectId) {
-        state.bridge_destroyed(object);
+        state.on_desk(self.uid, |s| s.bridge_destroyed(object));
     }
 }
 
@@ -364,6 +377,7 @@ impl State {
     pub fn bridge_announce(&mut self, h: Handle) {
         let Some(o) = self.plugin.bridge.objects.get(&h) else { return };
         let (name, version, client, tag) = (o.iface.name, o.version, o.client, o.tag.clone());
+        self.plugin.now.client_pid = self.plugin.handles.client_id(client).map_or(0, |c| self.client_pid(&c));
         self.plugin_call(|m| {
             if let Some(f) = m.proto_object {
                 unsafe { f(m.this, h, MsStr::new(name), version, client, MsStr::from_bytes(&tag)) }
@@ -433,6 +447,17 @@ impl State {
             self.bridge_announce(h);
         }
         let opcode = msg.opcode as u32;
+        // The wl_region it names, for the plugin to read (ms_now).
+        let region = msg.args.iter().find_map(|a| match a {
+            Argument::Object(id) if !id.is_null() && id.interface().name == "wl_region" => self.plugin.handles.find_object(id),
+            _ => None,
+        });
+        self.plugin.now_region = region.map(|r| self.plugin_region(r)).unwrap_or_default();
+        self.plugin.now.client_pid = self.client_pid(client);
+        let now = &mut self.plugin.now;
+        now.region = region.unwrap_or(0);
+        now.region_count = self.plugin.now_region.len() as u32;
+        now.region_rects = self.plugin.now_region.as_ptr();
         let delivered = self
             .plugin_call(|m| {
                 if let Some(f) = m.proto_request {
@@ -440,10 +465,12 @@ impl State {
                 }
             })
             .is_some();
+        self.plugin.now.region = 0;
+        self.plugin.now.region_count = 0;
         if !delivered {
             tracing::debug!("protocol: {}.{} with no plugin loaded", iface.name, desc.name);
         }
-        created.map(|(_, child)| Arc::new(BridgeObject { iface: child }) as Arc<dyn ObjectData<State>>)
+        created.map(|(_, child)| Arc::new(BridgeObject { uid: self.plugin.uid, iface: child }) as Arc<dyn ObjectData<State>>)
     }
 
     fn bridge_destroyed(&mut self, id: ObjectId) {
@@ -458,8 +485,24 @@ impl State {
         self.plugin.handles.forget_object(&id);
     }
 
+    /// Its globals are advertised no more (its desk goes: desks.rs).
+    pub fn plugin_drop_globals(&mut self) {
+        for (_, (global, _)) in self.plugin.bridge.globals.drain() {
+            self.display_handle.backend_handle().remove_global::<State>(global);
+        }
+    }
+
     pub fn plugin_proto_global(&mut self, xml: &str, name: &str, version: u32) -> Handle {
-        if let Some((_, h)) = self.plugin.bridge.globals.get(name) {
+        let picked = self.plugin.handles.take_picked();
+        let bridge = &mut self.plugin.bridge;
+        if let Some((_, h)) = bridge.globals.get_mut(name) {
+            // Advertised by the last version already: it goes by this one's number from now on.
+            if let Some(p) = picked {
+                if let Some(allow) = bridge.allows.remove(h) {
+                    bridge.allows.insert(p, allow);
+                }
+                *h = p;
+            }
             return *h;
         }
         if let Err(e) = self.plugin.bridge.load_file(xml) {
@@ -473,8 +516,8 @@ impl State {
         let iface = self.plugin.bridge.interface(name);
         let version = if version == 0 { iface.version } else { version.min(iface.version) };
         let allow = Arc::new(std::sync::RwLock::new(Allow::default()));
-        let global = self.display_handle.backend_handle().create_global::<State>(iface, version, Arc::new(BridgeGlobal { iface, allow: allow.clone() }));
-        let h = self.plugin.handles.fresh();
+        let global = self.display_handle.backend_handle().create_global::<State>(iface, version, Arc::new(BridgeGlobal { uid: self.plugin.uid, iface, allow: allow.clone() }));
+        let h = picked.unwrap_or_else(|| self.plugin.handles.fresh());
         self.plugin.bridge.globals.insert(name.to_string(), (global, h));
         self.plugin.bridge.allows.insert(h, allow);
         tracing::info!("protocol: advertising {name} v{version}");
@@ -561,6 +604,25 @@ impl State {
     }
 
     pub fn plugin_proto_create(&mut self, client: Handle, name: &str, version: u32) -> Handle {
+        let picked = self.plugin.handles.take_picked();
+        let h = self.proto_create(client, name, version, picked);
+        // The plugin has its number already: an object that didn't come to be is one that is gone.
+        if let (0, Some(p)) = (h, picked) {
+            let uid = self.desk_uid();
+            self.loop_handle.insert_idle(move |state| {
+                state.on_desk(uid, |s| {
+                    s.plugin_call(|m| {
+                        if let Some(f) = m.proto_destroyed {
+                            unsafe { f(m.this, p) }
+                        }
+                    })
+                });
+            });
+        }
+        h
+    }
+
+    fn proto_create(&mut self, client: Handle, name: &str, version: u32, picked: Option<Handle>) -> Handle {
         let Some(client_id) = self.plugin.handles.client_id(client) else {
             tracing::warn!(target: "plugin", "proto_create: no client {client}");
             return 0;
@@ -571,9 +633,14 @@ impl State {
         }
         let iface = self.plugin.bridge.interface(name);
         let version = version.clamp(1, iface.version);
-        let data: Arc<dyn ObjectData<State>> = Arc::new(BridgeObject { iface });
+        let data: Arc<dyn ObjectData<State>> = Arc::new(BridgeObject { uid: self.plugin.uid, iface });
         match self.display_handle.backend_handle().create_object::<State>(client_id.clone(), iface, version, data) {
-            Ok(id) => self.bridge_adopt(id, iface, version, &client_id),
+            Ok(id) => {
+                if let Some(p) = picked {
+                    self.plugin.handles.name_object(&id, p);
+                }
+                self.bridge_adopt(id, iface, version, &client_id)
+            }
             Err(e) => {
                 tracing::warn!(target: "plugin", "proto_create {name}: {e:?}");
                 0
@@ -590,7 +657,9 @@ impl State {
 
     pub fn plugin_proto_error(&mut self, obj: Handle, code: u32, message: &str) {
         if let Some(id) = self.plugin.handles.object_id(obj) {
-            self.display_handle.backend_handle().post_error(id, code, CString::new(message).unwrap_or_default());
+            // (wayland-backend hands the text to libwayland as a printf format.)
+            let message = CString::new(message.replace('%', "%%")).unwrap_or_default();
+            self.display_handle.backend_handle().post_error(id, code, message);
         }
     }
 }

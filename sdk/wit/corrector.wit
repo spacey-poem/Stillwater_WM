@@ -1,0 +1,68 @@
+package stillwater:plugin@1.0.0;
+
+/// Autocorrect for a language that needs its own rules (`world corrector`; docs/plugins.md
+/// "Autocorrect in a language pack"). It is asked about a word once that is finished and says what it may have been. It
+/// never sees keys, and changes no text itself: the host decides, applies it, and handles undo.
+interface corrector-types {
+    record request {
+        /// The sentence so far, up to the word: at most 200 bytes, whole words. Empty at the start of one,
+        /// and always unless the manifest asks for it (`autocorrect.context`).
+        before: string,
+        /// As typed, with straight apostrophes. Never a word with a capital past its first letter, nor
+        /// one from the person's own dictionary: those are left alone without asking.
+        word: string,
+        /// What ended it: a space, punctuation.
+        after: string,
+        sentence-start: bool,
+    }
+
+    record suggestion {
+        /// As it should be written, capitals too; may be two words. At most 63 bytes.
+        text: string,
+        /// 0 to 1: how sure it is what was meant. From about 0.95 the first one replaces the word by
+        /// itself (0.9975 for a Capitalized word, which may be a name); below, it is only offered.
+        confidence: f32,
+    }
+
+    variant verdict {
+        /// A word, or nothing to be said about it.
+        correct,
+        /// Not one. What it may have been, best first: the first four are used. May be none.
+        unknown(list<suggestion>),
+    }
+}
+
+/// The host's own engine over the words the package lists (`autocorrect.freq`), the system's spelling
+/// dictionary for the language where there is one (`dictionaries` in the package's rules), and what the
+/// person has: their own words and the word lists they installed. A package with words of its own needs
+/// it for theirs (sdk/rust/stillwater-corrector: `Others`).
+interface lexicon {
+    use corrector-types.{request, verdict};
+
+    record near {
+        word: string,
+        /// ln of its share of all text: about -3 for "the", -16 for a rare word.
+        log-probability: f32,
+        /// What it takes to mistype it so: 0.5 to 1 a letter, less for a lost accent.
+        cost: f32,
+        /// As a suggestion's.
+        confidence: f32,
+    }
+
+    contains: func(word: string) -> bool;
+    /// ln of its share of all text; none for a word that isn't in the list.
+    log-probability: func(word: string) -> option<f32>;
+    /// The words nearest to a lowercase one, best first, itself left out. At most 16. The costliest call here.
+    nearest: func(word: string, max: u32) -> list<near>;
+    /// What the host would have answered, fixes table and all.
+    standard: func(r: request) -> verdict;
+}
+
+/// Exported by `corrector.wasm`. Reading its files in `init` has 3 s, a call 100 ms, what it asks the host included; past that, or on a
+/// trap, the word is left as typed and the part is started afresh. After three in a row it is off until
+/// the package changes, and the host's own engine takes over if the package has a word list or is English.
+interface corrector-engine {
+    use corrector-types.{request, verdict};
+
+    check: func(r: request) -> verdict;
+}

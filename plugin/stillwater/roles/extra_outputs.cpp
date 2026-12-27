@@ -1,7 +1,7 @@
 // The extra monitors: every output but the main one (the core's
 // ms_output_info; the main one holds the strip, the bars and the overview)
 // is one plain desktop of its own, out of the strip's workspaces:
-//  - its windows tile dwindle-style in its whole area (no bars there), at
+//  - its windows tile in lanes in its whole area (no bars there), at
 //    most what fits it, within its Settings' limit (roles/capacity.cpp:
 //    outLimit), in its own px and at its own scale
 //    (the core: item space MS_SPACE_OUTPUT(id), the window's surfaces enter
@@ -69,12 +69,11 @@ ms_rect Interface::outTileArea(const OutputInfo &o) const {
     return {kMargin, kMargin, o.rect.w - 2 * kMargin, o.rect.h - 2 * kMargin};
 }
 
-std::vector<std::pair<uint64_t, ms_rect>> Interface::outTileRects(uint32_t id, const Dwindle &t) const {
+TileRects Interface::outTileRects(uint32_t id, const TileTree &t) const {
     const OutputInfo *o = world.extraOutput(id);
     if (!o) return {};
-    const ms_rect area = outTileArea(*o);
-    if (area.w <= 0) return {};
-    return t.layout(area, kGap, area.w >= area.h);
+    const tiling::Space s = outSpace(*o);
+    return s.area.w > 0 ? t.lanes().layout(s) : TileRects{};
 }
 
 uint32_t Interface::outputOf(uint64_t win) const {
@@ -103,7 +102,7 @@ void Interface::layoutOutput(uint32_t id) {
         ms_rect box = r;
         // Fullscreen and maximized cover the monitor.
         if (w.fullscreen() || w.maximized()) box = {0, 0, o->rect.w, o->rect.h};
-        else if (decorated(w)) box = decorationContent(box);
+        if (decorated(w)) box = decorationContent(box);
         layoutBoxes_[wid] = box;
         if (splashFollow(wid, box)) continue;
         if (inMotion(wid)) continue;  // a drop lands it itself, in the box above
@@ -124,6 +123,7 @@ bool Interface::outputWindow(uint32_t what, const Window &w) {
     const uint32_t in = outputOf(w.id);
     if (what == MS_REMOVED) {
         outHome_.erase(w.id);
+        outFull_.erase(w.id);
         if (!in) return false;
         outTiles_[in].remove(w.id);
         layoutOutput(in);
@@ -173,14 +173,15 @@ bool Interface::outputWindow(uint32_t what, const Window &w) {
         outTree(w.output).addWindow(w.id);
         layoutOutput(in);
     }
+    if (const OutputInfo *o = w.output && w.floating() && !w.minimized() && !pips_.count(w.id) ? world.extraOutput(w.output) : nullptr) floatFullOnOutput(w, *o);
     if ((w.output || in) && tiles(w) && w.mapped()) tiledMapped_.insert(w.id);
     layoutOutput(id);
     return true;
 }
 
-// Onto extra output `id`, into `slot` (else the shallowest tile); false if
-// it is full or gone.
-bool Interface::moveToOutput(uint64_t win, uint32_t id, const DwindleSlot *slot) {
+// Onto extra output `id`, its tiles then as `as` (a drop; else placed as a new
+// window); false if it is full or gone.
+bool Interface::moveToOutput(uint64_t win, uint32_t id, const Lanes *as) {
     auto it = world.windows.find(win);
     const OutputInfo *o = world.extraOutput(id);
     if (it == world.windows.end() || !o) return false;
@@ -188,7 +189,8 @@ bool Interface::moveToOutput(uint64_t win, uint32_t id, const DwindleSlot *slot)
     const uint32_t from = outputOf(win);
     if (from == id) return true;
     auto &tree = outTree(id);
-    if (static_cast<int>(tree.count()) >= outLimit(*o)) return false;
+    if (as && !tree.takes(win, *as)) as = nullptr;
+    if (!as && !tree.hasRoom(win)) return false;
     if (from) {
         outTiles_[from].remove(win);
         layoutOutput(from);
@@ -201,8 +203,7 @@ bool Interface::moveToOutput(uint64_t win, uint32_t id, const DwindleSlot *slot)
     // goes), then fixed to that output.
     if (w.workspace != 0) host.moveToWorkspace(win, 0);
     host.item(w.surface, Item().space(MS_SPACE_OUTPUT(id)));
-    if (slot) tree.insertAt(win, *slot);
-    else tree.addWindow(win);
+    if (!as || !tree.take(win, *as)) tree.addWindow(win);
     outHome_.erase(win);
     layoutOutput(id);
     scheduleCleanup();
@@ -210,6 +211,7 @@ bool Interface::moveToOutput(uint64_t win, uint32_t id, const DwindleSlot *slot)
 }
 
 void Interface::releaseFromOutput(uint64_t win, uint32_t ws) {
+    outFull_.erase(win);
     if (const uint32_t from = outputOf(win)) {
         outTiles_[from].remove(win);
         layoutOutput(from);
@@ -257,7 +259,7 @@ void Interface::onOutputs() {
             // A numbered monitor's: its number is on the strip again, with them (as many as it takes).
             if (number) {
                 const uint32_t at = ensureFixed(number);
-                if (at != kNoWorkspace && static_cast<int>(tiles_[at].count()) < mainLimit()) {
+                if (at != kNoWorkspace && roomOn(at, win)) {
                     outputToWorkspace(win, at);
                     continue;
                 }
@@ -293,62 +295,11 @@ void Interface::onOutputs() {
 
 // ---- carried there (roles/tile_drag.cpp) --------------------------------------
 
-uint64_t Interface::outWindowAt(uint32_t id, double lx, double ly) const {
+// The outlines on an extra output for the drag as it stands: dragPreview(), in that monitor's px.
+TileRects Interface::outPreview(uint32_t id) const {
+    const OutputInfo *o = world.extraOutput(id);
     auto t = outTiles_.find(id);
-    if (t == outTiles_.end()) return 0;
-    for (auto &[wid, r] : outTileRects(id, t->second))
-        if (wid != drag_.win && inside(r, lx, ly)) return wid;
-    return 0;
-}
-
-// dragSlotAt() on an extra output: the half (and quarter) under the
-// pointer, as its tree stands without the carried window. False: no room.
-bool Interface::outSlotAt(const OutputInfo &o, double lx, double ly, DwindleSlot &slot) const {
-    const ms_rect b = outTileArea(o);
-    if (b.w <= 0) return false;
-    const double fx = std::clamp((lx - b.x) / b.w, 0.0, 0.999), fy = std::clamp((ly - b.y) / b.h, 0.0, 0.999);
-    const bool land = b.w >= b.h;
-    slot = DwindleSlot{};
-    slot.firstHalf = (land ? fx : fy) < 0.5;
-    slot.firstSub = (land ? fy : fx) < 0.5;
-    DwindleShape shape;
-    if (auto t = outTiles_.find(o.id); t != outTiles_.end()) shape = t->second.shape(drag_.win);
-    if (shape.total >= outLimit(o)) return false;
-    switch (shape.total) {
-    case 0:
-        slot.whole = true;
-        return true;
-    case 1:
-        return true;
-    case 2:
-        slot.split = true;
-        return true;
-    case 3:
-        if ((slot.firstHalf ? shape.first : shape.second) != 1) return false;
-        slot.split = true;
-        return true;
-    default:
-        return false;
-    }
-}
-
-// dragPreview() on an extra output: the tree as the drop would leave it.
-std::vector<std::pair<uint64_t, ms_rect>> Interface::outPreview(uint32_t id, Drag::Target target, uint64_t other, const DwindleSlot &slot) const {
-    Dwindle t;
-    if (auto it = outTiles_.find(id); it != outTiles_.end()) t = it->second.clone();
-    if (target == Drag::Output) {
-        if (drag_.fromOutput == id) {
-            if (other) t.swap(drag_.win, other);
-        } else {
-            t.insertAt(drag_.win, slot);
-        }
-    }
-    auto rects = outTileRects(id, t);
-    if (target != Drag::Output && drag_.fromOutput == id) {
-        // Its own tile only (a drop now puts it back there).
-        rects.erase(std::remove_if(rects.begin(), rects.end(), [&](auto &p) { return p.first != drag_.win; }), rects.end());
-    }
-    return rects;
+    return o ? dragPreview(t != outTiles_.end() ? &t->second : nullptr, outSpace(*o), drag_.fromOutput == id) : TileRects{};
 }
 
 // ---- the overview's symbolic -------------------------------------------------
@@ -535,7 +486,7 @@ void Interface::loadOutTiles(const std::string &kind, std::istream &line) {
     if (kind == "out-tiles") {
         uint32_t id = 0;
         if (!(line >> id) || !id) return;
-        Dwindle t;
+        TileTree t;
         if (t.load(line)) outTiles_[id] = std::move(t);
     } else if (kind == "out-home") {
         uint64_t w = 0;

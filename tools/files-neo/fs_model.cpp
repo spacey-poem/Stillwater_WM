@@ -2,6 +2,7 @@
 #include "app_storage.hpp"
 #include "folder_style.hpp"
 #include "archives.hpp"
+#include "plugins/archive_wasm_plugin.hpp"
 #include "file_mime.hpp"
 #include "fsguard.hpp"
 #include "picker.hpp"
@@ -367,9 +368,8 @@ void FsModel::refreshPlaces() {
     const std::string trash = picker::trashFolder();
     places_.push_back({"trash", "Places", "Trash", "delete_outline", trash, "", false, false});
 
-    // The apps' encrypted storage (app_storage.hpp): Files' own Private space and each app's.
-    for (const auto &sp : appstorage::spaces())
-        places_.push_back({"appstore-" + sp.id, "Protected", sp.name, sp.own ? "lock" : "apps", sp.path, "", false, false});
+    // Not a place: an app's encrypted storage, opened once a stack of its is shown (app_storage.hpp)
+    appstorage::closeIfLocked();
 
     // 2. Devices section
     auto devs = loadDevices();
@@ -449,15 +449,23 @@ std::vector<PlaceItem> FsModel::mountRoots() const {
         if (seen.insert(pl.path).second) out.push_back(pl);
     };
     for (const auto &pl : places_) {
-        if (pl.section == "Devices" && pl.icon == "lan") {
+        if (pl.section == "Devices" && (pl.ejectable || pl.icon == "lan")) {
             add(pl);
         } else if (pl.section != "Places" && pl.section != "Devices" &&
-                   pl.section != "Shortcuts" && pl.section != "Protected") {
+                   pl.section != "Shortcuts") {
             add(pl);
         }
     }
     for (const auto &dp : driveMounts_) add(dp);
     return out;
+}
+
+std::string FsModel::treeRootFor(const std::string &path) const {
+    std::string best;
+    for (const auto &pl : mountRoots()) {
+        if (pl.path.size() > best.size() && (path == pl.path || path.rfind(pl.path + "/", 0) == 0)) best = pl.path;
+    }
+    return best;
 }
 
 const PlaceItem *FsModel::networkMountFor(const std::string &path) const {
@@ -474,7 +482,7 @@ const PlaceItem *FsModel::networkMountFor(const std::string &path) const {
     for (const auto &pl : places_) {
         if ((pl.section == "Devices" && pl.icon == "lan") ||
             (pl.section != "Places" && pl.section != "Devices" &&
-             pl.section != "Shortcuts" && pl.section != "Protected")) {
+             pl.section != "Shortcuts")) {
             check(pl);
         }
     }
@@ -604,10 +612,17 @@ void FsModel::rebuildCrumbs() {
             pos = e == std::string::npos ? rest.size() : e;
         }
     };
-    // In an app's encrypted space: its name, then the folders inside ("Private › Letters").
+    // In an app's encrypted space: its name, then the folders inside.
     if (const appstorage::Space *sp = appstorage::spaceFor(currentPath_)) {
         crumbs_.push_back({sp->name, sp->path});
         appendSubCrumbs(sp->path, currentPath_);
+        return;
+    }
+    // Inside an archive opened by the lazy WASM archive plugin:
+    if (ArchiveWasmHost::isUri(currentPath_)) {
+        if (archiveWasm_) {
+            crumbs_ = archiveWasm_->crumbsFor(currentPath_);
+        }
         return;
     }
     // In a folder a plugin names (an unlocked vault): its name, then the folders inside
@@ -662,6 +677,22 @@ void FsModel::rebuildCrumbs() {
 std::string FsModel::parentPath() const {
     if (isRecent()) return "recent:///";
     if (isStack()) return currentPath_;  // a stack has no folder above it
+    if (ArchiveWasmHost::isUri(currentPath_)) {
+        uint32_t h = 0;
+        std::string inner;
+        if (ArchiveWasmHost::parseUri(currentPath_, &h, &inner)) {
+            if (inner.empty()) {
+                if (archiveWasm_) {
+                    const std::string src = archiveWasm_->sourcePathFor(h);
+                    if (!src.empty()) return fs::path(src).parent_path().string();
+                }
+                return currentPath_;
+            }
+            const size_t slash = inner.rfind('/');
+            return ArchiveWasmHost::makeUri(h, slash == std::string::npos ? std::string() : inner.substr(0, slash));
+        }
+        return currentPath_;
+    }
     if (currentPath_.empty() || currentPath_ == "/") return "/";
     // Up from an archive's root leaves it, into the folder that holds the archive file
     if (const std::string root = Archives::rootFor(currentPath_); !root.empty() && root == currentPath_) {
@@ -695,6 +726,20 @@ bool FsModel::load(const std::string &targetPath, bool showHidden) {
                 return true;
             }
         }
+    }
+
+    if (ArchiveWasmHost::isUri(targetPath)) {
+        if (!archiveWasm_ || !archiveWasm_->hasSnapshot(targetPath)) {
+            return false;
+        }
+        ++counts_->gen;
+        knownCounts_.clear();
+        currentPath_ = targetPath;
+        showHidden_ = showHidden;
+        rebuildCrumbs();
+        items_ = archiveWasm_->snapshotItems(targetPath);
+        applySort();
+        return true;
     }
 
     if (targetPath == "recent" || targetPath == "recent:///" || targetPath == "recent:") {
@@ -970,14 +1015,11 @@ bool FsModel::loadStack() {
     };
 
     // Where each item is: an app's stack lists paths in the app's storage, which this process
-    // holds open (appstorage); while that is locked its files are shown as not found
+    // opens for it (appstorage); while that is locked its files are shown as not found
     std::vector<std::string> where(st->items.size());
-    const appstorage::Space *space = nullptr;
-    if (st->fromApp())
-        for (const auto &sp : appstorage::spaces())
-            if (sp.id == st->pkg) space = &sp;
+    const appstorage::Space *space = st->fromApp() ? appstorage::open(st->pkg) : nullptr;
     for (size_t i = 0; i < st->items.size(); ++i)
-        where[i] = !st->fromApp() ? st->items[i].path : space ? space->path + "/" + st->items[i].path : std::string();
+        where[i] = !st->fromApp() ? st->items[i].path : st->items[i].path[0] == '/' ? st->items[i].path : space ? space->path + "/" + st->items[i].path : std::string();
 
     // The items by the mount they're on, in the stack's order within each
     std::vector<std::string> mounts;
@@ -1015,7 +1057,9 @@ bool FsModel::loadStack() {
                 it.name = si.name + (dot != std::string::npos && dot > 0 ? own.substr(dot) : std::string());
             }
             it.source = st->appName;
-            if (!space) it.kind = it.modified = "Locked";
+            if (!space && si.path[0] != '/') it.kind = it.modified = "Locked";
+            if (si.editable) it.stackKey = si.key;
+            if (si.editing) it.editing = true, it.source = "Being edited";
             items_.push_back(std::move(it));
             continue;
         }

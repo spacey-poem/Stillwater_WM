@@ -15,13 +15,14 @@ use std::time::Instant;
 
 use smithay::backend::allocator::gbm::{GbmAllocator, GbmBuffer, GbmBufferFlags, GbmDevice};
 use smithay::backend::allocator::{Allocator, Fourcc, Modifier};
-use smithay::backend::drm::compositor::FrameFlags;
+use smithay::backend::drm::compositor::{FrameFlags, PrimaryPlaneElement, RenderFrameResult};
 use smithay::backend::drm::exporter::gbm::GbmFramebufferExporter;
 use smithay::backend::drm::output::{DrmOutput, DrmOutputManager, DrmOutputRenderElements};
-use smithay::backend::drm::{DrmDevice, DrmDeviceFd, DrmDeviceNotifier, DrmEvent, DrmNode, NodeType};
+use smithay::backend::drm::{DrmDevice, DrmDeviceFd, DrmDeviceNotifier, DrmEvent, DrmEventMetadata, DrmEventTime, DrmNode, NodeType};
 use smithay::backend::egl::{EGLContext, EGLDisplay};
 use smithay::backend::input::InputEvent;
 use smithay::backend::libinput::{LibinputInputBackend, LibinputSessionInterface};
+use smithay::backend::renderer::element::{Element, RenderElementPresentationState as Presented, RenderingReason};
 use smithay::backend::renderer::gles::GlesRenderer;
 use smithay::backend::renderer::{ImportDma, ImportMemWl};
 use smithay::backend::session::libseat::LibSeatSession;
@@ -34,12 +35,15 @@ use smithay::reexports::calloop::{EventLoop, RegistrationToken};
 use smithay::reexports::drm::control::{connector, crtc, property, Device as ControlDevice, Mode as DrmMode, ModeTypeFlags};
 use smithay::reexports::input::Libinput;
 use smithay::reexports::rustix::fs::OFlags;
+use smithay::reexports::wayland_protocols::wp::linux_dmabuf::zv1::server::zwp_linux_dmabuf_feedback_v1::TrancheFlags;
 use smithay::reexports::wayland_server::backend::GlobalId;
+use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::utils::DeviceFd;
-use smithay::wayland::dmabuf::DmabufFeedbackBuilder;
+use smithay::wayland::dmabuf::{DmabufFeedback, DmabufFeedbackBuilder};
 use smithay::input::pointer::CursorImageStatus;
 use smithay_drm_extras::drm_scanner::{DrmScanEvent, DrmScanner};
 
+use crate::render::cover::Shown;
 use crate::render::{compose, FrameInput, OutputElement, CLEAR_COLOR};
 use crate::backend::Dirty;
 use crate::state::{Backend, State};
@@ -47,13 +51,13 @@ use crate::state::{Backend, State};
 type Manager = DrmOutputManager<
     CardAllocator,
     GbmFramebufferExporter<DrmDeviceFd>,
-    Option<OutputPresentationFeedback>,
+    (),
     DrmDeviceFd,
 >;
 type Out = DrmOutput<
     CardAllocator,
     GbmFramebufferExporter<DrmDeviceFd>,
-    Option<OutputPresentationFeedback>,
+    (),
     DrmDeviceFd,
 >;
 
@@ -185,10 +189,12 @@ struct Surface {
     pending: bool,
     /// What changed since its last frame was drawn.
     dirty: Dirty,
-    /// When the last vblank came: the phase idle callbacks keep.
-    last_vblank: Option<Instant>,
+    /// Who wants to know when the queued frame is seen: told at its vblank.
+    feedback: Option<OutputPresentationFeedback>,
     /// An idle-frame timer is set (one at a time).
     idle_timer: bool,
+    /// The full-screen window that was told what this monitor can read (udev_tell_formats).
+    told: Option<u64>,
 }
 
 pub struct UdevData {
@@ -201,6 +207,8 @@ pub struct UdevData {
     cards: HashMap<CardId, Card>,
     surfaces: HashMap<SurfaceId, Surface>,
     libinput: Libinput,
+    /// The keyboards and pointers it has open, for secure input.
+    pub grabs: std::rc::Rc<std::cell::RefCell<crate::secure_input::Grabs>>,
     /// The input devices there are (input_config applies to them all).
     devices: Vec<smithay::reexports::input::Device>,
     /// The plugin's colour ramp (r, g, b of n each; None = LUT bypass),
@@ -276,7 +284,10 @@ pub fn init(event_loop: &mut EventLoop<'static, State>, state: &mut State) -> an
     let node = DrmNode::from_path(&path).map_err(|e| anyhow::anyhow!("drm node: {e}"))?;
     tracing::info!("GPU: {}", path.display());
 
-    let mut libinput = Libinput::new_with_udev::<LibinputSessionInterface<LibSeatSession>>(session.clone().into());
+    // Its devices are ours to grab while a card has the keyboard (secure_input.rs).
+    let grabs = std::rc::Rc::new(std::cell::RefCell::new(crate::secure_input::Grabs::default()));
+    let interface: LibinputSessionInterface<LibSeatSession> = session.clone().into();
+    let mut libinput = Libinput::new_with_udev(crate::secure_input::GrabbingInterface { inner: interface, grabs: grabs.clone() });
     libinput.udev_assign_seat(&seat_name).map_err(|_| anyhow::anyhow!("libinput seat"))?;
 
     state.backend = Backend::Udev(UdevData {
@@ -288,6 +299,7 @@ pub fn init(event_loop: &mut EventLoop<'static, State>, state: &mut State) -> an
         cards: HashMap::new(),
         surfaces: HashMap::new(),
         libinput: libinput.clone(),
+        grabs,
         devices: Vec::new(),
         gamma: None,
         anim_timer: false,
@@ -478,8 +490,8 @@ impl State {
     fn udev_start_card(&mut self, id: CardId, path: &Path, fd: DrmDeviceFd, manager: Manager, use_own: Arc<AtomicBool>, notifier: DrmDeviceNotifier) -> anyhow::Result<()> {
         let token = self
             .loop_handle
-            .insert_source(notifier, move |event, _, state: &mut State| match event {
-                DrmEvent::VBlank(crtc) => state.udev_vblank((id, crtc)),
+            .insert_source(notifier, move |event, meta, state: &mut State| match event {
+                DrmEvent::VBlank(crtc) => state.udev_vblank((id, crtc), meta.take()),
                 DrmEvent::Error(err) => tracing::warn!("drm: {err}"),
             })
             .map_err(|e| anyhow::anyhow!("drm source: {e}"))?;
@@ -704,7 +716,7 @@ impl State {
         let global = output.create_global::<State>(&dh);
         tracing::info!("output {name}: {}x{}@{}", wl_mode.size.w, wl_mode.size.h, wl_mode.refresh);
         let has_gamma = mon_gamma.is_some() || u.gamma.is_some() || saturation_pct != 100;
-        u.surfaces.insert((card_id, crtc), Surface { output: output.clone(), drm_output, modes, gamma_supported, gamma: mon_gamma, ctm, saturation_pct, global: Some(global), pending: false, dirty: Dirty::Full, last_vblank: None, idle_timer: false });
+        u.surfaces.insert((card_id, crtc), Surface { output: output.clone(), drm_output, modes, gamma_supported, gamma: mon_gamma, ctm, saturation_pct, global: Some(global), pending: false, dirty: Dirty::Full, feedback: None, idle_timer: false, told: None });
         if has_gamma {
             u.load_gamma((card_id, crtc));
         }
@@ -720,26 +732,42 @@ impl State {
         }
     }
 
-    fn udev_vblank(&mut self, id: SurfaceId) {
+    /// A queued frame is on the monitor. `meta`: when, as the kernel says.
+    fn udev_vblank(&mut self, id: SurfaceId, meta: Option<DrmEventMetadata>) {
+        let clock_now = self.clock.now();
+        let now = Instant::now();
         let Backend::Udev(u) = &mut self.backend else { return };
         let Some(s) = u.surfaces.get_mut(&id) else { return };
-        match s.drm_output.frame_submitted() {
-            Ok(feedback) => {
-                if let Some(mut fb) = feedback.flatten() {
-                    let refresh = s.output.current_mode().map(|m| m.refresh).unwrap_or(60_000);
-                    fb.presented::<_, smithay::utils::Monotonic>(
-                        self.clock.now(),
-                        smithay::wayland::presentation::Refresh::fixed(std::time::Duration::from_micros(1_000_000_000 / refresh.max(1) as u64)),
-                        0,
-                        smithay::reexports::wayland_protocols::wp::presentation_time::server::wp_presentation_feedback::Kind::Vsync,
-                    );
-                }
-            }
-            Err(err) => tracing::debug!("frame_submitted: {err:?}"),
+        if let Err(err) = s.drm_output.frame_submitted() {
+            tracing::debug!("frame_submitted: {err:?}");
+        }
+        let kernel = match &meta {
+            Some(DrmEventMetadata { time: DrmEventTime::Monotonic(t), .. }) => *t,
+            _ => std::time::Duration::ZERO,
+        };
+        let at = crate::clock::from_kernel(kernel, clock_now.into(), now);
+        crate::clock::shown(&s.output, at);
+        if let Some(mut fb) = s.feedback.take() {
+            use smithay::reexports::wayland_protocols::wp::presentation_time::server::wp_presentation_feedback::Kind;
+            // The same moment on the clock programs are told of. (A driver without times: now.)
+            let clock_at = std::time::Duration::from(clock_now) + at.saturating_duration_since(now) - now.saturating_duration_since(at);
+            let known = if at == now { Kind::Vsync } else { Kind::Vsync | Kind::HwClock | Kind::HwCompletion };
+            fb.presented::<_, smithay::utils::Monotonic>(clock_at, crate::clock::refresh(&s.output), meta.map_or(0, |m| m.sequence as u64), known);
         }
         s.pending = false;
-        s.last_vblank = Some(Instant::now());
         self.udev_render_if_needed();
+    }
+
+    /// Keeps `feedback` until the frame just queued for `output` is seen; back if none is on its way
+    /// (a virtual output, a frame that couldn't be queued, another backend).
+    pub fn udev_feedback_later(&mut self, output: &Output, feedback: OutputPresentationFeedback) -> Option<OutputPresentationFeedback> {
+        if let Backend::Udev(u) = &mut self.backend {
+            if let Some(s) = u.surfaces.values_mut().find(|s| s.pending && &s.output == output) {
+                s.feedback = Some(feedback);
+                return None;
+            }
+        }
+        Some(feedback)
     }
 
     pub fn udev_render_if_needed(&mut self) {
@@ -789,23 +817,33 @@ impl State {
         // nothing: a motion off screen, or one that didn't change a pixel)
         // a timer at that vblank's time does, instead of every loop wake-up
         // composing again unpaced.
-        if self.wm.is_moving() {
+        // Likewise what was asked for while that frame was made (a canvas
+        // damaged by its own paint, a glass switch still fading): if the
+        // frame drew nothing there is no vblank to bring it, and it would
+        // stand until some input woke the loop. Not while every output is off.
+        let lit = match &self.backend {
+            Backend::Udev(u) => u.surfaces.values().any(|s| !self.output_power.is_off(&s.output)),
+            _ => false,
+        };
+        if self.wm.is_moving() || (self.needs_redraw && lit) {
             self.arm_anim_timer(present);
+        }
+        // A frame that failed is still owed (udev_render marked it).
+        if lit && self.udev_frame_owed() {
+            self.arm_anim_timer(Instant::now() + std::time::Duration::from_millis(50));
         }
     }
 
-    /// The time the next vblank is due on the primary output (or any, else
-    /// one refresh from now): when a frame queued now is presented.
+    /// An output that could draw now and wasn't given what it owes.
+    fn udev_frame_owed(&self) -> bool {
+        let Backend::Udev(u) = &self.backend else { return false };
+        u.surfaces.values().any(|s| !s.pending && s.dirty != Dirty::No && !self.output_power.is_off(&s.output))
+    }
+
+    /// When a frame queued now is seen on the main monitor.
     fn udev_present_time(&self) -> Instant {
         let now = Instant::now();
-        let interval = self.frame_interval();
-        let Backend::Udev(u) = &self.backend else { return now + interval };
-        let primary = self.primary_output();
-        let last = match self.virtual_outputs.iter().find(|v| Some(&v.output) == primary) {
-            Some(v) => v.last,
-            None => u.surfaces.values().find(|s| Some(&s.output) == primary).or_else(|| u.surfaces.values().next()).and_then(|s| s.last_vblank),
-        };
-        now + next_vblank_in(last, interval, now)
+        self.primary_output().map_or_else(|| now + self.frame_interval(), |o| crate::clock::next(o, now))
     }
 
     /// Wakes the loop at `at` for a motion's next step, unless a queued
@@ -826,6 +864,7 @@ impl State {
     }
 
     fn udev_render(&mut self, id: SurfaceId) {
+        let _at = crate::crash::drawing();
         // Canvases damaged since the last frame, painted first (once: the
         // next output's call finds nothing pending).
         self.plugin_paint_canvases();
@@ -858,22 +897,42 @@ impl State {
         let elements = compose(renderer, fx, wm, cursors, input);
         let _ = renderer.with_context(|_| crate::render::gputime::stage(crate::render::gputime::Bucket::Effects));
         let t_compose = t0.elapsed();
-        let rendered = match s.drm_output.render_frame(renderer, &elements, CLEAR_COLOR, FrameFlags::DEFAULT) {
-            Ok(res) => !res.is_empty,
+        // Under a full-screen window only its black: the monitor shows black by itself where there is
+        // nothing, so the window is all there is. Alone, its buffer may have any format the monitor
+        // reads (over it we'd have to draw in our own, a frame's switch each time).
+        let (cover, any) = match fx.cover(&output) {
+            Some(c) => (Some((c.backed, c.over)), if c.over == 0 { FrameFlags::ALLOW_PRIMARY_PLANE_SCANOUT_ANY } else { FrameFlags::empty() }),
+            None => (None, FrameFlags::empty()),
+        };
+        let (shown, clear) = match cover {
+            Some((true, _)) => (&elements[..elements.len() - 1], [0.0, 0.0, 0.0, 1.0]),
+            _ => (&elements[..], CLEAR_COLOR),
+        };
+        let mut how = None;
+        let rendered = match s.drm_output.render_frame(renderer, shown, clear, FrameFlags::DEFAULT | any) {
+            Ok(res) => {
+                how = cover.map(|(_, over)| shown_how(&res, &shown[..fx.pointer_elements(&output).min(shown.len())], over));
+                !res.is_empty
+            }
             Err(err) => {
                 tracing::warn!("render_frame: {err:?}");
+                s.dirty = Dirty::Full;
                 false
             }
         };
         if rendered {
-            match s.drm_output.queue_frame(None) {
+            match s.drm_output.queue_frame(()) {
                 Ok(()) => s.pending = true,
-                Err(err) => tracing::warn!("queue_frame: {err:?}"),
+                Err(err) => {
+                    tracing::warn!("queue_frame: {err:?}");
+                    s.dirty = Dirty::Full;
+                }
             }
         }
         let _ = renderer.with_context(|_| crate::render::gputime::stage(crate::render::gputime::Bucket::Render));
         let t_submit = t0.elapsed();
-        screencopy.serve(renderer, &output, &elements, rendered, now);
+        let redacted = crate::render::compose_redacted(renderer, fx, wm, cursors, input, screencopy.wants(&output, rendered, now));
+        screencopy.serve(renderer, &output, redacted.as_ref().unwrap_or(&elements), rendered, now);
         if primary {
             luminance.sample(renderer, &output, &elements, wm.is_moving());
         }
@@ -883,10 +942,12 @@ impl State {
             crate::render::gputime::frame_end(rendered);
         });
         self.stats.record_gpu(crate::render::gputime::take());
+        self.udev_tell_formats(id);
         let cpu = t0.elapsed();
         if rendered {
             let rim = self.fx.rim_time;
             self.stats.record_stages(t_compose, t_submit - t_compose, cpu - t_submit, rim);
+            self.count_covered(&output, how);
             self.post_frame(&output, cpu);
             return;
         }
@@ -897,14 +958,13 @@ impl State {
             // it, and only it, at the next vblank's time, so it can't spin
             // us and the apps drawing real frames keep the hardware's pace.
             // One timer per output; a real frame meanwhile answers instead.
-            let interval = self.frame_interval();
             let Backend::Udev(u) = &mut self.backend else { return };
             let Some(s) = u.surfaces.get_mut(&id) else { return };
             if s.idle_timer {
                 return;
             }
             s.idle_timer = true;
-            let delay = next_vblank_in(s.last_vblank, interval, Instant::now());
+            let delay = crate::clock::idle(&output, Instant::now());
             let _ = self.loop_handle.insert_source(Timer::from_duration(delay), move |_, _, state: &mut State| {
                 if let Backend::Udev(u) = &mut state.backend {
                     if let Some(s) = u.surfaces.get_mut(&id) {
@@ -918,7 +978,84 @@ impl State {
     }
 }
 
+/// How a covered monitor's frame got there; `pointer`: the pointer's elements in it.
+fn shown_how<B: smithay::backend::allocator::Buffer, F: smithay::backend::drm::Framebuffer>(res: &RenderFrameResult<'_, B, F, OutputElement>, pointer: &[OutputElement], over: usize) -> Shown {
+    if matches!(res.primary_element, PrimaryPlaneElement::Element(_)) {
+        return Shown::Direct;
+    }
+    if over > 0 {
+        return Shown::Over;
+    }
+    let drawn = |e: &OutputElement| matches!(res.states.element_render_state(e.id().clone()).map(|s| s.presentation_state), Some(Presented::Rendering { .. }));
+    if pointer.iter().any(drawn) {
+        return Shown::Pointer;
+    }
+    let why = |r: RenderingReason| res.states.states.values().any(|s| matches!(s.presentation_state, Presented::Rendering { reason: Some(x) } if x == r));
+    if why(RenderingReason::FormatUnsupported) {
+        Shown::Format
+    } else if why(RenderingReason::ScanoutFailed) {
+        Shown::Refused
+    } else {
+        Shown::Other
+    }
+}
+
 impl State {
+    /// The window that covers a monitor is told which formats and layouts that monitor can read by
+    /// itself (linux-dmabuf feedback: a first choice, the usual ones stay allowed), so that its next
+    /// buffers can be shown as they are; the one before it, that this is over.
+    fn udev_tell_formats(&mut self, id: SurfaceId) {
+        let Backend::Udev(u) = &self.backend else { return };
+        let Some(s) = u.surfaces.get(&id) else { return };
+        let now = self.fx.cover(&s.output).map(|c| c.window);
+        if now == s.told {
+            return;
+        }
+        let output = s.output.clone();
+        let usual = DmabufFeedbackBuilder::new(u.render_node.dev_id(), u.renderer.as_ref().map(|r| r.dmabuf_formats()).unwrap_or_default()).build().ok();
+        let direct = self.udev_formats(id);
+        for (w, feedback) in [(s.told, usual), (now, direct)] {
+            if let (Some(w), Some(f)) = (w.and_then(|w| self.wm.get(w)), &feedback) {
+                w.window.send_dmabuf_feedback(&output, |_, _| Some(output.clone()), |_, _| f);
+            }
+        }
+        if let Backend::Udev(u) = &mut self.backend {
+            if let Some(s) = u.surfaces.get_mut(&id) {
+                s.told = now;
+            }
+        }
+    }
+
+    /// Every format we can draw from, those this monitor reads itself first. None: a monitor on
+    /// another card than the one that draws (it can't read these buffers).
+    fn udev_formats(&self, id: SurfaceId) -> Option<DmabufFeedback> {
+        let Backend::Udev(u) = &self.backend else { return None };
+        let (s, r) = (u.surfaces.get(&id).filter(|_| id.0 == u.primary)?, u.renderer.as_ref()?);
+        let ours = r.dmabuf_formats();
+        let (card, reads) = s.drm_output.with_compositor(|c| (c.surface().device_fd().dev_id().ok(), c.surface().plane_info().formats.clone()));
+        let both: Vec<_> = reads.iter().copied().filter(|f| ours.contains(f)).collect();
+        if both.is_empty() {
+            return None;
+        }
+        DmabufFeedbackBuilder::new(u.render_node.dev_id(), ours).add_preference_tranche(card?, Some(TrancheFlags::Scanout), both).build().ok()
+    }
+
+    /// The same for a surface that asks for it only now (DmabufHandler::new_surface_feedback). smithay calls this
+    /// with that surface locked (a plain mutex): asking it anything about the surface here (get_parent, with_states)
+    /// waits for ourselves for ever. So only the window's own surface is known; for any other the whole window is
+    /// told again with its next frame. (The lookup comes before the backend, so that headless tests run it.)
+    pub fn surface_formats(&mut self, surface: &WlSurface) -> Option<DmabufFeedback> {
+        let covers = |o: &Output| self.fx.cover(o).and_then(|c| self.wm.get(c.window)).is_some_and(|w| w.toplevel().wl_surface() == surface);
+        let output = self.outputs.iter().find(|o| covers(o)).cloned();
+        let Backend::Udev(u) = &mut self.backend else { return None };
+        let Some(output) = output else {
+            u.surfaces.values_mut().for_each(|s| s.told = None);
+            return None;
+        };
+        let id = *u.surfaces.iter().find(|(_, s)| s.output == output)?.0;
+        self.udev_formats(id)
+    }
+
     /// The plugin's colour ramp into every output's hardware gamma LUT (the
     /// original's set_color_adjustment); kept for outputs connected later
     /// and VT returns. No render fallback: a full-screen colour pass every
@@ -1043,26 +1180,10 @@ impl State {
     }
 }
 
-/// How long until the next vblank, from the last one seen and the refresh
-/// interval (a whole interval when there's no vblank yet, or it's too old
-/// to trust the phase).
-fn next_vblank_in(last: Option<Instant>, interval: std::time::Duration, now: Instant) -> std::time::Duration {
-    let Some(last) = last.filter(|_| !interval.is_zero()) else { return interval };
-    let since = now.saturating_duration_since(last);
-    if since > std::time::Duration::from_secs(2) {
-        return interval;
-    }
-    let into = std::time::Duration::from_nanos((since.as_nanos() % interval.as_nanos()) as u64);
-    // Too close to the boundary to make it: the one after.
-    let left = interval - into;
-    if left < std::time::Duration::from_micros(500) { left + interval } else { left }
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{card_connectors, ctm_entry, next_vblank_in, resample};
+    use super::{card_connectors, ctm_entry, resample};
     use crate::state::saturation_matrix;
-    use std::time::{Duration, Instant};
 
     #[test]
     fn ctm_entries_are_s31_32_sign_magnitude() {
@@ -1089,23 +1210,6 @@ mod tests {
         // 200: pure red gets more red and loses some green/blue (clipped by the hardware).
         let vivid = saturation_matrix(200).unwrap();
         assert!(vivid[0] > 1.0 && vivid[3] < 0.0 && vivid[6] < 0.0);
-    }
-
-    #[test]
-    fn idle_callbacks_keep_vblank_phase() {
-        let iv = Duration::from_micros(16_667);
-        let t0 = Instant::now();
-        assert_eq!(next_vblank_in(None, iv, t0), iv);
-        // 5 ms after a vblank: the rest of the interval.
-        assert_eq!(next_vblank_in(Some(t0), iv, t0 + Duration::from_millis(5)), iv - Duration::from_millis(5));
-        // Two and a bit intervals later: still on the grid.
-        let at = t0 + iv * 2 + Duration::from_millis(3);
-        assert_eq!(next_vblank_in(Some(t0), iv, at), iv - Duration::from_millis(3));
-        // Right on the boundary: the next one.
-        let edge = t0 + iv - Duration::from_micros(100);
-        assert_eq!(next_vblank_in(Some(t0), iv, edge), Duration::from_micros(100) + iv);
-        // Stale: a whole interval.
-        assert_eq!(next_vblank_in(Some(t0), iv, t0 + Duration::from_secs(5)), iv);
     }
 
     /// card1 and card10 aren't mixed up; a card with no connectors, one with

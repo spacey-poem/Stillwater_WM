@@ -1,4 +1,5 @@
 #include "net_usage.hpp"
+#include "plugins/net_name.hpp"
 #include "util/icons.hpp"
 #include "util/json.hpp"
 
@@ -342,6 +343,7 @@ void NetUsage::run() {
     loadJsonIfChanged(true);
     int sock = connectSocket();
     if (sock >= 0) available_ = true;
+    broker_.open();
     publish();
 
     std::string buf;
@@ -354,19 +356,18 @@ void NetUsage::run() {
             writeClearedJson();
             publish();
         }
-        if (sock < 0) {
+        if (sock < 0 || broker_.fd() < 0) {
             const uint64_t now = monoMsNow();
             if (now - lastRetry >= 10000) {
                 lastRetry = now;
-                sock = connectSocket();
-                if (sock >= 0) { available_ = true; publish(); }
+                broker_.open();
+                if (sock < 0 && (sock = connectSocket()) >= 0) { available_ = true; publish(); }
             }
         }
         const bool moreIcons = resolveSomeIcons(4);
-        pollfd fds[2] = {{wakeFd_, POLLIN, 0}, {sock, short(POLLIN | POLLERR | POLLHUP), 0}};
-        const int nfds = sock >= 0 ? 2 : 1;
+        pollfd fds[3] = {{wakeFd_, POLLIN, 0}, {sock, short(POLLIN | POLLERR | POLLHUP), 0}, {broker_.fd(), POLLIN, 0}};  // (-1: not looked at)
         const int timeoutMs = moreIcons ? 10 : (sock >= 0 ? 5000 : 10000);
-        while (poll(fds, nfds, timeoutMs) < 0 && errno == EINTR) {}
+        while (poll(fds, 3, timeoutMs) < 0 && errno == EINTR) {}
         if (stop_) break;
         if (fds[0].revents & POLLIN) {
             uint64_t n;
@@ -376,6 +377,8 @@ void NetUsage::run() {
             writeClearedJson();
             publish();
         }
+        if (fds[2].revents && !broker_.read(brokered_)) lastRetry = monoMsNow() - 9000;  // it went: again in a second
+        if (brokered_.size() > 16384) brokered_.clear();  // nobody sweeps: no counter
         if (sock >= 0 && (fds[1].revents & (POLLIN | POLLERR | POLLHUP | POLLNVAL))) {
             readSocket(sock, buf, pending);
         }
@@ -387,6 +390,27 @@ void NetUsage::run() {
         }
     }
     if (sock >= 0) close(sock);
+    broker_.close();
+}
+
+void NetUsage::count(const Owner &o, double rx, double tx, std::map<std::string, std::pair<double, double>> &moved) {
+    auto &m = moved[o.key];
+    m.first += rx;
+    m.second += tx;
+
+    auto &t = sessionToday_[o.key];
+    if (t.key.empty()) {
+        t.key = o.key;
+        t.name = o.name;
+        t.appId = o.appId;
+        t.iconName = o.iconName;
+        const std::string ck = !o.appId.empty() ? o.appId : o.iconName;
+        if (auto it = iconPathCache_.find(ck); it != iconPathCache_.end()) t.iconPath = it->second;
+    }
+    t.rx += rx;
+    t.tx += tx;
+
+    if (active_.find(o.key) == active_.end()) active_[o.key] = {o.key, o.name, o.appId, o.iconName, 0, 0};
 }
 
 void NetUsage::onSwept(const std::vector<Delta> &deltas, int intervalMs) {
@@ -399,27 +423,20 @@ void NetUsage::onSwept(const std::vector<Delta> &deltas, int intervalMs) {
     const double seconds = std::max(intervalMs, 1) / 1000.0;
     std::map<std::string, std::pair<double, double>> moved;
     for (const Delta &d : deltas) {
+        if (d.pid == broker_.pid()) continue;
         const Owner o = ownerFor(d);
         if (d.gone) pids_.erase(d.pid);
-        auto &m = moved[o.key];
-        m.first += double(d.rx);
-        m.second += double(d.tx);
-
-        auto &t = sessionToday_[o.key];
-        if (t.key.empty()) {
-            t.key = o.key;
-            t.name = o.name;
-            t.appId = o.appId;
-            t.iconName = o.iconName;
-            const std::string ck = !o.appId.empty() ? o.appId : o.iconName;
-            if (auto it = iconPathCache_.find(ck); it != iconPathCache_.end()) t.iconPath = it->second;
+        count(o, double(d.rx), double(d.tx), moved);
+    }
+    const auto through = std::move(brokered_);
+    brokered_.clear();
+    for (const auto &b : through) {
+        Owner &o = brokeredBy_[b.who];
+        if (o.key.empty()) {
+            const auto n = stillwater::plugins::netName(b.who);
+            o = {n.key, n.name, n.appId, n.icon};
         }
-        t.rx += double(d.rx);
-        t.tx += double(d.tx);
-
-        if (active_.find(o.key) == active_.end()) {
-            active_[o.key] = {o.key, o.name, o.appId, o.iconName, 0, 0};
-        }
+        count(o, double(b.down), double(b.up), moved);
     }
     rxRate_ = txRate_ = 0;
     for (auto it = active_.begin(); it != active_.end();) {
@@ -646,6 +663,10 @@ NetUsage::Owner NetUsage::ownerFor(const Delta &d) {
     } else {
         const std::string comm = d.comm.empty() ? "unknown" : d.comm;
         out = {"proc:" + comm, titleCap(comm), "", comm};
+        if (comm == "stillwater-netd") {  // the broker's, not watched just now
+            const auto n = stillwater::plugins::netName({});
+            out = {n.key, n.name, n.appId, n.icon};
+        }
     }
     pids_[d.pid] = {out, nowMs};
     return out;

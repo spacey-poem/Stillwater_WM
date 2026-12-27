@@ -1,0 +1,42 @@
+{
+  "id": "dev.stillwater.lang.fr-fr",
+  "name": "French (France)",
+  "version": "1.0.0",
+  "sdk": "1",
+  "author": "Stillwater",
+  "description": "French as a full language pack: its own words, spelling dictionary and autocorrect, an AZERTY keyboard, and the interface's texts.",
+  "parts": {
+    "corrector": "corrector.wasm"
+  },
+  "contributes": {
+    "languages": [
+      {
+        "locale": "fr_FR",
+        "nativeName": "Français (France)",
+        "direction": "ltr",
+        "ui": {
+          "catalog": "assets/ui/fr_FR.json"
+        },
+        "inputs": [
+          {
+            "id": "fr-azerty",
+            "title": "Français",
+            "badge": "FR",
+            "xkb": {
+              "layout": "fr",
+              "variant": ""
+            },
+            "ime": {
+              "kind": "none"
+            },
+            "autocorrect": {
+              "kind": "wasm",
+              "keyboard": "assets/keyboard.json",
+              "rules": "assets/rules.json"
+            }
+          }
+        ]
+      }
+    ]
+  }
+}

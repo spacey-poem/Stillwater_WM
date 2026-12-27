@@ -1,0 +1,19 @@
+# Weathervane: an app part that runs in the background and publishes a feed (docs/apps.md "Running in the
+# background"). Build it with ./build.sh (the SDK's scripts/build-app.sh).
+[package]
+name = "weathervane"
+version = "1.0.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+wit-bindgen = "0.64"
+
+[profile.release]
+opt-level = "s"
+panic = "abort"
+
+[workspace]

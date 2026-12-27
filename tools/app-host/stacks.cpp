@@ -1,15 +1,23 @@
-// stacks.wit: stacks of the app's own files, shown in Files (tools/files-neo/app_stacks.*).
+// stacks.wit: stacks of the app's own files, shown in Files (tools/files-neo/stacks.*, stacks_ui.cpp).
 //
 // Publishing: the app's stacks go to $XDG_RUNTIME_DIR/stillwater/app-stacks/<package>.json, which
 // Files reads. A stack lists paths in the app's storage; Files opens that storage itself (it is
-// one of the storage daemon's clients), so nothing here hands out a path or a descriptor.
+// one of the storage daemon's clients), so nothing here hands out a descriptor. Items that are no
+// storage files (handed over, or the package's own) are said by where they are. The file goes with
+// this process; "pid" says whose it was after a crash.
 //
 // Offers: Files runs `stillwater-app <package> <app> --offer <stack> --files PATH...`. Each path
 // becomes an opened file (folders.hpp) and the app gets `--offer <stack> --files <id>...`. Its
 // answers (stacks.answer) go back, once every file is answered or after 30 s, one line per path in
 // the order given: "<index>\t<1 taken | 0 turned down>\t<reason>\n". They go to the process that
-// handed the start over (main.cpp keeps its connection open for them), or at a first start to
-// this process's own stdout, which main.cpp set aside for them (offerReplyFd).
+// handed the start over (main.cpp keeps its connection open for them).
+//
+// Editing in another app: Files copies the item into a folder of its own (stack-edits/<package>/<n>/
+// under $XDG_RUNTIME_DIR/stillwater or ~/.cache/stillwater) and says so here, before it starts the
+// other app: `--stack edit <stack> <key> COPY`. This process keeps the item out (the app is told, and
+// kept running) until `--stack done|discard|closed <stack> <key>`; closed: the other app has ended.
+// Replies: "1\t" done, "0\t<reason>" refused, "2\t" still at it. Any program of the account can say
+// these, but none gets anything of the app's by it: the reading is Files'.
 #include "app.hpp"
 #include "util/json.hpp"
 
@@ -18,6 +26,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
+#include <filesystem>
 #include <sstream>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -28,6 +37,9 @@ namespace {
 
 constexpr uint64_t kOfferMs = 30000;
 constexpr size_t kMaxStacks = 16;
+constexpr size_t kMaxEdits = 64;
+// An editor that ended this soon with nothing changed only handed the file to one that was running.
+constexpr uint64_t kHandedOnMs = 10000;
 
 swr_str S(const std::string &s) { return {s.data(), s.size()}; }
 
@@ -60,6 +72,30 @@ void writeAll(int fd, const std::string &s) {
     }
 }
 
+// The copy as it was handed out, to tell whether it was changed.
+std::string stampOfCopy(const std::string &path) {
+    struct stat st;
+    if (::stat(path.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) return {};
+    return std::to_string(st.st_ino) + " " + std::to_string(st.st_size) + " " + std::to_string(st.st_mtim.tv_sec) + "." + std::to_string(st.st_mtim.tv_nsec);
+}
+
+// COPY is <base>/stillwater/stack-edits/<package>/<n>/<name>: its folder is this process's to remove.
+bool isEditCopy(const std::string &path, const std::string &pkg) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    const fs::path real = fs::canonical(path, ec);
+    if (ec || real != fs::path(path)) return false;
+    const fs::path base = real.parent_path().parent_path().parent_path();
+    if (real.parent_path().parent_path().filename() != pkg) return false;
+    const char *rt = std::getenv("XDG_RUNTIME_DIR"), *cache = std::getenv("XDG_CACHE_HOME"), *home = std::getenv("HOME");
+    for (const std::string &b : {rt ? std::string(rt) : std::string(), cache && *cache ? std::string(cache) : home ? std::string(home) + "/.cache" : std::string()}) {
+        if (b.empty()) continue;
+        const fs::path want = fs::canonical(b + "/stillwater/stack-edits", ec);
+        if (!ec && want == base) return true;
+    }
+    return false;
+}
+
 }  // namespace
 
 std::string App::stacksFile() const {
@@ -67,36 +103,33 @@ std::string App::stacksFile() const {
     return dir.empty() ? std::string() : dir + "/" + pkg_.manifest.id + ".json";
 }
 
-// What an earlier run published stays (the files are still in the storage): read it once.
-void App::readStacks() {
-    if (stacksRead_) return;
-    stacksRead_ = true;
-    const std::string path = stacksFile();
-    if (path.empty()) return;
-    std::string text;
-    if (FILE *f = std::fopen(path.c_str(), "re")) {
-        char buf[65536];
-        for (size_t n; (n = std::fread(buf, 1, sizeof buf, f)) > 0;) text.append(buf, n);
-        std::fclose(f);
-    }
-    const stillwater::json::Value v = stillwater::json::parse(text);
-    const stillwater::json::Value *list = v.get("stacks");
-    if (!list) return;
-    for (const auto &s : list->a) {
-        StackPub p;
-        p.id = s.str("id");
-        p.title = s.str("title");
-        if (const auto *acc = s.get("accepts"))
-            for (const auto &a : acc->a) p.accepts.push_back(a.s);
-        if (const auto *items = s.get("items"))
-            for (const auto &it : items->a) p.items.push_back({it.str("path"), it.str("name")});
-        if (!p.id.empty() && stacks_.size() < kMaxStacks) stacks_.push_back(std::move(p));
-    }
+// Nothing of an earlier run that crashed, and nothing left behind.
+void App::clearStacks() {
+    if (const std::string path = stacksFile(); !path.empty()) ::unlink(path.c_str());
+    for (const Edit &e : edits_)  // a changed copy is the person's work: it stays where it is
+        if (stampOfCopy(e.copy) == e.stamp) dropCopy(e);
+        else log(2, "ended while “" + e.item.name + "” was being edited elsewhere: the changed file is " + e.copy);
+    edits_.clear();
+}
+
+void App::dropCopy(const Edit &e) {
+    std::error_code ec;
+    std::filesystem::remove_all(std::filesystem::path(e.copy).parent_path(), ec);
+}
+
+App::Edit *App::editOf(const std::string &stack, const std::string &key) {
+    for (Edit &e : edits_)
+        if (e.stack == stack && e.item.key == key) return &e;
+    return nullptr;
 }
 
 void App::writeStacks() {
     const std::string path = stacksFile();
     if (path.empty()) return;
+    // One taken out by the app stays while something of it is being edited.
+    std::erase_if(stacks_, [&](const StackPub &s) {
+        return s.withdrawn && std::none_of(edits_.begin(), edits_.end(), [&](const Edit &e) { return e.stack == s.id; });
+    });
     if (stacks_.empty()) {
         ::unlink(path.c_str());
         return;
@@ -105,7 +138,7 @@ void App::writeStacks() {
     // The app Files starts for an offer: the one running (set before init), else the package's first.
     const std::string app = currentApp.empty() && !pkg_.manifest.apps.empty() ? pkg_.manifest.apps.front().id : currentApp;
     const auto *decl = pkg_.manifest.app(app);
-    std::string o = "{\n  \"version\": 1,\n  \"package\": " + quote(pkg_.manifest.id) + ",\n  \"app\": " + quote(app) +
+    std::string o = "{\n  \"version\": 1,\n  \"pid\": " + std::to_string(::getpid()) + ",\n  \"package\": " + quote(pkg_.manifest.id) + ",\n  \"app\": " + quote(app) +
                     ",\n  \"name\": " + quote(decl && !decl->title.empty() ? decl->title : pkg_.manifest.name) +
                     ",\n  \"icon\": " + quote(decl ? decl->icon : std::string()) + ",\n  \"stacks\": [";
     for (size_t i = 0; i < stacks_.size(); ++i) {
@@ -114,8 +147,20 @@ void App::writeStacks() {
         o += "\"id\": " + quote(s.id) + ", \"title\": " + quote(s.title) + ", \"accepts\": [";
         for (size_t k = 0; k < s.accepts.size(); ++k) o += (k ? ", " : "") + quote(s.accepts[k]);
         o += "],\n      \"items\": [";
-        for (size_t k = 0; k < s.items.size(); ++k)
-            o += std::string(k ? ",\n        " : "\n        ") + "{\"path\": " + quote(s.items[k].first) + ", \"name\": " + quote(s.items[k].second) + "}";
+        std::vector<const SourcePub *> items;
+        for (const SourcePub &it : s.items) items.push_back(&it);
+        for (const Edit &e : edits_)  // out, and the app dropped it meanwhile: still there to finish or discard
+            if (e.stack == s.id && std::none_of(s.items.begin(), s.items.end(), [&](const SourcePub &it) { return it.key == e.item.key; })) items.push_back(&e.item);
+        for (size_t k = 0; k < items.size(); ++k) {
+            const SourcePub &it = *items[k];
+            o += k ? ",\n        {" : "\n        {";
+            if (it.folder == kAppFolder) o += "\"path\": " + quote(it.path);
+            else o += "\"file\": " + quote(it.folder == "package" ? pkg_.dir + "/assets/" + it.path : folders ? folders->openedPath(it.folder) : std::string());
+            o += ", \"name\": " + quote(it.name);
+            if (!it.key.empty()) o += ", \"key\": " + quote(it.key) + ", \"editable\": " + (it.editable ? "true" : "false");
+            if (const Edit *e = it.key.empty() ? nullptr : editOf(s.id, it.key)) o += ", \"editing\": true, \"why\": " + quote(e->why);
+            o += "}";
+        }
         o += "]}";
     }
     o += "\n  ]\n}\n";
@@ -142,19 +187,27 @@ int32_t App::stacksCall(uint32_t op, swr_bytes data, swr_out *err) {
         for (std::string l; std::getline(in, l);) lines.push_back(l);
     }
     switch (op) {
-    case SWR_STACK_PUBLISH: {
+    case SWR_STACK_PUBLISH:
+    case SWR_STACK_PUBLISH_LIBRARY: {
         if (lines.size() < 3) return fail("bad stack");
-        readStacks();
         StackPub p;
         p.id = lines[0];
         p.title = lines[1];
         std::stringstream acc(lines[2]);
         for (std::string a; acc >> a;) p.accepts.push_back(a);
         for (size_t i = 3; i < lines.size(); ++i) {
-            const size_t tab = lines[i].find('\t');
-            std::string path = lines[i].substr(0, tab), name = tab == std::string::npos ? std::string() : lines[i].substr(tab + 1);
-            if (!storagePath(path)) return fail("not a path in the app's storage: " + path);
-            p.items.emplace_back(std::move(path), std::move(name));
+            std::vector<std::string> f;
+            std::stringstream in(lines[i]);
+            for (std::string part; std::getline(in, part, '\t');) f.push_back(part);
+            f.resize(op == SWR_STACK_PUBLISH ? 2 : 5);
+            SourcePub it;
+            if (op == SWR_STACK_PUBLISH) it.folder = kAppFolder, it.path = f[0], it.name = f[1];
+            else it.key = f[0], it.folder = f[1], it.path = f[2], it.editable = f[3] == "1", it.name = f[4];
+            const bool opened = it.folder.rfind("opened:", 0) == 0;
+            if (opened ? !it.path.empty() || !folders || folders->openedPath(it.folder).empty() : it.folder != kAppFolder && it.folder != "package")
+                return fail("not a folder a stack's item can be in: " + it.folder);
+            if (!opened && !storagePath(it.path)) return fail(std::string("not a path in the app's ") + (it.folder == "package" ? "package: " : "storage: ") + it.path);
+            p.items.push_back(std::move(it));
         }
         auto it = std::find_if(stacks_.begin(), stacks_.end(), [&](const StackPub &s) { return s.id == p.id; });
         if (it != stacks_.end()) *it = std::move(p);
@@ -163,16 +216,23 @@ int32_t App::stacksCall(uint32_t op, swr_bytes data, swr_out *err) {
         writeStacks();
         return 0;
     }
-    case SWR_STACK_WITHDRAW: {
-        readStacks();
-        const auto n = stacks_.size();
-        stacks_.erase(std::remove_if(stacks_.begin(), stacks_.end(), [&](const StackPub &s) { return s.id == text; }), stacks_.end());
-        if (stacks_.size() != n) writeStacks();
+    case SWR_STACK_WITHDRAW:
+        for (StackPub &s : stacks_)
+            if (s.id == text) s.withdrawn = true, s.items.clear(), s.accepts.clear();
+        writeStacks();
         return 0;
-    }
     case SWR_STACK_ANSWER: {
         if (lines.size() < 2) return fail("bad answer");
         const std::string reason = lines.size() > 2 ? lines[2] : std::string();
+        for (size_t i = 0; i < edits_.size(); ++i)
+            if (Edit &e = edits_[i]; e.asked == lines[0]) {
+                if (lines[1] == "1") return endEdit(i, ""), 0;
+                e.asked.clear();
+                e.why = reason.empty() ? "turned down" : reason;
+                replyEdit(e, "0\t" + e.why);
+                writeStacks();
+                return 0;
+            }
         for (auto &o : offers_)
             for (size_t i = 0; i < o.ids.size(); ++i)
                 if (o.ids[i] == lines[0] && !o.answered[i]) {
@@ -184,6 +244,96 @@ int32_t App::stacksCall(uint32_t op, swr_bytes data, swr_out *err) {
     }
     default: return fail("unknown stacks call");
     }
+}
+
+// ---- an item edited in another app ----
+
+void App::replyEdit(Edit &e, const std::string &line) {
+    if (e.fd < 0) return;
+    writeAll(e.fd, line + "\n");
+    ::close(e.fd);
+    e.fd = -1;
+}
+
+// Back: the copy goes, the app hears it after the call it may be in (stackEvents).
+void App::endEdit(size_t i, const std::string &said) {
+    Edit e = std::move(edits_[i]);
+    edits_.erase(edits_.begin() + long(i));
+    dropCopy(e);
+    replyEdit(e, "1\t" + said);
+    stackSay_.push_back({"stacks:released", e.stack + "\t" + e.item.key});
+    writeStacks();
+}
+
+void App::stackEvents() {
+    while (!stackSay_.empty() && !dead_) {
+        const auto [key, text] = stackSay_.front();
+        stackSay_.erase(stackSay_.begin());
+        swr_value v{};
+        v.kind = SWR_VALUE_TEXT;
+        v.text = S(text);
+        call("setting-changed", [&] { return swr_plugin_setting_changed(p, S(key), &v); });
+        afterCall();
+    }
+}
+
+// "--stack <what> <stack> <key> [COPY]"; fd: whoever asked, for the reply.
+void App::stackAsked(const std::vector<std::string> &a, int fd) {
+    auto say = [&](const std::string &line) {
+        writeAll(fd, line + "\n");
+        ::close(fd);
+    };
+    if (a.size() < 4) return say("0\tbad request");
+    const std::string &what = a[1], &stack = a[2], &key = a[3];
+    Edit *e = editOf(stack, key);
+    if (what == "edit") {
+        if (e) return say("0\tIt is being edited already");
+        const auto s = std::find_if(stacks_.begin(), stacks_.end(), [&](const StackPub &x) { return x.id == stack; });
+        if (s == stacks_.end()) return say("0\tThat stack is gone");
+        const auto it = std::find_if(s->items.begin(), s->items.end(), [&](const SourcePub &x) { return x.key == key; });
+        if (it == s->items.end()) return say("0\tIt isn't in the app any more");
+        if (!it->editable) return say("0\tThe app doesn't take a changed version of it");
+        if (edits_.size() >= kMaxEdits) return say("0\tToo many are being edited already");
+        if (a.size() < 5 || !isEditCopy(a[4], pkg_.manifest.id)) return say("0\tbad request");
+        Edit n;
+        n.stack = stack, n.item = *it, n.copy = a[4], n.stamp = stampOfCopy(a[4]), n.since = nowMs();
+        edits_.push_back(std::move(n));
+        log(1, "out for editing: " + stack + " " + key);
+        writeStacks();
+        stackSay_.push_back({"stacks:edit", stack + "\t" + key});
+        stackEvents();
+        return say("1\t");
+    }
+    if (!e) return say("0\tIt isn't being edited");
+    const size_t at = size_t(e - edits_.data());
+    if (!e->asked.empty()) return say("2\t");  // the app is taking it in
+    if (what == "discard") {
+        e->fd = fd;
+        endEdit(at, "");
+    } else if (what == "done" || what == "closed") {
+        const std::string now = stampOfCopy(e->copy);
+        if (now == e->stamp) {
+            if (what == "closed" && nowMs() < e->since + kHandedOnMs) return say("2\t");
+            e->fd = fd;
+            endEdit(at, "unchanged");
+        } else {
+            std::string why = "The edited file is gone", id = now.empty() || !folders ? std::string() : folders->addOpened(e->copy, why);
+            if (id.empty()) {
+                e->why = why;
+                writeStacks();
+                return say("0\t" + why);
+            }
+            log(1, "edited: " + stack + " " + key);
+            e->why.clear();
+            e->asked = id;
+            e->fd = fd;
+            e->deadline = nowMs() + kOfferMs;
+            stackSay_.push_back({"stacks:edited", stack + "\t" + key + "\t" + id});
+        }
+    } else {
+        return say("0\tbad request");
+    }
+    stackEvents();
 }
 
 // "--offer <stack> --files PATH...": the paths as opened files, the offer kept for its answers.
@@ -235,11 +385,15 @@ void App::offersDue(uint64_t now, bool all) {
         }
         offers_.erase(offers_.begin() + long(k));
     }
+    for (Edit &e : edits_)
+        if (e.fd >= 0 && (all || now >= e.deadline)) replyEdit(e, "2\t");  // whoever asked needn't wait on; the app may take its time
 }
 
 uint64_t App::nextOfferDue() const {
     uint64_t t = UINT64_MAX;
     for (const auto &o : offers_) t = std::min(t, o.deadline);
+    for (const auto &e : edits_)
+        if (e.fd >= 0) t = std::min(t, e.deadline);
     return t;
 }
 

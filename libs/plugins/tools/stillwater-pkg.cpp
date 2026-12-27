@@ -13,6 +13,7 @@
 //
 // Installing places the file and nothing else: the session sees it at once, and a package of
 // someone's own runs only once they turn it on (Settings > Plugins, which asks for its permissions).
+#include "plugins/downloads.hpp"
 #include "plugins/image.hpp"
 #include "plugins/lang_config.hpp"
 #include "plugins/package.hpp"
@@ -96,10 +97,13 @@ int info(const std::string &path) {
     std::printf("%s %s (%s)\n", m.name.c_str(), m.version.c_str(), m.id.c_str());
     std::printf("kind: %s, kept in %s\n", kindLabel(image::kindOf(path)),
                 image::folderFor(image::kindOf(path)).c_str());
-    std::printf("parts:%s%s%s%s%s\n", m.appPart.empty() ? "" : (" app=" + m.appPart).c_str(), m.shellPart.empty() ? "" : (" shell=" + m.shellPart).c_str(),
+    std::printf("parts:%s%s%s%s%s%s%s%s\n", m.appPart.empty() ? "" : (" app=" + m.appPart).c_str(), m.shellPart.empty() ? "" : (" shell=" + m.shellPart).c_str(),
                 m.settingsPart.empty() ? "" : (" settings-ui=" + m.settingsPart).c_str(),
                 m.imePart.empty() ? "" : (" ime=" + m.imePart).c_str(),
-                m.filesPart.empty() ? "" : (" files=" + m.filesPart).c_str());
+                m.filesPart.empty() ? "" : (" files=" + m.filesPart).c_str(),
+                m.lockPart.empty() ? "" : (" lock=" + m.lockPart).c_str(),
+                m.correctorPart.empty() ? "" : (" corrector=" + m.correctorPart).c_str(),
+                m.archivePart.empty() ? "" : (" archive=" + m.archivePart).c_str());
     if (!m.languages.empty()) {
         std::printf("languages:\n");
         for (const auto &l : m.languages) {
@@ -115,6 +119,14 @@ int info(const std::string &path) {
     }
     std::printf("permissions:");
     for (const std::string &p : permNames(m.permissions)) std::printf(" %s", p.c_str());
+    if (!m.publishes.empty()) {
+        std::printf("\npublishes:");
+        for (const std::string &k : m.publishes) std::printf(" %s", k.c_str());
+    }
+    for (const auto &d : m.downloads)
+        std::printf("\ndownload: %s, %.1f MB from %s, %s", d.title.c_str(), double(downloadBytes(d)) / (1024 * 1024), downloadHost(d).c_str(), d.license.c_str());
+    if (const std::string why = classConflict(m); !why.empty()) std::printf("\nclass: REFUSED: %s", why.c_str());
+    else std::printf("\nclass: %s", (m.permissions & kPermObserve) || !m.lockPart.empty() || hasImePart(m) || hasCorrector(m) ? "confined (told what it asks for, sends nothing)" : "not confined (told nothing about the desktop)");
     std::string key;
     if (!image::signer(path, idx, key, err)) std::printf("\nsignature: BROKEN: %s", err.c_str());
     else if (key.empty()) std::printf("\nsignature: none");
@@ -162,7 +174,8 @@ int initLang(const std::string &dir, const std::string &id, const std::string &l
         "            \"autocorrect\": {\n"
         "              \"freq\": \"ac/" + locale + ".freq\",\n"
         "              \"fixes\": \"ac/fixes.txt\",\n"
-        "              \"keyboard\": \"ac/keyboard.json\"\n"
+        "              \"keyboard\": \"ac/keyboard.json\",\n"
+        "              \"rules\": \"ac/rules.json\"\n"
         "            }\n"
         "          }\n"
         "        ]\n"
@@ -192,7 +205,8 @@ int initLang(const std::string &dir, const std::string &id, const std::string &l
         !writeFileAtomic(dir + "/ui/" + locale + ".json", uiCatalog) ||
         !writeFileAtomic(dir + "/ac/" + locale + ".freq", "# word\tcount\n") ||
         !writeFileAtomic(dir + "/ac/fixes.txt", "# typo\tcorrection\n") ||
-        !writeFileAtomic(dir + "/ac/keyboard.json", kbJson)) {
+        !writeFileAtomic(dir + "/ac/keyboard.json", kbJson) ||
+        !writeFileAtomic(dir + "/ac/rules.json", "{\n  \"abbreviations\": []\n}\n")) {
         return fail("could not write language pack scaffold into " + dir);
     }
     std::printf("Created language pack scaffold in %s\nPack with: stillwater-pkg pack %s %s.swlang\n",

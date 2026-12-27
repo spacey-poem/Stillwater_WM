@@ -252,7 +252,9 @@ bool App::keysEvent(const Event &e) {
         }
     } else if (e.under("kbd/sw/", &tail)) {
         if (tail.size() > 3 && tail.compare(tail.size() - 3, 3, "/sw") == 0) tail.resize(tail.size() - 3);
-        if (tail != "sticky_keys" && tail != "shift_caps" && tail != "games_keys_off" && tail != "game_workspace") return true;
+        if (tail != "sticky_keys" && tail != "shift_caps" && tail != "games_keys_off" && tail != "game_workspace" &&
+            tail != "float_containers" && tail != "float_on_top")
+            return true;
         setPointerPref(tail, pointerPref(tail) != 0 ? 0 : 1);
     } else if (e.under("kbd/game/add/", &tail) || e.under("kbd/game/remove/", &tail)) {
         const bool add = e.under("kbd/game/add/", nullptr);
@@ -380,7 +382,7 @@ void App::keys(float x, float &y, float w) {
         const bool canAdd = !g.last.empty() && std::find(g.apps.begin(), g.apps.end(), g.last) == g.apps.end();
         const float rowH = 52.f;
         const size_t rows = gamesOff ? g.apps.size() + g.detected.size() : 0;
-        card({x, y, w, 2 * kSw + 1 + float(rows) * rowH + (rows ? 9 : 0)});
+        card({x, y, w, 4 * kSw + 3 + float(rows) * rowH + (rows ? 9 : 0)});
         toggle("games_keys_off", stillwater::i18n::tr("settings.keys.gamesOff", "Turn off in games"),
                stillwater::i18n::tr("settings.keys.gamesOff.desc", "Plain keys while a game has the focus: no sticky modifiers, no Shift double tap"),
                "sports_esports");
@@ -388,6 +390,14 @@ void App::keys(float x, float &y, float w) {
         toggle("game_workspace", stillwater::i18n::tr("settings.keys.gameWorkspace", "Game workspace"),
                stillwater::i18n::tr("settings.keys.gameWorkspace.desc", "A game gets its own workspace, Super+-; in it only workspace keys work"),
                "videogame_asset");
+        divide();
+        toggle("float_containers", stillwater::i18n::tr("settings.keys.floatContainers", "Floating containers"),
+               stillwater::i18n::tr("settings.keys.floatContainers.desc", "Floating apps like the scratchpad get their own icon on the bar, between running and minimized windows"),
+               "picture_in_picture_alt");
+        divide();
+        toggle("float_on_top", stillwater::i18n::tr("settings.keys.floatOnTop", "Float always-on-top windows"),
+               stillwater::i18n::tr("settings.keys.floatOnTop.desc", "Small X11 windows that stay on top, like a call's video, open in a container"),
+               "vertical_align_top");
         if (rows) {
             divide();
             y += 4;
@@ -483,6 +493,7 @@ void App::keysOverlay() {
     KeySetter &s = keySetter_;
     const float W = float(wl_.width), H = float(wl_.height);
 
+    const Ui::Group told(ui_, "keys/dialog", kit::Role::Dialog);
     const Box scrim{0, 0, W, H};
     const float a = ui_.ease("keys/overlay/scrim", 1.f, "standard", true);
     fill(ui_, scrim, 0, fade(P.scrim, (P.dark ? 0.65f : 0.40f) * a));
@@ -587,6 +598,7 @@ void App::keysOverlay() {
         keyCmdBox_ = b;
         rect(ui_, b, radiusSm, P.surface, focus_ == 6 ? 2.f : 1.f, focus_ == 6 ? P.primary : P.outlineVariant);
         ui_.hit("keys/cmd", b, radiusSm);
+        if (ui_.access()) ui_.describe("keys/cmd", b, accessOf(keyCmd_, "Command", focus_ == 6));
         const std::string full = keyCmd_.text.substr(0, keyCmd_.cursor) + (focus_ == 6 ? preedit_ : "") + keyCmd_.text.substr(keyCmd_.cursor);
         label(ui_, full.empty() ? "A command line, e.g. foot -e htop" : full, b.inset(14, 0), type::bodyMedium,
               full.empty() ? P.colorOnSurfaceVariant : P.colorOnSurface);

@@ -1,0 +1,7 @@
+# stillwater-display.service ended for good while its terminal was on the screen: the one `display try` was started from again.
+[Unit]
+Description=Back from Stillwater's display
+
+[Service]
+Type=oneshot
+ExecStart=@LIBEXECDIR@/stillwater/stillwater-system-setup display back

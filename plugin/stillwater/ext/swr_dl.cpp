@@ -2,7 +2,8 @@
 // hot-reloads, whether or not the runtime is installed; without it no plugin runs (ext::Host
 // says so). Each swr_* function here forwards to the library's own (generated from swr.h: keep
 // in step when swr.h grows). The library is linked -z nodelete, so it stays mapped when this
-// version of the interface layer goes; the next version's dlopen finds it loaded.
+// version of the interface layer goes; the next version's dlopen finds it loaded. If the file was
+// replaced since (an update), the next version opens the new one beside it: see freshPath.
 //
 // Where: $STILLWATER_WASM_LIB (developer builds only, MYSHELL_DEV_OVERRIDES; unless setuid), else the path the build recorded
 // (MYSHELL_WASM_LIB: install.sh's $PREFIX/lib/stillwater/libstillwater_wasm.so, a dev build's
@@ -10,9 +11,11 @@
 #include "ext/swr_dl.hpp"
 #include "stillwater/swr.h"
 
+#include <cstdint>
 #include <cstdlib>
 #include <dlfcn.h>
 #include <string>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #ifndef MYSHELL_WASM_LIB
@@ -25,12 +28,26 @@ std::string &why() {
     static std::string s;
     return s;
 }
+// The loader takes a library it has for the file asked for when the names are the same, even if another
+// file has the name now: after an update the old runtime would run on until the session ended, and refuse
+// plugins made for the new one. So the file's identity is spelled into its path, a "/" or a "/./" per bit:
+// the same file, the same spelling (and one loaded under another is found by its inode); a new file is new.
+std::string freshPath(const char *path) {
+    const std::string p = path ? path : "";
+    const size_t slash = p.rfind('/');
+    struct stat st{};
+    if (slash == std::string::npos || ::stat(path, &st) != 0) return p;
+    uint64_t v = uint64_t(st.st_ino) * 0x9E3779B97F4A7C15ull ^ uint64_t(st.st_mtim.tv_sec) * 0xC2B2AE3D27D4EB4Full ^ uint64_t(st.st_mtim.tv_nsec);
+    std::string o = p.substr(0, slash + 1);
+    for (int i = 0; i < 64; ++i, v >>= 1) o += v & 1 ? "./" : "/";
+    return o + p.substr(slash + 1);
+}
 void *handle() {
     static void *h = [] {
         std::string tried;
         auto open = [&](const char *path) -> void * {
             if (!path || !*path) return nullptr;
-            void *l = ::dlopen(path, RTLD_NOW | RTLD_LOCAL);
+            void *l = ::dlopen(freshPath(path).c_str(), RTLD_NOW | RTLD_LOCAL);
             if (!l) tried += std::string(tried.empty() ? "" : "; ") + ::dlerror();
             return l;
         };
@@ -381,6 +398,12 @@ swr_status swr_window_new(swr_plugin *p, swr_str window_id, swr_cookie surface, 
     return fwd_(p, window_id, surface, out);
 }
 
+swr_status swr_screen_new(swr_plugin *p, swr_str screen_id, swr_cookie surface, swr_obj *out) {
+    static const auto fwd_ = fn<decltype(&swr_screen_new)>("swr_screen_new");
+    if (!fwd_) return SWR_DEAD;
+    return fwd_(p, screen_id, surface, out);
+}
+
 swr_status swr_window_close_requested(swr_plugin *p, swr_obj window, int32_t *close) {
     static const auto fwd_ = fn<decltype(&swr_window_close_requested)>("swr_window_close_requested");
     if (!fwd_) return SWR_DEAD;
@@ -519,5 +542,59 @@ swr_status swr_files_settings_pages(swr_plugin *p, void (*cb)(void *ud, const sw
     static const auto fwd_ = fn<decltype(&swr_files_settings_pages)>("swr_files_settings_pages");
     if (!fwd_) return SWR_DEAD;
     return fwd_(p, cb, ud);
+}
+
+swr_status swr_archive_extensions(swr_plugin *p, void (*cb)(void *ud, const swr_str *exts, size_t n), void *ud) {
+    static const auto fwd_ = fn<decltype(&swr_archive_extensions)>("swr_archive_extensions");
+    if (!fwd_) return SWR_DEAD;
+    return fwd_(p, cb, ud);
+}
+
+swr_status swr_archive_open(swr_plugin *p, uint32_t handle, swr_str archive_name, swr_str password,
+                            void (*cb)(void *ud, const swr_archive_meta *meta), void *ud, swr_buf *err) {
+    static const auto fwd_ = fn<decltype(&swr_archive_open)>("swr_archive_open");
+    if (!fwd_) return SWR_DEAD;
+    return fwd_(p, handle, archive_name, password, cb, ud, err);
+}
+
+swr_status swr_archive_close(swr_plugin *p, uint32_t handle) {
+    static const auto fwd_ = fn<decltype(&swr_archive_close)>("swr_archive_close");
+    if (!fwd_) return SWR_DEAD;
+    return fwd_(p, handle);
+}
+
+swr_status swr_archive_list_dir(swr_plugin *p, uint32_t handle, swr_str inner_path, int32_t show_hidden,
+                                void (*cb)(void *ud, const swr_archive_entry *items, size_t n), void *ud, swr_buf *err) {
+    static const auto fwd_ = fn<decltype(&swr_archive_list_dir)>("swr_archive_list_dir");
+    if (!fwd_) return SWR_DEAD;
+    return fwd_(p, handle, inner_path, show_hidden, cb, ud, err);
+}
+
+swr_status swr_archive_peek_entry(swr_plugin *p, uint32_t handle, swr_str inner_path, uint32_t max_bytes,
+                                  swr_buf *out, swr_buf *err) {
+    static const auto fwd_ = fn<decltype(&swr_archive_peek_entry)>("swr_archive_peek_entry");
+    if (!fwd_) return SWR_DEAD;
+    return fwd_(p, handle, inner_path, max_bytes, out, err);
+}
+
+swr_status swr_archive_extract(swr_plugin *p, uint32_t handle, swr_str inner_path, uint32_t job,
+                               void (*cb)(void *ud, const swr_archive_job_result *res), void *ud) {
+    static const auto fwd_ = fn<decltype(&swr_archive_extract)>("swr_archive_extract");
+    if (!fwd_) return SWR_DEAD;
+    return fwd_(p, handle, inner_path, job, cb, ud);
+}
+
+swr_status swr_archive_verify(swr_plugin *p, uint32_t handle, uint32_t job,
+                              void (*cb)(void *ud, const swr_archive_job_result *res), void *ud) {
+    static const auto fwd_ = fn<decltype(&swr_archive_verify)>("swr_archive_verify");
+    if (!fwd_) return SWR_DEAD;
+    return fwd_(p, handle, job, cb, ud);
+}
+
+swr_status swr_archive_inspect(swr_plugin *p, uint32_t handle,
+                               void (*cb)(void *ud, const swr_inspector_doc *doc), void *ud, swr_buf *err) {
+    static const auto fwd_ = fn<decltype(&swr_archive_inspect)>("swr_archive_inspect");
+    if (!fwd_) return SWR_DEAD;
+    return fwd_(p, handle, cb, ud, err);
 }
 }  // extern "C"

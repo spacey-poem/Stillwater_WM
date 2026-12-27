@@ -1,0 +1,19 @@
+# The runtime test's lock screen (world `lock`): a screen, and what it is refused.
+# Built by ../run.sh for wasm32-unknown-unknown.
+[package]
+name = "swr-test-lock"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+wit-bindgen = "0.64"
+
+[profile.release]
+opt-level = "s"
+panic = "abort"
+
+[workspace]

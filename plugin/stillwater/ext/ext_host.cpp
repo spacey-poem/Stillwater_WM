@@ -5,10 +5,14 @@
 // running (wasmtime's store is in use). Callbacks that would call back in (refresh-face) queue the
 // work for a zero-delay timer, and call() refuses a nested call.
 #include "ext/ext_internal.hpp"
+#include "ext/ext_background.hpp"
 #include "ext/ext_bar.hpp"
 #include "ext/ext_popout.hpp"
+#include "ext/ext_system.hpp"
 #include "ext/swr_dl.hpp"
+#include "plugins/checked_code.hpp"
 #include "plugins/image.hpp"
+#include "plugins/storage_client.hpp"
 
 #include "stillwater/desktop_widget.hpp"
 #include "util/i18n.hpp"
@@ -22,9 +26,11 @@
 #include <chrono>
 #include <cctype>
 #include <cstring>
+#include <ctime>
 #include <fnmatch.h>
 #include <sstream>
 #include <sys/stat.h>
+#include <unistd.h>
 
 namespace stillwater::ext {
 
@@ -71,6 +77,12 @@ struct Host::Impl {
     int64_t enabledStamp = -1;
     std::string imagesStamp;  // imagesStamp(): an image added, replaced or removed
     std::set<std::pair<Instance *, std::string>> faceQueue;  // refresh-face, run after the call
+    Background background{env};           // app parts with no window
+    void syncAppFeeds();                 // what app parts published
+    std::vector<SystemAct> acts;         // system.act, done after the call
+    std::set<std::string> systemParts;   // changed: their readers are told after the call
+    void openPopout(Instance &inst, const plugins::BarWidgetDecl &decl, const ui::hero::Launch &from, bool atOnce = false);
+    std::set<std::string> feedsChanged;  // feed kinds whose readers are told after the call
     ms_handle deferTimer = 0;
     ms_handle frameTimer = 0;  // the surfaces that asked for a frame
     bool contributionsDirty = false;
@@ -82,8 +94,26 @@ struct Host::Impl {
     swr_host table{};
     // Keys: "<mods> <sym>" -> qualified command.
     std::map<std::pair<uint32_t, uint32_t>, std::string> keys;
+    uint32_t keysGen = 0;
     std::map<std::string, std::string> unbound;  // qualified -> why
     std::unique_ptr<Popout> popout;  // the bar widget popout, open or fading out
+    // Popouts coming out of the bar and going back in, drawn by the bar in force (manifest "popoutMotion",
+    // WasmBarView's flights). One going is only its last picture.
+    struct Pour {
+        ms_handle node = 0;
+        uint64_t key = 0;  // what it is (Host::pour)
+        PourSource src;
+        bool opening = false, landed = false;
+        uint64_t start = 0;
+        uint32_t ms = 0;
+        ms_rect box{}, tile{};
+    };
+    std::vector<Pour> pours;
+    ms_handle pourTimer = 0;
+    WasmBarView *barInForce() const;
+    bool pour(Popout &p, bool opening);
+    bool pour(uint64_t key, const PourSource &src, bool opening);
+    void pourTick();
     ui::PopoutFrame frame;           // the bar's latest (popoutFrame)
     bool framed = false;
     std::map<std::string, ui::hero::Launch> appOrigin;  // an app's xdg app id -> the button that last started it
@@ -103,6 +133,12 @@ struct Host::Impl {
         return nullptr;
     }
     void load(const plugins::Package &pkg);
+    // At the start: enabled packages whose shell part is still being compiled on the runtime's thread
+    // (the compositor's mustn't wait), loaded as each is ready.
+    std::vector<plugins::Package> comingUp;
+    std::vector<std::string> startOrder;  // the packages' order: bar buttons keep it however long each took
+    ms_handle comingTimer = 0;
+    void loadReady();
     void unloadOne(Instance &inst, bool keepStash);
     // The packages again after an image changed: a loaded one whose image went (or broke) goes, one
     // whose image was replaced is reloaded from its new view (its stash kept), an enabled one that
@@ -135,6 +171,8 @@ Instance::~Instance() {
     p = nullptr;
     surfaces.clear();
     images.clear();
+    ::explicit_bzero(kvKey, sizeof kvKey);
+    haveKvKey = false;
 }
 
 bool Instance::ownsSurface(uint64_t cookie) const { return surface(cookie) != nullptr; }
@@ -236,9 +274,9 @@ void cbTimerCancel(void *ctx, uint32_t id) {
 }
 
 int32_t cbOpenUrl(void *ctx, swr_str url, swr_out *err) {
-    if (I(ctx).offline) {  // a URL is a message out (its query, its host)
-        I(ctx).log(1, "open-url refused: an offline bar sends nothing out");
-        swr_out_str(err, S(std::string("an offline bar cannot open URLs")));
+    if (I(ctx).confined) {  // a URL is a message out (its query, its host)
+        I(ctx).log(1, "open-url refused: a confined plugin sends nothing out");
+        swr_out_str(err, S(std::string("a confined plugin cannot open URLs")));
         return 1;
     }
     const std::string why = I(ctx).host->env.openUrl(str(url));
@@ -253,6 +291,25 @@ void cbHostLocale(void *, swr_out *out) {
 }
 
 int32_t cbHostIsRtl(void *) { return stillwater::i18n::activeRtl() ? 1 : 0; }
+
+int32_t cbStorageKey(void *ctx, uint8_t *out) {
+    if (!out) return 0;
+    Instance &inst = I(ctx);
+    if (!inst.haveKvKey) {
+        const uint64_t now = inst.nowMs();
+        if (now < inst.kvRetryAt) return 0;
+        std::string why;
+        // (A second at most: the desktop waits.)
+        if (!stillwater::storage::kvKey(inst.id(), inst.confined, inst.kvKey, why, &inst.publisher, 1000)) {
+            inst.kvRetryAt = now + 10000;
+            if (why != inst.kvWhy) inst.kvWhy = why, inst.log(2, "what it saves is locked: " + why);
+            return 0;
+        }
+        inst.haveKvKey = true;
+    }
+    std::memcpy(out, inst.kvKey, sizeof inst.kvKey);
+    return 1;
+}
 
 swr_value toSwr(const plugins::Value &v) {
     swr_value o{};
@@ -441,11 +498,87 @@ int32_t cbLaunchApp(void *ctx, swr_str desktopId, swr_out *err) {
 // bar-layout: the laid-out sealed bar whose surface this is (ext_bar.cpp, WasmBarView::layoutOp).
 int32_t cbBarLayout(void *ctx, swr_cookie surface, uint32_t op, swr_bytes in, swr_out *out) {
     Surface *sf = I(ctx).surface(surface);
+    if (sf && op == SWR_BAR_LAYOUT_FIT) {  // a popout's own: done after the call
+        float size[2];
+        Host::Impl *host = I(ctx).host;
+        if (in.len != sizeof size || !host->popout) return -1;
+        std::memcpy(size, in.ptr, sizeof size);
+        if (!host->popout->wantSize(*sf, size[0], size[1])) return -1;
+        host->defer();
+        return 0;
+    }
     if (!sf || sf->kind != Surface::Bar || !sf->user) return -1;
     return static_cast<WasmBarView *>(sf->user)->layoutOp(op, in.ptr, in.len, out);
 }
 
-// bar-widget-host.publish: the snapshot is kept for offline bars; nothing goes back to the widget
+// The packed forms of swr.h (plugins/feeds.hpp reads them).
+std::string_view view(swr_bytes b) { return {reinterpret_cast<const char *>(b.ptr), b.len}; }
+void putText(std::string &o, const std::string &s) {
+    const uint32_t n = uint32_t(s.size());
+    o.append(reinterpret_cast<const char *>(&n), 4);
+    o += s;
+}
+
+// feeds (docs/plugins.md "Feeds"). Nothing here tells a publisher about its readers: PUBLISH answers
+// the same whatever becomes of it, and readers are told after its call has ended (runDeferred).
+int32_t cbSystem(void *ctx, uint32_t op, swr_bytes in, swr_out *out) {
+    Instance &inst = I(ctx);
+    return systemOp(inst, inst.host->acts, op, view(in), out);
+}
+
+int32_t cbFeeds(void *ctx, uint32_t op, swr_bytes in, swr_out *out) {
+    Instance &inst = I(ctx);
+    if (op == SWR_FEEDS_PUBLISH) {
+        size_t at = 0;
+        std::string kind, why, note;
+        plugins::FeedData data, kept;
+        if (!plugins::unpackText(view(in), at, kind, 32) || !plugins::unpackPairs(view(in), at, data)) return 0;
+        auto noted = [&](const std::string &s) {
+            if (inst.feedNoted.size() < 16 && inst.feedNoted.insert(kind + ": " + s).second) inst.log(2, "feed '" + kind + "': " + s);
+        };
+        const auto &may = inst.pkg.manifest.publishes;
+        if (inst.confined || std::find(may.begin(), may.end(), kind) == may.end())
+            return noted("dropped: the manifest's \"publishes\" doesn't list it"), 0;
+        if (data.empty()) {
+            if (!inst.feeds.erase(kind)) return 0;
+        } else {
+            if (!plugins::checkFeed(kind, data, kept, why, note)) return noted("dropped: " + why), 0;
+            if (!note.empty()) noted("left out: " + note);
+            plugins::FeedSnapshot &f = inst.feeds[kind];
+            f.published = int64_t(std::time(nullptr));
+            if (f.data == kept) return 0;
+            f.data = std::move(kept);
+        }
+        inst.host->feedsChanged.insert(kind);
+        inst.host->defer();
+        return 0;
+    }
+    if (op != SWR_FEEDS_READ || !(inst.perms & plugins::PermFeedsRead)) return -1;
+    std::string b;
+    auto put = [&](const plugins::Manifest &m, const std::string &kind, const plugins::FeedSnapshot &f) {
+        putText(b, m.id), putText(b, m.name), putText(b, kind);
+        b.append(reinterpret_cast<const char *>(&f.published), 8);
+        const uint32_t n = uint32_t(f.data.size());
+        b.append(reinterpret_cast<const char *>(&n), 4);
+        for (const auto &[k, v] : f.data) putText(b, k), putText(b, v);
+    };
+    static const plugins::FeedMap none;
+    for (const auto &p : inst.host->plugins) {
+        const plugins::FeedMap &shell = p->alive() ? p->feeds : none, &app = p->appFeeds;
+        auto newer = [](const plugins::FeedMap &other, const std::string &kind, int64_t t) {  // both parts have it
+            const auto o = other.find(kind);
+            return o != other.end() && o->second.published > t;
+        };
+        for (const auto &[kind, f] : shell)
+            if (!newer(app, kind, f.published)) put(p->pkg.manifest, kind, f);
+        for (const auto &[kind, f] : app)
+            if (const auto o = shell.find(kind); o == shell.end() || o->second.published < f.published) put(p->pkg.manifest, kind, f);
+    }
+    swr_out_bytes(out, {reinterpret_cast<const uint8_t *>(b.data()), b.size()});
+    return 0;
+}
+
+// bar-widget-host.publish: the snapshot is kept for confined bars; nothing goes back to the widget
 // (not whether any bar is in use, nor when one reads it).
 void cbBarWidgetPublish(void *ctx, swr_str widget, swr_bytes data) {
     Instance &inst = I(ctx);
@@ -456,28 +589,9 @@ void cbBarWidgetPublish(void *ctx, swr_str widget, swr_bytes data) {
         inst.publishRefusedLogged = true;
         return;
     }
-    std::vector<std::pair<std::string, std::string>> pairs;
     size_t at = 0;
-    auto u32 = [&](uint32_t &v) {
-        if (at + 4 > data.len) return false;
-        std::memcpy(&v, data.ptr + at, 4);
-        at += 4;
-        return true;
-    };
-    auto text = [&](std::string &s, size_t cap) {
-        uint32_t n = 0;
-        if (!u32(n) || n > cap || at + n > data.len) return false;
-        s.assign(reinterpret_cast<const char *>(data.ptr) + at, n);
-        at += n;
-        return true;
-    };
-    uint32_t n = 0;
-    if (!u32(n)) return;
-    for (uint32_t i = 0; i < n && i < 32; ++i) {
-        std::string k, v;
-        if (!text(k, 32) || !text(v, 256) || k.empty()) break;
-        pairs.emplace_back(std::move(k), std::move(v));
-    }
+    plugins::FeedData pairs;
+    if (!plugins::unpackPairs(view(data), at, pairs)) return;
     auto &was = inst.published[w];
     if (was == pairs) return;
     was = std::move(pairs);
@@ -559,24 +673,39 @@ void Host::Impl::load(const plugins::Package &pkg) {
     auto inst = std::make_unique<Instance>();
     inst->host = this;
     inst->pkg = pkg;
+    // What runs, and what it may, is what its publisher signed: they are whose its saved values are.
+    std::string wasm, unsound;
+    if (pkg.error.empty() && !pkg.manifest.shellPart.empty()) unsound = plugins::checkedCode(inst->pkg, &plugins::Manifest::shellPart, wasm, inst->publisher);
     const plugins::Manifest &m = inst->pkg.manifest;
     inst->perms = m.permissions & enabled.granted(m.id);
-    inst->offline = plugins::offlineBar(inst->pkg);
-    if (inst->offline) inst->perms &= plugins::PermWmRead;  // and the runtime enforces the mask
+    inst->confined = plugins::confined(inst->pkg);
+    if (inst->confined) inst->perms &= ~plugins::kPermExits;  // none asked for, or it wouldn't be; the runtime enforces the mask
     inst->settings = std::make_unique<plugins::SettingsStore>(inst->pkg.manifest, plugins::settingsPath(m.id));
     inst->settings->load();
     for (const auto &w : m.warnings) inst->log(2, "manifest: " + w);
     if (!pkg.error.empty()) {
         inst->error = pkg.error;
+    } else if (!unsound.empty()) {
+        inst->error = unsound;
+        inst->log(3, "not loaded: " + unsound);
+    } else if (enabled.classChanged(pkg)) {
+        const std::string was = enabled.pluginClass(m.id);
+        const std::string now = plugins::packageClass(m, pkg.system);
+        inst->error = "class changed (" + was + " -> " + now + "): open Settings > Plugins to wipe its storage and continue, or remove it and preserve its storage";
+        inst->log(2, "not loaded: " + inst->error);
     } else if (!m.shellPart.empty()) {
-        const std::string wasm = pkg.dir + "/" + m.shellPart;
+        if (enabled.pluginClass(m.id).empty()) {
+            const std::string cls = plugins::packageClass(m, pkg.system);
+            if (!cls.empty()) enabled.setPluginClass(m.id, cls), enabled.save();
+        }
+        const std::string code = wasm.empty() ? pkg.dir + "/" + m.shellPart : wasm;
         const std::string data = plugins::dataDir(m.id);
         const std::string assets = pkg.dir + "/assets";
         swr_plugin_config cfg{};
         cfg.struct_size = sizeof cfg;
         cfg.id = S(m.id);
         cfg.world = SWR_WORLD_SHELL;
-        cfg.wasm_path = S(wasm);
+        cfg.wasm_path = S(code);
         cfg.data_dir = S(data);
         cfg.assets_dir = S(assets);
         cfg.permissions = inst->perms;
@@ -587,6 +716,9 @@ void Host::Impl::load(const plugins::Package &pkg) {
         inst->p = swr_plugin_load(&cfg, &table, static_cast<plugins::draw::Owner *>(inst.get()), &err);
         if (!inst->p) {
             inst->error = take(err);
+            // It calls what this runtime hasn't got.
+            if (inst->error.find("matching implementation was not found") != std::string::npos)
+                inst->error = "made for a newer Stillwater than the one running: sign out and in after an update (" + inst->error + ")";
             inst->log(3, "not loaded: " + inst->error);
         } else {
             swr_buf_free(&err);
@@ -612,12 +744,44 @@ void Host::Impl::load(const plugins::Package &pkg) {
             }
         }
     }
+    if (!wasm.empty()) ::close(std::atoi(wasm.c_str() + wasm.rfind('/') + 1));  // checkedCode's descriptor: it is read
     Instance &ref = *inst;
     plugins.push_back(std::move(inst));
     if (ref.error.empty()) {
         for (const auto &d : m.desktopWidgets) ref.cards.push_back(makeCard(ref, d));
         for (const auto &d : m.barStyles) ref.styles.push_back(std::make_unique<BarStyle>(ref, d));
         for (const auto &w : m.barWidgets) refreshFace(ref, w.id);
+    }
+}
+
+static bool compiled(const plugins::Package &pkg) {
+    if (!pkg.error.empty() || pkg.manifest.shellPart.empty()) return true;
+    const std::string wasm = pkg.dir + "/" + pkg.manifest.shellPart;
+    return swr_precompile(S(wasm)) != 0;
+}
+
+void Host::Impl::loadReady() {
+    bool changed = false;
+    std::vector<plugins::Package> later;
+    for (auto &pkg : comingUp) {
+        const std::string &id = pkg.manifest.id;
+        if (!enabled.enabled(id) || find(id)) continue;  // turned off, or loaded by a change, meanwhile
+        if (compiled(pkg)) load(pkg), changed = true;
+        else later.push_back(std::move(pkg));
+    }
+    comingUp = std::move(later);
+    if (changed) {
+        auto at = [&](const auto &p) { return std::find(startOrder.begin(), startOrder.end(), p->id()) - startOrder.begin(); };
+        std::stable_sort(plugins.begin(), plugins.end(), [&](const auto &a, const auto &b) { return at(a) < at(b); });
+        rebind();
+        env.contributionsChanged();
+        env.barChanged();
+    }
+    if (comingUp.empty()) {
+        stashes.clear();
+        if (comingTimer) env.timerCancel(comingTimer), comingTimer = 0;
+    } else if (!comingTimer) {
+        comingTimer = env.timerStart(50, true);
     }
 }
 
@@ -640,6 +804,14 @@ void Host::Impl::unloadOne(Instance &inst, bool keepStash) {
         env.popoutsChanged();
     }
     for (auto it = faceQueue.begin(); it != faceQueue.end();) it = it->first == &inst ? faceQueue.erase(it) : std::next(it);
+    for (const auto *all : {&inst.feeds, &inst.appFeeds})  // they go with it
+        for (const auto &[kind, f] : *all) feedsChanged.insert(kind);
+    inst.feeds.clear();
+    inst.appFeeds.clear();
+    // Turned off (not only reloaded): what its app part left goes too.
+    if (!keepStash && !inst.pkg.manifest.appPart.empty())
+        if (const std::string path = plugins::appFeedsPath(inst.id()); !path.empty()) ::unlink(path.c_str());
+    if (!feedsChanged.empty()) defer();
 }
 
 void Host::Impl::defer() {
@@ -666,11 +838,34 @@ void Host::Impl::runDeferred() {
     faceQueue.clear();
     for (auto &[inst, widget] : queue)
         if (inst->alive()) refreshFace(*inst, widget);
+    const auto kinds = std::move(feedsChanged);
+    feedsChanged.clear();
+    swr_value yes{};
+    yes.kind = SWR_VALUE_BOOLEAN, yes.boolean = 1;
+    for (const std::string &kind : kinds) {
+        const std::string key = "feed:" + kind;
+        for (auto &p : plugins)
+            if (p->alive() && (p->perms & plugins::PermFeedsRead))
+                call(*p, "setting-changed", [&] { return swr_plugin_setting_changed(p->p, S(key), &yes); });
+    }
+    const auto parts = std::move(systemParts);
+    systemParts.clear();
+    for (const std::string &part : parts) {
+        const std::string key = "system:" + part;
+        const uint32_t needs = plugins::systemPartNeeds(part);
+        for (auto &p : plugins)
+            if (p->alive() && p->confined && (p->perms & needs) == needs)
+                call(*p, "setting-changed", [&] { return swr_plugin_setting_changed(p->p, S(key), &yes); });
+    }
+    const auto todo = std::move(acts);
+    acts.clear();
+    for (const SystemAct &a : todo) env.systemAct(a.action, a.target, a.value);
     // The plugin closed its popout (surface.close), or stopped: the card goes now that no call runs.
     if (popout && popout->isOpen() && (popout->closeAsked() || !popout->instance() || !popout->instance()->alive())) {
         popout->close();
         env.popoutsChanged();
     }
+    if (popout) popout->fit();
     if (contributionsDirty) {
         contributionsDirty = false;
         rebind();
@@ -683,6 +878,7 @@ void Host::Impl::runDeferred() {
 void Host::Impl::rebind() {
     statusDirty = true;
     keys.clear();
+    ++keysGen;
     unbound.clear();
     for (auto &p : plugins) {
         if (!p->error.empty()) continue;
@@ -729,17 +925,23 @@ Host::Host(Env &env) : d(std::make_unique<Impl>(env)) {
     h.refresh_face = cbRefreshFace;
     h.bar_layout = cbBarLayout;
     h.bar_widget_publish = cbBarWidgetPublish;
+    h.feeds = cbFeeds;
+    h.system = cbSystem;
     h.locale = cbHostLocale;
     h.is_rtl = cbHostIsRtl;
+    h.storage_key = cbStorageKey;
     fillDrawCallbacks(h);
 }
 
 Host::~Host() {
     // unload() normally ran; if not, drop everything without stashing.
+    if (d->pourTimer) d->env.timerCancel(d->pourTimer), d->pourTimer = 0;
+    d->pours.clear();
     d->popout.reset();
     for (auto &p : d->plugins) d->unloadOne(*p, false);
     if (d->deferTimer) d->env.timerCancel(d->deferTimer);
     if (d->frameTimer) d->env.timerCancel(d->frameTimer);
+    if (d->comingTimer) d->env.timerCancel(d->comingTimer);
     d->plugins.clear();  // swr_plugin_free in ~Instance
 }
 
@@ -759,29 +961,46 @@ void Host::start(std::string_view stash) {
     // The system's own packages that are on by default (the scratchpad), the first time they're seen.
     if (d->enabled.adoptDefaults(pkgs) && d->enabled.save()) d->enabledStamp = stampOf(plugins::enabledPath());
     for (const auto &pkg : pkgs)
-        if (d->enabled.enabled(pkg.manifest.id)) d->load(pkg);
+        if (d->enabled.enabled(pkg.manifest.id)) {
+            d->startOrder.push_back(pkg.manifest.id);
+            // Every one is handed to the compiler first, then those that are ready are loaded.
+            if (compiled(pkg)) d->load(pkg);
+            else d->comingUp.push_back(pkg);
+        }
     d->rebind();
     d->env.contributionsChanged();
-    d->stashes.clear();
+    d->loadReady();
     d->env.precompileApps();
 }
 
 std::string Host::unload() {
     std::string out;
+    if (d->pourTimer) d->env.timerCancel(d->pourTimer), d->pourTimer = 0;
+    d->pours.clear();
     d->popout.reset();  // its card goes with this version
     for (auto &p : d->plugins) d->unloadOne(*p, true);
     for (auto &[id, bytes] : d->stashes) out += id + '\t' + hex(bytes) + '\n';
     d->stashes.clear();
     if (d->deferTimer) d->env.timerCancel(d->deferTimer);
     if (d->frameTimer) d->env.timerCancel(d->frameTimer);
-    d->deferTimer = d->frameTimer = 0;
+    if (d->comingTimer) d->env.timerCancel(d->comingTimer);
+    d->deferTimer = d->frameTimer = d->comingTimer = 0;
+    d->comingUp.clear();
     d->plugins.clear();
     return out;
 }
 
 bool Host::timer(ms_handle t) {
+    if (t && t == d->pourTimer) {
+        d->pourTick();
+        return true;
+    }
     if (d->popout && d->popout->timer(t)) {
         d->env.popoutsChanged();
+        return true;
+    }
+    if (t && t == d->comingTimer) {
+        d->loadReady();
         return true;
     }
     if (t && t == d->deferTimer) {
@@ -796,6 +1015,9 @@ bool Host::timer(ms_handle t) {
                     if (s->wantsFrame && s->wake) s->wake();
         return true;
     }
+    for (auto &p : d->plugins)
+        for (auto &s : p->surfaces)
+            if (s->kind == Surface::Bar && s->user && static_cast<WasmBarView *>(s->user)->timer(t)) return true;
     auto it = d->timers.find(t);
     if (it == d->timers.end()) return false;
     const Timer tm = it->second;
@@ -811,8 +1033,10 @@ void Host::Impl::writeStatus() {
     statusDirty = false;
     std::map<std::string, plugins::PluginStatus> all;
     for (auto &p : plugins) {
+        // Nothing of it runs here (an app, a files part): there's no state to tell.
+        if (p->pkg.manifest.shellPart.empty() && p->error.empty() && p->logTail.empty()) continue;
         plugins::PluginStatus s;
-        s.state = !p->error.empty() ? "stopped" : p->alive() ? "running" : "loading";
+        s.state = !p->error.empty() ? "stopped" : p->alive() || p->pkg.manifest.shellPart.empty() ? "running" : "loading";
         s.error = p->error;
         s.loadMs = p->loadMs;
         const size_t from = p->logTail.size() > 20 ? p->logTail.size() - 20 : 0;
@@ -841,6 +1065,28 @@ static bool compiledAhead() {
     }
     return ready;
 }
+
+// App parts publish into a file (plugins/feeds.hpp): read when its time is another.
+void Host::Impl::syncAppFeeds() {
+    for (auto &p : plugins) {
+        const auto &m = p->pkg.manifest;
+        if (m.publishes.empty() || m.appPart.empty() || p->confined || !p->pkg.error.empty()) continue;
+        const int64_t stamp = stampOf(plugins::appFeedsPath(m.id));
+        if (stamp == p->appFeedsStamp) continue;
+        p->appFeedsStamp = stamp;
+        plugins::FeedMap now = plugins::readAppFeeds(m.id, m.publishes);
+        for (const std::string &kind : m.publishes) {
+            const auto a = now.find(kind), b = p->appFeeds.find(kind);
+            const bool had = b != p->appFeeds.end(), has = a != now.end();
+            if (had != has || (has && a->second.data != b->second.data)) feedsChanged.insert(kind);
+        }
+        p->appFeeds = std::move(now);
+    }
+    if (!feedsChanged.empty()) defer();
+}
+
+void Host::processOpen(ms_handle process, const std::string &package) { d->background.opened(process, package); }
+bool Host::processExit(ms_handle process, int32_t status) { return d->background.exited(process, status); }
 
 void Host::poll(bool wait) {
     if (d->statusDirty) d->writeStatus();  // what changed since the last second
@@ -887,6 +1133,14 @@ void Host::poll(bool wait) {
             d->env.barChanged();
         }
     }
+    std::vector<Background::Want> wants;
+    for (const auto &p : d->plugins) {
+        const auto &m = p->pkg.manifest;
+        if (m.background && !m.appPart.empty() && p->pkg.error.empty() && (p->perms & plugins::PermBackground))
+            wants.push_back({m.id, p->pkg.dir, m.background->always, uint64_t(m.background->everyMinutes) * 60000});
+    }
+    d->background.sync(wants);
+    d->syncAppFeeds();
     // Settings edited elsewhere: setting-changed for each key that is different now.
     for (auto &p : d->plugins) {
         if (!p->alive() || !p->settings) continue;
@@ -1062,14 +1316,17 @@ std::optional<AppPlace> Host::appPlace(const Window &w, bool consume) const {
         const plugins::AppDecl *app = p->pkg.manifest.app(w.appId.substr(prefix.size()));
         if (!app || app->windows.empty()) return std::nullopt;
         const auto &decl = app->windows.front();
-        if (decl.kind != "popout") return std::nullopt;
         AppPlace a;
         a.appId = w.appId;
+        if (p->pkg.system && decl.layer == "video") return a.video = true, a;
+        if (decl.kind != "popout") return std::nullopt;
         a.pip = decl.layer == "pip";
         a.minW = int32_t(std::lround(decl.minWidth));
         a.minH = int32_t(std::lround(decl.minHeight));
         a.resizable = decl.resizable;
         a.remember = decl.place == "last";
+        for (const auto &bw : p->pkg.manifest.barWidgets)
+            if (bw.opens == app->id) a.motion = bw.motion;
         const World &world = d->env.world();
         const ms_rect u = world.output.usable.w > 0 ? world.output.usable : world.output.rect;
         const float gap = 8;
@@ -1132,7 +1389,12 @@ std::string paletteIcon(const Instance &inst, const std::string &icon) {
         for (unsigned char c : key) name += hexd[c >> 4], name += hexd[c & 15];
         const std::string path = plugins::dataDir(inst.id()) + "/storage/" + name;
         std::error_code ec;
-        return std::filesystem::is_regular_file(path, ec) ? "thumb:" + path : "symbol:extension";
+        if (!std::filesystem::is_regular_file(path, ec)) return "symbol:extension";
+        // Encrypted KV entries (SWKV1\0) cannot be handed raw to the thumbnail decoder.
+        std::ifstream f(path, std::ios::binary);
+        char hdr[6]{};
+        if (f.read(hdr, sizeof hdr) && std::memcmp(hdr, "SWKV1\0", 6) == 0) return "symbol:extension";
+        return "thumb:" + path;
     }
     return plugins::validLocalId(icon) ? "symbol:" + icon : "symbol:extension";
 }
@@ -1306,6 +1568,15 @@ std::string Host::run(const std::string &qualified, const std::vector<std::strin
     return st == SWR_TRAP ? "the plugin stopped: " + p->error : "not run";
 }
 
+std::vector<std::pair<uint32_t, uint32_t>> Host::boundKeys() const {
+    std::vector<std::pair<uint32_t, uint32_t>> out;
+    out.reserve(d->keys.size());
+    for (const auto &[k, q] : d->keys) out.push_back(k);
+    return out;
+}
+
+uint32_t Host::keysGen() const { return d->keysGen; }
+
 bool Host::key(uint32_t sym, uint32_t mods) {
     if (d->keys.empty()) return false;
     const uint32_t s = shortcuts::normalizeSym(sym);
@@ -1374,7 +1645,7 @@ std::vector<AppInfo> Host::apps() const {
     for (auto &p : d->plugins) {
         if (!p->alive() && !p->error.empty()) continue;  // as an opener: the package only has to be sound
         const plugins::Manifest &m = p->pkg.manifest;
-        if (m.appPart.empty()) continue;
+        if (m.appPart.empty() || (p->pkg.system && plugins::videoWindow(m.apps))) continue;  // (the video player opens nothing by itself)
         for (const auto &a : m.apps)
             out.push_back({m.id, a.id, a.title.empty() ? (m.name.empty() ? m.id : m.name) : a.title, a.icon, m.description, p->pkg.dir});
     }
@@ -1413,24 +1684,184 @@ bool Host::barClick(const std::string &key, const ui::hero::Launch &from) {
     }
     if (!inst->alive()) return true;
     if (!decl || !decl->hasPopout) return true;
-    ui::Gpu *gpu = d->env.gpu();
-    if (!gpu) return true;
-    // Its own button again: it closes (the press outside already closed it: nothing reopens).
-    const bool pressedShut = d->pressClosed == key && d->env.nowMs() - d->pressClosedAt < 1500;
-    d->pressClosed.clear();
-    if (pressedShut) return true;
-    const bool wasThis = d->popout && d->popout->key() == key && d->popout->isOpen();
-    if (d->popout) d->popout->close();
-    if (!wasThis) {
-        if (!d->framed) d->frame.theme = d->env.theme(), d->frame.radius = d->env.windowRadius(), d->frame.scale = d->env.scale();
-        d->popout = std::make_unique<Popout>(d->env.msHost(), *gpu, d->env.dnd(), *inst, *decl);
-        d->popout->open(d->frame, from);
-    }
-    d->env.popoutsChanged();
+    d->openPopout(*inst, *decl, from);
     return true;
 }
 
-bool Host::popoutHeld() const { return d->popout && (d->popout->isOpen() || d->popout->canvas()); }
+void Host::Impl::openPopout(Instance &inst, const plugins::BarWidgetDecl &decl, const ui::hero::Launch &from, bool atOnce) {
+    ui::Gpu *gpu = env.gpu();
+    if (!gpu) return;
+    const std::string key = "ext:" + inst.id() + "/" + decl.id;
+    // Its own button again: it closes (the press outside already closed it: nothing reopens).
+    const bool pressedShut = pressClosed == key && env.nowMs() - pressClosedAt < 1500;
+    pressClosed.clear();
+    if (pressedShut) return;
+    const bool wasThis = popout && popout->key() == key && popout->isOpen();
+    Popout::Glide before;
+    if (popout && atOnce) before = popout->glideFrom(), popout->poursAway = nullptr;
+    if (popout) popout->close();
+    if (!wasThis) {
+        if (!framed) frame.theme = env.theme(), frame.radius = env.windowRadius(), frame.scale = env.scale();
+        popout = std::make_unique<Popout>(env.msHost(), *gpu, env.dnd(), inst, decl);
+        Popout *p = popout.get();
+        p->poursAway = [this, p] { return pour(*p, false); };
+        const WasmBarView *bar = barInForce();
+        const bool pours = !atOnce && bar && bar->popoutMs(false) && ui::frame::hasOrigin(from);
+        p->open(frame, from, pours, atOnce);
+        // A menu's size is known once it is laid out: before anything of it shows.
+        if (decl.id.rfind("bar:app-menu", 0) == 0) p->picture(), p->fit();
+        if (pours && !pour(*p, true)) p->landed();
+        if (bar && decl.id.rfind("bar:app-menu", 0) == 0) p->glide(bar->hints().menuGlideMs, atOnce ? &before : nullptr);
+    }
+    env.popoutsChanged();
+}
+
+WasmBarView *Host::Impl::barInForce() const {
+    for (auto &p : plugins)
+        if (p->alive())
+            for (auto &s : p->surfaces)
+                if (s->kind == Surface::Bar && s->user && static_cast<WasmBarView *>(s->user)->canvas()) return static_cast<WasmBarView *>(s->user);
+    return nullptr;
+}
+
+// A plugin's popout (a widget's, or the bar's own) on its way. False: the card's own opening and closing.
+bool Host::Impl::pour(Popout &p, bool opening) {
+    PourSource src;
+    src.origin = ui::frame::hasOrigin(p.launch()) ? p.launch().origin : ms_rect{};
+    src.radius = p.frame().radius, src.z = p.frame().z, src.glass = p.glass();
+    Popout *of = &p;
+    if (opening) {
+        src.box = [of] { return of->box(); };
+        src.glassOf = [this, of] { return popout.get() == of ? of->glass() : 0u; };
+        src.there = [this, of] { return popout.get() == of && of->isOpen(); };
+        src.picture = [this, of]() -> sk_sp<SkPicture> { return popout.get() == of ? of->picture() : nullptr; };
+        src.landed = [this, of] {
+            if (popout.get() == of) of->landed();
+        };
+    } else {
+        if (!p.lastPicture()) return pour(reinterpret_cast<uintptr_t>(of), PourSource{}, false);  // (only turns an opening one round)
+        src.box = [b = p.box()] { return b; };
+        src.picture = [last = p.lastPicture()] { return last; };
+    }
+    return pour(reinterpret_cast<uintptr_t>(of), src, opening);
+}
+
+// Starts it on its way; false: its own way (nothing was started).
+bool Host::Impl::pour(uint64_t key, const PourSource &src, bool opening) {
+    WasmBarView *bar = barInForce();
+    const uint32_t ms = bar ? bar->popoutMs(!opening) : 0;
+    // Closed on its way out: it turns round about where it is.
+    float from = 0;
+    const auto was = std::find_if(pours.begin(), pours.end(), [&](const Pour &x) { return x.opening && x.key == key; });
+    if (was != pours.end()) {
+        if (!was->landed) from = 1.f - std::min(1.f, float(env.nowMs() - was->start) / float(std::max(1u, was->ms)));
+        if (bar) bar->flightClose(was->node);
+        pours.erase(was);
+    }
+    const bool shows = src.picture || (opening ? src.surface : src.snapshot);
+    if (!ms || src.origin.w <= 0 || src.origin.h <= 0 || !shows || !src.box) return false;
+    WindowFlight f;
+    f.window = uint64_t(1) << 63 | nextSerial++;
+    f.minimizing = !opening;
+    f.box = src.box(), f.tile = bar->launchTile(src.origin);
+    f.radius = src.radius, f.tileRadius = float(std::min(f.tile.w, f.tile.h)) / 2, f.iconPx = 0;
+    f.z = src.z, f.order = src.order > 0 ? src.order : src.z + 0.01f;
+    f.glass = src.glass;
+    if (src.picture) f.popout = src.picture;
+    else f.asPopout = true, f.surface = src.surface, f.snapshot = src.snapshot;
+    Pour x;
+    x.node = bar->flightOpen(f);
+    if (!x.node) return false;
+    x.key = key, x.src = src, x.opening = opening, x.ms = ms, x.box = f.box, x.tile = f.tile;
+    x.start = env.nowMs() - uint64_t(from * float(ms));
+    if (from > 0) bar->flightStep(x.node, from);
+    pours.push_back(std::move(x));
+    if (!pourTimer) pourTimer = env.timerStart(8, true);
+    return true;
+}
+
+void Host::Impl::pourTick() {
+    constexpr uint64_t kUnderMs = 16;  // the flight goes a frame after the card is there
+    WasmBarView *bar = barInForce();
+    bool ended = false;
+    std::vector<std::function<void()>> after;  // (run once the list is whole again: they may pour)
+    std::erase_if(pours, [&](Pour &x) {
+        const bool there = x.opening && x.src.there && x.src.there();
+        const uint64_t gone = env.nowMs() - x.start;
+        const bool lost = !bar || (x.opening && !there);
+        if (!lost && there) {
+            const ms_rect b = x.src.box();
+            if (x.src.glassOf) bar->flightGlass(x.node, x.src.glassOf());  // (a card's follows what is under it)
+            if (b.x != x.box.x || b.y != x.box.y || b.w != x.box.w || b.h != x.box.h) bar->flightAim(x.node, x.box = b, x.tile);
+        }
+        const bool going = !lost && bar->flightStep(x.node, std::min(1.f, float(gone) / float(std::max(1u, x.ms))));
+        if (there && !x.landed && (!going || gone >= x.ms) && x.src.landed) x.landed = true, after.push_back(x.src.landed);
+        if (going && gone < x.ms + (x.opening ? kUnderMs : 0)) return false;
+        if (bar) bar->flightClose(x.node);
+        if (x.opening && !x.landed && x.src.landed) after.push_back(x.src.landed);  // (cut short: there at once)
+        if (!x.opening && x.src.done) after.push_back(x.src.done);
+        return ended = true;
+    });
+    if (pours.empty() && pourTimer) env.timerCancel(pourTimer), pourTimer = 0;
+    for (auto &f : after) f();
+    if (ended) env.popoutsChanged();
+}
+
+bool Host::drawsPopout(const ui::BarView *bar, const std::string &kind) const {
+    const auto *b = dynamic_cast<const WasmBarView *>(bar);
+    return b && b->drawsPopout(kind);
+}
+int Host::menuTitles(const ui::BarView *bar) const {
+    const auto *b = dynamic_cast<const WasmBarView *>(bar);
+    return !b || !b->wantsMenus() ? 0 : b->showsMenus() ? 2 : 1;
+}
+
+static float menuHeight(const WasmBarView &b, const MenuShape &menu) {
+    const auto &h = b.hints();
+    const auto *size = b.drawsPopout("menu");
+    return std::clamp(h.menuHeader + (menu.strip ? h.menuStrip : 0) + float(menu.rows) * h.menuRow + float(menu.separators) * 9, 80.f, size ? size->second : 80.f);
+}
+
+void Host::menuShape(const ui::BarView *bar, const MenuShape &menu) {
+    const auto *b = dynamic_cast<const WasmBarView *>(bar);
+    if (b && b->drawsPopout("menu") && barPopout().rfind("menu", 0) == 0) d->popout->resize(b->drawsPopout("menu")->first, menuHeight(*b, menu));
+}
+
+void Host::openPopout(const ui::BarView *bar, const std::string &kind, const std::string &tab, const ui::hero::Launch &from, bool pressed, const MenuShape &menu) {
+    const auto *b = dynamic_cast<const WasmBarView *>(bar);
+    const auto *size = b ? b->drawsPopout(kind) : nullptr;
+    if (!size) return;
+    plugins::BarWidgetDecl decl;
+    decl.id = "bar:" + kind + (tab.empty() ? "" : ":" + tab);
+    decl.hasPopout = true;
+    decl.popoutW = size->first, decl.popoutH = size->second;
+    if (kind == "menu") decl.popoutH = menuHeight(*b, menu);
+    if (!pressed) d->pressClosed.clear();
+    d->openPopout(b->instance(), decl, from, kind == "app-menu" && !pressed);
+}
+
+std::string Host::barPopout() const {
+    if (!popoutOpen()) return {};
+    const std::string &key = d->popout->key();
+    const size_t at = key.find("/bar:");
+    return at == std::string::npos ? std::string() : key.substr(at + 5);
+}
+
+void Host::systemChanged(const std::vector<std::string> &parts) {
+    if (parts.empty()) return;
+    const uint32_t reads = plugins::PermSystemRead | plugins::PermMediaRead | plugins::PermCalendarRead | plugins::PermAppsRead | plugins::PermAppsControl | plugins::PermNotesRead | plugins::PermMenusControl;
+    if (std::none_of(d->plugins.begin(), d->plugins.end(), [&](const auto &p) { return p->alive() && p->confined && (p->perms & reads); })) return;
+    d->systemParts.insert(parts.begin(), parts.end());
+    d->defer();
+}
+
+bool Host::pour(uint64_t key, const PourSource &src, bool opening) { return d->pour(key, src, opening); }
+uint32_t Host::pourMs(bool closing) const {
+    const WasmBarView *bar = d->barInForce();
+    return bar ? bar->popoutMs(closing) : 0;
+}
+
+bool Host::popoutHeld() const { return !d->pours.empty() || (d->popout && (d->popout->isOpen() || d->popout->canvas())); }
 bool Host::popoutOpen() const { return d->popout && d->popout->isOpen(); }
 
 bool Host::opensPopout(const std::string &key) const {
@@ -1474,6 +1905,8 @@ bool Host::popoutButton(uint32_t button, bool pressed) {
     return took;
 }
 
+bool Host::popoutAxis(double dy, int32_t v120y, uint32_t source) { return d->popout && d->popout->axis(dy, v120y, source); }
+
 bool Host::popoutKey(uint32_t sym, uint32_t mods, uint32_t keyChar) {
     if (!d->popout || !d->popout->isOpen()) return false;
     struct KeyChar {  // what the key types with the layout applied, for the text fields
@@ -1493,6 +1926,29 @@ bool Host::popoutPaint(ms_handle node, const ms_canvas_target &t) {
     return true;
 }
 
+uint32_t Host::flightMs(const ui::BarView *bar, bool minimizing) const {
+    const auto *b = dynamic_cast<const WasmBarView *>(bar);
+    return b ? b->flightMs(minimizing) : 0;
+}
+ms_handle Host::flightOpen(ui::BarView *bar, const WindowFlight &f) {
+    auto *b = dynamic_cast<WasmBarView *>(bar);
+    return b ? b->flightOpen(f) : 0;
+}
+bool Host::flightStep(ui::BarView *bar, ms_handle flight, float t) {
+    auto *b = dynamic_cast<WasmBarView *>(bar);
+    return b && b->flightStep(flight, t);
+}
+void Host::flightAim(ui::BarView *bar, ms_handle flight, const ms_rect &box, const ms_rect &tile) {
+    if (auto *b = dynamic_cast<WasmBarView *>(bar)) b->flightAim(flight, box, tile);
+}
+void Host::flightClose(ui::BarView *bar, ms_handle flight) {
+    if (auto *b = dynamic_cast<WasmBarView *>(bar)) b->flightClose(flight);
+}
+bool Host::flightPaint(ui::BarView *bar, ms_handle node, const ms_canvas_target &t) {
+    auto *b = dynamic_cast<WasmBarView *>(bar);
+    return b && b->flightPaint(node, t);
+}
+
 void Host::closePopout() {
     if (!d->popout || !d->popout->isOpen()) return;
     d->popout->close();
@@ -1504,7 +1960,7 @@ std::string Host::msg(std::string_view args) {
     std::string verb, id;
     in >> verb >> id;
     auto status = [&](const Instance &p) {
-        return p.error.empty() ? std::string(p.alive() ? "running" : "loaded") + (p.offline ? " (offline)" : "") : "stopped: " + p.error;
+        return p.error.empty() ? std::string(p.alive() ? "running" : "loaded") + (p.confined ? " (confined)" : "") : "stopped: " + p.error;
     };
     if (verb == "popout") {  // popout [close]: the bar widget popout's state
         if (id == "close") closePopout();
@@ -1534,7 +1990,7 @@ std::string Host::msg(std::string_view args) {
             if (p.manifest.id == id) pkg = &p;
         if (!pkg) return "no package " + id;
         if (verb == "enable") {  // everything it asks (Settings will ask first), its Files menu entries too
-            d->enabled.enable(id, pkg->manifest.permissions, pkg->manifest.net);
+            d->enabled.enable(pkg->manifest, pkg->manifest.permissions);
             std::vector<std::string> acts;
             for (const auto &a : pkg->manifest.fileActions) acts.push_back(a.id);
             d->enabled.setFileActions(id, std::move(acts));
@@ -1582,6 +2038,9 @@ std::string Host::msg(std::string_view args) {
                     o << "  " << c.qualified << " \"" << c.title << "\"" << (c.keys.empty() ? "" : " " + c.keys + (c.bound ? "" : " (unbound: " + c.unbound + ")"))
                       << '\n';
             for (const auto &[wid, face] : p->faces) o << "  face " << wid << ": " << face << '\n';
+            for (const auto &[kind, f] : p->feeds) o << "  feed " << kind << ": " << f.data.size() << " fields\n";  // never the values
+            for (const auto &[kind, f] : p->appFeeds) o << "  feed " << kind << " (app): " << f.data.size() << " fields\n";
+            if (m.background) o << "  background: " << d->background.describe(id) << '\n';
             return o.str();
         }
         for (const auto &l : p->logTail) o << l << '\n';

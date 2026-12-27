@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Builds data/en_US.freq, the corrector's lexicon: "word count" lines,
+"""Builds the English pack's en_US.freq, the corrector's lexicon: "word count" lines,
 most frequent first.
 
 Counts come from a corpus word list (eval/fetch-data.sh downloads the

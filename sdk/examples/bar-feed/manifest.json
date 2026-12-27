@@ -4,15 +4,18 @@
   "version": "0.1.0",
   "sdk": "^1.0",
   "author": "Example",
-  "description": "A bar widget with network access that shares its readings with offline bars. It never learns which bar is in use or whether one reads it.",
+  "description": "A bar widget with network access that shares its readings with confined bars. It never learns which bar is in use or whether one reads it.",
   "parts": { "shell": "shell.wasm" },
-  "permissions": ["net"],
+  "permissions": ["net", "notify"],
   "net": ["api.example.com"],
+  "publishes": ["weather"],
   "contributes": {
     "barWidgets": [
       { "id": "gauge", "title": "Tidegauge", "icon": "waves", "shareWithBars": true,
         "popout": { "width": 280, "height": 160 } }
     ],
-    "commands": [ { "id": "status", "title": "What has it published? (tests)" } ]
+    "commands": [ { "id": "status", "title": "What has it published? (tests)" },
+                  { "id": "notify", "title": "Send a notification" },
+                  { "id": "weather", "title": "Publish weather: [good|bad|extra|undeclared|withdraw] (tests)" } ]
   }
 }

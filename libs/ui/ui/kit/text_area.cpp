@@ -450,6 +450,17 @@ Box TextArea::selectionBounds(Ui &ui) const {
     return {x0, y0, x1 - x0, y1 - y0};
 }
 
+Access TextArea::access(const std::string &name, bool focused) const {
+    Access a;
+    a.role = Role::Entry;
+    a.name = name;
+    a.states = kAccMultiLine | accIf(focused, kAccFocused);
+    a.text = text_;
+    a.caret = cursor_;
+    a.selFrom = std::min(cursor_, anchor_), a.selTo = std::max(cursor_, anchor_);
+    return a;
+}
+
 // ── Drawing ─────────────────────────────────────────────────────────────────────
 
 void TextArea::draw(Ui &ui, Box b, const TextAreaSpec &s) {

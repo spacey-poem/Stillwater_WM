@@ -1,15 +1,10 @@
-// The video engine: one libmpv instance rendering into the core's GL context
-// (mpv's render API, vo=libmpv) through a plugin canvas's framebuffer. No
-// window, no client process.
+// The video engine: one libmpv instance rendering into its program's GL context
+// (mpv's render API, vo=libmpv): the system's video player and an app's previews
+// (tools/app-host), Files' pages and viewer.
 //
 // Threads: mpv calls the two callbacks below on its own threads; they only
-// write an eventfd (watched by the host, Host::fdWatch), so every other
-// call here is on the compositor thread. drain() reads mpv's events.
-//
-// Hot reload: detach() clears the callbacks (they point into this code) and
-// leaves mpv, its render context and the eventfd alive; release() hands them
-// out as a Handoff for the next version, which adopt()s them. The render
-// context belongs to the core's GL context, which outlives the plugin.
+// write an eventfd (eventFd(), polled by the program), so every other call here
+// is on the window's thread. drain() reads mpv's events.
 #pragma once
 
 #include "video/mpv_api.hpp"
@@ -29,14 +24,6 @@ struct State {
     std::string sid;
 };
 
-// What a reload carries (opaque pointers and a number: mpv's own).
-struct Handoff {
-    uintptr_t mpv = 0, render = 0;
-    int eventFd = -1;
-    int drmFd = -1;  // the render node mpv's VA display reads (open while the render context lives)
-    State state;
-};
-
 class Player {
 public:
     Player() = default;
@@ -46,13 +33,9 @@ public:
 
     // False (and why()) if libmpv is missing or won't start.
     bool start(const std::vector<std::string> &extraOptions = {});
-    // The render context, with the core's GL context current (Host::glMakeCurrent).
+    // The render context, with the window's GL context current.
     // Before the first load(): vo=libmpv waits for it.
     bool initRender() { return mpv_ && createRender(); }
-    bool adopt(const Handoff &h);
-    Handoff release();  // after detach(); the destructor then does nothing
-
-    void detach();
     bool running() const { return mpv_ != nullptr; }
     const std::string &why() const { return why_; }
     int eventFd() const { return fd_; }
@@ -62,6 +45,16 @@ public:
     // loadfile's own options as audio-files-append with mpv's length-quoted value: the audio-files property is
     // a path list split at ':', which cut "https://..." into "https" and "//..." (no audio, 2026-11-10).
     void load(const std::string &url, double start, bool paused, const std::string &audioUrl = {});
+    // Several files played through one filter graph (mpv's lavfi-complex, its [vo] and, with `audio`, [ao]): the first is the file
+    // loaded, the rest come with it. Once it plays, drain() says `restarted` (a failed one: `failed`, `error`).
+    void loadGraph(const std::vector<std::string> &urls, const std::string &filter, bool audio, bool paused);
+    // To the very frame, without waiting for it: `restarted`, or `refused`.
+    void seekExact(double seconds);
+    void setMuted(bool muted);
+    // Files by descriptor instead of by name: "swfile://<n>" plays what `open(n)` gives (a descriptor that is mpv's to close, or -1;
+    // called on mpv's threads). A file that is text is refused: mpv takes a list of other files (an EDL, a cue sheet, a playlist) for
+    // what it says whatever its name, and would open those. Such files may stand in an EDL of ours: load-unsafe-playlists=yes.
+    bool serveFiles(int (*open)(uint64_t n));
     void setPaused(bool paused);
     void seek(double seconds, bool absolute = true);
     void setVolume(double volume);  // 0..100
@@ -73,11 +66,15 @@ public:
     std::string subtitle() const { return st_.sid; }
     // A property/option by name ("user-agent", "audio-files", a stream's mpvOptions); false if mpv refuses it.
     bool setProperty(const std::string &name, const std::string &value);
+    void clearList(const std::string &name);  // an option that is a list, back to none
 
     // Compositor thread: eventfd readable. Returns true if the picture may
     // have changed or the state did (read state()).
     struct Drained {
         bool redraw = false, state = false, ended = false, loaded = false, failed = false;
+        bool restarted = false;  // the picture is there after a load or a seek
+        bool refused = false;    // loadGraph's or seekExact's command didn't take
+        std::string error;       // `failed`: why
     };
     Drained drain();
     const State &state() const { return st_; }

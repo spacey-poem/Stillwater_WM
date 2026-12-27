@@ -1,4 +1,4 @@
-// The polkit prompt, served and drawn here (ui/polkit_ui.hpp, services/polkit_agent.hpp):
+// The polkit prompt, served and drawn here (shell_ui/prompts/polkit_ui.hpp, services/polkit_agent.hpp):
 // the plugin is the session's authentication agent and draws "authentication required"
 // itself, as a card on the critical overlay (ui/overlay_glue.cpp). The shell is told (EVENT:SHELL_FLAG skia_polkit 1) once this process is the
 // registered agent: its own PolkitOverlay.qml then stays shut. If the shell's agent got
@@ -10,7 +10,7 @@
 #include "services/polkit_agent.hpp"
 #include "util/account_mirror.hpp"
 #include "ui/bar_theme.hpp"
-#include "ui/polkit_ui.hpp"
+#include "shell_ui/prompts/polkit_ui.hpp"
 #include "ui/skia_gpu.hpp"
 
 namespace stillwater::iface {
@@ -40,7 +40,7 @@ void Interface::polkitStart() {
         auto a = std::make_unique<svc::PolkitAgent>();
         if (a->start()) {
             polkitWatch_ = host.fdWatch(a->fd());
-            if (polkitWatch_) polkitAgent_ = std::move(a);
+            if (polkitWatch_) polkitAgent_ = std::move(a), polkitHold();
             else host.error("polkit: this core can't watch fds; no authentication agent");
         }
     }
@@ -52,6 +52,10 @@ bool Interface::polkitRetry() {
     if (!polkitAgent_ || polkitAgent_->registered()) return false;
     polkitAgent_->retryNow();
     return true;
+}
+
+void Interface::polkitHold() {
+    if (polkitAgent_) polkitAgent_->hold(awayHeld_);
 }
 
 void Interface::polkitStop() {
@@ -99,6 +103,8 @@ void Interface::polkitSync() {
 
 std::string Interface::polkitMsg(std::string_view arg) {
     if (!polkitPrompt_) return "no polkit prompt (the Skia bar is off)";
+    // A made-up prompt could stand over a real one and lend it its words: test runs only.
+    if (!arg.empty() && !host.testInput()) return "test runs only (MYSHELL_CORE_TEST_INPUT=1)";
     if (arg == "test") {  // the prompt without polkitd
         svc::PolkitView v;
         v.active = true;
@@ -136,7 +142,7 @@ std::string Interface::polkitMsg(std::string_view arg) {
     }
     if (arg == "close") return polkitPrompt_->setView({}), "closed";
     return std::string("polkit agent: ") + (polkitAgent_ && polkitAgent_->registered() ? "registered" : "not registered") + ", prompt " +
-           (polkitPrompt_->isOpen() ? "open" : "closed") + ", flag " + (polkitFlag_ ? "1" : "0");
+           (polkitPrompt_->isOpen() ? "open" : "closed") + ", flag " + (polkitFlag_ ? "1" : "0") + (awayHeld_ ? ", requests held" : "");
 }
 
 bool Interface::polkitTimer(ms_handle t) { return polkitPrompt_ && polkitPrompt_->timer(t); }
@@ -148,6 +154,7 @@ bool Interface::polkitTimer(ms_handle t) { return polkitPrompt_ && polkitPrompt_
 namespace stillwater::iface {
 void Interface::polkitStart() {}
 void Interface::polkitStop() {}
+void Interface::polkitHold() {}
 void Interface::polkitDrain() {}
 void Interface::polkitSync() {}
 std::string Interface::polkitMsg(std::string_view) { return "no Skia or sd-bus in this build"; }

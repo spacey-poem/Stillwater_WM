@@ -15,7 +15,6 @@ struct Prefs {
     bool sortDescending = false;
     std::string groupBy = "none";         // none | modified | size | type
     bool detailsPane = true;
-    std::string paneTab = "details";      // details | tree
     float paneWidth = 280.f;
     bool sidebar = true;                  // the shelf open (when the window is wide enough)
     bool toggleSelect = true;             // click: true = the new method (adds/toggles one item), false = regular (only that item)

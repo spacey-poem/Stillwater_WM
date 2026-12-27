@@ -8,8 +8,7 @@ namespace files {
 struct WorkspaceRoom {
     bool known = false;  // false: the compositor didn't answer (not running, or another one)
     int count = 0;       // windows tiled on the active workspace
-    int spawnLimit = 0;  // a plain new window opens here below this, on a new workspace from it
-    int max = 0;         // the most a workspace holds
+    int max = 0;         // the most it takes: the next window opens here below this, else on a new workspace
 };
 
 WorkspaceRoom queryWorkspaceRoom();

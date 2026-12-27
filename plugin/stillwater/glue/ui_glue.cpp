@@ -22,6 +22,7 @@ void Interface::uiServiceStart() {
     if (uiService_) return;
     auto s = std::make_unique<svc::UiService>();
     s->setAudioFocus(true);
+    s->seed(uiStatus_);  // the last version's, from the stash
     if (!s->start()) {
         host.error("ui_service: no eventfd");
         return;
@@ -47,7 +48,7 @@ void Interface::uiUserBusFollow() {
     }
     std::vector<std::string> lines;
     std::vector<int> fds;
-    const bool ok = helperCall("USERBUS " + userName(owner), lines, &fds, 3000) && !lines.empty() && lines[0].rfind("OK", 0) == 0 && !fds.empty();
+    const bool ok = helperCall(helperRequest("USERBUS", owner), lines, &fds, 3000) && !lines.empty() && lines[0].rfind("OK", 0) == 0 && !fds.empty();
     for (size_t i = ok ? 1 : 0; i < fds.size(); ++i) ::close(fds[i]);
     if (!ok) {
         host.warn("ui_service: no session bus for " + userName(owner) + " (" + (lines.empty() ? "no answer" : lines[0]) + "): their players don't show");
@@ -68,9 +69,9 @@ void Interface::onFdReady(ms_handle watch, uint32_t) {
     if (brightnessFdReady(watch)) return;
     if (agentFdReady(watch)) return;
     if (skiaGpuFdReady(watch)) return;
+    if (scrollCapFdReady(watch) || captureFdReady(watch)) return;
     if (shellBusFdReady(watch)) return;
     if (timersFdReady(watch)) return;
-    if (videoFdReady(watch)) return;
     if (desktopFdReady(watch)) return;
     if (watch && watch == polkitWatch_) {
         polkitDrain();
@@ -97,6 +98,7 @@ void Interface::onFdReady(ms_handle watch, uint32_t) {
         return;
     }
     if (watch != uiWatch_ || !uiService_) return;
+    const svc::Status was = uiStatus_;
     if (!uiService_->take(uiStatus_)) return;
     // The players are those on the session bus the thread reads (uiUserBusFollow): the account on
     // screen's own once it has handed over. Until then (or with no helper), another account's
@@ -109,6 +111,9 @@ void Interface::onFdReady(ms_handle watch, uint32_t) {
     }
     host.debug("ui_service: " + svc::describe(uiStatus_));
     mediaFocusSync();  // a player started or stopped (policy/kbd_idle.cpp)
+    spatial_.status(uiStatus_.audio, uiStatus_.media);
+    lockMediaSync();   // the lock's media card (ipc/lock_controls.cpp)
+    extSystemDiff(was);
     skiaBarSync();
 }
 
@@ -150,7 +155,8 @@ void Interface::onFdReady(ms_handle watch, uint32_t) {
     if (brightnessFdReady(watch)) return;
     if (agentFdReady(watch)) return;
     if (skiaGpuFdReady(watch)) return;
-    if (!timersFdReady(watch) && !videoFdReady(watch)) desktopFdReady(watch);
+    if (scrollCapFdReady(watch) || captureFdReady(watch)) return;
+    if (!timersFdReady(watch)) desktopFdReady(watch);
 }
 std::string Interface::uiServiceCommand(std::string_view) { return "built without libsystemd (sd-bus)"; }
 

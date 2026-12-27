@@ -21,7 +21,8 @@ $map
 };
 polkit.addRule(function (action, subject) {
     if (subject.local && subject.active) return polkit.Result.NOT_HANDLED;
-    var r = myshellActive[action.id];
+    // (Without a seat every USB disk is "on another seat". Who is on screen sits at this one.)
+    var r = myshellActive[action.id.replace(/^(org\.freedesktop\.udisks2\..*)-other-seat$/, "\$1")];
     if (r === undefined) return polkit.Result.NOT_HANDLED;
     var who;
     try {

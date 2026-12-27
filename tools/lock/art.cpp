@@ -7,20 +7,13 @@
 #include <cstdlib>
 #include <cstring>
 #include <pango/pangocairo.h>
+#include <thread>
 
 namespace lock {
 
 namespace {
 
 Palette gPalette;
-
-constexpr float kRingGlow = 14.0f;
-constexpr float kDotCoreRadius = 3.2f;
-constexpr float kDotGlowRadius = 6.0f;
-constexpr float kArcStroke = 5.0f;
-constexpr float kArcGlow = 9.0f;
-constexpr float kTrailSpacing = 0.17f;
-constexpr float kOrbitPeriod = 1.7f;
 
 float smoothstep(float e0, float e1, float x) {
     float t = clamp01((x - e0) / (e1 - e0));
@@ -44,13 +37,6 @@ void putPremul(uint8_t *p, Rgb c, float a) {
     p[3] = static_cast<uint8_t>(a * 255.0f + 0.5f);
 }
 
-float angleDelta(float a, float b) {
-    float d = std::fmod(a - b, kTau);
-    if (d > kTau * 0.5f) d -= kTau;
-    if (d < -kTau * 0.5f) d += kTau;
-    return d;
-}
-
 // A w×h image whose pixels `fill` writes (x, y, pixel).
 template <typename F>
 cairo_surface_t *image(int w, int h, F fill) {
@@ -58,8 +44,16 @@ cairo_surface_t *image(int w, int h, F fill) {
     cairo_surface_flush(s);
     uint8_t *data = cairo_image_surface_get_data(s);
     const int stride = cairo_image_surface_get_stride(s);
-    for (int y = 0; y < h; ++y)
-        for (int x = 0; x < w; ++x) fill(x, y, data + static_cast<size_t>(y) * stride + x * 4);
+    auto rows = [&](int from, int to) {
+        for (int y = from; y < to; ++y)
+            for (int x = 0; x < w; ++x) fill(x, y, data + static_cast<size_t>(y) * stride + x * 4);
+    };
+    // A screenful takes a while on one core, and the lock must cover the screen soon.
+    const int n = w * h > 400000 ? std::clamp(static_cast<int>(std::thread::hardware_concurrency()), 1, 8) : 1;
+    std::vector<std::thread> others;
+    for (int i = 1; i < n; ++i) others.emplace_back(rows, static_cast<int>(int64_t(h) * i / n), static_cast<int>(int64_t(h) * (i + 1) / n));
+    rows(0, h / n);
+    for (auto &t : others) t.join();
     cairo_surface_mark_dirty(s);
     return s;
 }
@@ -79,16 +73,11 @@ void loadTheme() {
     p.sweep[0] = rgb(k.brandVividStart);
     p.sweep[1] = rgb(k.brandVividMid);
     p.sweep[2] = rgb(k.brandVividEnd);
-    p.dotHalo = rgb(k.primary);
-    p.dotCore = mix(rgb(k.primary), rgb(k.colorOnSurface), 0.45f);
     p.flashKey = rgb(k.primary);
     p.flashCaps = rgb(k.warningOrange);
     p.flashBackspace = rgb(k.tertiary);
     p.wrong[0] = rgb(k.errorColor);
     p.wrong[1] = mix(rgb(k.errorColor), rgb(k.errorContainer), 0.4f);
-    p.strength = k.dark ? 0.32f : 0.26f;
-    p.shade = k.dark ? 0.45f : 0.10f;
-    p.vignette = k.dark ? 0.28f : 0.10f;
     p.text = rgb(k.colorOnSurface);
     p.textDim = rgb(k.colorOnSurfaceVariant);
     p.field = rgb(k.dark ? k.surfaceContainerHigh : k.surfaceContainerLowest);
@@ -114,110 +103,95 @@ float ease(float x) {
     return gPalette.curve.empty() ? easeOutCubic(x) : clamp01(stillwater::ui::bezierSpline(gPalette.curve, x));
 }
 
-// The diagonal gradient through tints of the ring's sweep, the bottom
-// settling darker, with the display frame's inset shadow (as the splash).
-cairo_surface_t *renderBackground(int w, int h) {
+namespace {
+// The horizon in a w×h picture.
+struct Horizon {
+    float cx, cy, top, r;
+    Horizon(int w, int h) : cx(w * 0.5f), cy(0), top(h * kHorizonY), r(w * kHorizonR) { cy = top + r; }
+    // How far above the edge (below it: negative).
+    float above(float x, float y) const { return std::hypot(x - cx, y - cy) - r; }
+    float yAt(float x) const { return cy - std::sqrt(std::max(0.0f, r * r - (x - cx) * (x - cx))); }
+};
+Rgb along(const Rgb c[3], float u) { return u < 0.5f ? mix(c[0], c[1], u * 2.0f) : mix(c[1], c[2], u * 2.0f - 1.0f); }
+}  // namespace
+
+cairo_surface_t *renderBackground(int w, int h, bool wrong) {
     const Palette &p = gPalette;
-    const Rgb stops[3] = {mix(p.base, p.sweep[0], p.strength), mix(p.base, p.sweep[1], p.strength * 0.8f),
-                          mix(p.base, p.sweep[2], p.strength * 0.6f)};
-    const float len = std::sqrt(float(w) * w + float(h) * h);
-    const float ux = w / len, uy = h / len;
-    const float reach = float(std::min(w, h)) * 0.02f;
-    const float cornerR = reach * 3.0f;
-    const float topStretch = 1.5f;
-    const float dark = p.vignette;
-    auto shadowLight = [&](int x, int y) {
-        float dx = std::min(x + 0.5f, w - x - 0.5f);
-        float dy = std::min((y + 0.5f) / topStretch, h - y - 0.5f);
-        float d;
-        if (dx < cornerR && dy < cornerR) d = std::max(0.0f, cornerR - std::hypot(cornerR - dx, cornerR - dy));
-        else d = std::min(dx, dy);
-        float q = d / reach;
-        return q > 2.5f ? 1.0f : 1.0f - dark * std::exp(-q * q);
-    };
-    return image(w, h, [&](int x, int y, uint8_t *px) {
-        const float shade = 1.0f - p.shade * smoothstep(0.0f, 1.0f, float(y) / h);
-        float t = smoothstep(0.0f, 1.0f, (x * ux + y * uy) / len);
-        Rgb c = t < 0.5f ? mix(stops[0], stops[1], t * 2.0f) : mix(stops[1], stops[2], (t - 0.5f) * 2.0f);
-        float n = hashNoise(x, y) - 0.5f;
-        const float k = shade * shadowLight(x, y);
-        putPremul(px, {c.r * k + n, c.g * k + n, c.b * k + n}, 1.0f);
-    });
-}
-
-cairo_surface_t *renderRing(int size, float scale, RingStyle style) {
-    const bool wrong = style == RingStyle::Wrong;
-    const float c = size * 0.5f;
-    const float r = kRingRadius * scale;
-    const float halfStroke = kRingStroke * scale * (wrong ? 0.8f : 0.5f);
-    const float glow = kRingGlow * scale * (wrong ? 1.6f : 1.0f);
-    const float haloStrength = wrong ? 0.55f : 0.28f;
-    return image(size, size, [&](int x, int y, uint8_t *px) {
-        float dx = x + 0.5f - c, dy = y + 0.5f - c;
-        float d = std::sqrt(dx * dx + dy * dy);
-        float off = std::fabs(d - r);
-        float stroke = clamp01(halfStroke - off + 0.5f);
-        float halo = std::exp(-(off * off) / (glow * glow)) * haloStrength;
-        float a = std::max(stroke * (wrong ? 0.95f : 0.85f), halo);
-        float u = (std::atan2(dx, -dy) + kTau * 0.5f) / kTau;
-        float s = 1.0f - std::fabs(2.0f * u - 1.0f);
-        const Palette &p = gPalette;
-        Rgb col = wrong ? mix(p.wrong[0], p.wrong[1], s)
-                        : (s < 0.5f ? mix(p.sweep[0], p.sweep[1], s * 2.0f) : mix(p.sweep[1], p.sweep[2], (s - 0.5f) * 2.0f));
-        putPremul(px, col, a);
-    });
-}
-
-cairo_surface_t *renderDot(int size, float scale) {
-    const float c = size * 0.5f;
-    const float rc = kDotCoreRadius * scale, glow = kDotGlowRadius * scale;
-    return image(size, size, [&](int x, int y, uint8_t *px) {
-        float dx = x + 0.5f - c, dy = y + 0.5f - c;
-        float d = std::sqrt(dx * dx + dy * dy);
-        float core = clamp01(rc - d + 0.5f);
-        float halo = std::exp(-(d * d) / (glow * glow)) * 0.55f;
-        putPremul(px, mix(gPalette.dotHalo, gPalette.dotCore, core), std::max(core, halo));
-    });
-}
-
-Arc renderArc(float scale, float angle, float span, Rgb color) {
-    const int box = static_cast<int>(std::ceil(kRingBox * scale));
-    const float c = box * 0.5f;
-    const float r = kRingRadius * scale;
-    const float halfStroke = kArcStroke * scale * 0.5f;
-    const float glow = kArcGlow * scale;
-    const float pad = halfStroke + 2.5f * glow;
-    float minX = box, minY = box, maxX = 0, maxY = 0;
-    for (int i = 0; i <= 32; ++i) {
-        float a = angle - span * 0.5f + span * i / 32.0f;
-        for (float rr : {r - pad, r + pad}) {
-            float x = c + rr * std::cos(a), y = c + rr * std::sin(a);
-            minX = std::min(minX, x);
-            maxX = std::max(maxX, x);
-            minY = std::min(minY, y);
-            maxY = std::max(maxY, y);
+    const Horizon hz(w, h);
+    const Rgb sweep[3] = {wrong ? p.wrong[0] : p.sweep[0], wrong ? p.wrong[1] : p.sweep[1], wrong ? p.wrong[0] : p.sweep[2]};
+    const Rgb white{255, 255, 255};
+    const Rgb core = p.dark ? mix(sweep[1], white, wrong ? 0.35f : 0.9f) : sweep[1];
+    const Rgb ground = p.dark ? mix(p.base, {0, 0, 0}, 0.6f) : mix(p.base, white, 0.35f);
+    const float k = 1.0f / h, line = std::max(1.5f, h * 0.0026f);
+    const float glowNear = p.dark ? 0.50f : 0.42f, glowFar = p.dark ? 0.40f : 0.34f;
+    return image(w, h, [&](int xi, int yi, uint8_t *px) {
+        const float x = xi + 0.5f, y = yi + 0.5f, u = x / w;
+        const float d = hz.above(x, y), q = d * k;
+        const Rgb col = along(sweep, u);
+        Rgb c;
+        if (d > 0) {
+            // The dawn: tight along the edge and wide over it, and the sun's own halo.
+            c = mix(p.base, col, glowNear * std::exp(-q * 26.0f) + glowFar * std::exp(-q * 6.0f));
+            const float s = std::hypot(x - hz.cx, y - hz.top) * k;
+            c = mix(c, sweep[1], 0.55f * std::exp(-s * 7.0f));
+            c = mix(c, core, 0.85f * std::exp(-(s * s) / (0.022f * 0.022f)));
+        } else {
+            c = mix(ground, p.base, smoothstep(0.0f, 0.42f, -q));
+            c = mix(c, col, (p.dark ? 0.30f : 0.26f) * std::exp(q * 16.0f));
         }
-    }
-    Arc arc;
-    arc.x = std::clamp(static_cast<int>(std::floor(minX - pad * 0.5f)), 0, box - 1);
-    arc.y = std::clamp(static_cast<int>(std::floor(minY - pad * 0.5f)), 0, box - 1);
-    arc.w = std::clamp(static_cast<int>(std::ceil(maxX + pad * 0.5f)), arc.x + 1, box) - arc.x;
-    arc.h = std::clamp(static_cast<int>(std::ceil(maxY + pad * 0.5f)), arc.y + 1, box) - arc.y;
-    const Rgb core = mix(color, {255, 255, 255}, 0.35f);
-    arc.image = image(arc.w, arc.h, [&](int x, int y, uint8_t *px) {
-        float dx = arc.x + x + 0.5f - c, dy = arc.y + y + 0.5f - c;
-        float d = std::sqrt(dx * dx + dy * dy);
-        float along = std::fabs(angleDelta(std::atan2(dy, dx), angle)) / (span * 0.5f);
-        float taper = 1.0f - smoothstep(0.55f, 1.0f, along);
-        float off = std::fabs(d - r);
-        float stroke = clamp01(halfStroke - off + 0.5f);
-        float halo = std::exp(-(off * off) / (glow * glow)) * 0.6f;
-        putPremul(px, mix(color, core, stroke), std::max(stroke, halo) * taper);
+        // The edge itself, brightest at the sun and gone at the sides.
+        const float side = std::fabs(u - 0.5f) * 2.0f;
+        const float a = clamp01(line * 0.5f - std::fabs(d) + 0.5f) * (1.0f - 0.75f * smoothstep(0.55f, 1.0f, side));
+        c = mix(c, mix(col, core, std::exp(-side * side * 9.0f)), a);
+        const float n = hashNoise(xi, yi) - 0.5f;
+        putPremul(px, {c.r + n, c.g + n, c.b + n}, 1.0f);
     });
-    return arc;
 }
 
-cairo_surface_t *renderText(const std::string &text, float scale, float px, int weight, Rgb color, int *logicalW, int *logicalH) {
+Piece renderFlash(int w, int h, float at, Rgb color) {
+    const Horizon hz(w, h);
+    const float x0 = at * w, y0 = hz.yAt(x0), half = w * 0.13f;
+    const float glow = h * 0.030f, up = h * 0.13f, stroke = std::max(2.0f, h * 0.0042f);
+    const float lowest = std::max(hz.yAt(x0 - half), hz.yAt(x0 + half));
+    Piece f;
+    f.x = std::clamp(static_cast<int>(x0 - half), 0, w - 1);
+    f.y = std::clamp(static_cast<int>(std::min({y0, hz.yAt(x0 - half), hz.yAt(x0 + half)}) - up), 0, h - 1);
+    f.w = std::clamp(static_cast<int>(std::ceil(x0 + half)), f.x + 1, w) - f.x;
+    f.h = std::clamp(static_cast<int>(std::ceil(lowest + 3.0f * glow)), f.y + 1, h) - f.y;
+    const Rgb core = mix(color, {255, 255, 255}, gPalette.dark ? 0.55f : 0.0f);
+    f.image = image(f.w, f.h, [&](int xi, int yi, uint8_t *px) {
+        const float x = f.x + xi + 0.5f, y = f.y + yi + 0.5f, d = hz.above(x, y);
+        const float t = std::fabs(x - x0) / half, taper = (1.0f - smoothstep(0.0f, 1.0f, t));
+        const float line = clamp01(stroke * 0.5f - std::fabs(d) + 0.5f) * (1.0f - smoothstep(0.5f, 1.0f, t));
+        const float near = std::exp(-(d * d) / (glow * glow)) * 0.6f;
+        const float over = d > 0 ? 0.35f * (1.0f - smoothstep(0.0f, up, d)) * taper : 0.0f;
+        const float halo = 1.0f - (1.0f - near) * (1.0f - over);
+        putPremul(px, mix(color, core, line), std::max(line, halo * taper));
+    });
+    return f;
+}
+
+Piece renderSunGlow(int w, int h) {
+    const Horizon hz(w, h);
+    const float reach = h * 0.34f;
+    Piece f;
+    f.x = std::max(0, static_cast<int>(hz.cx - reach));
+    f.y = std::max(0, static_cast<int>(hz.top - reach));
+    f.w = std::min(w, static_cast<int>(hz.cx + reach)) - f.x;
+    f.h = std::min(h, static_cast<int>(hz.top + reach * 0.4f)) - f.y;
+    const Rgb mid = gPalette.sweep[1], core = gPalette.dark ? mix(mid, {255, 255, 255}, 0.6f) : mid;
+    f.image = image(f.w, f.h, [&](int xi, int yi, uint8_t *px) {
+        const float x = f.x + xi + 0.5f, y = f.y + yi + 0.5f;
+        const float s = clamp01(std::hypot(x - hz.cx, y - hz.top) / reach);
+        const float out = clamp01(hz.above(x, y) + 0.5f);
+        const float a = (1.0f - s) * (1.0f - s) * (1.0f - s) * 0.85f * out;
+        const float n = (hashNoise(xi, yi) - 0.5f) / 255.0f;
+        putPremul(px, mix(mid, core, (1.0f - s) * (1.0f - s)), a > 0 ? a + n : 0.0f);
+    });
+    return f;
+}
+
+cairo_surface_t *renderText(const std::string &text, float scale, float px, int weight, Rgb color, int *logicalW, int *logicalH, float maxW) {
     cairo_surface_t *probe = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, 1, 1);
     cairo_t *pcr = cairo_create(probe);
     PangoLayout *layout = pango_cairo_create_layout(pcr);
@@ -226,6 +200,11 @@ cairo_surface_t *renderText(const std::string &text, float scale, float px, int 
     pango_font_description_set_weight(font, static_cast<PangoWeight>(weight));
     pango_layout_set_font_description(layout, font);
     pango_layout_set_text(layout, text.c_str(), -1);
+    pango_layout_set_single_paragraph_mode(layout, TRUE);
+    if (maxW > 0) {
+        pango_layout_set_width(layout, static_cast<int>(maxW * scale * PANGO_SCALE));
+        pango_layout_set_ellipsize(layout, PANGO_ELLIPSIZE_END);
+    }
     int tw = 0, th = 0;
     pango_layout_get_pixel_size(layout, &tw, &th);
     cairo_destroy(pcr);
@@ -244,15 +223,26 @@ cairo_surface_t *renderText(const std::string &text, float scale, float px, int 
     return s;
 }
 
-// Faster through the bottom of its orbit, lingering at the top.
-void layoutComet(Dot out[kTrail], float time, float cx, float cy, float orbit, float alpha) {
-    float phase = time / kOrbitPeriod;
-    float head = kTau * phase + 0.35f * std::sin(kTau * phase) - kTau * 0.25f;
-    for (int k = 0; k < kTrail; ++k) {
-        float a = head - k * kTrailSpacing;
-        float f = 1.0f - float(k) / kTrail;
-        out[k] = {cx + orbit * std::cos(a), cy + orbit * std::sin(a), kDotBox * (0.45f + 0.55f * f), clamp01(alpha * std::pow(f, 1.6f))};
-    }
+void drawSecret(cairo_t *cr, const std::string &text, float left, float right, float cx, float cy, float px, Rgb color, float alpha) {
+    PangoLayout *layout = pango_cairo_create_layout(cr);
+    PangoFontDescription *font = pango_font_description_from_string(gPalette.font.c_str());
+    pango_font_description_set_absolute_size(font, px * PANGO_SCALE);
+    pango_layout_set_font_description(layout, font);
+    pango_layout_set_single_paragraph_mode(layout, TRUE);
+    pango_layout_set_text(layout, text.c_str(), static_cast<int>(text.size()));
+    int w = 0, h = 0;
+    pango_layout_get_pixel_size(layout, &w, &h);
+    float x = std::min(cx - w * 0.5f, right - w);
+    if (w <= right - left) x = std::max(x, left);
+    cairo_save(cr);
+    cairo_rectangle(cr, left, cy - h, right - left, h * 2);
+    cairo_clip(cr);
+    cairo_move_to(cr, x, cy - h * 0.5f);
+    setSource(cr, color, alpha);
+    pango_cairo_show_layout(cr, layout);
+    cairo_restore(cr);
+    g_object_unref(layout);
+    pango_font_description_free(font);
 }
 
 void roundedRect(cairo_t *cr, double x, double y, double w, double h, double r) {

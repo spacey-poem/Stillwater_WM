@@ -17,8 +17,7 @@
 
 #include "plugins/package.hpp"
 #include "stillwater/swr.h"
-#include "ui/kit/ui.hpp"
-#include "wl.hpp"
+#include "host_window.hpp"
 
 #include <cstdint>
 #include <functional>
@@ -51,6 +50,13 @@ public:
     int openFile(const std::string &folder, const std::string &path, std::string &why);
     // A file handed over: its files id ("opened:<n>"), or "" and why not (not a regular file...).
     std::string addOpened(const std::string &path, std::string &why);
+    // Where a file handed over is ("opened:<n>"), for Files only: the app is never told. "" for none.
+    std::string openedPath(const std::string &id);
+    // For montage.cpp: any file the app may read, "opened:<n>" (path "" itself) and "package" (its assets/) too; O_RDONLY.
+    int openAny(const std::string &folder, const std::string &path, const std::string &packageDir, std::string &why);
+    // A new file (never one that is there) where the app may make one, O_RDWR; and gone again.
+    int createFile(const std::string &folder, const std::string &path, std::string &why);
+    void removeCreated(const std::string &folder, const std::string &path);
     // The granted folder itself, O_RDONLY | O_DIRECTORY (a scan walks it with openBeneath); -1 and why not.
     int openFolder(const std::string &folder, std::string &why);
 
@@ -64,7 +70,16 @@ private:
         int dir = -1;                    // its folder, O_PATH
         std::string name;                // its name there
         std::set<std::string> created;   // names the app created beside it
+        std::string path;                // where it is (files.keep)
+        bool readOnly = false;           // recalled: nothing may be made beside it
     };
+    Opened *openedOf(const std::string &id);
+    // files.keep, recall, forget: name -> path in plugin-data/<id>/kept-files.json. The names are the host's (random), so an
+    // app can't make one up; the paths are never told.
+    int32_t keepCall(const swr_files_call &c, swr_out *out, swr_out *err);
+    bool saveKept() const;
+    std::map<std::string, std::string> kept_;
+    bool keptRead_ = false;
     int32_t openedCall(Opened &o, const swr_files_call &c, swr_out *out, swr_out *err);
     std::vector<Opened> opened_;
 
@@ -78,7 +93,7 @@ private:
     std::map<std::string, std::string> seen_;  // folder id -> path, as last reported
 };
 
-class FolderPicker {
+class FolderPicker : public HostWindow {
 public:
     // `appName`, `purpose` (the manifest's folder title), `write`: shown; `start`: where it opens.
     FolderPicker(Display &d, const stillwater::ui::Theme &theme, const std::string &folderId, const std::string &appName,
@@ -92,35 +107,16 @@ public:
     };
     FolderPicker(Display &d, const stillwater::ui::Theme &theme, const std::string &appName, FileMode mode, const std::string &start);
     bool picksFiles() const { return files_; }
-    ~FolderPicker();
 
     const std::string &folderId() const { return id_; }
-    bool owns(const Window *w) const { return w == wl_.get(); }
-    Window *wl() const { return wl_.get(); }
-    bool dirty() const { return dirty_; }
-    bool ready(uint64_t nowMs) const { return wl_->ready(nowMs); }
-    uint64_t restUntil() const { return wl_->framePending ? UINT64_MAX : wl_->restUntil; }
-    void paint();
-
-    // Input routed here by the app while the picker is up.
-    void motion(double x, double y);
-    void leave();
-    void button(uint32_t button, bool down);
-    void scroll(double dy);
-    void key(uint32_t sym);
-
-    // The answer: called once, with the folder chosen ("" cancelled). The picker may be destroyed in it.
-    std::function<void(const std::string &path)> done;
+    void paint() override;
+    void scroll(double dy) override;
+    void key(uint32_t sym, uint32_t mods, const std::string &utf8) override;
 
 private:
     void enter(const std::string &dir);
-    void act(const stillwater::ui::kit::Event &e);
-    void finish(const std::string &path);
+    void act(const stillwater::ui::kit::Event &e) override;
 
-    Display &d_;
-    const stillwater::ui::Theme &theme_;
-    std::unique_ptr<Window> wl_;
-    stillwater::ui::kit::Ui ui_;
     std::string id_, appName_, purpose_;
     bool write_ = false;
     std::string dir_;                  // the folder shown (absolute)
@@ -132,7 +128,6 @@ private:
     void finishFiles();
     std::string error_;                // it couldn't be read
     float scroll_ = 0, maxScroll_ = 0;
-    bool dirty_ = true, pressed_ = false, finished_ = false;
 };
 
 // `rel` opened beneath `root` (openat2 RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS); -1 with errno.

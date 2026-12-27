@@ -24,6 +24,7 @@ public:
     int repeatFd() const { return repeatFd_; }
     void repeat();
     void cursor(uint32_t shape);
+    void hideCursor();  // no pointer picture until the next cursor()
     void textFocus(bool enabled, bool password, const std::string &, size_t cursor, int x, int y);
 private:
     void capabilities(uint32_t);

@@ -5,8 +5,10 @@
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <sys/eventfd.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
+#include <cerrno>
 #include <cstdlib>
 #include <cstring>
 
@@ -17,7 +19,7 @@ namespace {
 // Observed properties (reply_userdata).
 enum Prop : uint64_t { PTime = 1, PDuration, PPause, PEof, PVolume, PWidth, PHeight, PTitle, PSid, PSpeed };
 
-// mpv threads: only wake the compositor thread. The context is the eventfd
+// mpv threads: only wake the window's thread. The context is the eventfd
 // itself, not a pointer: nothing here refers to a Player, so a callback
 // that's running while a reload swaps versions finds nothing to trip on.
 void wake(void *ctx) {
@@ -56,6 +58,67 @@ std::string currentRenderNode() {
     if (!dpy || !queryAttrib(dpy, kEglDevice, &device) || !device) return {};
     const char *node = queryString(reinterpret_cast<void *>(device), kEglRenderNodeFile);
     return node ? node : "";
+}
+
+// serveFiles(): a file read through its descriptor.
+struct Served {
+    static constexpr int kHead = 12;
+    int fd = -1;
+    int64_t at = 0;
+    char head[kHead];  // read once: what was checked is what mpv gets, whoever writes to the file meanwhile
+};
+
+bool isText(const char *p, int n) {
+    const auto b = [&](int i) { return static_cast<unsigned char>(p[i]); };
+    if ((b(0) == 0xff && b(1) == 0xfe) || (b(0) == 0xfe && b(1) == 0xff)) return true;  // UTF-16's mark
+    for (const char *media : {"RIFF", "RF64", "FORM", "#!AMR"})  // may go on with bytes that read as text
+        if (std::strncmp(p, media, std::strlen(media)) == 0) return false;
+    for (int i = 0; i < n; ++i)
+        if (b(i) < 32 && !(b(i) >= 9 && b(i) <= 13)) return false;
+    return true;
+}
+
+int64_t servedRead(void *cookie, char *buf, uint64_t n) {
+    auto *s = static_cast<Served *>(cookie);
+    int64_t got;
+    if (s->at < Served::kHead) {
+        got = std::min<int64_t>(int64_t(n), Served::kHead - s->at);
+        std::memcpy(buf, s->head + s->at, size_t(got));
+    } else {
+        do got = ::pread(s->fd, buf, n, s->at);
+        while (got < 0 && errno == EINTR);
+    }
+    if (got > 0) s->at += got;
+    return got;
+}
+
+int64_t servedSeek(void *cookie, int64_t to) { return to < 0 ? int64_t(MPV_ERROR_GENERIC) : static_cast<Served *>(cookie)->at = to; }
+
+int64_t servedSize(void *cookie) {
+    struct stat st{};
+    return ::fstat(static_cast<Served *>(cookie)->fd, &st) == 0 ? int64_t(st.st_size) : int64_t(MPV_ERROR_UNSUPPORTED);
+}
+
+void servedClose(void *cookie) {
+    auto *s = static_cast<Served *>(cookie);
+    ::close(s->fd);
+    delete s;
+}
+
+int servedOpen(void *ctx, char *uri, mpv_stream_cb_info *info) {
+    const char *n = std::strstr(uri, "://");
+    const int fd = n ? reinterpret_cast<int (*)(uint64_t)>(ctx)(std::strtoull(n + 3, nullptr, 10)) : -1;
+    if (fd < 0) return MPV_ERROR_LOADING_FAILED;
+    auto *s = new Served;
+    s->fd = fd;
+    if (::pread(fd, s->head, Served::kHead, 0) != Served::kHead || isText(s->head, Served::kHead)) {
+        servedClose(s);
+        return MPV_ERROR_LOADING_FAILED;
+    }
+    *info = {};
+    info->cookie = s;
+    info->read_fn = servedRead, info->seek_fn = servedSeek, info->size_fn = servedSize, info->close_fn = servedClose;
+    return 0;
 }
 
 }  // namespace
@@ -136,39 +199,6 @@ bool Player::start(const std::vector<std::string> &extra) {
     return true;
 }
 
-bool Player::adopt(const Handoff &h) {
-    const char *why = nullptr;
-    api_ = mpvApi(&why);
-    if (!api_ || !h.mpv) {
-        why_ = why ? why : "no handoff";
-        return false;
-    }
-    mpv_ = reinterpret_cast<mpv_handle *>(h.mpv);
-    render_ = reinterpret_cast<mpv_render_context *>(h.render);
-    fd_ = h.eventFd;
-    drmFd_ = h.drmFd;
-    st_ = h.state;
-    setCallbacks();
-    ::eventfd_write(fd_, 1);  // anything that happened between the versions
-    return true;
-}
-
-Handoff Player::release() {
-    Handoff h;
-    h.mpv = reinterpret_cast<uintptr_t>(mpv_);
-    h.render = reinterpret_cast<uintptr_t>(render_);
-    h.eventFd = fd_;
-    h.drmFd = drmFd_;
-    h.state = st_;
-    mpv_ = nullptr;
-    render_ = nullptr;
-    fd_ = -1;
-    drmFd_ = -1;
-    return h;
-}
-
-void Player::detach() { clearCallbacks(); }
-
 void Player::load(const std::string &url, double start, bool paused, const std::string &audioUrl) {
     if (!mpv_) return;
     const double volume = st_.volume;
@@ -187,6 +217,64 @@ void Player::load(const std::string &url, double start, bool paused, const std::
         const char *cmd[] = {"loadfile", url.c_str(), "replace", "-1", opts.c_str(), nullptr};  // index -1: mpv 0.38+
         api_->command_async(mpv_, 0, cmd);
     }
+}
+
+void Player::loadGraph(const std::vector<std::string> &urls, const std::string &filter, bool audio, bool paused) {
+    if (!mpv_ || urls.empty()) return;
+    const double volume = st_.volume;
+    st_ = State{};
+    frames_ = 0;
+    st_.volume = volume, st_.paused = paused, st_.loading = true;
+    // All of it async, as in load(): the video output waits for this thread.
+    int flag = paused;
+    api_->set_property_async(mpv_, 0, "pause", MPV_FORMAT_FLAG, &flag);
+    auto text = [](const std::string &s) {
+        mpv_node n{};
+        n.format = MPV_FORMAT_STRING;
+        n.u.string = const_cast<char *>(s.c_str());
+        return n;
+    };
+    // The others as a list of their own: loadfile's options can't name a key twice.
+    std::vector<mpv_node> extra;
+    for (size_t i = 1; i < urls.size(); ++i) extra.push_back(text(urls[i]));
+    mpv_node_list extraList{int(extra.size()), extra.data(), nullptr};
+    mpv_node extraNode{};
+    extraNode.format = MPV_FORMAT_NODE_ARRAY;
+    extraNode.u.list = &extraList;
+    api_->set_property_async(mpv_, 0, "external-files", MPV_FORMAT_NODE, &extraNode);
+
+    // The graph turns the picture itself; it takes plain frames, so no hardware decoder. Without [ao] mpv would pick a sound.
+    const std::string no = "no", zero = "0";
+    const char *keys[] = {"lavfi-complex", "start", "video-rotate", "hwdec", "aid"};
+    mpv_node values[] = {text(filter), text(zero), text(no), text(no), text(no)};
+    mpv_node_list options{audio ? 4 : 5, values, const_cast<char **>(keys)};
+    const std::string verb = "loadfile", mode = "replace";
+    mpv_node args[5] = {text(verb), text(urls[0]), text(mode), {}, {}};
+    args[3].format = MPV_FORMAT_INT64;
+    args[3].u.int64 = -1;
+    args[4].format = MPV_FORMAT_NODE_MAP;
+    args[4].u.list = &options;
+    mpv_node_list list{5, args, nullptr};
+    mpv_node cmd{};
+    cmd.format = MPV_FORMAT_NODE_ARRAY;
+    cmd.u.list = &list;
+    api_->command_node_async(mpv_, 1, &cmd);
+}
+
+void Player::seekExact(double seconds) {
+    if (!mpv_) return;
+    const std::string s = std::to_string(seconds);
+    const char *cmd[] = {"seek", s.c_str(), "absolute+exact", nullptr};
+    api_->command_async(mpv_, 1, cmd);
+}
+
+bool Player::serveFiles(int (*open)(uint64_t)) {
+    return mpv_ && api_->stream_cb_add_ro(mpv_, "swfile", reinterpret_cast<void *>(open), servedOpen) >= 0;
+}
+
+void Player::setMuted(bool muted) {
+    int flag = muted;
+    if (mpv_) api_->set_property_async(mpv_, 0, "mute", MPV_FORMAT_FLAG, &flag);
 }
 
 void Player::setPaused(bool paused) {
@@ -210,6 +298,12 @@ void Player::setSpeed(double speed) {
     if (!mpv_) return;
     st_.speed = std::clamp(speed, 0.25, 4.0);
     api_->set_property_string(mpv_, "speed", std::to_string(st_.speed).c_str());
+}
+
+void Player::clearList(const std::string &name) {
+    if (!mpv_) return;
+    const char *cmd[] = {"change-list", name.c_str(), "clr", "", nullptr};
+    api_->command(mpv_, cmd);  // (now: what is set next must not be overtaken)
 }
 
 bool Player::setProperty(const std::string &name, const std::string &value) {
@@ -269,10 +363,14 @@ Player::Drained Player::drain() {
         case MPV_EVENT_END_FILE: {
             auto *ef = static_cast<mpv_event_end_file *>(e->data);
             st_.loading = false;
-            if (ef && ef->reason == MPV_END_FILE_REASON_ERROR) d.failed = true;
+            if (ef && ef->reason == MPV_END_FILE_REASON_ERROR) d.failed = true, d.error = api_->error_string(ef->error);
             d.state = true;
             break;
         }
+        case MPV_EVENT_PLAYBACK_RESTART: d.restarted = d.state = true; break;
+        case MPV_EVENT_COMMAND_REPLY:
+            if (e->reply_userdata == 1 && e->error < 0) d.refused = true;
+            break;
         case MPV_EVENT_PROPERTY_CHANGE: {
             auto *p = static_cast<mpv_event_property *>(e->data);
             if (!p || p->format == MPV_FORMAT_NONE) break;

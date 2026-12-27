@@ -2,12 +2,13 @@
 // compositor's flag (myshell-wm.sock EVENT:DARK; the plugin's color_scheme owns
 // it). Whatever flips it (a settings timer, the Settings app, a key, the shell),
 // this follows, with no telemetry-service needed:
-//   - ~/.config/myshell/app_theme.json: isDarkMode, the active `scheme` (copied
+//   - ~/.config/stillwater/app_theme.json: isDarkMode, the active `scheme` (copied
 //     from `schemes.dark|light`, which hold both) and frameFocusedColor (its
 //     primary). The SDK apps' ThemeSource and the plugin's bar theme watch it.
 //   - TelemetryService.conf Theme/lastDarkMode: the shell's cached flag, so a
 //     shell that starts next replays the truth, not a stale value.
 // State: {"dark": -1|0|1, "themeFile": path, "synced": bool}.
+#include "util/config.hpp"
 #include "daemon.hpp"
 #include "jsonw.hpp"
 #include "store.hpp"
@@ -24,7 +25,7 @@ namespace {
 class Appearance : public Service {
 public:
     explicit Appearance(Daemon &d)
-        : Service(d), path_(envOr("MYSHELL_APP_THEME", configHome() + "/myshell/app_theme.json")) {}
+        : Service(d), path_(envOr("MYSHELL_APP_THEME", stillwater::iface::accountConfigPath("app_theme.json"))) {}
     const char *name() const override { return "appearance"; }
 
     void start() override {

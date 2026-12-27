@@ -1,4 +1,4 @@
-// The Skia top bar's place in the interface (ui/topbar.cpp): the world and
+// The Skia top bar's place in the interface (shell_ui/bar/topbar.cpp): the world and
 // the theme in, its canvas painted, its handles across a reload.
 //
 //   msg plugin skiabar [on|off]   toggles it; remembered in skia_bar.conf
@@ -16,7 +16,7 @@
 
 #include "ext/ext_host.hpp"
 #include "styles/bar_style_registry.hpp"
-#include "ui/tray_menu.hpp"
+#include "shell_ui/bar/tray_menu.hpp"
 #include "util/account.hpp"
 #include "util/config.hpp"
 #include "util/icons.hpp"
@@ -40,24 +40,23 @@
 
 #ifdef MYSHELL_HAVE_SKIA
 #include "ui/bar_theme.hpp"
-#include "ui/builtin_display_osd.hpp"
-#include "ui/modifier_hint.hpp"
-#include "ui/switcher_ui.hpp"
-#include "ui/calendar_popout.hpp"
-#include "ui/media_popout.hpp"
-#include "ui/command_palette.hpp"
-#include "ui/control_popout.hpp"
-#include "ui/hero.hpp"
-#include "ui/menu_pill.hpp"
+#include "shell_ui/prompts/builtin_display_osd.hpp"
+#include "shell_ui/prompts/modifier_hint.hpp"
+#include "shell_ui/launcher/switcher_ui.hpp"
+#include "shell_ui/popouts/calendar_popout.hpp"
+#include "shell_ui/popouts/media_popout.hpp"
+#include "shell_ui/launcher/command_palette.hpp"
+#include "shell_ui/bar/control_popout.hpp"
+#include "shell_ui/base/hero.hpp"
+#include "shell_ui/bar/menu_pill.hpp"
 #include "services/desktop_files.hpp"
-#include "ui/widgets_popout.hpp"
-#include "ui/start_panel.hpp"
+#include "shell_ui/popouts/widgets_popout.hpp"
+#include "shell_ui/launcher/start_panel.hpp"
 #include "ui/skia_gpu.hpp"
-#include "ui/sidebar.hpp"
-#include "ui/topbar.hpp"
-#include "ui/xp/stage.hpp"
-#include "ui/water.hpp"
-#include "ui/window_frame.hpp"
+#include "shell_ui/bar/sidebar.hpp"
+#include "shell_ui/bar/topbar.hpp"
+#include "shell_ui/bar/water.hpp"
+#include "shell_ui/base/window_frame.hpp"
 
 namespace {
 // The button it grows out of: the bar key's rect and corners.
@@ -121,6 +120,8 @@ struct ShellPins {
     // TopBar/quickPins: the quick actions pinned to the bar (QuickActions.js
     // ids), a JSON array in a string; TopBar.qml's default until set.
     std::vector<std::string> barActions{"settings", "clipboard"};
+    std::map<std::string, std::string> statusModes;  // TopBar/statusIcon_<id>: always | needed | hidden
+    int warmthK = 6500;    // Color/temperatureK
     int dockIconSize = 0;  // Dock/iconSize (Settings > Desktop > Dock > Icon size); 0: unset
 };
 // The strings of a JSON array of strings as QSettings keeps it
@@ -180,6 +181,8 @@ ShellPins readShellPins() {
         else if (group == "Dock" && key == "iconSize") p.dockIconSize = std::atoi(line.substr(eq + 1).c_str());
         else if (group == "Launcher" && key == "quickPins") p.quick = splitIds(line.substr(eq + 1));
         else if (group == "TopBar" && key == "quickPins") p.barActions = jsonStrings(line.substr(eq + 1));
+        else if (group == "TopBar" && key.rfind("statusIcon_", 0) == 0) p.statusModes[key.substr(11)] = trim(line.substr(eq + 1));
+        else if (group == "Color" && key == "temperatureK") p.warmthK = std::atoi(line.substr(eq + 1).c_str());
     }
     return p;
 }
@@ -191,6 +194,15 @@ int64_t fileStamp(const std::string &path) {
 std::string lower(std::string s) {
     for (char &c : s) c = char(std::tolower(static_cast<unsigned char>(c)));
     return s;
+}
+
+// The bar's keys that open the Control menu.
+[[maybe_unused]] bool controlKey(const std::string &key) {
+    if (key == "square") return true;
+    if (key.rfind("status:", 0) != 0) return false;
+    for (const char *k : {"audio", "wifi", "bluetooth", "battery", "tailscale", "display"})
+        if (key.compare(7, std::string::npos, k) == 0) return true;
+    return false;
 }
 
 bool skiaBarConfigured() {
@@ -358,6 +370,7 @@ void Interface::skiaIconsChanged() {
 }
 
 void Interface::skiaBarStart() {
+    dndOn_ = host.dndActive();
     if (!skiaBarOn_ && !skiaBarConfigured()) return;
     // The compositor's own account (the greeter) has no bar: the first person to sign in gets it.
     if (greeterMode() && ownerUid() == primaryUid()) {
@@ -373,132 +386,11 @@ void Interface::skiaBarStart() {
     }
     skiaBarOn_ = true;
     if (!gpu_) gpu_ = new ui::Gpu(host);
-    if (!skiaBar_) {
-        // The style in force builds it (glue/bar_style_glue.cpp); an unknown one falls back to its
-        // family's built-in.
-        const bar::BarStyleContext ctx{host, *gpu_, [](const std::string &key) { return iconPathFor(key); }, styleThickness_};
-        const bar::BarStyleRegistry::Entry *style = barStyles().find(barStyleId());
-        if (!style) {
-            // A plugin's style whose plugin is away stays the choice (ext_glue.cpp brings it back).
-            if (!pluginBarStyle(settings_.barStyle)) settings_.barStyle.clear();
-            styleThickness_ = 0;
-            style = barStyles().find(builtinBarStyleId());
-        }
-        try {
-            skiaBar_ = style->plugin->create(ctx);
-        } catch (...) {
-            skiaBar_ = nullptr;
-        }
-        if (!skiaBar_ && !style->builtin) {
-            host.log(1, ("bar style " + style->spec.id + " made no bar: the built-in instead").c_str());
-            if (!pluginBarStyle(settings_.barStyle)) settings_.barStyle.clear();
-            styleThickness_ = 0;
-            skiaBar_ = barStyles().find(builtinBarStyleId())->plugin->create(ctx);
-        }
-        if (auto *side = dynamic_cast<ui::SideBar *>(skiaBar_)) {
-            // The dock menu's actions (ui/shell_actions.cpp), as the start panel's.
-            side->setHandler([this](const ui::ShellAction &a) {
-                if (a.kind == "action") shellOpen("action", a.id + " " + a.what);
-                else if (a.kind == "details") shellOpen("details", a.id);
-                else if (a.kind == "dock") {
-                    if (a.id == "activate_tab" && browserTabs_) {
-                        std::istringstream iss(a.what);
-                        int tabId = 0, winId = 0;
-                        uint64_t waylandWinId = 0;
-                        if (iss >> tabId >> winId >> waylandWinId) {
-                            browserTabs_->activateTab(tabId, winId);
-                            if (waylandWinId) {
-                                host.setMinimized(waylandWinId, false);
-                                host.activate(waylandWinId);
-                            }
-                        }
-                    } else if (a.id == "new_tab" && browserTabs_) {
-                        std::istringstream iss(a.what);
-                        int winId = 0;
-                        uint64_t waylandWinId = 0;
-                        if (iss >> winId >> waylandWinId) {
-                            browserTabs_->newTab(winId);
-                            if (waylandWinId) {
-                                host.setMinimized(waylandWinId, false);
-                                host.activate(waylandWinId);
-                            }
-                        }
-                    } else {
-                        shellOpen("dock", a.id + " " + a.what);
-                    }
-                }
-            });
-            // The menu opening closes the other popouts (one at a time).
-            side->setOpening([this] {
-                broadcast("EVENT:SHELL_OPEN close panels");
-                if (skiaStart_) skiaStart_->close();
-                if (skiaCal_) skiaCal_->close();
-                if (skiaMedia_) skiaMedia_->close();
-                if (skiaControl_) skiaControl_->close();
-            });
-        }
-        // Where each window minimizes into: the bar's own cells and tiles, reported as it lays
-        // them out (both bars alike; a layout change's old tiles go first).
-        minTiles_.clear();
-        winIcons_.clear();
-        dockIcons_.clear();
-        homeIcon_ = {};
-        skiaBar_->setTiles([this](const ui::DockTile &t) { skiaDockTile(t.window, t.rect, t.tray, t.radius, t.iconPx, t.fill); });
-        // A reload hands the canvas (and its texture) on.
-        // A plugin bar's stash ("wasm ...") is only a plugin bar's to read, and the other way round;
-        // a mismatch (the style changed meanwhile) drops the old canvas.
-        if (!skiaBarStash_.empty()) {
-            const bool wasm = skiaBarStash_.rfind("wasm ", 0) == 0;
-            if (wasm == ext::Host::ownsBar(skiaBar_)) {
-                skiaBar_->adopt(skiaBarStash_);
-            } else {
-                std::istringstream in(skiaBarStash_);
-                std::string tag;
-                ms_handle old = 0;
-                if (wasm) in >> tag;
-                if (in >> old && old) host.nodeDestroy(old);
-            }
-        }
-        skiaBarStash_.clear();
-    }
+    if (!skiaBar_) skiaBarMake();  // glue/bar_part_glue.cpp
     if (!apps_) apps_ = std::make_unique<svc::Apps>();
     if (!skiaStart_) {
         skiaStart_ = new ui::StartPanel(host, *gpu_, [](const std::string &key) { return iconPathFor(key); });
-        skiaStart_->setHandler([this](const ui::StartAction &a) {
-            // Launching, pinning and the details window (ui/shell_actions.cpp).
-            if (a.kind == "launch") shellOpen("launch", a.id + (a.what.empty() ? "" : " " + a.what));
-            else if (a.kind == "action") shellOpen("action", a.id + " " + a.what);
-            else if (a.kind == "details") shellOpen("details", a.id);
-            else if (a.kind == "pin") shellOpen("pin", a.id);
-            else if (a.kind == "quick") shellOpen("quick", a.id + " " + a.what);
-            else if (a.kind == "dock") {
-                if (a.id == "activate_tab" && browserTabs_) {
-                    std::istringstream iss(a.what);
-                    int tabId = 0, winId = 0;
-                    uint64_t waylandWinId = 0;
-                    if (iss >> tabId >> winId >> waylandWinId) {
-                        browserTabs_->activateTab(tabId, winId);
-                        if (waylandWinId) {
-                            host.setMinimized(waylandWinId, false);
-                            host.activate(waylandWinId);
-                        }
-                    }
-                } else if (a.id == "new_tab" && browserTabs_) {
-                    std::istringstream iss(a.what);
-                    int winId = 0;
-                    uint64_t waylandWinId = 0;
-                    if (iss >> winId >> waylandWinId) {
-                        browserTabs_->newTab(winId);
-                        if (waylandWinId) {
-                            host.setMinimized(waylandWinId, false);
-                            host.activate(waylandWinId);
-                        }
-                    }
-                } else {
-                    shellOpen("dock", a.id + " " + a.what);
-                }
-            }
-        });
+        skiaStart_->setHandler([this](const ui::StartAction &a) { shellAct(a); });
     }
     paletteEnsure();
     if (!skiaPalette_) {
@@ -512,7 +404,7 @@ void Interface::skiaBarStart() {
             paletteUiClose();
         });
         skiaPalette_->setClipboard(
-            [this](const std::string &text) { clipboardCopyText(text, "stillwater.palette"); },
+            [this](const std::string &text) { clipboard_.copyText(text, "stillwater.palette"); },
             [this] {
                 if (palettePaste_) return;
                 const char *rt = std::getenv("XDG_RUNTIME_DIR");
@@ -522,27 +414,10 @@ void Interface::skiaBarStart() {
     }
     if (!skiaControl_) {
         skiaControl_ = new ui::ControlPopout(host, *gpu_);
-        // Status changes are the ui_service's commands; a Settings page and what a
-        // shortcut does are the shell's (TopBar.qml: actionTriggered, actionHeld, togglePin).
-        skiaControl_->setHandler([this](const ui::ControlAction &a) {
-            if (a.kind == ui::ControlAction::Settings) openSettingsApp(a.page);
-            else if (a.kind == ui::ControlAction::OldSettings) broadcast("EVENT:SHELL_OPEN settings " + a.page);
-            else if (a.kind == ui::ControlAction::Copy) {
-                clipboardCopyText(a.text, "stillwater.control");
-                return;
-            }
-            else if (a.kind == ui::ControlAction::Shortcut && a.what == "run" && a.id.rfind("ext:", 0) == 0) extShortcutRun(a.id, "square");
-            else if (a.kind == ui::ControlAction::Shortcut && a.what == "run" && a.id == "widgets" && skiaWidgets_ && widgetsFlag_) skiaWidgetsToggle("");
-            else if (a.kind == ui::ControlAction::Shortcut && a.what == "run" && a.id == "clipboard" && skiaWidgets_ && widgetsFlag_) {
-                skiaWidgets_->request(launchFrom(skiaBar_, "square"), "clipboard");
-            }
-            else if (a.kind == ui::ControlAction::Shortcut) shellOpen("qa", a.what + " " + a.id);
-            else if (a.kind == ui::ControlAction::Brightness) setControlBrightness(a.value);
-            else if (a.kind == ui::ControlAction::KbdBacklight) setControlKbdBacklight(a.value);
-            else if (uiService_) uiService_->send(a.command);
-            skiaBarSync();  // the square and the open tab's icon follow
-        });
+        skiaControl_->setHandler([this](const ui::ControlAction &a) { controlAct(a); });
     }
+    shortcutsEnsure();
+    iconMenuEnsure();
     if (!skiaCal_) {
         skiaCal_ = new ui::CalendarPopout(host, *gpu_);
         skiaCal_->setHandler([this](const ui::PopoutAction &a) {
@@ -563,10 +438,12 @@ void Interface::skiaBarStart() {
                 trayMenuBus_->closed(a.id);
                 trayMenuBus_->target("", "");
                 break;
+            case ui::TrayMenuAction::Left: trayMenuBus_->closed(a.id); break;
             case ui::TrayMenuAction::Activate: trayMenuBus_->activate(a.id); break;
             }
         });
     }
+    stripMenuStart();
 #ifdef MYSHELL_HAVE_SDBUS
     trayStore_.load();
     if (!sniWatcher_) {
@@ -589,18 +466,10 @@ void Interface::skiaBarStart() {
         skiaMedia_ = new ui::MediaPopout(host, *gpu_);
         skiaMedia_->setHandler([this](const ui::PopoutAction &a) {
             if (a.kind == "switch") {
-                // The window of the player's process (the title picks among a browser's).
-                uint64_t best = 0;
-                for (const auto &[id, w] : world.windows) {
-                    if (!w.mapped() || w.pid != a.pid || a.pid == 0) continue;
-                    if (!best || (!a.title.empty() && w.title.find(a.title) != std::string::npos)) best = id;
-                }
-                if (best) {
-                    host.activate(best);
-                    skiaMedia_->close();
-                }
+                if (showPlayer(a.pid, a.title)) skiaMedia_->close();
                 return;
             }
+            if (a.kind == "follow") return spatialPlayerToggle(a.bus);
             if (!uiService_) return;
             svc::Command c;
             c.target = a.bus;
@@ -617,9 +486,30 @@ void Interface::skiaBarStart() {
     if (!skiaWidgets_) {
         skiaWidgets_ = new ui::WidgetsPopout(host, *gpu_, [](const std::string &key) { return iconPathFor(key); });
         skiaWidgets_->setDnd(&dnd());
+        // Out of its button and back by the bar in force's popoutMotion, as the bar's own popouts are.
+        skiaWidgets_->pours = [this, w = skiaWidgets_](bool opening) {
+            if (!ext_ || skiaWidgets_ != w || !ui::frame::hasOrigin(w->launch())) return false;
+            ext::PourSource s;
+            s.origin = w->launch().origin;
+            s.radius = w->radius(), s.z = w->z(), s.glass = w->glass();
+            if (opening) {
+                s.box = [this, w] { return skiaWidgets_ == w ? w->box() : ms_rect{}; };
+                s.picture = [this, w]() -> sk_sp<SkPicture> { return skiaWidgets_ == w ? w->picture() : nullptr; };
+                s.glassOf = [this, w] { return skiaWidgets_ == w ? w->glass() : 0u; };
+                s.there = [this, w] { return skiaWidgets_ == w && w->isOpen() && w->canvas(); };
+                s.landed = [this, w] {
+                    if (skiaWidgets_ == w) w->landed();
+                };
+            } else {
+                if (!w->lastPicture()) return false;
+                s.box = [b = w->box()] { return b; };
+                s.picture = [last = w->lastPicture()] { return last; };
+            }
+            return ext_->pour(uint64_t(1) << 61, s, opening);
+        };
         skiaWidgets_->setAppResolver([this](const std::string &id, std::string &name, std::string &icon) {
             if (id.empty()) { name = "Desktop"; icon = "user-desktop"; return; }
-            // Copies our own tools made (glue/clipboard_glue.cpp names them).
+            // Copies our own tools made (parts/clipboard_part.cpp names them).
             static const std::map<std::string, std::pair<const char *, const char *>> own = {
                 {"stillwater.screenshot", {"Screenshot", "applets-screenshooter"}},
                 {"stillwater.scratchpad", {"Scratchpad", "accessories-text-editor"}},
@@ -672,7 +562,7 @@ void Interface::skiaBarStart() {
                     {"UTF8_STRING", arg1},
                 };
                 if (!arg2.empty()) items.push_back({"text/html", arg2});
-                clipboardCopy(items, {});
+                clipboard_.copy(items, {});
             } else if (verb == "copy-files") {
                 std::string uriList, gnomeFiles = "copy", plainPaths;
                 std::istringstream ss(arg1);
@@ -684,7 +574,7 @@ void Interface::skiaBarStart() {
                     if (!plainPaths.empty()) plainPaths += '\n';
                     plainPaths += urlPath(line);
                 }
-                clipboardCopy({{"text/uri-list", uriList},
+                clipboard_.copy({{"text/uri-list", uriList},
                                {"x-special/gnome-copied-files", gnomeFiles},
                                {"text/plain;charset=utf-8", plainPaths},
                                {"text/plain", plainPaths}},
@@ -693,7 +583,7 @@ void Interface::skiaBarStart() {
                 // arg2: its MIME type (the history keeps JPEG, WebP, ... as they came).
                 if (std::ifstream in(arg1, std::ios::binary); in) {
                     std::string bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-                    if (!bytes.empty()) clipboardCopy({{arg2.empty() ? std::string("image/png") : arg2, std::move(bytes)}}, {});
+                    if (!bytes.empty()) clipboard_.copy({{arg2.empty() ? std::string("image/png") : arg2, std::move(bytes)}}, {});
                 }
             } else if (verb == "open") {
                 host.processSpawn("xdg-open " + quote(arg1), "file-open");
@@ -732,21 +622,7 @@ void Interface::skiaBarStart() {
     skiaBarSync();
 }
 
-// The experimental Skia UI (ui/xp/stage.hpp): the Stage exists while the theme asks for it (the settings
-// app's switch) or `msg plugin skiabar xp on` did, on the compact bar of a core with compose canvases.
-void Interface::xpSync(const ui::Theme &theme) {
-    auto *tb = dynamic_cast<ui::TopBar *>(skiaBar_);
-    const bool want = tb && skiaControl_ && gpu_ && host.canCanvasCompose() && topBarLayout() && (xpForce_ >= 0 ? xpForce_ == 1 : theme.skiaUi);
-    if (want && !xpStage_) {
-        xpStage_ = new ui::xp::Stage(host, *gpu_);
-        xpStage_->bind(tb, skiaControl_);
-    } else if (!want && xpStage_) {
-        delete xpStage_;
-        xpStage_ = nullptr;
-    }
-}
-
-// The water reveal's stage (ui/water.hpp): there while Skia is, on a core with compose canvases.
+// The water reveal's stage (shell_ui/bar/water.hpp): there while Skia is, on a core with compose canvases.
 // Only the popouts beside the islands ask it for anything (frame::sheetSpec / cardSpec).
 void Interface::waterSync(const ui::Theme &theme) {
     if (!water_ && gpu_ && host.canCanvasCompose()) {
@@ -766,8 +642,6 @@ void Interface::waterStop() {
 
 void Interface::skiaBarStop() {
     skiaBarOn_ = false;
-    delete xpStage_;
-    xpStage_ = nullptr;
     waterStop();
     skiaMenuStop();
     delete skiaBuiltinOsd_;
@@ -788,10 +662,18 @@ void Interface::skiaBarStop() {
     widgetsFlag_ = false;
     delete skiaControl_;
     skiaControl_ = nullptr;
+    delete shortcutsUi_;
+    shortcutsUi_ = nullptr;
+    delete iconMenu_;
+    iconMenu_ = nullptr;
+    mediaLine_.stop();
+    if (recordTimer_) host.timerCancel(recordTimer_);
+    recordTimer_ = 0;
     delete skiaCal_;
     skiaCal_ = nullptr;
     delete skiaTrayMenu_;
     skiaTrayMenu_ = nullptr;
+    stripMenuStop();
 #ifdef MYSHELL_HAVE_SDBUS
     if (sniWatch_) host.fdUnwatch(sniWatch_);
     sniWatch_ = 0;
@@ -810,8 +692,7 @@ void Interface::skiaBarStop() {
     if (paletteFlag_) broadcast("EVENT:SHELL_FLAG skia_palette 0");  // the shell's own palette again
     paletteFlag_ = false;
     apps_.reset();
-    delete skiaBar_;  // its canvas and icon nodes go
-    skiaBar_ = nullptr;
+    skiaBar_.drop();
     barDropSync();
     if (skiaClock_) host.timerCancel(skiaClock_);
     if (skiaThemePoll_) host.timerCancel(skiaThemePoll_);
@@ -829,6 +710,7 @@ bool Interface::gestureSliding() const {
 }
 
 void Interface::skiaBarSync() {
+    paletteAtspiSettle();  // the palette may just have closed, whichever way
     if (!skiaBar_) return;
     static ui::Theme theme;
     static ShellPins pins;
@@ -841,6 +723,7 @@ void Interface::skiaBarSync() {
     if (const int64_t stamp = fileStamp(shellSettingsPath()); stamp != pinsStamp) {
         pinsStamp = stamp;
         pins = readShellPins();
+        warmthK_ = pins.warmthK > 0 ? pins.warmthK : 6500;
     }
     // The quick actions shown: a plugin's shortcut only while its plugin is on (each sync: a plugin
     // coming or going syncs the bar).
@@ -858,7 +741,7 @@ void Interface::skiaBarSync() {
     m.dockWidth = float(effectiveDockWidth());  // whole logical px: the join line its sheets meet exactly
     m.inset = 4;  // Theme.windowInset / 2: the sidebar's gap from the screen's edge
     m.bar = sideBarStyle();
-    m.dockIcon = bottomBarLayout() ? 26.f : float(std::clamp(pins.dockIconSize, 0, 64));
+    m.dockIcon = bottomBarLayout() ? 26.f : islandsLayout() ? float(settings_.islandIcon) : float(std::clamp(pins.dockIconSize, 0, 64));
     m.edge = sideBarEdge();
     const float popoutZ = heights_.zFor(2.f);  // the set popout height (Theme.heightPopout)
     m.z = popoutZ;  // the bar and the islands are popout-level items
@@ -896,6 +779,25 @@ void Interface::skiaBarSync() {
     if (skiaControl_ && skiaControl_->isOpen()) {
         m.quickOpen = true;
         if (skiaControl_->tab() != "overview") m.statusOpen = skiaControl_->tab();
+    }
+    // The same popouts, drawn by the bar's plugin (glue/system_glue.cpp).
+    const std::string extPopout = ext_ ? ext_->barPopout() : std::string();
+    if (extPopout.rfind("control:", 0) == 0) {
+        m.quickOpen = true;
+        if (extPopout != "control:overview") m.statusOpen = extPopout.substr(8);
+    } else if (!extPopout.empty()) {
+        m.extOpen = extPopout == "calendar" ? "clock" : extPopout;
+        if (extPopout == "launcher") m.startOpen = true;
+    } else if (skiaMedia_ && skiaMedia_->isOpen()) {
+        m.extOpen = "media";  // the host's card, from the song on a plugin's strip
+    }
+    barMenuSync(extPopout);
+    if (ext_ && apps_)
+        if (auto now = apps_->get(); now != extAppsSeen_) extAppsSeen_ = std::move(now), ext_->systemChanged({"apps"});
+    // The networks in range are listed while it is up, as the built-in one's Wi-Fi tab does.
+    if (const bool list = m.quickOpen && !extPopout.empty(); uiService_ && list != extWifiList_) {
+        extWifiList_ = list;
+        uiService_->send({svc::Command::WifiList, {}, {}, 0, list});
     }
     // The whole bar is drawn here while the ui_service runs (the shell's
     // TopBar then draws no row: EVENT:SHELL_FLAG skia_bar); else only the
@@ -939,6 +841,7 @@ void Interface::skiaBarSync() {
             if (id == "screenshot") shotKey_ = topBarLayout() ? "quick:" + std::to_string(qi) : "sc:screenshot";
             ++qi;
         }
+        if (builtinBar()) notifyKey_ = "bell";
     }
     if (m.full) {
         for (auto &[name, c] : components_) {
@@ -987,6 +890,7 @@ void Interface::skiaBarSync() {
                 st.key = "tray:" + item.key;
                 st.isTray = true;
                 const bool attn = item.status == "NeedsAttention";
+                st.attention = attn;
                 st.color = attn ? err : on;
                 st.trayIcon = (attn && !item.attentionIconName.empty()) ? item.attentionIconName : item.iconName;
                 st.trayThemePath = item.iconThemePath;
@@ -1030,6 +934,8 @@ void Interface::skiaBarSync() {
                 m.status.push_back(std::move(st));
             }
         }
+        recordTick();
+        if (builtinBar()) barRight(m, uiStatus_, barRightNow(pins.statusModes), theme);
         for (const std::string &id : shown) m.quickPins.push_back(id == "screenshot" && castRecording() ? "stop" : quickIcon(id));
         // What's playing: the active MPRIS player (PlayerManager's active*).
         for (const svc::Player &p : uiStatus_.media.players) {
@@ -1041,8 +947,8 @@ void Interface::skiaBarSync() {
             m.media.album = p.album;
             m.media.playing = p.playing();
             // The playing app's window (its icon on the sidebar's card).
-            for (const auto &[id, w] : world.windows)
-                if (w.mapped() && p.pid != 0 && w.pid == p.pid) m.media.appId = w.appId;
+            if (const auto w = world.windows.find(playerWindow(p.pid, p.title, p.artist)); w != world.windows.end()) m.media.appId = w->second.appId;
+            if (builtinBar() && !topBarLayout()) mediaLine_.fill(m.media, p);
         }
     } else {
         m.clearFrom = std::min(statusLeft, quickLeft) - 2;
@@ -1052,6 +958,11 @@ void Interface::skiaBarSync() {
     for (auto &[id, w] : world.windows) {
         if (!w.mapped() || (parents && w.parent) || ridesOwner(id)) continue;  // dialogs ride their window (roles/dialogs.cpp)
         ui::BarCell cell{id, w.appId, w.focused(), windowHung(id)};
+        if (inContainer(id)) {  // roles/float_containers.cpp: its own section, minimized or not
+            cell.hidden = w.minimized();
+            m.containers.push_back(cell);
+            continue;
+        }
         if (w.minimized()) {
             m.minimized.push_back(cell);
             continue;
@@ -1059,10 +970,11 @@ void Interface::skiaBarSync() {
         ui::BarGroup &g = groups[w.workspace];
         g.workspace = w.workspace;
         g.uid = workspaceUid(w.workspace);
-        if (w.workspace == world.workspaces.active) {
+        if (w.workspace == world.workspaces.active && !w.output) {  // (an extra monitor's covers that one, not the bar)
             m.fullscreenActive = m.fullscreenActive || w.fullscreen();
             m.maximizedActive = m.maximizedActive || w.maximized();
         }
+        if (w.fullscreen() && pipMatches(w)) m.fullscreenActive = true;  // (it is over every workspace, wherever it was opened: as screenCovered())
         g.active = w.workspace == world.workspaces.active;
         g.fixed = fixedOf(w.workspace);
         g.cells.push_back(cell);
@@ -1082,6 +994,9 @@ void Interface::skiaBarSync() {
     m.windows = windowsOnScreen();  // the glass rule's input (hero::backdropMaterial)
     const bool gesture = gestureSliding();
     m.gestureActive = gesture;
+    m.floats = barFloats();
+    m.dragging = m.floats && (dndOn_ || drag_.phase == Drag::Dragging);
+    m.summoned = m.floats && (gesture || switcher_.active || dndOn_ || m.overviewHeld || m.overview || host.timeMs() < barSummonUntil_);
     // The dock's pins with no window of theirs (TopBar.qml's shownPins).
     std::set<std::string> running;
     for (auto &[id, w] : world.windows)
@@ -1102,12 +1017,16 @@ void Interface::skiaBarSync() {
     }
     // The sidebar's shortcuts: the pinned quick actions only (the top bar's quick row), beside its
     // status icons.
-    if (!topBarLayout())
+    if (!topBarLayout() || builtinBar())
         for (const std::string &id : shown) m.shortcuts.push_back({id, id == "screenshot" && castRecording() ? "stop" : quickIcon(id)});
+    stripMenuModel(m);
     m.held = (skiaControl_ && (skiaControl_->isOpen() || skiaControl_->canvas())) ||
              (skiaCal_ && (skiaCal_->isOpen() || skiaCal_->canvas())) ||
              (skiaTrayMenu_ && (skiaTrayMenu_->isOpen() || skiaTrayMenu_->canvas())) ||
+             (stripMenu_ && (stripMenu_->isOpen() || stripMenu_->canvas())) ||
              (ext_ && ext_->popoutHeld()) ||
+             (shortcutsUi_ && shortcutsUi_->held()) ||
+             (iconMenu_ && iconMenu_->held()) ||
              (skiaMedia_ && (skiaMedia_->isOpen() || skiaMedia_->canvas())) ||
              (skiaStart_ && (skiaStart_->isOpen() || skiaStart_->canvas())) ||
              (skiaPalette_ && (skiaPalette_->isOpen() || skiaPalette_->canvas())) ||
@@ -1115,22 +1034,27 @@ void Interface::skiaBarSync() {
              // The menu pill keeps its canvas parked above the screen while hidden: only shown counts
              // (counting the canvas held the bar live for good with its blur on).
              (skiaMenu_ && (skiaMenu_->isOpen() || skiaMenu_->shown()));
-    xpSync(theme);
     waterSync(theme);
+    statusShown_.clear();
+    for (const ui::BarStatus &x : m.status) statusShown_.push_back(x.key + (x.label.empty() ? "" : "=" + x.label));
+    m.iconMenu = iconMenu_ ? iconMenu_->key() : std::string();
     skiaBar_->update(m, theme);
+    mediaLine_.sync(m.media, builtinBar() && !topBarLayout() && !m.fullscreenActive);
     barDropSync();
     // The sidebar dock menu's world (after the model: a pin's menu goes once its app runs).
-    if (auto *side = dynamic_cast<ui::SideBar *>(skiaBar_)) {
+    if (auto *side = dynamic_cast<ui::SideBar *>(skiaBar_.view())) {
         ui::DockMenuConfig dc;
         dc.glass = theme.glass;
         dc.catalog = apps_ ? apps_->get() : nullptr;
         dc.browserTabs = browserTabs_;
-        for (const auto &[id, w] : world.windows)
-            if (w.mapped()) dc.windows.push_back({id, w.appId, w.title, w.workspace, w.minimized(), w.maximized(), w.focused(), windowHung(id)});
+        dc.windows = dockWindows();
         side->setDockMenu(dc);
     }
     // Popouts beside the islands (sidebar), or under the bar.
     const ui::PopoutAnchor aStart = skiaBar_->anchor("start", 444), aStatus = skiaBar_->anchor("status", 640), aClock = skiaBar_->anchor("clock", 552);
+    // The islands and the side bar: what belongs to the shortcuts hangs from them, the notifications from the bell's.
+    const bool isl = builtinBar() && !topBarLayout() && !bottomBarLayout();
+    const ui::PopoutAnchor aShortcuts = isl ? skiaBar_->anchor("shortcuts", 640) : aStatus, aBell = isl ? skiaBar_->anchor("bell", 640) : aStatus;
     // The media popout beside the media card (not the clock: it sat higher than its button).
     const ui::PopoutAnchor aMedia = skiaBar_->anchor("media", 420);
     // The sidebar's bar: the cards beside it (scratchpad, widgets, notifications, screenshot menu).
@@ -1145,7 +1069,7 @@ void Interface::skiaBarSync() {
         const ui::Rgba c = theme.windowCard();
         waterIslands_.tint[0] = c.r, waterIslands_.tint[1] = c.g, waterIslands_.tint[2] = c.b;
     }
-    // The one frame every popout hangs in (ui/popout_frame.hpp), placed by the bar's anchor for it:
+    // The one frame every popout hangs in (shell_ui/base/popout_frame.hpp), placed by the bar's anchor for it:
     // under the top bar (the anchor's top), beside the islands, or fused to a side / bottom bar.
     // A card keeps the bar's top while beside the islands (it aims at its button instead).
     auto frameAt = [&](const ui::PopoutAnchor &a, bool card = false) {
@@ -1156,6 +1080,7 @@ void Interface::skiaBarSync() {
         f.z = popoutZ;
         f.radius = m.windowRadius;
         f.top = a.side && card ? ui::PopoutAnchor{}.top : a.top;
+        f.below = float(styleStripPx());
         if (a.side) (a.leftEdge ? f.sideLeft = a.left : f.sideRight = a.right);
         f.bar = a.bar;
         f.attach = a.attach;
@@ -1164,17 +1089,7 @@ void Interface::skiaBarSync() {
     if (skiaStart_) {
         ui::StartConfig sc;
         sc.frame() = frameAt(aStart);
-        // The launch rules: below the spawn limit a click opens here, so the menu offers a new workspace;
-        // from the limit up to capacity a click opens a new one, so it offers this one.
-        int count = 0;
-        for (const auto &[id, w] : world.windows)
-            if (w.mapped() && w.workspace == world.workspaces.active) ++count;
-        sc.openHere = count >= settings_.spawnLimit && count < mainLimit();
         sc.catalog = apps_ ? apps_->get() : nullptr;
-        sc.browserTabs = browserTabs_;
-        // The windows the Dock tab can be about.
-        for (const auto &[id, w] : world.windows)
-            if (w.mapped()) sc.windows.push_back({id, w.appId, w.title, w.workspace, w.minimized(), w.maximized(), w.focused(), windowHung(id)});
         skiaStart_->update(sc);
     }
     if (skiaPalette_) {
@@ -1193,15 +1108,10 @@ void Interface::skiaBarSync() {
         // glass's lens on a side flush with the screen, so a flush sheet loses its edge once open.
         if (!aStatus.side) cc.edge = 1;
         cc.status = uiStatus_;
-        cc.pinned = shown;
-        if (skiaControl_->isOpen()) {
-            cc.screenBrightness = controlBrightness(cc.screenName);
-            cc.kbdBacklight = controlKbdBacklight(cc.kbdName);
-        }
-        if (ext_)
-            for (const ext::BarButton &b : ext_->shortcuts()) cc.extra.push_back({b.key, quickIcon(b.key), b.title});
+        // Over the bottom bar it stands at the bar's right end, whichever icon opened it.
+        if (cc.bar.edge == ui::hero::kEdgeBottom && builtinBar()) cc.bar.along = float(m.width) - 380.f / 2 - 8.f;
+        controlFill(cc);
         skiaControl_->update(cc);
-        if (xpStage_) xpStage_->configure(m.width, m.scale, theme, popoutZ, 14.f, m.windowRadius, 34.f);
     }
     if (skiaCal_) {
         ui::PopoutConfig pc;
@@ -1243,7 +1153,18 @@ void Interface::skiaBarSync() {
         tc.frame() = frameAt(aStatus, true);
         skiaTrayMenu_->update(tc);
     }
-    if (ext_) ext_->popoutFrame(frameAt(aStatus, true));  // a plugin's bar widget popout: a card, as the tray menu
+    stripMenuSync(frameAt(aStatus, true));
+    shortcutsSync(frameAt(aShortcuts, true), shown);
+    {
+        ui::PopoutFrame f = frameAt(aStatus, true);
+        if (styleStripPx()) f.sideLeft = f.sideRight = -1;  // (as a plugin's popout, below)
+        iconMenuSync(f, m.overview);
+    }
+    if (ext_) {  // a plugin's popout: a card, as the tray menu
+        ui::PopoutFrame f = frameAt(aShortcuts, true);
+        if (styleStripPx()) f.sideLeft = f.sideRight = -1;  // a bar in two parts: by its own button, on whichever part it is
+        ext_->popoutFrame(f);
+    }
     if (skiaMedia_) {
         ui::MediaConfig mc;
         mc.frame() = frameAt(aMedia);
@@ -1280,6 +1201,7 @@ void Interface::skiaBarSync() {
             q.appGlyph = has({"chrom", "firefox", "brave", "edge", "vivaldi", "opera"}) ? "language"
                          : has({"mpv", "vlc", "totem", "celluloid", "haruna"})          ? "movie"
                                                                                          : "music_note";
+            spatialPlayer(p, q);  // glue/spatial_glue.cpp
             mc.players.push_back(std::move(q));
         }
         skiaMedia_->update(mc);
@@ -1294,7 +1216,7 @@ void Interface::skiaBarSync() {
 
     if (skiaWidgets_) {
         ui::WidgetsConfig wc;
-        wc.frame() = frameAt(aStatus, true);
+        wc.frame() = frameAt(aShortcuts, true);
         skiaWidgets_->update(wc);
         skiaWidgets_->setGlass(popoutGlass(skiaWidgets_->box()));
 
@@ -1316,19 +1238,19 @@ void Interface::skiaBarSync() {
     }
     overlaySync(theme, m.scale);
     polkitSync();
-    videoSync(theme, m.scale, m.windowRadius);
-    notifySync(frameAt(aStatus, true), skiaFlag_);
+    notifySync(frameAt(aBell, true), skiaFlag_);
     if (privacyFlagWanted() != privacyFlag_) {
         privacyFlag_ = !privacyFlag_;
         broadcast(std::string("EVENT:SHELL_FLAG skia_privacy ") + (privacyFlag_ ? "1" : "0"));
     }
-    shotSync(frameAt(aStatus, true), skiaFlag_);
-    skiaMenuSync(theme, topBarLayout() ? float(topStripPx() + 5) : 10.f);
+    shotSync(frameAt(aShortcuts, true), skiaFlag_);
+    skiaMenuSync(theme, topBarLayout() ? float(topStripPx() + 5) : float(styleStripPx() + 10));
     builtinOsdSync(theme);
     // The sheets' glass: none for an opaque card, the cached desktop picture
     // while no window is under a sheet, live blur once one is.
     if (skiaCal_) skiaCal_->setGlass(popoutGlass(skiaCal_->box()));
     if (skiaTrayMenu_) skiaTrayMenu_->setGlass(popoutGlass(skiaTrayMenu_->box()));
+    if (stripMenu_) stripMenu_->setGlass(popoutGlass(stripMenu_->box()));
     if (ext_) ext_->popoutGlass(popoutGlass(ext_->popoutBox()));
     if (skiaMedia_) skiaMedia_->setGlass(popoutGlass(skiaMedia_->box()));
     skiaBar_->setGlass(world);
@@ -1344,44 +1266,40 @@ void Interface::skiaBarSync() {
     if (skiaMenu_) skiaMenu_->setGlass(popoutGlass(skiaMenu_->box()));
 }
 
-// ---- the app-menu pill (ui/menu_pill.hpp) ----------------------------------------------------
+// ---- the app-menu pill (shell_ui/bar/menu_pill.hpp) ----------------------------------------------------
+
+// An entry of the app name's own menu (the old QML pill's builtins).
+void Interface::appMenuBuiltin(int id) {
+    const Window *f = world.focused();
+    switch (id) {
+    case -2:
+        if (f) launchApp(f->appId, "", true);
+        break;
+    case -3:
+        if (f) host.setMinimized(f->id, true);
+        break;
+    case -4:
+        if (f) closeWindow(f->id);
+        break;
+    case -5:
+        if (f) {
+            std::vector<uint64_t> ids;
+            for (const auto &[id, w] : world.windows)
+                if (w.mapped() && w.appId == f->appId) ids.push_back(id);
+            for (uint64_t id : ids) closeWindow(id);
+        }
+        break;
+    case -6: toggleOverview(); break;
+    case -7: openSettingsApp(""); break;
+    }
+}
 
 void Interface::skiaMenuStart() {
     if (skiaMenu_ || !gpu_) return;
     skiaMenu_ = new ui::MenuPill(host, *gpu_);
     skiaMenu_->setHandler([this](const ui::MenuAction &a) {
-#ifdef MYSHELL_HAVE_SDBUS
-        if (menuBus_) {
-            if (a.kind == ui::MenuAction::AboutToShow) menuBus_->aboutToShow(a.id);
-            else if (a.kind == ui::MenuAction::Opened) menuBus_->opened(a.id);
-            else if (a.kind == ui::MenuAction::Closed) menuBus_->closed(a.id);
-            else if (a.kind == ui::MenuAction::Activate) menuBus_->activate(a.id);
-        }
-#endif
-        if (a.kind != ui::MenuAction::Builtin) return;
-        // The app name's menu (the old QML pill's builtins).
-        const Window *f = world.focused();
-        switch (a.id) {
-        case -2:
-            if (f) launchApp(f->appId, "", true);
-            break;
-        case -3:
-            if (f) host.setMinimized(f->id, true);
-            break;
-        case -4:
-            if (f) closeWindow(f->id);
-            break;
-        case -5:
-            if (f) {
-                std::vector<uint64_t> ids;
-                for (const auto &[id, w] : world.windows)
-                    if (w.mapped() && w.appId == f->appId) ids.push_back(id);
-                for (uint64_t id : ids) closeWindow(id);
-            }
-            break;
-        case -6: toggleOverview(); break;
-        case -7: openSettingsApp(""); break;
-        }
+        appMenuPill(a);
+        if (a.kind == ui::MenuAction::Builtin) appMenuBuiltin(a.id);
     });
 #ifdef MYSHELL_HAVE_SDBUS
     if (!menuBus_) {
@@ -1414,6 +1332,7 @@ void Interface::skiaMenuStop() {
 #endif
     menuTree_ = {};
     atspiTree_ = {};
+    appMenuDirty_ = true;
     delete skiaMenu_;
     skiaMenu_ = nullptr;
 }
@@ -1443,20 +1362,35 @@ void Interface::menuBusReady() {
     if (!menuBus_) return;
     int requested = -1;
     if (!menuBus_->take(menuTree_, requested)) return;
+    appMenuDirty_ = true;
     const svc::AppAutomationMode mode = focusedAutomationMode();
-    if (mode == svc::AppAutomationMode::DbusMenuPreload || mode == svc::AppAutomationMode::AtspiScoped)
+    const Window *f = world.focused();
+    if (mode == svc::AppAutomationMode::DbusMenuPreload ||
+        (mode == svc::AppAutomationMode::AtspiScoped && f && svc::BrowserTabs::isBrowser(f->appId)))
         paletteMenuPrime(menuTree_.menus);
+    stripFresh_ = true;
     paletteNativeMenu();  // the palette's This App
     skiaBarSync();
-    if (requested >= 0 && skiaMenu_) skiaMenu_->requested(requested);
+    if (requested >= 0 && stripShows_ == 2) stripMenuRequested(requested);
+    else if (requested >= 0 && skiaMenu_) skiaMenu_->requested(requested);
 #endif
 }
 
 void Interface::atspiBusReady() {
 #ifdef MYSHELL_HAVE_SDBUS
     if (!atspiBus_) return;
-    if (!atspiBus_->take(atspiTree_)) return;
+    const bool changed = atspiBus_->take(atspiTree_);
+    if (const std::string why = atspiBus_->takeError(); !why.empty()) host.info("palette: not pressed: " + why);
+    if (!changed) return;
+    appMenuDirty_ = true;
+    // A press that brought up a menu or a dialog unannounced: its row says so from now on.
+    if (const svc::AtspiOutcome &o = atspiTree_.outcome; o.kind != svc::AtspiOutcome::None && !atspiPressedIn_.empty())
+        atspiLearned_[atspiPressedIn_][o.role + '\n' + o.label] = o.kind;
     paletteNativeMenu();
+    paletteAtspiSettle();
+    appMenuMacroUpdated();
+    if (appMenuCloseDue_) appMenuClose();
+    if ((skiaMenu_ && skiaMenu_->shown()) || stripShows_) skiaBarSync();
 #endif
 }
 
@@ -1478,7 +1412,8 @@ void Interface::trayMenuBusReady() {
     svc::MenuTree tree;
     int requested = -1;
     if (!trayMenuBus_->take(tree, requested)) return;
-    skiaTrayMenu_->setTree(tree);
+    if (barMenuKind_ == "tray") barMenuTree(tree);
+    else skiaTrayMenu_->setTree(tree);
 #endif
 }
 
@@ -1490,6 +1425,8 @@ void Interface::trayMenuOpen(const std::string &sniKey, const std::string &barTa
         if (it.key == sniKey) { found = &it; break; }
     }
     if (!found || found->menuPath.empty()) return;
+    if (barPluginMenu("tray", sniKey, barTargetKey)) return;
+    barMenuTarget("", "");
     if (skiaControl_) skiaControl_->close();
     if (skiaCal_) skiaCal_->close();
     if (skiaMedia_) skiaMedia_->close();
@@ -1531,17 +1468,12 @@ void Interface::skiaMenuSync(const ui::Theme &theme, float barTop) {
         mc.windowId = f->id;
         const bool shell = lower(f->appId).find("telemetry") != std::string::npos;
         mc.isShell = shell;
-        // The app's name: a known app's name, else its id's last part, capitalised.
-        std::string id = f->appId;
-        if (id.size() > 8 && id.compare(id.size() - 8, 8, ".desktop") == 0) id.resize(id.size() - 8);
-        id = id.substr(id.rfind('.') == std::string::npos ? 0 : id.rfind('.') + 1);
-        if (shell) mc.appName = f->title.empty() ? "Settings" : f->title;
-        else if (!id.empty()) mc.appName = std::string(1, char(std::toupper(static_cast<unsigned char>(id[0])))) + id.substr(1);
-        else mc.appName = f->title.empty() ? "App" : f->title;
+        mc.appName = shell ? (f->title.empty() ? "Settings" : f->title) : appMenuName();
         mc.canNewWindow = !shell && !f->appId.empty();
     }
-    if (!appMenuCorner_) mc.suppressed = true;  // the pill stays up; the menu bus still feeds the palette
-    mc.tree = menuTree_;
+    if (!appMenuCorner_ || stripShows_ == 2) mc.suppressed = true;  // the pill stays up; the menu bus still feeds the palette
+    appMenuBuild();
+    mc.tree = appMenu_.tree();
     skiaMenu_->update(mc);
 }
 
@@ -1552,12 +1484,16 @@ void Interface::skiaBarPointer(double x, double y) {
     if (skiaControl_) skiaControl_->pointer(x, y);
     if (skiaCal_) skiaCal_->pointer(x, y);
     if (skiaTrayMenu_) skiaTrayMenu_->pointer(x, y);
+    if (stripMenu_) stripMenu_->pointer(x, y);
+    if (shortcutsUi_) shortcutsUi_->pointer(x, y);
+    if (iconMenu_) iconMenu_->pointer(x, y);
     if (ext_) ext_->popoutPointer(x, y);
     if (skiaMedia_) skiaMedia_->pointer(x, y);
     if (skiaStart_) skiaStart_->pointer(x, y);
     if (skiaPalette_) skiaPalette_->pointer(x, y);
     if (skiaMenu_) skiaMenu_->pointer(x, y);
     skiaBar_->pointer(x, y);
+    if (skiaBar_->hovered().rfind("menu:", 0) == 0) stripMenuHover(skiaBar_->hovered().substr(5));
     // The status block's hover: the shell unfolds its status strip on it.
     // (Only for the icons the sheet does not take: the others still open the Qt strip's.)
     const bool overStatus = !skiaControl_ && skiaBar_->catchesInput() && skiaBar_->hovered().rfind("status:", 0) == 0;
@@ -1577,7 +1513,7 @@ namespace {
 // A bar key that has a Dock tab: a window ("win:12", "min:12"), a pin, home.
 bool dockTargetOf(const std::string &key, const std::shared_ptr<const stillwater::svc::AppCatalog> &cat, std::string &kind, std::string &id) {
     if (key == "home") return kind = "home", id = "0", true;
-    if (key.rfind("win:", 0) == 0 || key.rfind("min:", 0) == 0) return kind = "window", id = key.substr(4), true;
+    if (key.rfind("win:", 0) == 0 || key.rfind("min:", 0) == 0 || key.rfind("flt:", 0) == 0) return kind = "window", id = key.substr(4), true;
     if (key.rfind("pin:", 0) == 0) {
         // TopBar.pinFor: the pin as the dock has it (with or without ".desktop").
         const std::string raw = key.substr(4);
@@ -1613,8 +1549,46 @@ void launchSheet(const ui::BarView *bar, const std::string &key, P *target, Othe
 }
 }  // namespace
 
+// What the launcher or an app's menu asked for (ui/shell_actions.cpp does it).
+void Interface::shellAct(const ui::ShellAction &a) {
+    // Launching, pinning and the details window (ui/shell_actions.cpp).
+    if (a.kind == "launch") shellOpen("launch", a.id + (a.what.empty() ? "" : " " + a.what));
+    else if (a.kind == "action") shellOpen("action", a.id + " " + a.what);
+    else if (a.kind == "details") shellOpen("details", a.id);
+    else if (a.kind == "pin") shellOpen("pin", a.id);
+    else if (a.kind == "quick") shellOpen("quick", a.id + " " + a.what);
+    else if (a.kind == "dock") {
+        if (a.id == "activate_tab" && browserTabs_) {
+            std::istringstream iss(a.what);
+            int tabId = 0, winId = 0;
+            uint64_t waylandWinId = 0;
+            if (iss >> tabId >> winId >> waylandWinId) {
+                browserTabs_->activateTab(tabId, winId);
+                if (waylandWinId) {
+                    host.setMinimized(waylandWinId, false);
+                    host.activate(waylandWinId);
+                }
+            }
+        } else if (a.id == "new_tab" && browserTabs_) {
+            std::istringstream iss(a.what);
+            int winId = 0;
+            uint64_t waylandWinId = 0;
+            if (iss >> winId >> waylandWinId) {
+                browserTabs_->newTab(winId);
+                if (waylandWinId) {
+                    host.setMinimized(waylandWinId, false);
+                    host.activate(waylandWinId);
+                }
+            }
+        } else {
+            shellOpen("dock", a.id + " " + a.what);
+        }
+    }
+}
+
 void Interface::skiaOpenStartBySwipe() {
     if (!skiaStart_ || skiaStart_->isOpen()) return;
+    barCardsClose();
     if (skiaBar_) skiaBar_->closeMenu();
     if (skiaCal_) skiaCal_->close();
     if (skiaMedia_) skiaMedia_->close();
@@ -1636,6 +1610,8 @@ void Interface::skiaToggleStart() {
         skiaBarSync();
         return;
     }
+    if (barPluginPopout("start", false)) return;
+    barCardsClose();
     broadcast("EVENT:SHELL_OPEN close panels");
     if (skiaBar_) skiaBar_->closeMenu();
     if (skiaCal_) skiaCal_->close();
@@ -1645,6 +1621,13 @@ void Interface::skiaToggleStart() {
     launchSheet(skiaBar_, "start", skiaStart_, skiaCal_, skiaMedia_, skiaControl_, skiaPalette_);
     skiaStart_->open();
     skiaBarSync();
+}
+
+// The window of a player's process (the title picks among a browser's).
+bool Interface::showPlayer(uint32_t pid, const std::string &title) {
+    const uint64_t best = playerWindow(pid, title);
+    if (best) host.activate(best);
+    return best != 0;
 }
 
 void Interface::skiaBarButton(uint32_t button, bool pressed) {
@@ -1677,7 +1660,9 @@ void Interface::skiaBarButton(uint32_t button, bool pressed) {
     if (skiaControl_) {
         const bool wasOpen = skiaControl_->isOpen();
         if (pressed) skiaControlWasOpen_ = wasOpen;
-        if (skiaControl_->button(button, pressed)) {
+        // On the bar's own icons for it a press isn't one outside: the click switches the tab.
+        const bool ownKey = pressed && wasOpen && button == 0x110 && controlKey(skiaBar_->hovered());
+        if (!ownKey && skiaControl_->button(button, pressed)) {
             skiaBarSync();  // a tab switch: the bar's open icon follows
             return;
         }
@@ -1693,6 +1678,22 @@ void Interface::skiaBarButton(uint32_t button, bool pressed) {
         if (skiaTrayMenu_->button(button, pressed)) return;
         if (wasOpen && !skiaTrayMenu_->isOpen()) skiaBarSync();
     }
+    if (stripMenu_) {
+        const bool wasOpen = stripMenu_->isOpen();
+        if (pressed) stripWas_ = stripMenu_->itemKey();
+        if (stripMenu_->button(button, pressed)) return;
+        if (wasOpen && !stripMenu_->isOpen()) skiaBarSync();
+    }
+    if (shortcutsUi_) {
+        const bool wasOpen = shortcutsUi_->isOpen();
+        if (shortcutsUi_->button(button, pressed)) return;
+        if (wasOpen && !shortcutsUi_->isOpen()) skiaBarSync();
+    }
+    if (iconMenu_) {
+        const bool wasOpen = iconMenu_->isOpen();
+        if (iconMenu_->button(button, pressed)) return;
+        if (wasOpen && !iconMenu_->isOpen()) skiaBarSync();
+    }
     if (ext_ && ext_->popoutButton(button, pressed)) return;
     if (skiaMedia_) {
         const bool wasOpen = skiaMedia_->isOpen();
@@ -1702,10 +1703,7 @@ void Interface::skiaBarButton(uint32_t button, bool pressed) {
     if (skiaStart_) {
         const bool wasOpen = skiaStart_->isOpen();
         if (pressed) skiaStartWasOpen_ = wasOpen;
-        // A right press on a bar icon with the panel up doesn't close it: its click switches the Dock tab.
-        std::string k0, i0;
-        const bool dockPress = pressed && button == 0x111 && wasOpen && (topBarLayout() || thinBottomBar()) && dockTargetOf(skiaBar_->hovered(), apps_ ? apps_->get() : nullptr, k0, i0);
-        if (!dockPress && skiaStart_->button(button, pressed)) return;
+        if (skiaStart_->button(button, pressed)) return;
         if (wasOpen && !skiaStart_->isOpen()) skiaBarSync();  // the bar's start tile follows
     }
     skiaBar_->button(pressed);
@@ -1725,7 +1723,14 @@ void Interface::skiaBarButton(uint32_t button, bool pressed) {
     {
         host.debug("skia bar: click " + key + " " + buttonName(button));
         std::string dockKind, dockId;
-        if (skiaStart_ && button == 0x110 && key == "start") {
+        const bool ownPopout = key == "start" || key == "clock" || key == "media" || key == "square" || key.rfind("status:", 0) == 0;
+        if (button == 0x110 && ((ownPopout && barPluginPopout(key)) || (barQuickAction(key) == "notifications" && barPluginOpen("notifications", "", key, true)))) {
+            // The plugin's bar draws that popout itself (glue/system_glue.cpp).
+        } else if (key.rfind("menu:", 0) == 0) {
+            if (button == 0x110 && key.substr(5) != stripWas_) stripMenuOpen(key.substr(5));
+        } else if (button == 0x111 && barPluginDraws("menu") && dockTargetOf(key, apps_ ? apps_->get() : nullptr, dockKind, dockId)) {
+            barPluginMenu(dockKind, dockId, key);
+        } else if (skiaStart_ && button == 0x110 && key == "start") {
             if (!skiaStartWasOpen_) {
                 broadcast("EVENT:SHELL_OPEN close panels");
                 skiaBar_->closeMenu();
@@ -1737,19 +1742,8 @@ void Interface::skiaBarButton(uint32_t button, bool pressed) {
                 skiaStart_->open();
             }
             skiaBarSync();
-        } else if (skiaStart_ && button == 0x111 && (topBarLayout() || thinBottomBar()) && dockTargetOf(key, apps_ ? apps_->get() : nullptr, dockKind, dockId)) {
-            // The menu of an app icon: the Dock tab of the start panel.
-            if (!skiaStart_->isOpen()) {
-                broadcast("EVENT:SHELL_OPEN close panels");
-                skiaBar_->closeMenu();
-                if (skiaCal_) skiaCal_->close();
-                if (skiaMedia_) skiaMedia_->close();
-                if (skiaControl_) skiaControl_->close();
-                // The bottom bar's start panel grows out of the start tile (its anchor).
-                launchSheet(skiaBar_, topBarLayout() ? key : std::string("start"), skiaStart_, skiaCal_, skiaMedia_, skiaControl_);
-            }
-            skiaStart_->openDock(dockKind, dockId);
-            skiaBarSync();
+        } else if (button == 0x111 && iconMenuBar() && dockTargetOf(key, apps_ ? apps_->get() : nullptr, dockKind, dockId)) {
+            iconMenuOpen(key, dockKind, dockId, true);
         } else if (skiaCal_ && button == 0x110 && key == "clock") {
             if (!skiaCalWasOpen_) {
                 // One panel at a time: the shell's own close.
@@ -1815,15 +1809,18 @@ void Interface::skiaBarButton(uint32_t button, bool pressed) {
             } else if (button == 0x111) {
                 host.processSpawn("stillwater-settings --page ime", "settings");
             }
-        } else if (skiaControl_ && button == 0x110 &&
-                   (key == "square" || key == "status:audio" || key == "status:wifi" || key == "status:bluetooth" || key == "status:battery" ||
-                    key == "status:tailscale")) {
-            // The square opens the sheet on Overview, a status icon on its tab. The press
-            // outside already closed an open one (skiaControlWasOpen_): the square again, or
-            // the open tab's own icon, leaves it closed; another icon opens it on its tab.
+        } else if (key == "more") {
+            if (button == 0x110) shortcutsClicked();
+        } else if (key == "bell") {
+            if (button == 0x110 && !notifyWasOpen_) notifyCommand("toggle bell");
+        } else if (key == "status:record") {
+            if (button == 0x110) castStop();
+        } else if (skiaControl_ && button == 0x110 && controlKey(key)) {
+            // The sliders open the menu on its first tab, a status icon on its own; the open tab's
+            // icon again closes it, another one switches the tab where it is.
             const std::string tab = key == "square" ? "overview" : key.substr(7);
-            const bool same = key == "square" || skiaControl_->tab() == tab;
-            if (!(skiaControlWasOpen_ && same)) skiaControlOpen(key);
+            if (skiaControlWasOpen_ && skiaControl_->isOpen() && skiaControl_->tab() == tab) skiaControl_->close();
+            else skiaControlOpen(key);
             skiaBarSync();
         } else {
             const std::string quickAction = barQuickAction(key);
@@ -1899,8 +1896,11 @@ bool Interface::skiaBarAxis(double dy, int32_t v120y, uint32_t source) {
     if (skiaControl_ && skiaControl_->axis(dy, v120y, source)) return true;
     if (skiaCal_ && skiaCal_->axis(dy, v120y, source)) return true;
     if (skiaTrayMenu_ && skiaTrayMenu_->axis(dy, v120y, source)) return true;
+    if (stripMenu_ && stripMenu_->axis(dy, v120y, source)) return true;
     if (skiaMedia_ && skiaMedia_->axis(dy, v120y, source)) return true;
     if (skiaStart_ && skiaStart_->axis(dy, v120y, source)) return true;
+    if (iconMenu_ && iconMenu_->axis(dy, v120y, source)) return true;
+    if (ext_ && ext_->popoutAxis(dy, v120y, source)) return true;
     if (skiaBar_ && skiaBar_->axis(dy, v120y, source)) return true;
     if (!skiaBar_ || !skiaBar_->catchesInput() || skiaBar_->hovered().rfind("status:", 0) != 0) return false;
     int steps = 0;
@@ -1923,8 +1923,10 @@ bool Interface::skiaBarAxis(double dy, int32_t v120y, uint32_t source) {
 
 // The control sheet opened on `key`'s tab ("square": Overview), the other panels closed.
 void Interface::skiaControlOpen(const std::string &key) {
+    if (barPluginPopout(key)) return;
     if (!skiaControl_ || !skiaBar_) return;
     broadcast("EVENT:SHELL_OPEN close panels");
+    barCardsClose();
     skiaBar_->closeMenu();
     if (skiaStart_) skiaStart_->close();
     if (skiaCal_) skiaCal_->close();
@@ -1968,6 +1970,15 @@ bool Interface::skiaCalendarKey(uint32_t sym, uint32_t mods) {
         return took;
     }
     if (skiaCal_ && skiaCal_->key(sym, mods)) return true;
+    if (stripMenu_ && stripMenu_->isOpen()) return stripMenuKey(sym);
+    if (shortcutsUi_ && shortcutsUi_->key(sym)) {
+        skiaBarSync();
+        return true;
+    }
+    if (iconMenu_ && iconMenu_->key(sym)) {
+        skiaBarSync();
+        return true;
+    }
     if (skiaTrayMenu_ && skiaTrayMenu_->isOpen()) {
         const bool took = skiaTrayMenu_->key(sym);
         if (!skiaTrayMenu_->isOpen()) skiaBarSync();
@@ -1984,7 +1995,7 @@ bool Interface::barAttachAt(const ms_rect &origin, ui::hero::Attach &out) const 
     if (!skiaBar_ || origin.w <= 0 || origin.h <= 0) return false;
     const float cx = origin.x + origin.w * 0.5f, cy = origin.y + origin.h * 0.5f;
     float best = 1e9f;
-    for (const char *kind : {"status", "start", "media", "clock", "dock"}) {
+    for (const char *kind : {"status", "start", "media", "clock", "shortcuts", "dock"}) {
         const ui::hero::Attach a = skiaBar_->anchor(kind, 400).attach;
         if (!a.node || a.w <= 0 || a.h <= 0) continue;
         const float dx = std::max({a.x - cx, 0.f, cx - (a.x + a.w)}), dy = std::max({a.y - cy, 0.f, cy - (a.y + a.h)});
@@ -2001,6 +2012,9 @@ bool Interface::skiaSettled(ms_handle node) {
     else if (skiaControl_ && skiaControl_->settled(node)) took = true;
     else if (skiaCal_ && skiaCal_->settled(node)) took = true;
     else if (skiaTrayMenu_ && skiaTrayMenu_->settled(node)) took = true;
+    else if (stripMenu_ && stripMenu_->settled(node)) took = true;
+    else if (shortcutsUi_ && shortcutsUi_->settled(node)) took = true;
+    else if (iconMenu_ && iconMenu_->settled(node)) took = true;
     else if (ext_ && ext_->popoutSettled(node)) took = true;
     else if (skiaMedia_ && skiaMedia_->settled(node)) took = true;
     else if (skiaStart_ && skiaStart_->settled(node)) took = true;
@@ -2013,18 +2027,26 @@ bool Interface::skiaSettled(ms_handle node) {
 }
 
 bool Interface::skiaBarTimer(ms_handle t) {
+    if (t && t == barSummonTimer_) return barSummonTimer_ = 0, barSummonUntil_ = 0, skiaBarSync(), true;
     if (launcherTimer(t)) return true;
     if (skiaMenu_ && skiaMenu_->timer(t)) { skiaBarSync(); return true; }
     if (skiaBuiltinOsd_ && skiaBuiltinOsd_->timer(t)) return true;
     if (modHint_ && modHint_->timer(t)) return true;
     if (skiaWidgets_ && skiaWidgets_->timer(t)) { skiaBarSync(); return true; }
-    if (xpStage_ && xpStage_->timer(t)) return true;
     if (skiaControl_ && skiaControl_->timer(t)) {
         skiaBarSync();
         return true;
     }
     if (skiaCal_ && skiaCal_->timer(t)) { skiaBarSync(); return true; }
     if (skiaTrayMenu_ && skiaTrayMenu_->timer(t)) { skiaBarSync(); return true; }
+    if (stripMenuTimer(t)) return true;
+    if (shortcutsUi_ && shortcutsUi_->timer(t)) { skiaBarSync(); return true; }
+    if (iconMenu_ && iconMenu_->timer(t)) { skiaBarSync(); return true; }
+    if (mediaLine_.timer(t)) {
+        if (skiaBar_) skiaBar_->tick();
+        return true;
+    }
+    if (t && t == recordTimer_) { skiaBarSync(); return true; }
     if (skiaMedia_ && skiaMedia_->timer(t)) { skiaBarSync(); return true; }
     if (skiaStart_ && skiaStart_->timer(t)) { skiaBarSync(); return true; }
     if (skiaPalette_ && skiaPalette_->timer(t)) {
@@ -2057,6 +2079,8 @@ bool Interface::skiaBarTimer(ms_handle t) {
             }
         }
         if (skiaBar_) skiaBarSync();
+        skiaBarLook();
+        decorationsThemed();
         return true;
     }
     return false;
@@ -2066,17 +2090,19 @@ void Interface::onCanvasPaint(ms_handle node, const ms_canvas_target &t) {
     const char *who = "carry";
     if (water_) water_->painted(node, t);  // (a popout in a water run: its texture noted)
     if (water_ && water_->owns(node)) who = "water";  // (a compose canvas: compose draws it)
-    else if (videoPaint(node, t)) who = "video";
     else if (desktopPaint(node, t)) who = "desktop";
     else if (overlayPaint(node, t)) who = "overlay";
     else if (shotPaint(node, t)) who = "shot";
     else if (notifyPaint(node, t)) who = "notify";
-    else if (xpStage_ && node == xpStage_->canvas()) xpStage_->record(t), who = "stage";
-    else if (skiaBar_ && node == skiaBar_->canvas()) skiaBar_->paint(t), who = "bar";
+    else if (skiaBar_.paint(node, t, !host.apart())) who = "bar";
     else if (skiaControl_ && node == skiaControl_->canvas()) skiaControl_->paint(t), who = "control";
     else if (skiaCal_ && node == skiaCal_->canvas()) skiaCal_->paint(t), who = "calendar";
     else if (skiaTrayMenu_ && node == skiaTrayMenu_->canvas()) skiaTrayMenu_->paint(t), who = "traymenu";
+    else if (stripMenu_ && node == stripMenu_->canvas()) stripMenu_->paint(t), who = "stripmenu";
+    else if (shortcutsUi_ && shortcutsUi_->paint(node, t)) who = "shortcuts";
+    else if (iconMenu_ && iconMenu_->paint(node, t)) who = "icon menu";
     else if (ext_ && ext_->popoutPaint(node, t)) who = "plugin popout";
+    else if (ext_ && skiaBar_ && ext_->flightPaint(skiaBar_, node, t)) who = "plugin window flight";
     else if (skiaMedia_ && node == skiaMedia_->canvas()) skiaMedia_->paint(t), who = "media";
     else if (skiaStart_ && node == skiaStart_->canvas()) skiaStart_->paint(t), who = "start";
     else if (skiaPalette_ && node == skiaPalette_->canvas()) skiaPalette_->paint(t), who = "palette";
@@ -2086,6 +2112,7 @@ void Interface::onCanvasPaint(ms_handle node, const ms_canvas_target &t) {
     else if (modHint_ && modHint_->owns(node)) modHint_->paint(node, t), who = "modhint";
     else if (skiaSwitcher_ && skiaSwitcher_->owns(node)) skiaSwitcher_->paint(t), who = "switcher";
     else if (frames_ && frames_->owns(node)) frames_->paint(node, t), who = "frames";
+    else if (growthPaint(node, t)) who = "growth";
     else carryPaint(node, t);
     statPaint(who, t);
 }
@@ -2099,13 +2126,10 @@ void Interface::statPaint(const char *who, const ms_canvas_target &t) {
 bool Interface::skiaGpuFdReady(ms_handle watch) { return gpu_ && gpu_->fdReady(watch); }
 
 bool Interface::onCanvasCompose(ms_handle node, const ms_canvas_target &t, const ms_canvas_backdrop &b) {
-    if (water_ && water_->owns(node)) return water_->compose(node, t, b);
-    return xpStage_ && node == xpStage_->canvas() && xpStage_->compose(t, b);
+    return water_ && water_->owns(node) && water_->compose(node, t, b);
 }
 
 void Interface::skiaBarUnload(std::ostream &o) {
-    delete xpStage_;  // its canvas goes with it (the new version makes its own)
-    xpStage_ = nullptr;
     waterStop();  // its overlays go, the popouts shown as they are
     // Their nodes go (they close with a reload; nothing to carry).
     skiaMenuStop();
@@ -2123,10 +2147,18 @@ void Interface::skiaBarUnload(std::ostream &o) {
     shotStop();  // an open editor closes with a reload (its capture isn't carried)
     delete skiaControl_;
     skiaControl_ = nullptr;
+    delete shortcutsUi_;
+    shortcutsUi_ = nullptr;
+    delete iconMenu_;
+    iconMenu_ = nullptr;
+    mediaLine_.stop();
+    if (recordTimer_) host.timerCancel(recordTimer_);
+    recordTimer_ = 0;
     delete skiaCal_;
     skiaCal_ = nullptr;
     delete skiaTrayMenu_;
     skiaTrayMenu_ = nullptr;
+    stripMenuStop();
 #ifdef MYSHELL_HAVE_SDBUS
     if (sniWatch_) host.fdUnwatch(sniWatch_);
     sniWatch_ = 0;
@@ -2144,10 +2176,8 @@ void Interface::skiaBarUnload(std::ostream &o) {
     skiaPalette_ = nullptr;
     apps_.reset();
     if (skiaBar_) {
-        o << "skiabar\t" << skiaBar_->stash() << '\n';
-        skiaBar_->release();  // the next version adopts its nodes
-        delete skiaBar_;
-        skiaBar_ = nullptr;
+        o << "skiabar\t" << skiaBarCarried(skiaBar_->stash()) << '\n';
+        skiaBar_.drop(!host.apart());  // in the core the next version adopts its nodes
     }
     // After the bar: an installable style's code goes with it.
     delete barStyles_;
@@ -2160,12 +2190,24 @@ void Interface::skiaBarUnload(std::ostream &o) {
     }
 }
 
-void Interface::skiaBarRestore(std::string_view rest) {
-    skiaBarOn_ = true;
-    skiaBarStash_ = std::string(rest);
+// In a process of its own a version's nodes end with it (plugin/split/relay.cpp keeps their last picture up until the
+// next one has drawn): the bar's canvases aren't handed on then, nor taken from a version that did. A bar that adopted
+// one drew into a canvas that was gone. What else a plugin's bar stashed ("wasm CANVAS BYTES [STRIP GLASS]") goes on.
+std::string Interface::skiaBarCarried(std::string_view stash) const {
+    if (!host.apart()) return std::string(stash);
+    std::istringstream in{std::string(stash)};
+    std::string tag, canvas, bytes;
+    if (!(in >> tag >> canvas) || tag != "wasm") return "0";
+    in >> bytes;
+    return "wasm 0 " + bytes;
 }
 
-// ---- the built-in display's OSD (ui/builtin_display_osd.hpp) --------------------------------
+void Interface::skiaBarRestore(std::string_view rest) {
+    skiaBarOn_ = true;
+    skiaBarStash_ = skiaBarCarried(rest);
+}
+
+// ---- the volume and brightness OSD (shell_ui/prompts/builtin_display_osd.hpp) --------------------------------
 
 void Interface::builtinOsdSync(const ui::Theme &theme) {
     if (modHint_) {
@@ -2187,10 +2229,12 @@ void Interface::builtinOsdSync(const ui::Theme &theme) {
     oc.screenHeight = world.output.rect.h;
     oc.scale = world.output.scale > 0 ? world.output.scale : 1.0;
     oc.z = heights_.zFor(3.f);  // Theme.heightNotice: over the popouts
+    // Above the keys only where there are keys: with an external main monitor it's the centred one.
+    oc.alignToKeys = osdAlignToKeys_ && !world.outputs.empty() && panelConnector(world.outputs.front().name);
     oc.keySizePx = osdKeySize_;
     oc.leftOffsetPx = osdLeft_;
     oc.bottomInset = !topBarLayout() && sideBarEdge() == 2 ? float(effectiveDockWidth()) + 5.f : 0.f;  // above a bottom bar
-    oc.preview = osdPreview_;
+    oc.preview = osdPreview_ && oc.alignToKeys;  // it's for lining the cards up
     skiaBuiltinOsd_->update(oc);
     for (auto id : {ui::BuiltinDisplayOsd::Brightness, ui::BuiltinDisplayOsd::Volume})
         skiaBuiltinOsd_->setGlass(id, ui::hero::glassMaterial(theme, windowsOnScreen(), skiaBuiltinOsd_->box(id)));
@@ -2220,7 +2264,7 @@ std::string Interface::modHintMsg() const {
     return s + "\n" + (modHint_ ? modHint_->describe() : std::string("no pill (the Skia bar is off)"));
 }
 
-// ---- the Alt+Tab window switcher overlay (ui/switcher_ui.hpp) ------------------------------
+// ---- the Alt+Tab window switcher overlay (shell_ui/launcher/switcher_ui.hpp) ------------------------------
 
 void Interface::switcherUiSync(const ui::Theme &theme) {
     if (!skiaSwitcher_) return;
@@ -2274,7 +2318,8 @@ void Interface::switcherUiShow() {
         if (cat) {
             if (const svc::AppEntry *e = cat->findLoose(w.appId)) {
                 if (!e->name.empty()) item.appName = e->name;
-                if (!e->iconName.empty()) item.icon = e->iconName;
+                // (a file's path, as Chrome's web apps have, is no icon name: found by the entry instead)
+                if (!e->iconName.empty()) item.icon = e->iconName.front() == '/' ? e->key() : e->iconName;
             }
         }
         items.push_back(std::move(item));
@@ -2325,6 +2370,7 @@ void Interface::switcherRingSync(bool shown) {
 
 // SHELL_OSD show <kind> <action|-> <value> <muted 0|1> <boosted 0|1>
 //           place <keySizePx> <leftOffsetPx>
+//           align 0|1    above the keys (a Chromebook's), else centred
 //           preview 0|1
 void Interface::builtinOsdCommand(std::string_view argsView) {
     std::istringstream args{std::string(argsView)};
@@ -2335,6 +2381,11 @@ void Interface::builtinOsdCommand(std::string_view argsView) {
         args >> key >> left;
         osdKeySize_ = std::clamp(key, 24, 160);
         osdLeft_ = std::max(-1, left);
+        skiaBarSync();
+    } else if (verb == "align") {
+        int on = 0;
+        args >> on;
+        osdAlignToKeys_ = on != 0;
         skiaBarSync();
     } else if (verb == "preview") {
         int on = 0;
@@ -2428,17 +2479,17 @@ bool Interface::osdKeyTimer(ms_handle t) {
 
 // msg plugin osd                        where the cards are
 // msg plugin osd <kind> <value> [muted] [boosted]
-// msg plugin osd preview on|off  ·  place <keySizePx> <leftOffsetPx>
+// msg plugin osd align on|off  ·  preview on|off  ·  place <keySizePx> <leftOffsetPx>
 std::string Interface::builtinOsdMsg(std::string_view arg) {
     if (!skiaBuiltinOsd_) return "no built-in display OSD (the Skia bar is off)";
     std::istringstream in{std::string(arg)};
     std::string first;
     in >> first;
     if (first.empty()) return skiaBuiltinOsd_->describe();
-    if (first == "preview") {
+    if (first == "preview" || first == "align") {
         std::string on;
         in >> on;
-        builtinOsdCommand(std::string("preview ") + (on == "on" || on == "1" ? "1" : "0"));
+        builtinOsdCommand(first + " " + (on == "on" || on == "1" ? "1" : "0"));
     } else if (first == "place") {
         builtinOsdCommand(arg);
     } else {
@@ -2473,10 +2524,10 @@ bool Interface::extShortcutRun(const std::string &id, const std::string &barKey)
 
 std::string Interface::extShortcutKey(const std::string &id) const {
     const auto it = extShortcutKeys_.find(id);
-    return it != extShortcutKeys_.end() ? it->second : "square";
+    return it != extShortcutKeys_.end() ? it->second : overflowKey();
 }
 
-// ---- the multiwidget popout (ui/widgets_popout.hpp) -------------------------------------------
+// ---- the multiwidget popout (shell_ui/popouts/widgets_popout.hpp) -------------------------------------------
 
 std::string Interface::barQuickAction(const std::string &key) const {
     if (key.rfind("sc:", 0) == 0) return key.substr(3);
@@ -2508,7 +2559,7 @@ void Interface::skiaWidgetsToggle(const std::string &key) {
         skiaWidgets_->close();
         return;
     }
-    skiaWidgets_->open(launchFrom(skiaBar_, !key.empty() ? key : !widgetsKey_.empty() ? widgetsKey_ : "square"));
+    skiaWidgets_->open(launchFrom(skiaBar_, !key.empty() ? key : !widgetsKey_.empty() ? widgetsKey_ : overflowKey()));
 }
 
 void Interface::skiaWidgetsCommand(std::string_view args) {
@@ -2516,7 +2567,7 @@ void Interface::skiaWidgetsCommand(std::string_view args) {
     std::string verb;
     in >> verb;
     if (!skiaWidgets_) return;
-    const std::string from = !widgetsKey_.empty() ? widgetsKey_ : "square";
+    const std::string from = !widgetsKey_.empty() ? widgetsKey_ : overflowKey();
     if (verb == "toggle") {
         skiaWidgetsToggle("");
     } else if (verb == "open") {
@@ -2528,6 +2579,12 @@ void Interface::skiaWidgetsCommand(std::string_view args) {
 
 bool Interface::skiaWidgetsGrabEnd() { return skiaWidgets_ && skiaWidgets_->grabEnd(); }
 
+void Interface::clipboardGrew() {
+    ++clips_;
+    skiaWidgetsClipboardOwner();
+    skiaBarSync();
+}
+
 void Interface::skiaWidgetsClipboardOwner() {
     if (skiaWidgets_) skiaWidgets_->onClipboardOwner();
 }
@@ -2538,13 +2595,21 @@ std::string Interface::skiaBarCommand(std::string_view arg) {
         ms_rect r{};
         const std::string key(arg.substr(7));
         if (key == "home" && homeIcon_.w > 0) r = homeIcon_;
+        else if (key == "card:widgets" && skiaWidgets_) r = skiaWidgets_->box();
+        else if (key == "card:media" && skiaMedia_ && skiaMedia_->isOpen()) r = skiaMedia_->box();
+        else if (key == "card:menu" && stripMenu_ && stripMenu_->isOpen()) r = stripMenu_->box();
+        else if (key == "card:menu" && stripOwnUp()) r = ext_->popoutBox();
         else if (key.rfind("win:", 0) == 0) {
             for (const auto &[id, icon] : winIcons_)
                 if (key == "win:" + std::to_string(id)) r = icon;
+        } else if (key.rfind("flt:", 0) == 0) {  // a floating container's tile (reported as a tray tile)
+            for (const auto &[id, t] : minTiles_)
+                if (key == "flt:" + std::to_string(id)) r = t.rect;
         }
         if (r.w <= 0 && (!skiaBar_ || !skiaBar_->targetRect(key, r))) return "no target " + std::string(arg.substr(7));
         return std::to_string(r.x) + " " + std::to_string(r.y) + " " + std::to_string(r.w) + " " + std::to_string(r.h);
     }
+    if (arg == "menus") return stripMenuMsg();  // the app's menu titles on a plugin's bar, and the open one's rows
     // skiabar widgets [key]: the multiwidget popout toggled as from that bar key (for tests).
     if (arg == "widgets" || arg.rfind("widgets ", 0) == 0) {
         if (!skiaWidgets_) return "no widgets popout";
@@ -2567,19 +2632,19 @@ std::string Interface::skiaBarCommand(std::string_view arg) {
         in >> id >> key;
         return extShortcutRun(svc::launcher::currentAction(id), key) ? "asked" : "no such shortcut";
     }
-    // skiabar menu <key>: the sidebar dock icon's menu, as its right click does (for tests).
+    // skiabar menu <key>: an app icon's menu, as its right click does (for tests).
     if (arg.rfind("menu ", 0) == 0) {
-        // The top bar's: the start panel's Dock tab.
+        // The card over the icon; the islands: grown out of the dock.
         std::string kind, id;
-        if ((topBarLayout() || thinBottomBar()) && skiaStart_ && dockTargetOf(std::string(arg.substr(5)), apps_ ? apps_->get() : nullptr, kind, id)) {
-            skiaStart_->openDock(kind, id);
-            skiaBarSync();
-            return "dock tab " + kind + " " + id;
+        const std::string key(arg.substr(5));
+        if (iconMenuBar()) {
+            if (dockTargetOf(key, apps_ ? apps_->get() : nullptr, kind, id)) iconMenuOpen(key, kind, id, false);
+            return iconMenuMsg();
         }
-        auto *side = dynamic_cast<ui::SideBar *>(skiaBar_);
+        auto *side = dynamic_cast<ui::SideBar *>(skiaBar_.view());
         return side && side->openMenuFor(std::string(arg.substr(5))) ? "menu " + std::string(arg.substr(5)) : "no such dock icon";
     }
-    // skiabar control [tab|close]: the square's sheet opened as from its click (for tests).
+    // skiabar control [tab|close]: the Control menu opened as from its icon's click (for tests).
     if (arg == "control" || arg.rfind("control ", 0) == 0) {
         if (!skiaControl_) return "no control sheet";
         const std::string v = arg.size() > 8 ? std::string(arg.substr(8)) : std::string();
@@ -2598,6 +2663,9 @@ std::string Interface::skiaBarCommand(std::string_view arg) {
         const ms_rect b = skiaControl_->box();
         return skiaControl_->isOpen() ? "control open at " + std::to_string(b.x) + "," + std::to_string(b.y) + " " + std::to_string(b.w) + "x" + std::to_string(b.h) : "control closed";
     }
+    if (arg == "state") return barRightMsg();  // the right end: what is open and where, the icons shown (for tests)
+    // skiabar shortcuts [close]: the shortcuts' popout at the more button.
+    if (arg == "shortcuts" || arg.rfind("shortcuts ", 0) == 0) return shortcutsMsg(arg.size() > 10 ? std::string(arg.substr(10)) : std::string());
     // skiabar media [close]: the media popout opened/closed (for tests).
     if (arg == "media" || arg.rfind("media ", 0) == 0) {
         if (!skiaMedia_) return "no media popout";
@@ -2615,16 +2683,20 @@ std::string Interface::skiaBarCommand(std::string_view arg) {
         const ms_rect b = skiaMedia_->box();
         return skiaMedia_->isOpen() ? "media open at " + std::to_string(b.x) + "," + std::to_string(b.y) + " " + std::to_string(b.w) + "x" + std::to_string(b.h) : "media closed";
     }
-    // skiabar water: the islands popouts' water runs (ui/water.hpp).
+    // skiabar water: the islands popouts' water runs (shell_ui/bar/water.hpp).
     if (arg == "water") return water_ ? water_->status() : std::string("water: off");
-    // skiabar xp [on|off|auto]: the experimental one-canvas UI, over the theme's switch (for tests).
-    if (arg == "xp" || arg.rfind("xp ", 0) == 0) {
-        const std::string v = arg.size() > 3 ? std::string(arg.substr(3)) : std::string();
-        xpForce_ = v == "on" ? 1 : v == "off" ? 0 : -1;
-        if (skiaBar_) skiaBarSync();
-        return std::string("xp ") + (xpStage_ ? "on (canvas " + std::to_string(xpStage_->canvas()) + ")" : "off");
+    // skiabar restart: the bar alone, made anew. skiabar break: into a canvas that is gone (for tests: the health check's to mend).
+    if (arg == "restart" || arg == "break") {
+        if (!skiaBar_) return "no bar";
+        skiaBarRemake(arg == "break");
+        return "skia bar on (canvas " + std::to_string(skiaBar_ ? skiaBar_->canvas() : 0) + ")";
     }
-    const bool on = arg == "on" || (arg.empty() && !skiaBarOn_);
+    // skiabar: how it is. (It turned the bar on or off once: a question mustn't.)
+    if (arg != "on" && arg != "off")
+        return std::string("skia bar ") + (skiaBar_ ? "on (canvas " + std::to_string(skiaBar_->canvas()) + ")" + (skiaBar_.drawn() ? " drawn" : " not drawn yet") +
+                                                          (skiaBar_.remade() ? ", made again " + std::to_string(skiaBar_.remade()) + " times" : "")
+                                           : skiaBarParked_ ? "parked" : "off");
+    const bool on = arg == "on";
     if (!host.canCanvas()) return "this core has no canvases";
     if (std::ofstream out(accountConfigPath("skia_bar.conf")); out) out << (on ? "on" : "off") << '\n';
     if (on) {
@@ -2635,7 +2707,7 @@ std::string Interface::skiaBarCommand(std::string_view arg) {
     return "skia bar off";
 }
 
-// ---- the command palette's popout (ui/command_palette.hpp) ------------------------------------
+// ---- the command palette's popout (shell_ui/launcher/command_palette.hpp) ------------------------------------
 
 void Interface::paletteToggle() {
     if (!skiaPalette_) return;
@@ -2645,6 +2717,7 @@ void Interface::paletteToggle() {
         return;
     }
     // One panel at a time: the shell's own close, ours.
+    barCardsClose();
     broadcast("EVENT:SHELL_OPEN close panels");
     if (skiaBar_) skiaBar_->closeMenu();
     if (skiaStart_) skiaStart_->close();
@@ -2667,6 +2740,8 @@ bool Interface::paletteUiCommand(const std::string &verb, const std::string &tex
     }
     return true;
 }
+
+bool Interface::paletteUiOpen() const { return skiaPalette_ && skiaPalette_->isOpen(); }
 
 bool Interface::paletteUiClose() {
     if (!skiaPalette_ || !skiaPalette_->isOpen()) return false;
@@ -2719,6 +2794,9 @@ bool Interface::paletteProcessExit(ms_handle process, int32_t status) {
 void Interface::skiaBarStart() {}
 void Interface::skiaIconsChanged() {}
 void Interface::skiaBarStop() {}
+void Interface::skiaBarMake() {}
+void Interface::skiaBarRemake(bool) {}
+void Interface::skiaBarLook() {}
 void Interface::skiaBarSync() {}
 bool Interface::gestureSliding() const { return false; }
 void Interface::skiaBarPointer(double, double) {}
@@ -2736,7 +2814,7 @@ bool Interface::skiaSettled(ms_handle) { return false; }
 bool Interface::barAttachAt(const ms_rect &, ui::hero::Attach &) const { return false; }
 bool Interface::skiaGpuFdReady(ms_handle) { return false; }
 bool Interface::skiaCalendarKey(uint32_t, uint32_t) { return false; }
-void Interface::onCanvasPaint(ms_handle node, const ms_canvas_target &t) { videoPaint(node, t); }
+void Interface::onCanvasPaint(ms_handle node, const ms_canvas_target &t) {}
 void Interface::statPaint(const char *, const ms_canvas_target &) {}
 void Interface::skiaBarUnload(std::ostream &) {}
 void Interface::skiaDockTile(uint64_t, ms_rect, bool, int, int, const ui::Rgba &) {}
@@ -2744,6 +2822,7 @@ bool Interface::skiaDrawsDock() const { return false; }
 void Interface::skiaTileLanded(uint64_t, bool) {}
 void Interface::skiaTileIcon(uint64_t) {}
 void Interface::skiaTileIconComing(uint64_t) {}
+void Interface::barFlightClose(ms_handle) {}
 std::string Interface::extShortcutKey(const std::string &) const { return {}; }
 std::string Interface::quickIcon(const std::string &id) const { return id.rfind("ext:", 0) == 0 ? std::string() : id; }  // no bar: only plugins' are unknown
 bool Interface::extShortcutRun(const std::string &, const std::string &) { return false; }
@@ -2751,6 +2830,7 @@ void Interface::skiaWidgetsToggle(const std::string &) {}
 void Interface::skiaWidgetsCommand(std::string_view) {}
 bool Interface::skiaWidgetsGrabEnd() { return false; }
 void Interface::skiaWidgetsClipboardOwner() {}
+void Interface::clipboardGrew() {}
 void Interface::builtinOsdCommand(std::string_view) {}
 void Interface::osdKeyArm(const char *, const char *, const std::string &) {}
 void Interface::osdShowKbd(const char *, int) {}
@@ -2768,12 +2848,14 @@ void Interface::switcherRingSync(bool) {}
 void Interface::skiaToggleStart() { broadcast("EVENT:TOGGLE_APPS"); }
 void Interface::paletteToggle() {}
 bool Interface::paletteUiCommand(const std::string &, const std::string &) { return false; }
+bool Interface::paletteUiOpen() const { return false; }
 bool Interface::paletteUiClose() { return false; }
 bool Interface::paletteUiTimer(const std::string &, const std::string &) { return false; }
 void Interface::paletteUiRefresh() {}
 void Interface::paletteKeyUp(uint32_t) {}
 bool Interface::paletteProcessExit(ms_handle, int32_t) { return false; }
 void Interface::skiaBarRestore(std::string_view) {}
+std::string Interface::skiaBarCarried(std::string_view stash) const { return std::string(stash); }
 std::string Interface::skiaBarCommand(std::string_view) {
     (void)skiaBarConfigured;
     (void)readShellPins;

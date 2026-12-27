@@ -1,0 +1,11 @@
+// Made by CMake from version.cpp.in.
+#include "version.hpp"
+
+namespace files {
+
+const char *version()
+{
+    return "@FILES_NEO_VERSION@";
+}
+
+} // namespace files

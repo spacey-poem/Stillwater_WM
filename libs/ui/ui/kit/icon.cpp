@@ -1,22 +1,17 @@
 #include "ui/kit/icon.hpp"
 #include "ui/kit/paint.hpp"
+#include "ui/picture.hpp"
 #include "util/icon_theme_spec.hpp"
 #include "util/icons.hpp"
 
-#include <include/core/SkBitmap.h>
 #include <include/core/SkCanvas.h>
 #include <include/core/SkColorFilter.h>
-#include <include/core/SkData.h>
 #include <include/core/SkImage.h>
 #include <include/core/SkPaint.h>
 #include <include/core/SkRRect.h>
 #include <include/core/SkRect.h>
 #include <include/core/SkSamplingOptions.h>
-#include <include/core/SkStream.h>
 #include <include/effects/SkGradient.h>
-#include <modules/svg/include/SkSVGDOM.h>
-#include <modules/svg/include/SkSVGRenderContext.h>
-#include <modules/svg/include/SkSVGSVG.h>
 
 #include <algorithm>
 #include <filesystem>
@@ -34,39 +29,6 @@ namespace {
 bool fileExists(const std::string &p) {
     std::error_code ec;
     return fs::is_regular_file(p, ec);
-}
-
-sk_sp<SkImage> renderSvg(sk_sp<SkData> data, int px) {
-    if (!data) return nullptr;
-    SkMemoryStream stream(std::move(data));
-    sk_sp<SkSVGDOM> dom = SkSVGDOM::Builder().make(stream);
-    if (!dom) return nullptr;
-    SkBitmap bm;
-    bm.allocPixels(SkImageInfo::MakeN32Premul(px, px));
-    bm.eraseColor(SK_ColorTRANSPARENT);
-    SkCanvas c(bm);
-    const SkSize box = SkSize::Make(float(px), float(px));
-    SkSize own = box;
-    if (SkSVGSVG *root = dom->getRoot())
-        own = root->intrinsicSize(SkSVGLengthContext(box));
-    if (own.isEmpty()) own = box;
-    const float s = std::min(float(px) / own.width(), float(px) / own.height());
-    c.translate((float(px) - own.width() * s) / 2.f,
-                (float(px) - own.height() * s) / 2.f);
-    c.scale(s, s);
-    dom->setContainerSize(own);
-    dom->render(&c);
-    bm.setImmutable();
-    return bm.asImage();
-}
-
-sk_sp<SkImage> renderSvgOrRaster(const std::string &path, int px) {
-    if (path.empty()) return nullptr;
-    sk_sp<SkData> data = SkData::MakeFromFileName(path.c_str());
-    if (!data) return nullptr;
-    if (path.size() >= 4 && path.compare(path.size() - 4, 4, ".svg") == 0)
-        if (sk_sp<SkImage> img = renderSvg(data, px)) return img;
-    return SkImages::DeferredFromEncodedData(data);
 }
 
 }  // namespace
@@ -111,9 +73,9 @@ sk_sp<SkImage> iconImage(const std::string &name, int targetSize) {
 
     sk_sp<SkImage> img;
     if (const std::string svg = stillwater::icons::bundledSvg(name); !svg.empty())
-        img = renderSvg(SkData::MakeWithCopy(svg.data(), svg.size()), px);
+        img = picture::ownSvg(svg, px);
     else
-        img = renderSvgOrRaster(iconPath(name), px);
+        img = picture::ofFile(iconPath(name), {.square = px, .most = std::max(512, px * 2)});
 
     {
         std::lock_guard<std::mutex> lock(mu);

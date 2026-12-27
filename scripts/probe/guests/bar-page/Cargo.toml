@@ -1,0 +1,21 @@
+# A settings part that misbehaves, for scripts/probe/settings_bar_pages.sh: page "hang" never returns, "nosy" tries every way out.
+[package]
+name = "bar-page-guest"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+wit-bindgen = "0.64"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
+
+[workspace]

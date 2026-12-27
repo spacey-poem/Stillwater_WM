@@ -1,29 +1,26 @@
-// The apps' encrypted storage, seen from Files (docs/storage.md): the system's file manager may
-// look into every app's space; apps can't look into each other's.
+// The apps' encrypted storage, as Files needs it (docs/storage.md): only to show an app's stack, whose
+// items are files in that app's space. It isn't a place: no space is listed in the sidebar, and none is
+// opened until a stack of its app is shown.
 //
-//   Private          Files' own encrypted space (app id dev.stillwater.files), for the person
-//   <app name>       each app that has storage, by its package's name
-//
-// No path reaches a space: stillwater-storaged hands each folder over as a descriptor, which this
-// process keeps open and browses as "/proc/self/fd/<n>" (that works in this process only; other
+// No path reaches a space: stillwater-storaged hands the folder over as a descriptor, which this
+// process keeps open and reads as "/proc/self/fd/<n>" (that works in this process only; other
 // programs of the person can't follow it while Files isn't dumpable).
 #pragma once
 
 #include <string>
-#include <vector>
 
 namespace files::appstorage {
 
-inline constexpr const char *kFilesId = "dev.stillwater.files";
-
 struct Space {
-    std::string id, name, path;  // path: /proc/self/fd/<n>
-    bool own = false;            // Files' own (Private)
+    std::string id, name, path;  // the app's id and name; path: /proc/self/fd/<n>
 };
 
-// The spaces open now (asked again at most every 10 s); none without the daemon, or while locked.
-const std::vector<Space> &spaces();
-// The space `path` is in (its root or below), else nullptr.
+// App `id`'s space, opened now if it wasn't; nullptr without the daemon, or while locked. A failure is
+// remembered for 10 s. The pointer holds until the next call of open() or closeIfLocked().
+const Space *open(const std::string &id);
+// Lets go of the open ones once storage is locked (asked at most every 10 s, and only while one is open).
+void closeIfLocked();
+// The open space `path` is in (its root or below), else nullptr.
 const Space *spaceFor(const std::string &path);
 
 }  // namespace files::appstorage

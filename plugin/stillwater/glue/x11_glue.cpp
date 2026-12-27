@@ -1,10 +1,12 @@
 // X11 windows' processes. Every X11 app's window comes through xwayland-satellite, one Wayland
 // client, so the core gives them all satellite's pid. At each event of such a window this asks
 // Xwayland for the X client behind it (glue/x11_clients.hpp) and puts that pid in the world
-// mirror, before any role sees the window: launches (its scope), force quit and kill, the hung
+// mirror (the same for a program behind the go-between, parts/keep_apps.hpp), before any role sees the window: launches (its scope), force quit and kill, the hung
 // check, the privacy monitor's window lookup and PiP all read w.pid and get the real process.
 
 #include "interface.hpp"
+
+#include "parts/keep_apps.hpp"
 
 #include "util/icons.hpp"
 
@@ -37,6 +39,7 @@ void Interface::xPidFix(uint32_t what, const Window &w) {
     if (what == MS_REMOVED) {
         xPids_.erase(w.id);
         xTries_.erase(w.id);
+        behind_.erase(w.id);
         return;
     }
     auto it = world.windows.find(w.id);
@@ -45,6 +48,8 @@ void Interface::xPidFix(uint32_t what, const Window &w) {
         it->second.pid = c->second;  // the mirror was just refreshed with satellite's again
         return;
     }
+    if (auto b = behind_.find(w.id); b != behind_.end()) it->second.pid = b->second;
+    else if (const uint32_t pid = programBehind(w.pid)) behind_[w.id] = it->second.pid = pid;
     if (!w.pid || w.appId.empty() || !isWindowServer(w.pid)) return;
     int &tries = xTries_[w.id];
     if (tries >= kMaxTries) return;

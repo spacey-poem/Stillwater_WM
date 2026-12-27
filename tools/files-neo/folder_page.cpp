@@ -1095,8 +1095,6 @@ float App::drawFolderPage(const FileItem *f, int idx, kit::Box area, float scrol
             std::lock_guard lk(page_.project->mu);
             if (page_.project->path == f->path) pi = page_.project->info;
         }
-        // A project's page opens with its terminal, unless it was folded by hand
-        if (live && pi.isProject() && !termOpen_ && !termUserFolded_) termOpen_ = true;
     }
     wineprefix::Info wi;
     if (front && real) {
@@ -1160,10 +1158,21 @@ float App::drawFolderPage(const FileItem *f, int idx, kit::Box area, float scrol
             text(ui_, elided(ui_, right, type::bodySmall, cw * 0.6f), cx + cw, cy + 18.f, type::bodySmall, rightColor, Align::Right);
     };
 
-    // ── A project: its git and what runs it ──
-    if (real && pi.isProject()) y = drawProjectCards(pi, colX, y, colW, live) + 16.f;
-    // ── A Wine prefix: its Windows and programs ──
-    if (real && wi.prefix) y = drawWineCard(f->path, wi, colX, y, colW, live) + 16.f;
+    // ── Project / Git & Wine prefix cards (lazy WASM plugin first, built-in fallback) ──
+    bool folderPluginFallback = false;
+    std::optional<InspectorDoc> folderPluginDoc;
+    if (front && real && folderCardsWasm_.available()) {
+        folderPluginDoc = folderCardsWasm_.inspectorFor(f->path, &folderPluginFallback);
+        if (!folderPluginDoc && !folderPluginFallback) folderCardsWasm_.inspect(f->path);
+    }
+    if (folderPluginDoc && !folderPluginDoc->cards.empty()) {
+        y = drawInspectorCards(*folderPluginDoc, colX, y, colW, live);
+    } else {
+        // ── A project: its git and what runs it ──
+        if (real && pi.isProject()) y = drawProjectCards(pi, colX, y, colW, live) + 16.f;
+        // ── A Wine prefix: its Windows and programs ──
+        if (real && wi.prefix) y = drawWineCard(f->path, wi, colX, y, colW, live) + 16.f;
+    }
     // ── Photos: the newest, when, by what ──
     if (real && sv.media.like) y = drawPhotoCard(sv.media, colX, y, colW, live, front) + 16.f;
     // ── Unsorted: where its loose files would go ──
@@ -1369,6 +1378,13 @@ float App::drawFolderPage(const FileItem *f, int idx, kit::Box area, float scrol
             }
         }
         y = std::max(sv.largest.empty() ? y : bigCard.bottom(), sv.recent.empty() ? y : newCard.bottom()) + 24.f;
+    }
+
+    // ── Owner and permissions (page_perms.cpp) ──
+    if (front && (real || f->isLink)) {
+        const Details::Info di = details_.get({f->path}, f->mime, f->mtimeSec * 1000003 + f->sizeBytes);
+        const float h = pagePermsCard(f->path, di, colX, y, std::min(colW, 560.f), live, live && pageHasTerminal(*f));
+        if (h > 0.f) y += h + 24.f;
     }
 
     // ── Inside: its first entries, small; each opens its own page ──

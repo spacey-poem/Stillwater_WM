@@ -772,6 +772,13 @@ void Terminal::draw(Ui &ui, const std::string &id, Box b, bool focused) {
     const float padX = 6.f, padY = 4.f;
     resize(int((b.h - padY * 2.f) / cellH_), int((b.w - padX * 2.f) / cellW_));
     ui.hit(id, b, 0, kDrag | kWheel | kNoHover);
+    if (ui.access()) {
+        Access a;
+        a.role = Role::Terminal;
+        a.name = "Terminal";  // what is in it isn't told
+        a.states = kAccFocusable | (focused ? kAccFocused : 0u);
+        ui.describe(id, b, std::move(a));
+    }
     if (!d->vt) return;
     // The palette and the default colours: again only when the theme changes
     const uint32_t themeKey = (P.dark ? 1u : 0u) | (uint32_t(P.colorOnSurface.r * 255.f) << 8) | (uint32_t(P.colorOnSurface.g * 255.f) << 16) |

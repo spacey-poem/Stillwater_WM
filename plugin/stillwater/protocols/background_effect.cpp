@@ -89,6 +89,7 @@ void Interface::bgEffectGone(ms_handle obj) {
 }
 
 void Interface::onSurfaceCommit(ms_handle surface) {
+    if (!growths_.empty()) growthDrew(surface);  // (roles/glass_stills.cpp)
     if (!outPreviews_.empty()) outPreviewCommit(surface);  // its picture on a monitor's preview (roles/output_previews.cpp)
     auto it = blurPending_.find(surface);
     if (it == blurPending_.end()) return;

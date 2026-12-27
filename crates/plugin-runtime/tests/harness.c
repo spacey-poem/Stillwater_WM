@@ -158,6 +158,17 @@ static int32_t cb_open_window(void *ctx, swr_str id, swr_out *err) {
     swr_out_str(err, S("no such window"));
     return 1;
 }
+static int32_t cb_storage_key(void *ctx, uint8_t *out) {
+    (void)ctx;
+    static const uint8_t key[32] = {
+        0x10, 0x21, 0x32, 0x43, 0x54, 0x65, 0x76, 0x87,
+        0x98, 0xa9, 0xba, 0xcb, 0xdc, 0xed, 0xfe, 0x0f,
+        0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88,
+        0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x00,
+    };
+    memcpy(out, key, sizeof key);
+    return 1;
+}
 static void cb_quit(void *ctx) { (void)ctx; seen.quits++; }
 
 static swr_host make_host(void) {
@@ -191,6 +202,7 @@ static swr_host make_host(void) {
     h.surface_begin_move = cb_begin_move;
     h.app_open_window = cb_open_window;
     h.app_quit = cb_quit;
+    h.storage_key = cb_storage_key;
     /* deliberately left NULL: launch_app, wm_add_rule, theme_*, canvas_save, ... */
     return h;
 }
@@ -309,6 +321,29 @@ int main(int argc, char **argv) {
         struct stat sb;
         CHECK(stat(sdir, &sb) == 0 && (sb.st_mode & 0777) == 0700, "storage folder is 0700");
         CHECK(count_files(data_dir) == 1, "nothing written outside storage/ (found %d entries)", count_files(data_dir));
+        /* Write a persistent entry through WASM and verify on disk: 0600, SWKV1\0, no plaintext. */
+        CHECK(cmd(p, "storage-keep", NULL) == SWR_OK && strcmp(cmdout, "kept") == 0, "storage-keep: %s", cmdout);
+        DIR *sd = opendir(sdir);
+        struct dirent *de;
+        int checked = 0;
+        while (sd && (de = readdir(sd))) {
+            if (de->d_name[0] == '.') continue;
+            char fpath[4600];
+            snprintf(fpath, sizeof fpath, "%s/%s", sdir, de->d_name);
+            CHECK(stat(fpath, &sb) == 0 && (sb.st_mode & 0777) == 0600, "storage entry is 0600");
+            FILE *fp = fopen(fpath, "rb");
+            unsigned char buf[256] = {0};
+            size_t n = fp ? fread(buf, 1, sizeof buf, fp) : 0;
+            if (fp) fclose(fp);
+            CHECK(n >= 34 && memcmp(buf, "SWKV1\0", 6) == 0, "storage entry has SWKV1 magic");
+            int found_plain = 0;
+            for (size_t i = 0; i + 18 <= n; i++)
+                if (memcmp(buf + i, "plain-secret-value", 18) == 0) found_plain = 1;
+            CHECK(!found_plain, "storage entry does not contain plaintext");
+            checked++;
+        }
+        if (sd) closedir(sd);
+        CHECK(checked == 1, "expected 1 encrypted storage entry (found %d)", checked);
     }
     CHECK(cmd(p, "quota", NULL) == SWR_ERR && strstr(cmdout, "quota"), "quota enforced: %s", cmdout);
     CHECK(cmd(p, "asset", NULL) == SWR_OK && strcmp(cmdout, "62 true") == 0, "assets confined: %s", cmdout);
@@ -575,6 +610,29 @@ int main(int argc, char **argv) {
         CHECK(swr_window_new(NULL, S("main"), 1, NULL) == SWR_BAD_ARG, "no plugin: bad arg");
     } else {
         fprintf(stderr, "(no app.wasm given: the standalone checks are skipped)\n");
+    }
+
+    if (argc > 5) { /* a lock screen: no storage folder, nothing it can keep or send */
+        swr_plugin_config c = {0};
+        c.struct_size = sizeof c;
+        c.id = S("dev.example.lock");
+        c.world = SWR_WORLD_LOCK;
+        c.wasm_path = S(argv[5]);
+        swr_host h = make_host();
+        swr_buf e = {0};
+        swr_plugin *a = swr_plugin_load(&c, &h, NULL, &e);
+        CHECK(a != NULL, "lock load without a data folder: %s", e.ptr ? e.ptr : "?");
+        swr_buf_free(&e);
+        log_clear();
+        CHECK(a && swr_plugin_init(a, NULL, NULL) == SWR_OK && logged("lock init refused set=true url=true"), "settings and links refused");
+        swr_obj w = 0;
+        CHECK(swr_screen_new(a, S("backlit"), 700, &w) == SWR_OK && w && logged("screen backlit"), "a screen");
+        CHECK(swr_obj_paint(a, w, 701) == SWR_OK && logged("paint backlit"), "it paints");
+        CHECK(swr_window_new(a, S("w"), 1, NULL) == SWR_BAD_ARG && swr_popout_new(a, S("w1"), 1, NULL) == SWR_BAD_ARG && swr_plugin_alive(a), "no windows or popouts");
+        CHECK(swr_obj_drop(a, w) == SWR_OK, "screen dropped");
+        swr_plugin_free(a);
+        c.wasm_path = S(app_wasm);
+        CHECK(swr_plugin_load(&c, &h, NULL, NULL) == NULL, "an app doesn't load as a lock screen");
     }
 
     if (failures) {

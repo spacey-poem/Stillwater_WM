@@ -1,0 +1,39 @@
+[Unit]
+Description=Stillwater network dialer behind sw0 (connects for the broker)
+Documentation=file://@DATADIR@/doc/stillwater-core/network.md
+Requires=stillwater-net-sw0-dialer.socket
+BindsTo=stillwater-net-adapter.service
+After=stillwater-net-sw0-dialer.socket stillwater-net-adapter.service
+
+[Service]
+ExecStart=@LIBEXECDIR@/stillwater/stillwater-net-dialer
+User=stillwater-net
+NetworkNamespacePath=/run/netns/stillwater
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateIPC=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+LimitCORE=0
+MemoryMax=512M
+TasksMax=600
+LimitNOFILE=8192
+Restart=on-failure
+

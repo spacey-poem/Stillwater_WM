@@ -10,6 +10,7 @@
 //                 glue/ext_glue.cpp, asked after the palette has answered, timed
 //   Settings      (system/settingsmodule.cpp): ipc/palette_settings.cpp
 //   Downloads     (system/downloadsprovider.cpp): ipc/palette_library.cpp
+//   Session       lock, lock and stay awake, sleep, the power menu: ipc/lock_controls.cpp
 //   This App      (system/appmenuprovider.cpp)    the focused app's window items and its
 //                 dbusmenu tree (services/dbusmenu.hpp); only while the menu reader runs (the
 //                 Skia menu pill's), the shell's AppMenu otherwise
@@ -101,10 +102,20 @@ bool isBookmarkableChromeTitle(std::string_view title) {
     return true;
 }
 
+using svc::plainLabel;
+
+void menuLabels(const std::vector<svc::MenuItem> &items, std::set<std::string> &out) {
+    for (const svc::MenuItem &m : items) {
+        if (!menuShown(m)) continue;
+        if (m.submenu) menuLabels(m.items, out);
+        else out.insert(plainLabel(m.label));
+    }
+}
+
 bool hasAtspiBookmarkAction(const svc::AtspiTree &tree) {
     if (!tree.available) return false;
     for (const svc::AtspiItem &it : tree.items) {
-        const std::string ln = lower(it.name);
+        const std::string ln = lower(it.label);
         if (ln.rfind("bookmark this tab", 0) == 0 || ln.rfind("edit bookmark", 0) == 0) return true;
     }
     return false;
@@ -135,6 +146,7 @@ void Interface::paletteNativeInit() {
         [this] { return menuBus_ != nullptr; });
     // Third-party plugins' commands (glue/ext_glue.cpp).
     add("plugin.ext", "Plugins", [this] { return extPaletteRows(); }, [this](const std::string &a) { extPaletteActivate(a); });
+    add("plugin.session", "Session", [this] { return paletteSessionRows(); }, [this](const std::string &a) { paletteSessionActivate(a); });
     add("plugin.languages", "Languages & Input", [this] { return paletteLanguageRows(); },
         [this](const std::string &a) { paletteLanguageActivate(a); });
 }
@@ -203,6 +215,8 @@ void Interface::paletteNativeWindows() {
     if (!palette_) return;
     paletteNativeRefresh(kRunningPid);  // a push only when its rows changed
     paletteNativeRefresh(kMenuPid);
+    const Window *f = world.focused();
+    if (f && paletteUiOpen() && atspiReadOf_ != std::pair{f->id, f->title}) paletteAtspiRead();
 }
 
 void Interface::paletteNativeOpened() {
@@ -213,7 +227,18 @@ void Interface::paletteNativeOpened() {
     if (mode != svc::AppAutomationMode::DbusMenuPreload) paletteMenuPrimed_.clear();
     paletteMenuPrime(menuTree_.menus);
 #ifdef MYSHELL_HAVE_SDBUS
-    if (mode == svc::AppAutomationMode::AtspiScoped && atspiBus_) atspiBus_->refresh();
+    paletteAtspiRead();
+#endif
+}
+
+// The focused window's controls, for This App: only while the palette is up (atspi_reader.hpp).
+void Interface::paletteAtspiRead() {
+#ifdef MYSHELL_HAVE_SDBUS
+    const Window *f = world.focused();
+    if (!atspiBus_ || !f || focusedAutomationMode() != svc::AppAutomationMode::AtspiScoped) return;
+    atspiReadOf_ = {f->id, f->title};
+    atspiBus_->target(f->pid, f->title);  // the title as it is now: it finds the window
+    atspiBus_->refresh(appAutomation_.mayWake(f->appId), svc::BrowserTabs::isBrowser(f->appId));
 #endif
 }
 
@@ -263,7 +288,8 @@ std::string Interface::paletteNativeMsg() {
     }
     if (const Window *f = world.focused()) {
         o += "This App (" + f->appId + "): mode=" + svc::appAutomationModeName(focusedAutomationMode()) +
-             ", primed=" + std::to_string(paletteMenuPrimed_.size()) + '\n';
+             ", primed=" + std::to_string(paletteMenuPrimed_.size()) + ", controls=" + std::to_string(atspiTree_.items.size()) +
+             (atspiTree_.reading ? " (reading)" : atspiTree_.asleep ? " (asleep)" : atspiTree_.ambiguous ? " (ambiguous)" : "") + '\n';
     }
     return o + extPaletteMsg();
 }
@@ -276,7 +302,7 @@ svc::NativeRows Interface::paletteRunningRows() {
     for (auto &[name, c] : components_)
         if (c.pid) components.insert(c.pid);
     for (const auto &[id, w] : world.windows) {
-        if (!w.mapped() || w.pid == uint32_t(getpid()) || components.count(w.pid)) continue;
+        if (!w.mapped() || w.pid == host.corePid() || components.count(w.pid)) continue;
         const std::string sid = std::to_string(id), title = !w.title.empty() ? w.title : w.appId;
         r.items.push_back({"switch_" + sid, stillwater::i18n::tr("palette.running.switchTo", "Switch to") + ": " + title,
                            w.minimized() ? stillwater::i18n::tr("palette.running.switchMin", "Switch to window (minimized)")
@@ -375,27 +401,75 @@ svc::NativeRows Interface::paletteAppMenuRows() {
     r.items.push_back({"app", name, "Window", app && !app->iconName.empty() ? app->iconName : "symbol:apps", ""});
 
     const svc::AppAutomationMode mode = focusedAutomationMode();
-    if (mode == svc::AppAutomationMode::Off) {
+    if (const InternalAppMenu *im = internalMenuForFocused()) {
+        // Internal helper connection active: show only its live context-aware menu (and filter
+        // actions when supported). Suppress AT-SPI fallback, Scan Menu Shortcuts, and Generate with AI.
+        for (svc::NativeEntry &e : menuRows(im->tree.menus, r.children)) r.items.push_back(std::move(e));
+        if (im->state.filter.supported && !im->state.filter.value.empty()) {
+            r.items.push_back({"ifilter:clear", "Clear Filter", "Filtering \"" + im->state.filter.value + "\"", "symbol:filter_alt_off", "ifilter:"});
+        }
+    } else if (mode == svc::AppAutomationMode::Off) {
         r.items.push_back({"nomenu", "Automation off", "Menus disabled for " + name, "symbol:block", ""});
     } else if (mode == svc::AppAutomationMode::AtspiScoped) {
-        if (menuTree_.available) {
-            for (svc::NativeEntry &e : menuRows(menuTree_.menus, r.children)) r.items.push_back(std::move(e));
+        appMenuBuild();
+        const svc::MenuTree &own = appMenu_.own();  // the menu bar it exports, or one read whole
+        if (appMenu_.curated() && appMenu_.tree().available) {
+            for (svc::NativeEntry &e : menuRows(appMenu_.tree().menus, r.children)) r.items.push_back(std::move(e));
+            // Keep unlisted native menu items and controls searchable in the palette without
+            // cluttering the curated bar (no Controls/More menu in MenuPill).
+            std::vector<svc::NativeEntry> extra;
+            for (const svc::AppMenuIndexItem &it : appMenu_.index()) {
+                if (it.curated || !it.enabled) continue;
+                std::string desc = it.path;
+                if (!it.shortcut.empty()) desc += (desc.empty() ? "" : " · ") + it.shortcut;
+                const char *icon = it.submenu ? "symbol:menu_open" : "symbol:bolt";
+                extra.push_back({"idx:" + std::to_string(it.id), it.label, desc, icon, "menu:" + std::to_string(it.id)});
+            }
+            if (!extra.empty()) {
+                r.children["all"] = std::move(extra);
+                r.items.push_back({"all", "All Commands", std::to_string(r.children["all"].size()) + " searchable items", "symbol:search", ""});
+            }
+        } else {
+            if (own.available) {
+                for (svc::NativeEntry &e : menuRows(own.menus, r.children)) r.items.push_back(std::move(e));
+            }
+            // A control that a menu row already stands for stays out: the menu's says its keys.
+            std::set<std::string> inMenus;
+            if (own.available) menuLabels(own.menus, inMenus);
+            for (svc::NativeEntry &e : atspiRows(atspiTree_.items, inMenus, name, r)) r.items.push_back(std::move(e));
         }
-        if (atspiTree_.available && !atspiTree_.items.empty()) {
-            for (size_t i = 0; i < atspiTree_.items.size(); ++i) {
-                const svc::AtspiItem &it = atspiTree_.items[i];
-                const std::string desc = it.shortcut.empty() ? it.role : it.role + " · " + it.shortcut;
-                r.items.push_back({"a:" + std::to_string(i), it.name, desc, "symbol:bolt", "atspi:" + std::to_string(i)});
-            }
-        } else if (!menuTree_.available) {
-            if (atspiTree_.available) {
-                r.items.push_back({"nomenu", "No UI actions", "No accessible actions found for " + name, "symbol:accessibility_new", ""});
-            } else {
-                r.items.push_back({"nomenu", "AT-SPI unavailable", name + " does not expose an accessibility tree", "symbol:accessibility_new", ""});
-            }
+        if (atspiTree_.items.empty() && !own.available && !appMenu_.tree().available) {
+            const char *title = "No controls found", *symbol = "symbol:accessibility_new";
+            std::string desc = name + " doesn't share its controls";
+            if (atspiTree_.reading) title = "Reading controls…", desc = name, symbol = "symbol:hourglass_empty";
+            else if (atspiTree_.asleep) desc = "Not read by itself: Settings > Automation > App menus";
+            else if (atspiTree_.ambiguous) desc = "Two windows of " + name + " have the same title";
+            r.items.push_back({"nomenu", title, desc, symbol, ""});
         }
         if (svc::BrowserTabs::isBrowser(f->appId) && !hasAtspiBookmarkAction(atspiTree_) && isBookmarkableChromeTitle(f->title)) {
             r.items.push_back({"act:bookmark", "Bookmark This Tab", "Ctrl+D", "symbol:bookmark_add", "shortcut:ctrl+d"});
+        }
+        // Offer explicit shortcut scanning & AI menu generation only for external apps that don't
+        // already provide a canonical dbusmenu menu.
+        const bool hasCanonical = menuTree_.available && !menuTree_.menus.empty();
+        if (!hasCanonical && !svc::isInternalMenuApp(f->appId)) {
+            bool canScan = false;
+            for (const svc::AtspiItem &it : atspiTree_.items)
+                if (it.title || (it.popup && svc::menuHomeOf(it.role, it.label, it.shortcut) == svc::MenuHome::App)) {
+                    canScan = true;
+                    break;
+                }
+            if (canScan && (!appMenuCfg_ || appMenuCfg_->shortcuts.empty())) {
+                r.items.push_back({"act:scan", "Scan Menu Shortcuts…", "Build shortcut map for this app", "symbol:keyboard", "shell:appmenu.scan"});
+            }
+            const bool hasSources = svc::appMenuSourcesHaveContent(&menuTree_, atspiTree_.pid == uint32_t(f->pid) ? &atspiTree_ : nullptr);
+            if (appMenuGen_.active()) {
+                r.items.push_back({"act:gen", "Generating Menu with AI…", appMenuGen_.statusText(), "symbol:hourglass_empty", ""});
+            } else if (hasSources) {
+                r.items.push_back({"act:gen", "Generate Menu with AI…", "Build a curated menu for " + name + " using agy", "symbol:auto_awesome", "shell:appmenu.generate"});
+            } else {
+                r.items.push_back({"act:gen", "Generate Shortcut Menu with AI…", "No accessibility menu — build from keyboard shortcuts using agy", "symbol:keyboard", "shell:appmenu.generate"});
+            }
         }
     } else if (menuTree_.available) {
         for (svc::NativeEntry &e : menuRows(menuTree_.menus, r.children)) r.items.push_back(std::move(e));
@@ -405,20 +479,107 @@ svc::NativeRows Interface::paletteAppMenuRows() {
     return r;
 }
 
+// The rows of an app's controls. One that opens a menu is a branch: going into it opens the menu
+// in the app (paletteAtspiEntered), and what the menu then shows are its rows.
+std::vector<svc::NativeEntry> Interface::atspiRows(const std::vector<svc::AtspiItem> &items, const std::set<std::string> &inMenus,
+                                                   const std::string &app, svc::NativeRows &r) {
+    std::vector<svc::NativeEntry> out;
+    const auto learned = atspiLearned_.find(world.focused() ? world.focused()->appId : std::string());
+    for (const svc::AtspiItem &it : items) {
+        if (inMenus.count(plainLabel(it.label))) continue;
+        auto kind = svc::AtspiOutcome::None;
+        if (learned != atspiLearned_.end())
+            if (const auto k = learned->second.find(it.role + '\n' + it.label); k != learned->second.end()) kind = k->second;
+        std::string desc = it.role.find("menu item") != std::string::npos ? "" : it.role;  // in a menu, they all are
+        for (const std::string &part : {it.within, std::string(kind == svc::AtspiOutcome::Dialog ? "opens a dialog" : ""), it.shortcut})
+            if (!part.empty()) desc += (desc.empty() ? "" : " · ") + part;
+        const std::string id = "a:" + it.key();
+        // Without a way to close the app's menu again (an older core) it is only pressed.
+        if ((!it.popup && kind != svc::AtspiOutcome::Menu) || !host.canPopupsDismiss()) {
+            out.push_back({id, it.label, desc, "symbol:bolt", "atspi:" + it.key()});
+            continue;
+        }
+        out.push_back({id, it.label, desc, "symbol:menu_open", "fill:" + it.key()});
+        const svc::AtspiLevel *l = atspiTree_.level(it.key());
+        std::vector<svc::NativeEntry> kids;
+        if (l && l->state == svc::AtspiLevel::Menu) {
+            kids = atspiRows(l->items, {}, app, r);
+        } else if (l && l->state == svc::AtspiLevel::Unreadable) {
+            kids.push_back({id + ":stay", "Continue in " + app, "It's open there, but doesn't say what is in it", "symbol:open_in_new", "atspistay:"});
+        } else if (l && l->state == svc::AtspiLevel::Nothing) {
+            kids.push_back({id + ":none", "Nothing opened", app, "symbol:block", ""});
+        } else {
+            kids.push_back({id + ":wait", "Opening…", app, "symbol:hourglass_empty", ""});
+        }
+        r.children[id] = std::move(kids);
+    }
+    return out;
+}
+
+const svc::AtspiItem *Interface::atspiItem(std::string_view key) const {
+    for (const svc::AtspiItem &it : atspiTree_.items)
+        if (it.key() == key) return &it;
+    for (const svc::AtspiLevel &l : atspiTree_.levels)
+        for (const svc::AtspiItem &it : l.items)
+            if (it.key() == key) return &it;
+    return nullptr;
+}
+
+void Interface::paletteAtspiEntered(const std::string &action) {
+#ifdef MYSHELL_HAVE_SDBUS
+    const Window *f = world.focused();
+    if (action.rfind("fill:", 0) != 0 || !f || !atspiBus_) return;
+    const svc::AtspiItem *it = atspiItem(std::string_view(action).substr(5));
+    if (!it) return;
+    atspiOpenOf_ = f->id;
+    atspiOpenUi_ = paletteUiOpen();
+    atspiBus_->open(*it);
+#else
+    (void)action;
+#endif
+}
+
+void Interface::paletteAtspiSettle() {
+#ifdef MYSHELL_HAVE_SDBUS
+    if (!atspiOpenOf_ || !paletteModel_ || !atspiBus_) return;
+    if (paletteModel_->treeDepth() > 0 && !(atspiOpenUi_ && !paletteUiOpen())) return;
+    // Still opening: when it has (atspiBusReady comes here again).
+    for (const svc::AtspiLevel &l : atspiTree_.levels)
+        if (l.state == svc::AtspiLevel::Opening) return;
+    if (atspiTree_.levels.empty()) return;
+    host.popupsDismiss(std::exchange(atspiOpenOf_, 0));
+    atspiBus_->forget();
+#endif
+}
+
 void Interface::paletteAppMenuActivate(const std::string &action) {
     if (action.rfind("menu:", 0) == 0) {
-#ifdef MYSHELL_HAVE_SDBUS
-        if (menuBus_) menuBus_->activate(std::atoi(action.c_str() + 5));
-#endif
+        if (const std::string why = appMenuRun(std::atoi(action.c_str() + 5)); !why.empty()) host.info("palette: not run: " + why);
+        return;
+    }
+    if (action.rfind("shell:", 0) == 0) {
+        if (const std::string why = appMenuShellAction(action.substr(6)); !why.empty()) host.info("palette: " + why);
+        return;
+    }
+    if (action.rfind("ifilter:", 0) == 0) {
+        internalMenuSendFilter(std::string_view(action).substr(8));
         return;
     }
     if (action.rfind("atspi:", 0) == 0) {
 #ifdef MYSHELL_HAVE_SDBUS
-        const size_t idx = std::strtoull(action.c_str() + 6, nullptr, 10);
-        if (atspiBus_ && idx < atspiTree_.items.size()) {
-            const svc::AtspiItem &it = atspiTree_.items[idx];
-            atspiBus_->activate(it.bus, it.path, it.actionIndex);
+        const svc::AtspiItem *it = atspiItem(std::string_view(action).substr(6));
+        if (atspiBus_ && it) {
+            atspiOpenOf_ = 0;  // its menu closes as it is picked: not by paletteAtspiSettle
+            if (const Window *f = world.focused()) atspiPressedIn_ = f->appId;
+            atspiBus_->activate(*it);
         }
+#endif
+        return;
+    }
+    if (action == "atspistay:") {  // what opened stays, for the person
+        atspiOpenOf_ = 0;
+#ifdef MYSHELL_HAVE_SDBUS
+        if (atspiBus_) atspiBus_->forget();
 #endif
         return;
     }

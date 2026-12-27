@@ -37,7 +37,7 @@ std::string ssid(const std::string &ifname) {
 
 }  // namespace
 
-Status read() {
+Status read(bool network) {
     Status st;
     const std::string ps = "/sys/class/power_supply/";
     if (DIR *d = ::opendir(ps.c_str())) {
@@ -57,6 +57,8 @@ Status read() {
         ::closedir(d);
     }
     if (st.onAc && st.hasBattery && !st.charging && st.percent >= 95) st.charging = true;  // held at a charge limit
+
+    if (!network) return st;
 
     const std::string net = "/sys/class/net/";
     std::string wifiIf;

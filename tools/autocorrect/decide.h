@@ -4,6 +4,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "corrector.h"
+
 // The daemon's per-keystroke decision, free of Wayland and of state: given
 // the text before the cursor, is a word just finished, and what (if
 // anything) should replace it? main.c wraps it with the stateful parts
@@ -24,7 +26,6 @@
 #define TI3_CONTENT_HINT_SENSITIVE_DATA 0x80
 #define TI3_CONTENT_PURPOSE_NORMAL 0
 #define TI3_CONTENT_PURPOSE_ALPHA 1
-#define TI3_CONTENT_PURPOSE_NAME 7
 #define TI3_CONTENT_PURPOSE_PASSWORD 8
 #define TI3_CONTENT_PURPOSE_PIN 9
 #define TI3_CONTENT_PURPOSE_TERMINAL 13
@@ -35,25 +36,38 @@ typedef struct {
     size_t start;                   // byte offset of the word in the text
     size_t len;
     char word[DECIDE_MAX_WORD];     // as typed, without surrounding quotes
-    char tail[8];                   // what follows it up to the cursor: any
+    char tail[12];                  // what follows it up to the cursor: any
                                     // closing apostrophes, then the boundary
 } CompletedWord;
 
-// Safety gate: never touch fields that hold secrets or non-prose content.
+// Safety gate: never touch fields that hold secrets, nor terminals.
 bool contentIsEligible(uint32_t hint, uint32_t purpose);
 
-// Whether the character just typed (text[cursor - 1]) finished a word, and
-// which. False mid-word, after a non-word, or for a lone letter before '.'
+// Whether words may be corrected: only where prose goes, not in addresses
+// (URL, e-mail), names, numbers or dates.
+bool contentIsProse(uint32_t hint, uint32_t purpose);
+
+// Whether the character before the cursor (a space, punctuation) finished
+// a word, and which: whole, whatever letters it has ("Müller"). False mid-word, after a non-word, or for a lone letter before '.'
 // or ')' (an initial or list marker: "i.e.", "J. Smith", "(i)").
 // Apostrophes at either end are quote marks, not part of the word: they
 // stay in the text untouched ('one-size-fits-all').
 bool findCompletedWord(const char *text, size_t cursor, CompletedWord *out);
 
+// Who is asked about a word: the pack's own corrector, or NULL for ours
+// (corrector.h). One that can't answer says the word is known.
+typedef void (*CheckFn)(const CheckRequest *req, Verdict *v);
+void decideSetCheck(CheckFn check);
+
+// The sentence in front of the word at `wordStart`: at most size - 1 bytes
+// of it, whole words, in `out`. Returns its length.
+size_t sentenceBefore(const char *text, size_t wordStart, char *out, size_t size);
+
 #define DECIDE_MAX_OFFERS 3
 
 typedef struct {
     bool replace;          // the text should change now...
-    char replacement[DECIDE_MAX_WORD + 8]; // ...to "<new word><tail>"
+    char replacement[DECIDE_MAX_WORD + 12]; // ...to "<new word><tail>"
     bool spellingFixed;    // the spelling changed (not just capitalization)
     // For the popout: the word as it now reads, and up to three others to
     // offer (Alt+1..3). After a correction: the other candidates, then the

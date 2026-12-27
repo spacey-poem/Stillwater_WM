@@ -355,7 +355,87 @@ void testStash() {
     CHECK(std::find(titles.begin(), titles.end(), "Settings") != titles.end());
 }
 
+void testKeys() {
+    using namespace stillwater::svc;
+    const auto score = [](const char *q, const char *d) { return paletteKeysScore(paletteKeysOf(q), d); };
+    CHECK_EQ(score("ctrl+shift+t", "Ctrl+Shift+T"), 1000);
+    CHECK_EQ(score("Control Shift T", "button · Tabs · Ctrl+Shift+T"), 1000);
+    CHECK_EQ(score("shift+ctrl+t", "Ctrl+Shift+T"), 1000);
+    CHECK(score("ctrl+t", "Ctrl+T") > score("ctrl+t", "Ctrl+Shift+T"));
+    CHECK(score("ctrl+t", "Ctrl+Shift+T") > 0);
+    CHECK(score("ctrl+shi", "Ctrl+Shift+T") > 0);
+    CHECK(score("ctrl+", "Ctrl+T") > 0);
+    CHECK_EQ(score("ctrl+t", "Ctrl+S"), 0);
+    CHECK_EQ(score("alt+t", "Ctrl+T"), 0);
+    CHECK_EQ(score("f5", "F5"), 1000);
+    CHECK_EQ(score("f1", "F11"), 490);
+    CHECK_EQ(score("ctrl++", "Ctrl++"), 1000);
+    CHECK_EQ(score("ctrl+plus", "Ctrl++"), 1000);
+    CHECK_EQ(score("ctrl+,", "Ctrl+comma"), 1000);
+    // Words are not keys.
+    for (const char *q : {"t", "", " ", "+", "paste", "alt text here", "find tab", "t ctrl"}) CHECK(!paletteKeysOf(q));
+    CHECK_EQ(score("ctrl+t", "button · Tab"), 0);
+    CHECK(!paletteKeysOf("ctrl").complete);
+
+    PaletteModel m;
+    CHECK(m.feed(provider("p1", "This App", {{"file", "File", "", "", ""}, {"back", "Back", "button · Alt+Left", "", "atspi:x"}}, {},
+                          {{"file", {{"new", "New window", "Ctrl+N", "", "menu:1"}, {"inc", "Private", "Ctrl+Shift+N", "", "menu:2"}}}})));
+    m.feed(provider("p2", "AppLauncher", {{"n", "Nautilus", "Control things", "", "n"}}));
+    m.search("ctrl+n");  // no prefix: the exact one first
+    CHECK(m.rows().size() >= 2);
+    CHECK_EQ(m.row(0)->e->id, std::string("new"));
+    CHECK_EQ(m.row(1)->e->id, std::string("inc"));
+    CHECK_EQ(m.row(0)->e->desc, std::string("File · Ctrl+N"));
+    m.search("this ctrl shift n");
+    CHECK_EQ(m.row(0)->e->id, std::string("inc"));
+    m.search("alt+left");
+    CHECK_EQ(m.row(0)->e->id, std::string("back"));
+    // Its names stay behind the prefix, and so do bare modifiers.
+    m.search("private");
+    CHECK(m.rows().empty());
+    m.search("ctrl");
+    for (const PaletteRow &r : m.rows()) CHECK(*r.group != "This App");
+    m.search("this ctrl");
+    CHECK_EQ(m.rows().size(), size_t(2));
+}
+
+// Going into a branch filled in on demand says so; a plain one doesn't.
+void testEntered() {
+    using namespace stillwater::svc;
+    PaletteModel m;
+    PaletteController c(m);
+    const auto feed = [&](const char *kid) {
+        m.feed(provider("p1", "This App", {{"edit", "Edit", "", "", ""}, {"more", "More", "button", "", "fill:k"}}, {},
+                        {{"edit", {{"p", "Paste", "", "", "menu:1"}}}, {"more", {{kid, kid, "", "", kid[0] == 'w' ? "" : "atspi:x"}}}}));
+        c.modelChanged();
+    };
+    feed("wait");
+    const auto entered = [&] {
+        std::string out;
+        for (const PaletteAction &a : c.takeActions())
+            if (a.kind == PaletteAction::Entered) out += a.a + ' ' + a.b + ' ' + a.c;
+        return out;
+    };
+    c.edited("this edit");
+    c.enter();
+    CHECK_EQ(m.treeDepth(), 1);
+    CHECK_EQ(entered(), std::string());
+    c.escape();
+    c.edited("this more");
+    c.enter();
+    CHECK_EQ(entered(), std::string("p1 more fill:k"));
+    feed("item");  // the menu's rows come while the level is shown
+    CHECK_EQ(m.treeDepth(), 1);
+    CHECK_EQ(m.rows().size(), size_t(1));
+    CHECK_EQ(m.row(0)->e->id, std::string("item"));
+    c.escape();
+    CHECK_EQ(m.treeDepth(), 0);
+    CHECK_EQ(entered(), std::string());
+}
+
 int main() {
+    testEntered();
+    testKeys();
     testMatcher();
     testStash();
     testSearch();

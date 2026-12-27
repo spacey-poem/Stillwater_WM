@@ -50,7 +50,7 @@ void Interface::gameEvict(const Window &game) {
     for (uint64_t id : out) {
         const Window &o = world.windows.at(id);
         const bool tiled = tiledWorkspaceOf(id) != kNoWorkspace;
-        if (to == kNoWorkspace || (tiled && static_cast<int>(tiles_[to].count()) >= mainLimit())) {
+        if (to == kNoWorkspace || (tiled && !roomOn(to, id))) {
             uint32_t ins = firstFixed();
             if (!insertWorkspace(ins)) return;
             to = ins;

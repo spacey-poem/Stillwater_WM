@@ -36,9 +36,11 @@ endforeach()
 if(NOT TARGET sw_util)
     add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/../../libs ${CMAKE_CURRENT_BINARY_DIR}/libs)
 endif()
-add_executable(stillwater-lock main.cpp art.cpp pin.cpp status.cpp theme_shim.cpp
+add_executable(stillwater-lock main.cpp art.cpp glyphs.cpp pin.cpp status.cpp theme_shim.cpp view.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/../../libs/util/util/account.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../libs/util/util/face.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/../../libs/util/util/fprint.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../libs/util/util/login_look.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/../../libs/util/util/qsettings_ini.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/../../libs/util/util/time_format.cpp
     ${PROTO_SOURCES})

@@ -43,8 +43,6 @@ m pkg run dev.stillwater.hello/count
 m pkg run dev.stillwater.hello/float
 sleep 1
 m glass
-m pkg run dev.stillwater.hello/notify
-m notify
 m desktop status
 } >\$run/answers.txt 2>&1
 # Super+Alt+H, the float command's default keys: the focused window (2, tiled) floats.

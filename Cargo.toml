@@ -1,13 +1,13 @@
 [workspace]
 resolver = "2"
-members = ["crates/common", "crates/compositor", "crates/plugin-runtime"]
+members = ["crates/common", "crates/between", "crates/capture", "crates/compositor", "crates/pictures", "crates/plugin-runtime"]
 # The plugin runtime (wasmtime) builds on its own: cargo build --release -p stillwater-wasm
-default-members = ["crates/common", "crates/compositor"]
+default-members = ["crates/common", "crates/between", "crates/capture", "crates/compositor", "crates/pictures"]
 # The runtime test's plugin builds for wasm32 on its own (crates/plugin-runtime/tests/run.sh).
 exclude = ["crates/plugin-runtime/tests/guest"]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 license = "MIT"
 rust-version = "1.85"
@@ -23,6 +23,12 @@ anyhow = "1"
 lto = "thin"
 codegen-units = 4
 debug = 1
+
+# It reads what windows show: a number that runs over ends it too (it is a process of its own).
+[profile.release.package.stillwater-capture]
+overflow-checks = true
+[profile.release.package.stillwater-pictures]
+overflow-checks = true
 
 # Release builds for distribution (CI: cargo build --profile dist; binaries in target/dist/).
 # Whole-program LTO in one unit: smaller, a little faster, and far slower to build than release
@@ -45,3 +51,5 @@ opt-level = 3
 # vendor/smithay/MYSHELL-PATCHES.md.
 [patch.crates-io]
 smithay = { path = "vendor/smithay" }
+# A hidden global was announced to everyone as it was made: vendor/wayland-backend/STILLWATER-PATCHES.md.
+wayland-backend = { path = "vendor/wayland-backend" }

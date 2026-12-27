@@ -1,8 +1,7 @@
-// Settings > Lock screen (ported from the Qt Settings): the PIN, and on the compositor's own
-// account (docs/updates.md, phase 7) how the machine signs in: GDM's autologin into it, and
-// back to GDM's own screen. Everything goes to the plugin over myshell-wm.sock:
+// Settings > Lock screen (ported from the Qt Settings): the PIN and the fingerprint. How the
+// machine signs in is its own page (signin.cpp). Everything goes to the plugin over myshell-wm.sock:
 //   GET_LOCK_PIN / SET_LOCK_PIN <pin> <password> / CLEAR_LOCK_PIN   (EVENT:LOCK_PIN, _RESULT)
-//   GET_AUTOLOGIN / SET_AUTOLOGIN 0|1                              (EVENT:AUTOLOGIN <-1|0|1> <admin|user>)
+//   GET_AUTOLOGIN                                                  (EVENT:AUTOLOGIN <-1|0|1> <admin|user>; for signin.cpp)
 //   RETURN_TO_GDM                                                  (EVENT:RETURN_TO_GDM ok|...)
 // The PIN is this account's own: a person's lives in their home (the plugin writes it through
 // their mirror); the lock offers it once they've signed in with their password this boot.
@@ -16,6 +15,7 @@
 // fingerprint_pam.hpp, with a switch that pkexecs the distribution's tool; never the first sign-in)
 // and what to do when the reader misbehaves.
 #include "app.hpp"
+#include "plugins/preview.hpp"
 #include "command_link.hpp"
 #include "pointer_prefs.hpp"
 #include "util/i18n.hpp"
@@ -78,13 +78,85 @@ void App::lockQuery() {
     const auto al = wmAsk("GET_AUTOLOGIN", {"EVENT:AUTOLOGIN "}, 4000);
     const std::string v = after(al, "EVENT:AUTOLOGIN ");
     autologin_ = v.empty() ? -1 : std::atoi(v.c_str());
-    lockAdmin_ = v.find("admin") != std::string::npos;
     lockGreeter_ = v.find("greeter") != std::string::npos;
+}
+
+// How the lock looks: Horizon (built in), or a plugin's (docs/plugins.md "Lock screens"). The lock reads the choice
+// itself (plugins::lockChoice) and falls back to Horizon when that one can't run.
+void App::lockLooks(float x, float &y, float w) {
+    const auto &P = ui_.pal();
+    namespace pl = stillwater::plugins;
+    struct Row {
+        std::string key, title, sub, package;
+        const char *icon = "lock";
+        bool on = true, asks = false, bad = false, chosen = false;
+    };
+    pkgRefresh(false);
+    const pl::LockChoice now = pl::lockChoice();
+    std::vector<Row> rows{{"", "Horizon", "Built in", "", "lock"}};
+    bool found = false, runs = false;
+    for (const auto &p : pkgs_) {
+        const auto &m = p.manifest;
+        for (const auto &s : m.lockScreens) {
+            Row r{m.id + "/" + s.id, s.title.empty() ? s.id : s.title, "", m.id, "lock_clock"};
+            const bool see = m.permissions & pl::PermWmRead;
+            r.bad = !p.error.empty();
+            r.on = !r.bad && pkgEnabled_.enabled(m.id);
+            r.asks = r.on && (m.permissions & ~pkgEnabled_.granted(m.id)) != 0;
+            r.chosen = now == pl::LockChoice{m.id, s.id};
+            r.sub = "From " + (m.name.empty() ? m.id : m.name) + " \u00b7 ";
+            r.sub += r.bad ? "it can't run" : !r.on ? "the plugin is turned off" : r.asks ? "it waits for your permission"
+                     : see ? "Private: it sees what you type and your open apps, and can't send anything out"
+                           : "Private: it sees what you type, and can't send anything out";
+            if (r.chosen) found = true, runs = r.on && !r.bad;
+            if (r.chosen && !runs) r.sub += ", so Horizon shows";
+            rows.push_back(std::move(r));
+        }
+    }
+    rows.front().chosen = !found;
+    section("locklook", "Look", x, y, w);
+    label(ui_, rows.size() > 1 ? "The system checks your password, whichever is used. If a plugin's fails, Horizon takes over."
+                               : "Lock screens from plugins show here once installed.",
+          {x + 4, y - 6, w - 8, 22}, type::bodyMedium, P.colorOnSurfaceVariant);
+    y += 24;
+    constexpr float kRowH = 72;
+    card({x, y, w, kRowH * float(rows.size())});
+    for (size_t i = 0; i < rows.size(); ++i) {
+        const Row &r = rows[i];
+        if (i) fill(ui_, {x + 16, y, w - 32, 1}, 0, fade(P.outlineVariant, 0.6f));
+        const bool usable = r.on && !r.asks && !r.bad, inUse = r.chosen && r.on && !r.asks;
+        const PillSpec pill{.text = inUse ? "In use" : r.bad ? "Details" : r.asks ? "Allow..." : usable ? "Use" : "Turn on",
+                            .variant = inUse || r.bad ? PillVariant::Tonal : PillVariant::Filled, .compact = true, .enabled = !inUse && !readOnly_};
+        const float pw = pillWidth(ui_, pill);
+        const Box slot = listRow(ui_, "lock/look/row/" + r.package, {x + 4, y + 4, w - 8, kRowH - 8}, {
+            .text = r.title,
+            .supportingText = r.sub,
+            .leftPadding = pl::preview::kRowLead,
+            .trailingWidth = pw,
+            .flags = r.package.empty() ? kNoHover : kClick,
+        });
+        const Box square = pl::preview::rowSquare({x + 4, y + 4, w - 8, kRowH - 8});
+        const float seen = r.bad || !r.on ? 0.5f : 1.f;
+        if (const auto *p = r.package.empty() ? nullptr : pkgFind(r.package)) pl::preview::tile(ui_, square, p->manifest, p->dir, seen);
+        else pl::preview::tile(ui_, square, r.icon, seen);
+        pillButton(ui_, r.bad ? "lock/look/row/" + r.package : usable ? "lock/look/use/" + r.key : "lock/look/on/" + r.package,
+                   slot.right() - pw, slot.cy() - pillHeight(pill) / 2, pill);
+        y += kRowH;
+    }
+    y += 24;
+}
+
+// "" is Horizon, else <package>/<screen>.
+void App::lockUse(const std::string &key) {
+    const size_t at = key.find('/');
+    if (at == std::string::npos ? stillwater::plugins::setLockChoice({}) : stillwater::plugins::setLockChoice({key.substr(0, at), key.substr(at + 1)})) return;
+    notify({Notice::Info, "Couldn't save the choice (" + stillwater::plugins::lockChoicePath() + ")."});
 }
 
 void App::lockPage(float x, float &y, float w) {
     if (!lockQueried_) lockQuery();
     const auto &P = ui_.pal();
+    lockLooks(x, y, w);
     section("lock", stillwater::i18n::tr("settings.section.lock.lock", "Lock screen"), x, y, w);
     label(ui_, stillwater::i18n::tr("settings.lock.pinInfo", "A PIN unlocks the lock screen once you've signed in with your password. After a restart, or two wrong PINs, the password is asked again."),
           {x + 4, y, w - 8, 32}, type::bodyMedium, P.colorOnSurfaceVariant);
@@ -124,32 +196,6 @@ void App::lockPage(float x, float &y, float w) {
     y = std::max(yy, pinBottom) + 24;  // below the card, which is taller than its rows
 
     fingerprintSection(x, y, w);
-
-    // Signing in: GDM starts MyShell's own account (every person signs in on its screen) or shows
-    // its login, where you sign in as yourself. Either way switching works. Back to GDM's screen
-    // only from MyShell's own account.
-    if (autologin_ < 0) return;
-    label(ui_, "Signing in", {x + 4, y, w - 8, 24}, type::titleSmall, P.primary);
-    y += 28;
-    card({x, y, w, lockGreeter_ ? 136.f : 72.f});
-    yy = y + 4;
-    listRow(ui_, "lock/autologin", {x + 4, yy, w - 8, 60},
-            {.icon = "login", .text = "Start MyShell at boot",
-             .supportingText = !lockAdmin_      ? "Only an administrator can change this"
-                               : autologin_ == 1 ? "On: the computer starts into MyShell's screen; everyone signs in there"
-                                                 : "Off: GDM's login, where you sign in as yourself (from the next boot)",
-             .zoomHover = true, .enabled = lockAdmin_, .trailingWidth = 64, .flags = kClick});
-    toggleSwitch(ui_, "lock/autologin/sw", x + w - 64, yy + 16, autologin_ == 1, lockAdmin_, false);
-    yy += 64;
-    if (!lockGreeter_) {
-        y = yy + 24;
-        return;
-    }
-    listRow(ui_, "lock/gdm", {x + 4, yy, w - 8, 60},
-            {.icon = "logout", .text = gdmConfirm_ ? "Click again to leave" : "Return to the GDM login screen",
-             .supportingText = "Ends MyShell's session: everyone's windows close, their sessions stay signed in",
-             .zoomHover = true, .flags = kClick});
-    y = yy + 64 + 24;
 }
 
 bool App::lockEvent(const Event &e) {
@@ -157,12 +203,29 @@ bool App::lockEvent(const Event &e) {
         dirty_ = true;
         return true;
     }
-    if (e.is("lock/set")) {
+    std::string rest;
+    if (e.under("lock/look/use/", &rest) || e.is("lock/look/use/")) {
+        if (!readOnly_) lockUse(rest);
+    } else if (e.under("lock/look/on/", &rest)) {
+        // Turned on as the Plugins page does: what it asks for comes first.
+        if (const auto *p = pkgFind(rest); p && p->error.empty() && !readOnly_) {
+            if (p->manifest.permissions == 0) pkgSetEnabled(rest, true, 0);
+            else {
+                pkgConsent_ = rest;
+                pkgDetail_.clear();
+                navigate("plugins");
+            }
+        }
+    } else if (e.under("lock/look/row/", &rest)) {
+        if (!rest.empty()) navigate("plugins/" + rest);
+    } else if (e.is("lock/set")) {
         if (readOnly_ || lockPin_.text.size() < 4 || lockPw_.text.empty()) return true;
         const auto r = wmAsk("SET_LOCK_PIN " + lockPin_.text + " " + lockPw_.text, {"EVENT:LOCK_PIN_RESULT "}, 15000);
         const std::string v = after(r, "EVENT:LOCK_PIN_RESULT ");
         lockNoteOk_ = v == "set";
-        lockNote_ = v == "set" ? "PIN saved." : v == "wrong_password" ? "That password isn't right." : v == "invalid" ? "A PIN is 4 to 8 digits." : v.empty() ? "The compositor didn't answer." : "Couldn't save the PIN.";
+        lockNote_ = v == "set" ? "PIN saved." : v == "wrong_password" ? "That password isn't right." : v == "invalid" ? "A PIN is 4 to 8 digits." : v == "wait" ? "Too many wrong passwords. Wait a little."
+                    : v == "unavailable" ? "The sign-in service that keeps PINs isn't running, or needs a restart after an update (./install.sh --system)."
+                    : v.empty() ? "The compositor didn't answer." : "Couldn't save the PIN.";
         explicit_bzero(lockPw_.text.data(), lockPw_.text.size());
         lockPin_.clear(monoMs());
         lockPw_.clear(monoMs());
@@ -174,23 +237,6 @@ bool App::lockEvent(const Event &e) {
         lockNoteOk_ = after(r, "EVENT:LOCK_PIN_RESULT ") == "cleared";
         lockNote_ = lockNoteOk_ ? "PIN removed: the password unlocks." : "Couldn't remove the PIN.";
         lockQuery();
-    } else if (e.is("lock/autologin") || e.is("lock/autologin/sw")) {
-        if (readOnly_ || !lockAdmin_ || autologin_ < 0) return true;
-        const auto r = wmAsk(std::string("SET_AUTOLOGIN ") + (autologin_ == 1 ? "0" : "1"), {"EVENT:AUTOLOGIN_RESULT "}, 6000);
-        const std::string v = after(r, "EVENT:AUTOLOGIN_RESULT ");
-        if (v != "ok") {
-            lockNoteOk_ = false;
-            lockNote_ = v == "denied" ? "Only an administrator can change how MyShell starts." : "Couldn't change GDM's settings.";
-        }
-        lockQuery();
-    } else if (e.is("lock/gdm")) {
-        if (readOnly_ || !lockGreeter_) return true;
-        if (!gdmConfirm_) {
-            gdmConfirm_ = true;
-        } else {
-            gdmConfirm_ = false;
-            wmAsk("RETURN_TO_GDM", {"EVENT:RETURN_TO_GDM "}, 2000);
-        }
     } else {
         return false;
     }
@@ -405,14 +451,27 @@ void App::fingerprintPamRun(bool on) {
     if (fpPamPid_ > 0) return;
     const auto argv = fpPamCommand(fpPam_, on);
     if (argv.empty()) return;
+    fpPamMsg_.clear();
+    fpPamMsgOk_ = false;
+    if (!pkexecStart(argv, fpPamMsg_)) return;
+    fpPamWant_ = on;
+}
+
+void App::lockReturnToGdm() { wmAsk("RETURN_TO_GDM", {"EVENT:RETURN_TO_GDM "}, 2000); }
+
+// Runs argv as root behind the polkit prompt, not waiting for it: its end comes to
+// fingerprintPamDone() through run()'s poll.
+bool App::pkexecStart(const std::vector<std::string> &argv, std::string &error) {
     static const char *const kPkexec = "/usr/bin/pkexec";
     if (::access(kPkexec, X_OK) != 0) {
-        fpPamMsgOk_ = false;
-        fpPamMsg_ = "pkexec isn't installed (polkit's), so Settings can't ask for an administrator";
-        return;
+        error = "pkexec isn't installed (polkit's), so Settings can't ask for an administrator";
+        return false;
     }
     int out[2];
-    if (::pipe2(out, O_CLOEXEC) != 0) return;
+    if (::pipe2(out, O_CLOEXEC) != 0) {
+        error = "Couldn't start pkexec";
+        return false;
+    }
     // Everything the child needs, made before fork (the worker threads may hold malloc's lock).
     std::vector<char *> args{const_cast<char *>(kPkexec)};
     for (const auto &a : argv) args.push_back(const_cast<char *>(a.c_str()));
@@ -431,9 +490,8 @@ void App::fingerprintPamRun(bool on) {
     ::close(out[1]);
     if (pid < 0) {
         ::close(out[0]);
-        fpPamMsgOk_ = false;
-        fpPamMsg_ = "Couldn't start pkexec";
-        return;
+        error = "Couldn't start pkexec";
+        return false;
     }
     ::fcntl(out[0], F_SETFL, ::fcntl(out[0], F_GETFL) | O_NONBLOCK);
     fpPamPid_ = pid;
@@ -441,8 +499,7 @@ void App::fingerprintPamRun(bool on) {
 #ifdef SYS_pidfd_open
     fpPamFd_ = int(::syscall(SYS_pidfd_open, pid, 0));
 #endif
-    fpPamWant_ = on;
-    fpPamMsg_.clear();
+    return true;
 }
 
 void App::fingerprintPamDone() {

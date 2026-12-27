@@ -40,6 +40,7 @@ std::string readShortcut(sd_bus_message *m) {
             while (sd_bus_message_read_basic(m, 's', &p) > 0) {
                 std::string k = p ? p : "";
                 if (k == "Control") k = "Ctrl";
+                if (k.size() == 1 && k[0] >= 'a' && k[0] <= 'z') k[0] = char(k[0] - 'a' + 'A');  // Chrome's are "n"
                 if (!out.empty()) out += '+';
                 out += k;
             }

@@ -65,5 +65,6 @@ make               # builds the Settings starter app
 See [docs/native.md](docs/native.md) for detailed documentation on:
 - Stillwater WM architecture (Rust/Smithay core + hot-reloaded C++ interface + Skia apps)
 - Available Wayland protocols (standard + `zmyshell_*` / `ext_background_effect_v1`)
-- The Picture-in-Picture (PiP) player (`roles/pip.cpp`, `glue/video_glue.cpp`, `libs/video/`)
+- The Picture-in-Picture (PiP) player (`roles/pip.cpp`, `packages/player`, `libs/video/`)
+- Context-aware app menus over `myshell-wm.sock` (`InternalMenuClient`, `APP_MENU_STATE`, `EVENT:APP_MENU_ACTION` / `EVENT:APP_MENU_FILTER`)
 - Files plugins: `docs/plugins.md`, "Files providers"

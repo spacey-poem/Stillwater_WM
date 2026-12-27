@@ -45,6 +45,9 @@ const MpvApi *mpvApi(const char **why) {
             sym(api.render_context_free, "mpv_render_context_free");
             sym(api.command_ret, "mpv_command_ret");
             sym(api.free_node_contents, "mpv_free_node_contents");
+            sym(api.set_property_async, "mpv_set_property_async");
+            sym(api.command_node_async, "mpv_command_node_async");
+            sym(api.stream_cb_add_ro, "mpv_stream_cb_add_ro");
             if (!ok) api = MpvApi{};  // `error` names the missing symbol
             else error = nullptr;
         }
@@ -65,7 +68,7 @@ void baseOptions(const MpvApi &api, mpv_handle *mpv) {
         opt(script, "no");  // mpv 0.41's bundled Lua scripts: one switch each, load-scripts doesn't cover them
     opt("osc", "no");
     // No clipboard backends: the Wayland one connects to the compositor's own socket
-    // from inside mpv_initialize, on the compositor thread: it waits for itself.
+    // from inside mpv_initialize, on the caller's thread: it waits for itself.
     opt("clipboard-backends", "");
     opt("input-media-keys", "no");
     opt("osd-level", "0");

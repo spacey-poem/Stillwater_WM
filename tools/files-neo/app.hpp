@@ -1,5 +1,6 @@
 #pragma once
 
+#include "nav_tree.hpp"
 #include "app_installer.hpp"
 #include "archive_info.hpp"
 #include "doc_info.hpp"
@@ -12,6 +13,7 @@
 #include "windows_apps.hpp"
 #include "win_info.hpp"
 #include "archives.hpp"
+#include "plugins/archive_wasm_plugin.hpp"
 #include "desktop_apps.hpp"
 #include "file_ops.hpp"
 #include "fs_model.hpp"
@@ -23,6 +25,7 @@
 #include "transfers.hpp"
 #include "udisks.hpp"
 #include "media_viewer.hpp"
+#include "wm_menu.hpp"
 #include "plugin_registry.hpp"
 #include "ui/thumbnail.hpp"
 #include "wl/display.hpp"
@@ -30,6 +33,8 @@
 #include "wl/input.hpp"
 #include "wl/dnd.hpp"
 #include "ui/bar_theme.hpp"
+#include "ui/a11y/access_window.hpp"
+#include "ui/kit/focus_map.hpp"
 #include "ui/kit/controls.hpp"
 #include "ui/kit/frame_damage.hpp"
 #include "ui/kit/fx.hpp"
@@ -72,7 +77,7 @@ inline uint64_t monoMs() {
 struct StartOptions {
     std::string path;
     std::vector<std::string> select;
-    bool details = false;                 // the details pane open (ShowItemProperties)
+    bool details = false;                 // the first item's page open (ShowItemProperties)
     std::optional<picker::Request> pick;
     int pickFd = -1;
 };
@@ -109,6 +114,10 @@ private:
     void settingsView();
     void panel();
     void contextMenu();
+    // Internal helper menu connection to myshell-wm.sock (wm_menu.hpp)
+    stillwater::svc::InternalMenuState buildInternalMenuState();
+    void runInternalMenuAction(const std::string &id);
+    bool handleMenuClick(const kit::Event &e);
     void mockupSkeleton(kit::Box b, const std::string &label, int rows,
                         stillwater::ui::Rgba accent, float shimmerPhase);
 
@@ -157,6 +166,46 @@ private:
     wl::Dnd dnd_;
     stillwater::ui::Theme theme_;
     kit::Ui ui_;
+    // The accessibility bus (access.cpp): what the window shows, and presses from there.
+    std::unique_ptr<stillwater::ui::AccessWindow> access_;
+    void accessStart();
+    void accessReplaceText(const std::string &text);
+    bool accessOwn(const stillwater::ui::AccessServer::Request &r, const kit::AccessNode &n);
+
+    // The keyboard through the window's controls (keyboard_focus.cpp).
+    struct KbFocus {
+        std::string key;        // the control that has it (AccessNode::key); "": the files, or the item's page
+        bool shown = false;     // by the keyboard: the ring is drawn
+        bool field = false;     // `key` is a plugin's text field: it has the keys itself
+        std::string region;     // where it was, for when its control goes
+        float x = 0, y = 0;
+        std::string file;       // Tab came into the folder with nothing selected: the one with the ring
+        std::string scope;      // the dialog or menu open in the last frame, and what each covered
+        std::vector<std::pair<std::string, std::string>> back;  // (scope, key)
+        kit::FocusMap::Memory last;
+        int entry = 0;          // frames left to find the first control of a menu just opened
+        bool entryLast = false;
+        int tries = 0;          // frames a Tab has waited for something to go to
+        bool shade = false;     // it unfolded the sidebar
+        struct Key { uint32_t sym = 0, mods = 0; std::string utf8; };
+        std::deque<Key> queue;  // wait for the frame that shows what the last one did
+        bool replay = false;
+    } kb_;
+    std::string kbScope() const;
+    std::string kbHome() const;
+    std::string kbFileKey() const;
+    kit::FocusMap kbMap() const;
+    bool kbHeld() const;
+    int kbCurrent(const kit::FocusMap &map) const;
+    bool kbKey(uint32_t sym, uint32_t mods, const std::string &utf8);
+    bool kbArrow(const kit::FocusMap &map, int cur, uint32_t sym);
+    void kbTo(const kit::FocusMap &map, int i);
+    void kbReveal(const kit::FocusMap &map, int i);
+    void kbPress(const std::string &id, uint32_t button = kit::Ui::kLeftButton, float along = -1.f, const kit::AccessRange &range = {});
+    void kbSync();
+    void kbPainted();
+    void kbPointer();
+    bool kbGrab(const kit::AccessNode &n);
     stillwater::ui::kit::FrameDamage frameDamage_;
 
     float barOpacity_ = 0.76f;
@@ -171,7 +220,6 @@ private:
     float contentLeft_ = kSidebarFull;
 
     bool panelOpen_ = true;
-    std::string paneTab_ = "details"; // "details" or "tree"
     float panelW_ = kPanelFull;
     float panelTargetW_ = kPanelFull;
     bool panelDragging_ = false;
@@ -184,12 +232,7 @@ private:
     std::string panelLocationPath_;
 
     // Navigation tree state (details pane Tab 2)
-    struct TreeDirEntry {
-        std::string name;
-        std::string path;
-        bool hasChildren = false;
-    };
-    std::unordered_map<std::string, std::vector<TreeDirEntry>> treeCache_;
+    std::unique_ptr<NavTree> navTree_;  // its folders, read off this thread
     std::string treeActiveBranch_;
     std::string treePinnedBranch_;
     std::unordered_set<std::string> treeCollapsed_;
@@ -199,8 +242,8 @@ private:
     void onTreeNavigate(const std::string &newPath);
     void toggleTreeBranch(const std::string &dirPath);
     bool isTreeNodeOpen(const std::string &dirPath, bool isComputerRoot = false) const;
-    const std::vector<TreeDirEntry> &treeChildren(const std::string &dirPath);
-    void invalidateTreeCache() { treeCache_.clear(); }
+    bool treeShows(const NavTree::Entry &e) const;       // hidden ones only on the way to what is open
+    bool treeHasArrow(const NavTree::Entry &e) const;
 
     // Real Filesystem Model & Inotify
     PluginRegistry registry_;
@@ -216,6 +259,7 @@ private:
     std::shared_ptr<Waker> waker_;
     std::function<void()> wakeFn() const { return [w = waker_] { if (w) w->wake(); }; }
     MediaViewer mediaViewer_;
+    WmMenuClient wmMenu_;
     int wakeFd_ = -1;
     int inotifyFd_ = -1;
     int inotifyWd_ = -1;
@@ -398,7 +442,7 @@ private:
 
     // Drag and drop (files out of the window, files in from anywhere, folders onto the sidebar shortcuts)
     struct DropTarget {
-        enum Kind { None, Folder, Place, Trash, Bookmark, View, Stack } kind = None;  // Stack: path its address, "" the status bar button (the last stack, else a new one)
+        enum Kind { None, Folder, Tree, Place, Trash, Bookmark, View, Stack } kind = None;  // Stack: path its address, "" the status bar button (the last stack, else a new one)
         std::string path;
     };
     bool dragPending_ = false;              // button down on an item, not yet moved far enough
@@ -411,10 +455,11 @@ private:
     DropTarget dropTarget_;
     kit::Box shortcutsZone_{};              // sidebar area that takes folders as new shortcuts (last frame)
     std::unordered_map<std::string, kit::Box> placeRects_;  // sidebar rows by path (last frame)
+    std::vector<std::pair<kit::Box, std::string>> treeRects_;  // navigation tree rows in view (last frame)
     DropTarget dropTargetAt(float x, float y) const;
     uint32_t dropAction(const DropTarget &t) const;
     void startDrag();
-    void performDrop(const DropTarget &t, std::vector<std::string> paths, bool move);
+    bool performDrop(const DropTarget &t, std::vector<std::string> paths, bool move);  // false: refused
     void dropOverlay();
 
     // File transfers (drops, paste): worked on a thread, shown as a progress bar in the status bar
@@ -517,6 +562,16 @@ private:
     int offersRunning_ = 0;
     void offerToAppStack(const StackStore::Stack &st, const std::vector<std::string> &paths);
     void adoptOffers();
+    // An item of an app's stack edited in another app (stacks_ui.cpp): a copy goes to the other app, the
+    // stack's app keeps the item read-only until it is back
+    struct EditBox { std::mutex mu; std::vector<std::pair<bool, std::string>> done; };  // error, what to say ("" nothing)
+    std::shared_ptr<EditBox> stackEdits_ = std::make_shared<EditBox>();
+    std::string openWithStackKey_;                       // the Open with dialog is for editing this item
+    void askEditStackItem(const FileItem &item);         // which app: the Open with dialog
+    void editStackItem(const std::string &path, const std::string &desktop);
+    void endStackEdits(bool discard);                    // Done, or Discard: the selected ones that are out, else all
+    std::vector<const FileItem *> stackItemsOut() const;
+    bool inAppStack() const { const auto *st = shownStack(); return st && st->fromApp(); }  // read-only here
     void openStackApp(const StackStore::Stack &st);  // stillwater-app <package> <app>
     std::vector<std::string> stackActionPaths();  // a menu's paths for "Add to stack…" (the item and the selection with it)
 
@@ -566,8 +621,33 @@ private:
     files::WorkspaceRoom menuRoom_;           // the workspace room, read when a folder menu is built
     uint64_t menuRoomAt_ = 0;
 
-    // ── Archives (archives.hpp): browsed as folders, extracted through a copy job ──
+    // ── Archives (archives.hpp + lazy off-thread WASM plugin archive_wasm_plugin.hpp) ──
     Archives archives_{[w = waker_] { if (w) w->wake(); }};
+    ArchiveWasmHost archiveWasm_{[w = waker_] { if (w) w->wake(); }};
+    ArchiveWasmHost pkgInspectorWasm_{[w = waker_] { if (w) w->wake(); },
+                                      "dev.stillwater.pkg-inspector",
+                                      {".deb", ".rpm", ".flatpakref", ".flatpakrepo"}};
+    ArchiveWasmHost winInspectorWasm_{[w = waker_] { if (w) w->wake(); },
+                                      "dev.stillwater.win-inspector",
+                                      {".exe", ".msi", ".dll"}};
+    ArchiveWasmHost folderCardsWasm_{[w = waker_] { if (w) w->wake(); },
+                                     "dev.stillwater.folder-cards",
+                                     {},
+                                     true};
+    ArchiveWasmHost docCardsWasm_{[w = waker_] { if (w) w->wake(); },
+                                  "dev.stillwater.doc-cards",
+                                  {".pdf", ".docx", ".xlsx", ".pptx", ".odt", ".ods", ".odp",
+                                   ".md", ".markdown", ".mdown", ".mkd", ".txt", ".log",
+                                   ".rs", ".c", ".cpp", ".h", ".hpp", ".py", ".js", ".ts",
+                                   ".json", ".toml", ".yaml", ".yml", ".sh", ".csv", ".tsv"}};
+    ArchiveWasmHost mediaCardsWasm_{[w = waker_] { if (w) w->wake(); },
+                                    "dev.stillwater.media-cards",
+                                    {".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp", ".tif", ".tiff",
+                                     ".ico", ".heif", ".heic", ".avif", ".qoi",
+                                     ".mp3", ".flac", ".ogg", ".oga", ".opus", ".m4a", ".wav",
+                                     ".aif", ".aiff", ".ape", ".wv", ".spx", ".mpc",
+                                     ".mp4", ".mov", ".m4v", ".mkv", ".webm"}};
+    std::string pendingWasmListUri_;       // subfolder requested while worker lists it
     uint64_t nextIdleCheck_ = 0;             // closeIdle every 30 s
     // What to do once an archive is open (opening is a thread; the outcome comes on a wake)
     struct PendingOpen {
@@ -581,10 +661,11 @@ private:
     void extractArchives(const std::vector<std::string> &archives, bool toFolder, const std::string &dest = {});
     void extractFrom(const std::string &archive, const std::string &root, bool toFolder, const std::string &dest = {});
     void adoptArchives();
+    void adoptWasmArchives();
     void closeArchive();                     // the one this window shows: back to its folder, unmounted
     void compressPaths(const std::vector<std::string> &paths);
     bool allArchives(const std::vector<std::string> &paths) const;
-    bool inArchive() const { return Archives::isArchivePath(currentPath_); }
+    bool inArchive() const { return Archives::isArchivePath(currentPath_) || ArchiveWasmHost::isUri(currentPath_); }
 
     // ── AppImages (app_installer.hpp): installed into ~/Applications as apps ──
     AppInstaller installer_{[w = waker_] { if (w) w->wake(); }};
@@ -1015,6 +1096,16 @@ private:
     void docWantPage(int page, int px);
     void docPreview(const FileItem *f, kit::Box pv, bool live, bool front);
     float docPanel(const FileItem *f, int idx, float x, float y, float w, kit::Box area, bool live, bool front);
+    float pageSourceCard(const std::string &path, const std::string &fileOrigin, const std::string &referrer,
+                         float x, float y, float w, bool live);  // "Where it came from"; its height, 0: none
+    std::string pageOriginUrl_;  // the link that card shows (live page)
+    // "Owner and permissions" (page_perms.cpp): its height, 0 when not known; canEdit: chips and sudo
+    float pagePermsCard(const std::string &path, const Details::Info &info, float x, float y, float w, bool live, bool canEdit);
+    bool pagePermsButton(const kit::Event &e);
+    std::string pagePermPath_;
+    int pagePermPending_ = -1;  // a mode gathered for sudo, -1: none
+    uint32_t pagePermMode_ = 0;
+    bool pagePermMine_ = false, pagePermDir_ = false;
     void docLayoutRows(float w);
     void docFind();                      // the matches for the find field's text
     void docStepMatch(int dir);
@@ -1132,6 +1223,9 @@ private:
     void pageVideoUpdate();               // the loop: a made player taken in, mpv's events read
     int pageVideoFd() const { return pageVideo_.player ? pageVideo_.player->eventFd() : -1; }
     float drawFolderPage(const FileItem *f, int idx, kit::Box area, float scroll, bool live, bool front);  // returns its bottom
+    float drawInspectorPage(const FileItem *f, const InspectorDoc &doc, kit::Box area, float scroll, bool live);  // generic WASM plugin page
+    float drawInspectorCards(const InspectorDoc &doc, float colX, float y, float colW, bool live);
+    bool handleInspectorAction(const std::string &actionId, const std::string &path);
     float pageActions(const FileItem *f, int idx, bool sel, bool live, bool front, bool viewable, float ix, float iy, float iw,
                       kit::Box area, bool compact = false);  // the item's menu as buttons (and Open with), returns the bottom
     void pageScrollEnd(kit::Box area, float scroll, float y);

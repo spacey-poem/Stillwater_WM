@@ -133,6 +133,8 @@ impl<U: Clone + Send + Sync + 'static> SeatData<U> {
     ) where
         D: SelectionHandler<SelectionUserData = U> + 'static,
     {
+        // One device asked for it as it registers: it is to hear something.
+        let registering = restrict_to.is_some();
         let (client, selection) = match ty {
             SelectionTarget::Primary => (self.primary_selection_focus.as_ref(), &mut self.primary_selection),
             SelectionTarget::Clipboard => (
@@ -185,6 +187,20 @@ impl<U: Clone + Send + Sync + 'static> SeatData<U> {
                 .map(|c| Some(&c) != client)
                 .unwrap_or(true)
             {
+                continue;
+            }
+
+            if matches!(
+                device,
+                SelectionDevice::WlrDataControl(_) | SelectionDevice::ExtDataControl(_)
+            ) && !dh.get_client(device.id()).is_ok_and(|c| D::data_control_allowed(&c))
+            {
+                if registering {
+                    match ty {
+                        SelectionTarget::Primary => device.unset_primary_selection(),
+                        SelectionTarget::Clipboard => device.unset_selection(),
+                    }
+                }
                 continue;
             }
 

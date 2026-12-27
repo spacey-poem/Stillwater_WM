@@ -80,3 +80,11 @@ Re-apply (or drop, if fixed upstream) the seven changes above; then
    source to `send` the data to it and then `dnd_finished` (no `cancelled`).
    For the compositor's own drag it is `dropped`, `dnd_foreign_drop`,
    `finished`. The core's side: crates/compositor/src/dnd.rs.
+
+## Textures counted (2026-12-23)
+
+6. **`live_texels()`** (`backend/renderer/gles/{texture.rs,mod.rs}`): how many texels the textures
+   made by us hold (`from_raw`, `import_memory`; clients' buffers left out), counted as they are made
+   and dropped. The core refuses the interface layer's effects past a total
+   (`crates/compositor/src/render/blur.rs`, `room_for`): graphics memory counts against no process,
+   and not every driver says how much is in use.

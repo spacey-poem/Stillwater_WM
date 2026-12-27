@@ -9,6 +9,7 @@
 #include "include/core/SkRRect.h"
 
 #include <curl/curl.h>
+#include "net/client.hpp"
 #include <unistd.h>
 
 #include <algorithm>
@@ -46,6 +47,17 @@ const stillwater::svc::LocationFix *bestCoarseFix(const stillwater::svc::Locatio
     return nullptr;
 }
 
+// The address on the person's own tile server for ".../z/x/y".
+std::string ownTile(std::string url, const std::string &key) {
+    size_t end = key.size();
+    for (const char *part : {"{y}", "{x}", "{z}"}) {
+        const size_t slash = key.rfind('/', end - 1);
+        if (const size_t at = url.find(part); at != std::string::npos) url.replace(at, 3, key, slash + 1, end - slash - 1);
+        end = slash;
+    }
+    return url;
+}
+
 }  // namespace
 
 void App::requestMapTiles(const std::string &batchKey,
@@ -66,8 +78,11 @@ void App::requestMapTiles(const std::string &batchKey,
     mapTileQuit_ = false;
 
     mapTileThread_ = std::thread([this, missing = std::move(missing)]() {
-        for (const auto &[key, url] : missing) {
+        // A tile server of the person's own (Connections > Stillwater network) stands for all of ours. key: ".../z/x/y".
+        const std::string own = stillwater::net::urlFor("maps.tiles", "");
+        for (const auto &[key, usual] : missing) {
             if (mapTileQuit_.load()) return;
+            const std::string url = own.empty() ? usual : ownTile(own, key);
 
             std::vector<uint8_t> bytes;
             bool ok = false;
@@ -84,7 +99,9 @@ void App::requestMapTiles(const std::string &batchKey,
                 curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION, mapTileProgressCb);
                 curl_easy_setopt(curl, CURLOPT_XFERINFODATA, &mapTileQuit_);
 
+                const stillwater::net::Via via(curl, "maps.tiles");
                 const CURLcode rc = curl_easy_perform(curl);
+                via.done(rc);
                 long httpCode = 0;
                 curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &httpCode);
                 ok = (rc == CURLE_OK && httpCode >= 200 && httpCode < 300 && !bytes.empty());

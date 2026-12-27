@@ -182,7 +182,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "tidebar-plugin"
+name = "tideline-plugin"
 version = "0.1.0"
 dependencies = [
  "wit-bindgen",

@@ -20,6 +20,7 @@
 // The nodes are there only while the view is zoomed out.
 
 #include "interface.hpp"
+#include "ui/picture.hpp"
 #include "ui/draw_util.hpp"
 #include "ui/kit/palette.hpp"
 
@@ -214,8 +215,7 @@ void Interface::outWallLoad() {
     if (outWall_.path.empty()) return;  // the core's built-in one: the theme's gradient stands in
     outWall_.done = false;
     outWall_.thread = std::thread([this, path = outWall_.path] {
-        const sk_sp<SkData> data = SkData::MakeFromFileName(path.c_str());
-        const sk_sp<SkImage> img = data ? SkImages::DeferredFromEncodedData(data) : nullptr;
+        const sk_sp<SkImage> img = ui::picture::ofFile(path, {.most = kWallPx});
         if (img && img->width() > 0 && img->height() > 0) {
             const float s = std::min(1.f, float(kWallPx) / std::max(img->width(), img->height()));
             const int w = std::max(1, int(std::lround(img->width() * s))), h = std::max(1, int(std::lround(img->height() * s)));
@@ -251,7 +251,7 @@ void Interface::outDeskPaint(OutPreview &p, const ms_frect &box) {
         surf->getCanvas()->drawImageRect(img, src, SkRect::MakeWH(float(w), float(h)), SkSamplingOptions(SkFilterMode::kLinear, SkMipmapMode::kLinear), nullptr,
                                          SkCanvas::kStrict_SrcRectConstraint);
     }
-    if (!host.nodePixels(p.desk, w, h, px.data())) return;
+    host.nodePixels(p.desk, w, h, px.data());
     p.deskW = w;
     p.deskH = h;
     p.deskSerial = outWall_.serial;
@@ -389,7 +389,7 @@ void Interface::outPreviewsSync() {
         // A window carried over it: the tiles as the drop would leave them
         // (the same outlines are on the monitor itself: dragOutlines).
         std::vector<std::pair<uint64_t, ms_rect>> drop;
-        if (carrying && drag_.target == Drag::Output && drag_.targetOutput == id) drop = outPreview(id, Drag::Output, drag_.other, drag_.place);
+        if (carrying && drag_.target == Drag::Output && drag_.targetOutput == id) drop = outPreview(id);
         for (auto it = p.outlines.begin(); it != p.outlines.end();) {
             if (std::any_of(drop.begin(), drop.end(), [&](auto &d) { return d.first == it->first; })) {
                 ++it;
@@ -446,6 +446,8 @@ void Interface::outPreviewDirty(uint64_t window) {
 
 void Interface::onWindowContent(uint64_t window) {
     if (!outPreviews_.empty()) outPreviewDirty(window);
+    if (growths_.empty()) return;
+    if (auto w = world.windows.find(window); w != world.windows.end()) growthDrew(w->second.surface);
 }
 
 bool Interface::outPreviewTimer(ms_handle t) {

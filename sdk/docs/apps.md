@@ -113,6 +113,12 @@ An `.swapp` must have an app part.
   "sdk": "1",
   "author": "You",
   "description": "One line people see in the installer and in Settings.",
+  "icon": "rocket_launch",
+  "preview": [
+    { "box": [0, 0, 100, 100], "fill": ["primaryContainer", "surfaceContainerHigh"] },
+    { "box": [12, 18, 76, 64], "fill": "surface" },
+    { "icon": "rocket_launch", "at": [50, 50, 32], "fill": "primary" }
+  ],
   "parts": { "app": "app.wasm" },
   "permissions": ["notify", "files"],
   "folders": [ { "id": "exports", "title": "Where your exports go", "access": "read-write", "suggest": "PICTURES" } ],
@@ -136,12 +142,17 @@ An `.swapp` must have an app part.
 |---|---|
 | `id` | Reverse DNS, unique, never changes: it ties updates, permissions and storage together |
 | `name`, `author`, `description` | Shown in the installer, Settings and the app list |
+| `icon` | A Material Symbols name, or `assets/<file>`. Without it: your first app's icon |
+| `preview` | Your square picture in Settings and the installer, as shapes in the person's own theme colours and roundness, on a square of 100 by 100: `box` [x, y, w, h], `circle` [x, y, r], `path` (SVG path data) or `icon` with `at` [x, y, size]. `fill`: a role (`primary`, `tertiaryContainer`, `surface`, `onSurface`, `outline`...) or two for a gradient; `opacity`; `stroke` (a line's width); a box's `round`: 1 the theme's corners for its size, 0 to 3, or `"full"`. At most 48, drawn in order. Without it: your icon on a square |
 | `version` | Dotted numbers. Raise it for every build you hand out (6) |
 | `sdk` | The ABI major version you built against: `"1"` |
 | `parts.app` | The app part's file (`app.wasm`) |
-| `permissions` | What it asks for, shown before it is turned on: `notify`, `launch`, `files`, `net`, `media` (and, for shell parts only, `wm.read`, `wm.manage`, `wm.rules`) |
+| `permissions` | What it asks for, shown before it is turned on: `notify`, `launch`, `files`, `net`, `sockets`, `media`, `background` (and, for shell parts only, `desktop.read`, `wm.manage`, `wm.rules`). `desktop.read` can't be combined with an app part or any of the first six: a package sees the desktop or has a way out, never both. `feeds.read` (other plugins' feeds) is the same |
+| `publishes` | The feed kinds it publishes (`["weather"]`): see "Feeds" |
+| `background` | With `background`: `{"run": "interval", "everyMinutes": 30}` or `{"run": "always"}`: see "Running in the background" |
 | `folders` | With `files`: the folders it asks the person to pick. `id`, `title` (the purpose, in words), `access` (`read` or `read-write`), `suggest` (an XDG folder the picker opens on: `PICTURES`, `MUSIC`, `DOCUMENTS`...). Never a path |
 | `net` | With `net`: the hosts it may reach (9) |
+| `endpoints` | With `sockets`: the servers it talks to in a protocol of its own: see "Talking to a server in its own protocol" |
 | `settings` | Values Settings draws a page for and `settings::get` reads: an **array** of `{ "key", "type" (`text`, `bool`, `int`, `choice`...), "title", "default", "choices" }`. An object keyed by name is not read: the app gets no settings at all |
 | `limits` | `memoryMiB` (up to 4096), `callMs` (how long one call may run: 1000 to 10000, default 1000) |
 
@@ -175,7 +186,9 @@ others and moves, resizes and maximizes like them.
 - The left pane's folded state and page are remembered per window.
 
 **`barWidgets[]`** with `opens`: a bar button (or, with `"slot": "shortcut"`, a shortcut tile in
-the control centre that people can pin) that starts the app, raises it, or closes it.
+the control centre that people can pin) that starts the app, raises it, or closes it. `"motion"` says how its window, or a
+widget's popout, comes out of the button: `"bar"` (default: the bar in force's animation if it has one, else the system's),
+`"host"` (always the system's) or `"none"` (no animation: animate your own content).
 
 **`fileActions[]`**: an entry in Files' menu for files of these `types` (MIME, `image/*`
 allowed). `title`, `titleMany` (`"Edit {n} pictures"`), `icon`, `app`, `multiple`, `max` (up to
@@ -349,18 +362,20 @@ The WIT files are the reference: each function has a comment. By area:
 | `files.wit` | `files` | the app's own storage, picked folders, opened files, the file picker |
 | `stacks.wit` | `stacks` | stacks of your own files shown in the Files app; files people add to them |
 | `http.wit` | `http` | requests to listed hosts |
+| `sockets.wit` | `sockets` | connections in your own protocol, to servers the manifest names or the person gives |
 | `media.wit` | `media` | audio playback with a queue, MPRIS, scans of a music folder |
 | `video.wit` | `video` | streams in the system's video player (picture-in-picture or full screen), MPRIS |
+| `montage.wit` | `montage` | editing video and sound: stills, waveforms, a timeline with crops, effects and blends, its preview, saving it (permission `media`) |
 | `notify.wit` | `notify`, `launch` | notifications and OSD; start a desktop app |
 | `settings.wit` | `settings` | values declared in the manifest's `settings` (Settings draws the page) |
 | `types.wit` | `types` | rect, point, color (`0xAARRGGBB`), value, severity |
 
-`plugin.wit`, `wm.wit`, `widgets.wit`, `bar.wit`, `settings-page.wit` are for the other kind of
+`plugin.wit`, `wm.wit`, `widgets.wit`, `bar.wit`, `settings-page.wit`, `bar-settings.wit` are for the other kind of
 package, a shell plugin (bar widgets, window rules), shown by `examples/wasm-hello`.
 
 ## 9. Files, network, playback, clipboard
 
-The system is the only broker: your app never gets a path or a socket, only calls that the system
+The system is the only broker: your app never gets a path or a network socket itself, only calls that the system
 checks. People grant access in windows your app can't draw, and Settings lists every grant with a
 way to take it back.
 
@@ -379,12 +394,17 @@ way to take it back.
   (edited).jpg", ...)`, a new name without `/`) and change only files you created. The original
   and the rest of its folder can't be written or read. `files::pick(title, types, multiple)` opens
   the file picker; the files arrive as `control("files.picked", edited("<id>\n<id>..."))`.
+  An opened id is good for this run only: `files::keep(id)` gives a name to store in a project, `files::recall(name)` opens
+  the file again later (read-only), `files::forget(name)` when nothing uses it.
 - **Network** (permission `net`, manifest `net`): `http::send(request) -> id`; the answer is
   announced as `setting-changed("http:<id>", ...)` and collected with `http::take(id)`. HTTPS only
   (plain HTTP for hosts on the local network). Each redirect is checked against the list. List
   entries: `api.example.com`, `*.cdn.example.com`, `localhost`, `nas.local`, `lan:name` (a public
   name that may resolve to the local network). An internet name can't reach the local network
-  unless listed with `lan:`. Limits: 8 at a time, 4 MiB request, 16 MiB answer, 30 s.
+  unless listed with `lan:`. The list holds for streams you hand to playback too, with everything they
+  lead to: list the hosts a playlist's segments come from (a refused one is named in the app's log:
+  `stream refused: cdn.example.com:443`). For anything but HTTP, or a server only the person knows: `sockets`, below. There is no device discovery (mDNS, SSDP) and no UDP.
+  Limits: 8 at a time, 4 MiB request, 16 MiB answer, 30 s.
 - **Playback** (permission `media`): the system plays files from a granted folder (libmpv), keeps
   the queue, and shows the player in the bar and over MPRIS; the samples never pass through your
   app. The process stays while it plays. Your player shows in the bar only while its queue has
@@ -402,15 +422,21 @@ way to take it back.
   stack or replaces the one with its id: `id` (1-40 of `a-z0-9-`), `title`, `items` (each a path in
   `"app"` and the name to show) and `accepts` (MIME types or patterns such as `image/*`; empty means
   people can't add to it). `stacks::withdraw(id)` removes it. At most 16 stacks of 1000 items. A
-  stack stays after your app quits; publish it again whenever its files change. **Adding:** when
+  stack lasts as long as your app runs: publish at every start, and again whenever its files change. **Adding:** when
   someone drops or pastes files on your stack, or picks it in "Add to stack…", Files offers them to
-  your app. Your app is started first if it isn't running. `activate` gets `--offer <stack id> --files <id>...`,
+  your app. `activate` gets `--offer <stack id> --files <id>...`,
   opened files as above. Read each one, copy what you take into your storage, and call
   `stacks::answer(id, true, "")`, or turn it down with `stacks::answer(id, false, "Not a picture")`.
   Answer every file within 30 s (later, it counts as turned down); you may answer from a later
   timer or frame. Files shows the person what you took, and your reasons for the rest. The
   originals are never changed. Files of a type you don't accept are turned down by Files without
   reaching you. The starter's Inbox page (`examples/app-starter/src/inbox.rs`) is a whole example.
+  **Editing in another app:** `stacks::publish_library` also takes files handed over to you (`opened:<n>`) and files of
+  your package's `assets/`, each with a `key` of your choice, and `editable`: Files then offers "Edit with…". The other app gets a
+  copy, never your file. `setting-changed` tells you: `stacks:edit` (it is out: don't let it be changed or deleted
+  meanwhile), `stacks:edited` (the changed file, as an opened file: read it, then `stacks::answer` it; turned down, it stays
+  out and the person reads why), `stacks:released` (it is back). The texts are in `wit/stacks.wit`. Your process is kept
+  running without a window while something is out, so work then by timers, not by frames.
 - **Clipboard** (no permission): `clipboard::read()` returns text, an image (PNG) or files, but
   only while the person is pasting (within a second of a key press or click in your window).
   `write-text` and `write-image` work any time.
@@ -418,10 +444,227 @@ way to take it back.
   **Launch** (`launch`): start a desktop app by its desktop id. `host::open_url` opens a link in
   the person's browser.
 
+### Talking to a server in its own protocol
+
+MQTT, SMB, IMAP, a printer: with the permission `sockets` your app opens connections and speaks whatever it likes over them. You bring the
+protocol; the system decides only where to. Name each server in the manifest:
+
+```json
+"permissions": ["sockets"],
+"endpoints": [
+  { "id": "cloud", "address": "mqtt.example.com:8883", "tls": true },
+  { "id": "broker", "title": "MQTT broker", "ask": true, "port": 1883, "find": "_mqtt._tcp" }
+]
+```
+
+`cloud` you know beforehand: it is shown and approved when the app is installed. `broker` is the person's own, at home or anywhere:
+`sockets::ask("broker")` opens a card of the system's where they type its address (`port` is used unless they give one). With `find`, the type such servers announce on the
+network (`avahi-browse -a` shows them; a list of up to 4 works too), the card also lists those that are there, to pick from. Your app gets that
+server and no other, and isn't told what else was found. The code after that is the same for both:
+
+```rust
+match sockets::address("broker") {
+    None => sockets::ask("broker")?,          // answer: setting-changed("endpoint:broker", boolean)
+    Some(_) => { let id = sockets::connect("broker")?; sockets::write(id, &hello)?; }
+}
+// plugin.setting-changed("socket:<id>", boolean(open)): open, bytes came, room to write again, or over.
+// Read until it gives nothing, then look at sockets::status(id).
+```
+
+- **`"tls": true`**: the system encrypts and checks the server's certificate; you read and write plain bytes. Set it for anything on the
+  internet. One endpoint is either: for a server at home without TLS and one on the internet with it, list two. A certificate the server made
+  itself is refused; bring your own TLS (rustls) over an endpoint without `tls` if you must take those.
+- `write` takes what fits (1 MiB waits at most) and says how much; go on at the next `setting-changed`. What you write while it connects waits.
+- Nothing connects again by itself: use a timer, and wait longer each time.
+- The person can take an address back in Settings: `setting-changed("endpoint:<id>", false)`, and its sockets close.
+- **`rust/stillwater-sockets`** makes `Stream`, a non-blocking `std::io::Read` and `Write`, so a crate that works on any stream works here:
+  `stillwater_sockets::stream!(crate::stillwater::plugin);`
+- With `background` too, an app can stay connected with no window.
+
+`examples/mqtt` is a whole client: its protocol in one file that knows nothing of Stillwater (and is tested on its own with `cargo test`), a
+broker at home and one on the internet, connecting again, and sending.
+
+### Feeds
+
+A package can publish small snapshots for private plugins (bars, lock screens): list the kinds in the
+manifest (`"publishes": ["weather"]`) and call `feeds.publish(kind, data)`. Each call replaces the last; an empty list
+withdraws it. You aren't told whether anyone reads it. What is wrong with a snapshot is in the plugin's log
+(`stillwater-core msg plugin pkg log <id>`; an app part's is on its stderr). An app part's snapshot stays after the app
+ends, until the session does or the package is turned off. Don't publish anything private: every reader gets it.
+
+`weather`, all values as text:
+
+| Field | Value |
+|---|---|
+| `condition` (required) | `clear`, `partly-cloudy`, `cloudy`, `fog`, `drizzle`, `rain`, `sleet`, `snow`, `thunderstorm`, `wind`, `unknown` |
+| `temperature` (required) | degrees Celsius, `-100` to `70`; the reader converts |
+| `feels-like`, `high`, `low` | degrees Celsius |
+| `humidity`, `precipitation` | percent, `0` to `100` |
+| `night` | `true` or `false` |
+| `place` | up to 64 bytes |
+| `observed` | seconds since the epoch |
+
+Other kinds (`[a-z0-9-]`, 32 at most, not `system` or `media`) are passed on unchecked: agree on the fields with whoever
+reads them. Reading takes the `feeds.read` permission, which a package with any way out can't have.
+
+### System popouts
+
+For a bar style that draws its own content, not for apps (how to make one: `skills/stillwater-bar/SKILL.md`): it may draw its popouts and menus too
+(`"sealed": {"popouts": {"control": {"width": 380, "height": 560}, "calendar": {}, "media": {}, "launcher": {},
+"notifications": {}, "menu": {"width": 320, "height": 520, "header": 84, "strip": 66, "row": 40}}}`; a menu is as high as
+its `header`, a `strip` if it has `window` items, a `row` for each other item and 9 for a separator: leave no space between rows).
+Any other popout can be made as high as what is in it: `bar-layout.fit-popout(popout, width, height)` from its paint, 160 by 120 px to
+the manifest's size (a width of 0 leaves it). Reading is
+`system.read(part)`; all values are text, switches `true` or `false`, and a field with nothing to say may be missing.
+
+| Part | Permission | Items (id) and fields |
+|---|---|---|
+| `sound` | `system.read` | `output`, `input`: `name`, `kind`, `volume`, `muted`, `bluetooth` |
+| `outputs`, `inputs` | `system.read` | `name`, `kind`, `default` |
+| `streams` | `system.read` | `app`, `title`, `volume`, `muted`, `silent` |
+| `network` | `system.read` | `wifi`: `on`, `connected`, `connecting`, `name`, `strength`, `failed`, `reason`, `internet`; `wired`: `name`, `primary`, `tethered`, `internet` |
+| `networks` | `system.read` | `name`, `strength`, `secure`, `known`, `active` |
+| `bluetooth` | `system.read` | `adapter`: `on`, `connected` (how many) |
+| `devices` | `system.read` | `name`, `icon`, `connected`, `state`, `error`, `battery` |
+| `battery` | `system.read` | `present`, `mode`, `percent`, `charging`, `plugged`, `full`, `held`, `watts`, `to-empty`, `to-full` (seconds) |
+| `brightness` | `system.read` | `screen`, `keyboard`: `name`, `percent` |
+| `tailscale` | `system.read` | `on`, `state`, `tailnet`, `online` |
+| `players` | `media.read` | `title`, `artist`, `album`, `app`, `playing`, `active`, `can-toggle`, `can-next`, `can-previous`, `can-seek`, `length`, `position` (seconds, when read), `rate`, `cover` (changes when the cover does) |
+| `up-next` | `media.read` | `player`, `title`, `artist` |
+| `timers` | `system.read` | the settings timers running (people start them from the command palette): `name`, `icon` (a glyph), `value` (what it holds), `restore` (what comes back after), `start`, `end` (Unix seconds), `repeats` (part of a schedule) |
+| `events` | `calendar.read` | `title`, `calendar`, `color`, `first-day`, `last-day` (`YYYY-MM-DD`), `from`, `to` (as the person writes the time), `all-day` |
+| `apps` | `apps.read` | by name: `name`, `generic`, `comment`, `icon` (for `canvas.icon`; empty: it has none), `running`, `launches`, `slot` (0-8, one of the nine shown first), `slot-kind` (`pinned`, `auto`, `new`) |
+| `menu` | `apps.control` | first `about`: `name`, `subtitle`, `icon`, `not-responding`; then the items in order: `kind` (`window`, `action`, `toggle`, `separator`), `label`, `glyph`, `enabled`, `on`, `shortcut`, `submenu`, `parent` (the submenu it is in), `confirm` (it loses work: the host asks first, on a card of its own) |
+| `app-menu` | `menus.control` | the menu open under one of the titles of `bar-layout.menus`, empty when none is: first `about`: `name`, `reading` (more may come); then the items: `kind` (`action`, `toggle`, `separator`), `label`, `enabled`, `on`, `shortcut`, `submenu`, `parent` |
+| `notifications` | `notifications.read` | `settings`: `do-not-disturb`; then newest first: `app`, `title`, `body`, `icon`, `time`, `day`, `unread`, `urgency` (`low`, `normal`, `critical`), `opens` (a click does something), `action-0`..., `image` (changes with the picture: `system.cover("note:<id>")`) |
+
+`system.act(action, target, value)`, with `system.control` (`apps.control` for apps and menus) and the part's own permission, answers a press, drag, scroll or
+key in your popout and nothing else. A target is an item's id; "" where there is only one.
+
+| Action | Target, value |
+|---|---|
+| `volume`, `mic-volume`, `brightness`, `keyboard-light` | value: percent |
+| `mute`, `mic-mute`, `wifi`, `bluetooth`, `tailscale` | value: 1 on, 0 off |
+| `output`, `input` | a device |
+| `stream-volume`, `stream-mute` | a stream; percent, or 1 and 0 |
+| `wifi-connect`, `wifi-disconnect` | a network (one that needs a password opens Settings) |
+| `device-connect`, `device-disconnect` | a device |
+| `power-mode` | `power-saver`, `balanced`, `performance` |
+| `play-pause`, `next`, `previous`, `show-player` | a player |
+| `seek` | a player; value: seconds |
+| `play-item` | an `up-next` item |
+| `launch` | an app; value: 1 on a new workspace. The launcher closes |
+| `menu-for` | an app: `menu` is about it from the next `system:menu` on |
+| `menu` | an item of `menu`; a `toggle` leaves the menu open |
+| `menu-open` | an item with `submenu`, about to be shown |
+| `note-open`, `note-dismiss` | a notification |
+| `note-action` | a notification; value: the action's number |
+| `notes-clear`, `do-not-disturb` | value: 1 on, 0 off (the second) |
+| `settings` | `sound`, `wifi`, `bluetooth`, `battery`, `display`, `time`, `calendars` |
+| `timer-cancel` | a timer of `timers`: it ends now and its setting goes back |
+| `app-menu`, `app-menu-open`, `app-menu-leave` | an item of `app-menu` (needs `menus.control`): pick it, or its submenu is gone into, or left |
+| `power-menu` | opens the system's power menu (log out, restart, shut down: it asks, never you). Your popout closes |
+
+### Lock screens
+
+A package whose only part is `"lock": "lock.wasm"` (world `lock`, `sdk/wit/lock.wit`) draws the whole lock screen, one
+`screen` per monitor, with `"contributes": {"lockScreens": [{"id", "title", "description"}]}`. The person picks it in
+Settings > Lock screen > Look. Start from `examples/backlit`.
+
+The system keeps the password. You are told what became of a key, never the key itself, and nothing you do unlocks a
+locked screen. Read `system.read("lock")`, one item, again whenever `setting-changed` says `system:lock`:
+
+| Field | |
+|---|---|
+| `phase` | `idle`, `checking`, `wrong`, `open` (the password was right, the apps are asked for), `unlocking` |
+| `length`, `presses`, `tries` | characters typed; keys so far; wrong tries so far (a change is your cue to animate) |
+| `can-reveal`, `text` | the eye may show; the typed text, only while the person has it shown |
+| `prompt`, `message` | whether text is wanted now; the line to show under the field |
+| `pin`, `pin-offered`, `pin-length` | a PIN is typed; one could be; how many digits it has |
+| `caps`, `finger`, `face`, `awake` | Caps Lock is on; the reader waits; the camera looks; the PC stays awake |
+| `armed` | what a second click would do now: `restart`, `shut-down`, `close-all`, `close-app <id>` |
+| `power-key` | counts presses of the power button: open your power menu |
+| `can-switch` | others can sign in beside this person: offer `switch-user` |
+| `wants-apps` | the password will show the apps rather than unlock |
+| `clock-12h`, `glow-1`, `glow-2`, `glow-3` | the clock's format; three colours of the person's theme |
+
+Also `accounts` (`name`, `current`, `on-screen`, `signed-in`), `players` and `up-next` (`media.read`), `battery`
+(`system.read`), and `open-apps` (`desktop.read`): the item `all` with `count` and `windows`, and in the phase `open` each app
+with `name`, `icon`, `windows`.
+
+`system.act`, only as the answer to a click or a key: `reveal`, `submit`, `clear`, `use-pin`, `pick-account`;
+`play-pause`, `next`, `previous`, `seek`, `play-item` (`media.read` and `system.control`); `suspend`, `screen-off`, `restart`,
+`shut-down`, `switch-user` (`system.control`); `show-apps`, `unlock` (`desktop.read`); `close-app`, `close-all` (with `apps.control`).
+`restart`, `shut-down` and closing need two: call it on each click, and show `armed` in between.
+
+You have no storage, no network, no links, and `settings.set` is refused, as you may know a password. A call may take 250 ms
+at most, and a frame should take a few: when yours crashes, hangs or stays slow, the built-in look takes over. So it does
+when the person holds Escape for 3 s.
+
+### egui
+
+A plugin may bring its own UI library: whatever puts out triangles can be drawn with `canvas.draw-mesh`. For egui the SDK has the
+adapter, `rust/stillwater-egui`; `examples/egui-popout` is a whole plugin with it (`./build.sh` there). In yours:
+
+```toml
+stillwater-egui = { path = "../../rust/stillwater-egui" }   # where you unpacked the SDK
+```
+
+```rust
+stillwater_egui::bridge!(crate::stillwater::plugin);   // after wit_bindgen::generate!
+```
+
+That makes `EguiSurface` (`paint`, `pointer`, `key`) for a surface; call `egui_timer(id)` from `plugin.timer`. A still picture asks for
+no frames. Not there: the clipboard and input methods.
+
+### Windows on their way into your bar
+
+A confined bar style that draws its own content may show the focused app's menu titles: `menus.read` and `bar-layout.menus` (place and draw
+them as slots, `more` only when some don't fit). It gets the names only; the system draws the menus and runs them.
+With `menus.control` too and `"popouts": {"app-menu": {"width": 460, "height": 860}}` it draws them itself: the popout `bar:app-menu:<title>`, `system.read("app-menu")`.
+`"glide": 240` there moves the card from one title to the next in that many ms. A person may have windows shrink straight to their icon in place of a bar's `windowMotion`.
+
+With `media.read` it may show the song that plays: a status slot `media` (a click opens the media popout), and with
+`"sealed": {"mediaButtons": true}` also `media-previous`, `media-play` and `media-next`, whose clicks the system runs. Name, artist and state come from
+`system.read("players")`, the picture from `system.cover`, changes as `setting-changed("system:players")`.
+
+A confined bar style that draws its own content may also draw windows minimizing into it and coming back: `windows.animate` and
+`"sealed": {"windowMotion": {"minimize": 460, "restore": 440}}` (ms, 120-900). In `bar.paint`, ask `window_motion::flying(bar)`
+first: while it answers, you paint that window's flight, not the bar. Draw its picture with `draw-window` (a mesh, as
+`draw-mesh`), at rest exactly at `window-rect`, and ease `progress` yourself. You can bend, tint and fade the picture, not read
+it. Keep a frame under 12 ms: a slower bar gets the system's own animation.
+
+`draw-glass` gives the shape its glass, rim and shadow: hand over its outline as points, each paint; you never see what is
+behind it. `"popoutMotion": {"open": 400, "close": 340}` sends your popouts, launcher and menus the same way: `flying` answers
+with an empty `app-id` then, and `draw-window` draws the card. The system's clipboard card and app windows opened from a bar
+button (`barWidgets[]` with `opens`, such as the scratchpad) come out of the bar the same way.
+
+### Running in the background
+
+An app part can run with no window: to fetch the weather and publish it, say. Ask for the `background` permission and say
+how:
+
+```json
+"permissions": ["net", "background"],
+"background": { "run": "interval", "everyMinutes": 30 }
+```
+
+- `"interval"`: the app is started every `everyMinutes` (5 to 1440). `activate` gets the args `["--background",
+  "interval"]`. Do the work, then call `app-host.quit`; after 2 minutes it is ended anyway.
+- `"always"`: started with the session and kept running (args `["--background", "always"]`); use `host.timer-start` for what
+  repeats. After a crash it is started again, a little later each time. Quitting ends it until the next session.
+- There is one process: when the person opens the app meanwhile, `activate` comes again without `--background`, and closing
+  the window leaves the background run going.
+- From the background nothing can be shown: `open-window`, `open-url`, `launch`, pickers and the clipboard are refused while
+  no window is open. A notification works, with `notify`.
+- Publish only when there is something new, and keep to a slow interval: it runs on people's batteries.
+
+Try it: `stillwater-app --service <package id>` in a terminal (the package enabled). Sample: `examples/weathervane`.
+
 ## 10. What an app can't do
 
 There is no import for any of these, so a WebAssembly component can't do them at all: read files
-outside its storage, picked folders and opened files; open sockets or reach hosts not listed;
+outside its storage, picked folders and opened files; reach hosts or servers that aren't listed or given by the person; accept connections;
 start processes; see other windows or the screen; read keys sent to other windows; read the
 clipboard unless the person is pasting; touch accounts, power, monitors or the session. Window
 management (moving other windows, rules) belongs to shell plugins with the `wm.*` permissions.
@@ -460,7 +703,29 @@ matches it exactly.
 | `examples/app-starter` | the template: a framed window with an opaque tool strip and pages, controls with tooltips, a cursor, storage, a notification, a stack in Files (`src/inbox.rs`) |
 | `examples/app-frames` | each frame style, and a player layout using all four pieces (header search, pages, right pane, bottom bar) |
 | `examples/wasm-hello` | a shell plugin (not an app): a bar widget with a popout, a desktop widget, window rules, a command |
+| `examples/bar-starter` | the template for a bar: its own drawing, two popouts, a widget, windows folding into it (`skills/stillwater-bar/SKILL.md` walks through it) |
+| `examples/tidebar` | a whole bar: launcher, menus, notifications, media, a feed, its own animations |
+| `examples/backlit` | a lock screen: a clock as the light source, the password field, media, power and open apps (egui) |
+| `examples/mqtt` | an MQTT client: `sockets`, an address the person gives, TLS, connecting again; `rust/stillwater-sockets` |
 | `examples/ime-starter` | a `.swlang` WASM input method (`world ime`, `ime.wasm`) translating romaji syllables from `assets/syllables.tsv` |
 | `examples/lang-starter` | a data-only `.swlang` language pack with a JSON plural-map UI catalog, AZERTY XKB layout, and UTF-8 autocorrect dictionary |
+| `rust/stillwater-corrector` | the system's spell check and autocorrect as a library, for a pack that brings all of it: word counts, fixes, keyboard, rules and hunspell dictionaries |
+| `examples/corrector-starter` | a `.swlang` pack that corrects by its own code (`world corrector`, `corrector.wasm`): German compounds, and das or dass by the sentence |
+
+A language pack that needs a file it can't ship (a dictionary under another licence) lists it under `downloads` in its manifest;
+the person fetches it in Settings, and `corrector.wasm` or `ime.wasm` reads it with `ime-assets`:
+
+```json
+"downloads": [{
+  "id": "dictionary", "title": "German spelling dictionary",
+  "description": "Knows rarer words. Until it is here, the pack goes by its own list.",
+  "source": "https://www.j3e.de/ispell/igerman98/",
+  "license": { "name": "GPL 2 or 3", "url": "https://..." },
+  "files": [{ "url": "https://.../de_DE_frami.dic", "sha256": "<64 hex digits>", "size": 4356903, "as": "words.dic" }]
+}]
+```
+
+Its path is `downloads/dictionary/words.dic`, an error until it is there: work without it. The file is stored exactly as the server
+sends it and only if its SHA-256 and size are those listed, so pin `url` to a version.
 
 Each builds with its own `./build.sh` inside the SDK.

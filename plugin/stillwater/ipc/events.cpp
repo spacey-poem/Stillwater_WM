@@ -12,8 +12,8 @@
 #include "interface.hpp"
 
 #ifdef MYSHELL_HAVE_SKIA
-#include "ui/hero.hpp"
-#include "ui/water.hpp"
+#include "shell_ui/base/hero.hpp"
+#include "shell_ui/bar/water.hpp"
 #endif
 
 #include <algorithm>
@@ -80,6 +80,7 @@ void Interface::onCamera(float position, float zoom, bool settled) {
     const bool wasHeld = viewZoomedOut();
     cameraZoom_ = zoom;
     cameraMoving_ = !settled;
+    spatial_.viewMoved();
     if (!restoreHeld_.empty()) restoreHeldCamera();
     // The bar's model says whether the view is zoomed out (BarModel::overviewHeld): told as it
     // starts and once it has closed.
@@ -113,7 +114,7 @@ void Interface::onFrame(uint64_t nowUs) {
 }
 
 void Interface::onSettled(ms_handle item) {
-    if (shotSettled(item) || notifySettled(item) || skiaSettled(item) || videoSettled(item) || heroSettled(item) || dragSettled(item)) return;
+    if (shotSettled(item) || notifySettled(item) || skiaSettled(item) || heroSettled(item) || dragSettled(item)) return;
     if (appMorphSettled(item)) return;
     // A window's run landing (a minimize also tells the shell below).
     motionSettled(item);
@@ -218,6 +219,12 @@ void Interface::scrollBy(double px) {
         scrollTarget_ = std::clamp(scrollTarget_ + static_cast<float>(px) / (step * zoom), floor, ceil);
     }
     scrollZoom_ = zoom;
+    if (swipe_.active) {
+        // The core goes on with the fingers, within the same ends.
+        const StripAxis ax = axis();
+        const double per = -swipeSensitivity() / (step * zoom);
+        host.cameraFollow({swipe_.acc[0], swipe_.acc[1], float(per * ax.along(1, 0)), float(per * ax.along(0, 1)), floor, ceil, 0, 0, zoom, zoom});
+    }
     host.camera(scrollTarget_, zoom, true);
     if (scrollSnapTimer_) {
         host.timerCancel(scrollSnapTimer_);

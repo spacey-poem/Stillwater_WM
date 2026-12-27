@@ -9,7 +9,7 @@
 # the queue kept for the next start, and the app ending when the package is turned off.
 # Answers and screenshots in /tmp/msc-plugin-music/.
 #   scripts/probe/plugin_music.sh [PLUGIN.so]
-# Needs target/release/myshell-core, target/release/libstillwater_wasm.so,
+# Needs target/release/stillwater-core, target/release/libstillwater_wasm.so,
 # build/tools/app-host/stillwater-app, build/libs/plugins/stillwater-pkg, ffmpeg, busctl and the
 # package built (packages/music/build.sh).
 set -euo pipefail

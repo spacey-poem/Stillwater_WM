@@ -7,9 +7,8 @@
 // stream needs no storyboard.
 //
 // Requests coalesce: only the latest time is worked on (a hover sweeps the bar).
-// The thread writes an eventfd when a thumbnail is ready (Host::fdWatch), the
-// compositor thread then take()s them. stop() joins the thread: unload() calls
-// it, a reload simply opens the stream again.
+// The thread writes an eventfd when a thumbnail is ready (the player polls it),
+// the window's thread then take()s them. stop() joins the thread.
 #pragma once
 
 #include "video/mpv_api.hpp"

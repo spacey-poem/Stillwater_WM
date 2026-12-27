@@ -4,6 +4,17 @@
   "version": "1.0.0",
   "sdk": "1",
   "description": "Your music library and player: albums, artists, songs, genres, years, playlists and the queue, in the system's media controls.",
+  "icon": "library_music",
+  "preview": [
+    { "box": [0, 0, 100, 100], "fill": ["primaryContainer", "secondaryContainer"] },
+    { "circle": [63, 46, 27], "fill": "onPrimaryContainer", "opacity": 0.85 },
+    { "circle": [63, 46, 17], "fill": "primaryContainer", "opacity": 0.25, "stroke": 1.5 },
+    { "circle": [63, 46, 8], "fill": "primary" },
+    { "box": [14, 18, 48, 56], "fill": "primary" },
+    { "icon": "music_note", "at": [38, 46, 34], "fill": "onPrimary" },
+    { "box": [14, 83, 72, 4], "fill": "onSurface", "opacity": 0.2, "round": "full" },
+    { "box": [14, 83, 40, 4], "fill": "primary", "round": "full" }
+  ],
   "permissions": ["files", "media"],
   "folders": [
     { "id": "music", "title": "Your music library", "access": "read", "suggest": "MUSIC" }

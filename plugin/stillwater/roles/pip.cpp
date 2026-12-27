@@ -1,5 +1,5 @@
 // Picture-in-picture windows (the original's pip.cpp): the browsers' own
-// video PiP windows and the shell's player, as item properties: out of the
+// video PiP windows and the system's video player, as item properties: out of the
 // tiling, fixed to the screen (on every workspace), at PiP height (level
 // 1.5, over the windows and the chrome, under popouts), at the remembered
 // spot and size ($XDG_CONFIG_HOME/myshell/pip.conf, "x y w h", shared with
@@ -7,6 +7,9 @@
 // It folds away (its box closing to nothing) while the overview is open, covers the screen while
 // fullscreen, and the user moves it through the client's own move requests
 // (the plugin carries it; dropped, it's kept on screen and remembered).
+// The system's player (packages/player; an app window on the layer "video", ext::AppPlace::video) keeps
+// its film's shape, which it says by its smallest size (filmShape), and never takes the keyboard from the
+// app the person is in, except while it covers the screen.
 // A player's controls window ("<app id>-overlay", same process) sits
 // exactly over its video, just above it.
 // Which windows: title "Picture-in-Picture" / "Picture in picture" from a
@@ -61,7 +64,7 @@ bool isPlayerProcess(uint32_t pid) {
 }  // namespace
 
 bool Interface::pipMatches(const Window &w) const {
-    if (pipApps_.count(w.id)) return true;
+    if (pipApps_.count(w.id) || floatUser_.count(w.id) || films_.count(w.id)) return true;
     const std::string appId = lower(w.appId), title = lower(w.title);
     if (appId == "myshell-pip" || isPlayerProcess(w.pid)) return true;
     if (!isPipTitle(title)) return false;
@@ -85,20 +88,37 @@ uint64_t Interface::pipVideoFor(const Window &w) const {
 
 std::string Interface::pipConfPath() const { return accountConfigPath("pip.conf"); }
 
+// A film's width over its height (0: not the player's window).
+double Interface::filmShape(const Window &w) const {
+    if (!films_.count(w.id)) return 0;
+    return w.minW > 0 && w.minH > 0 ? double(w.minW) / w.minH : 16.0 / 9.0;
+}
+
 ms_rect Interface::pipBox(const Window &w) const {
     const ms_rect u = world.output.usable, s = world.output.rect;
-    if (auto a = pipApps_.find(w.id); a != pipApps_.end()) {
-        // An app's: where it is (or was placed), kept on screen at its own size.
+    if (auto a = pipApps_.find(w.id); a != pipApps_.end() || floatUser_.count(w.id)) {
+        // An app's or a floating container's: where it is (or was placed), kept on screen at its own size.
         auto r = pipRects_.find(w.id);
-        ms_rect b = r != pipRects_.end() ? r->second : a->second.rect;
+        ms_rect b = r != pipRects_.end() ? r->second : a != pipApps_.end() ? a->second.rect : w.rect;
         b.x = std::clamp(b.x, 0, std::max(0, s.w - b.w));
         b.y = std::clamp(b.y, 0, std::max(0, s.h - b.h));
         return b;
     }
     ms_rect b = pipSaved_;
+    const double film = filmShape(w);
+    if (b.w > 0 && b.h > 0 && film > 0) {
+        // Another film's place: its width, and the corner nearest to the screen's stays where it was.
+        b.w = std::clamp(b.w, std::min(200, int(s.w * kMaxScreenFraction)), int(s.w * kMaxScreenFraction));
+        ms_rect n = b;
+        n.h = int(std::lround(b.w / film));
+        if (const int most = int(s.h * kMaxScreenFraction); n.h > most) n.h = most, n.w = int(std::lround(most * film));
+        if (b.x + b.w / 2 > s.w / 2) n.x = b.x + b.w - n.w;
+        if (b.y + b.h / 2 > s.h / 2) n.y = b.y + b.h - n.h;
+        b = n;
+    }
     if (b.w <= 0 || b.h <= 0) {
         // A video's shape (the window's own rect is still a tile's here).
-        const double aspect = 16.0 / 9.0;
+        const double aspect = film > 0 ? film : 16.0 / 9.0;
         b.w = static_cast<int>(s.w * kDefaultWidthFraction);
         b.h = static_cast<int>(std::lround(b.w / aspect));
         b.x = u.x + u.w - b.w - kDefaultMargin;
@@ -122,26 +142,56 @@ ms_rect Interface::pipRectNow(const Window &w) {
 // rounded like any window (square fullscreen); the overlay is exactly the
 // video's box, fullscreen too, so its controls (and where they take the
 // pointer) are where they're drawn.
+// Where `surface` goes with window `id` at r. In the hand (every setting of it, or it would stop there): as it
+// was where it was taken hold of, and where that was, so that the core adds the pointer's way since by itself.
+ms_rect Interface::pipHeld(uint64_t id, ms_handle surface, const ms_rect &r) {
+    if (id != pipMove_ || !host.canFollow()) return r;
+    host.nodeFollow(surface, pipMovePress_.first, pipMovePress_.second);
+    return pipMoveFrom_;
+}
+
 void Interface::applyPip(const Window &w) {
     pips_.insert(w.id);
+    if (world.output.rect.w <= 0) return;  // a reload tells the windows before the screen: pipOutput()
     const float z = heights_.zFor(kPipLevel);
     if (const uint64_t video = pipVideoFor(w)) {
         auto v = world.windows.find(video);
         if (v != world.windows.end()) {
-            const ms_rect r = pipRectNow(v->second);
+            const ms_rect r = pipRectNow(v->second), at = pipHeld(video, w.surface, r);
             const float radius = v->second.fullscreen() ? 0.f : windowRadius();
-            host.item(w.surface, Item().space(MS_SPACE_SCREEN).rect(r.x, r.y, r.w, r.h).configure(r.w, r.h).radius(radius).z(z + 0.01f).shadow(false));
+            host.item(w.surface, Item().space(MS_SPACE_SCREEN).rect(at.x, at.y, at.w, at.h).configure(r.w, r.h).radius(radius).z(z + 0.01f).shadow(false));
             pipFold(w, r);
         }
         return;
     }
-    const ms_rect r = pipRectNow(w);
+    const ms_rect r = pipRectNow(w), at = pipHeld(w.id, w.surface, r);
     const float radius = w.fullscreen() ? 0.f : windowRadius();
-    host.item(w.surface, Item().space(MS_SPACE_SCREEN).rect(r.x, r.y, r.w, r.h).configure(r.w, r.h).radius(radius).z(z).shadow(!w.fullscreen()));
+    Item it;
+    // Coming out of the bar in its drop, the sheet places it, frame by frame (appMorphLand puts it here after): a rect of
+    // ours in between would pull the drop off the bar.
+    const auto m = appMorphs_.find(w.id);
+    it.space(MS_SPACE_SCREEN);
+    if (m == appMorphs_.end() || !m->second.opening || !m->second.sheet || w.fullscreen()) it.rect(at.x, at.y, at.w, at.h);
+    it.configure(r.w, r.h).radius(radius).z(z).shadow(!w.fullscreen());
+    if (films_.count(w.id)) it.keyless();
+    host.item(w.surface, it);
     pipFold(w, r);
+    spatial_.viewMoved();
     // Its overlay follows.
     for (auto &[id, o] : world.windows)
         if (pipVideoFor(o) == w.id) applyPip(o);
+}
+
+// The screen came (after a reload), or is another size: each in its place, and on it.
+void Interface::pipOutput() {
+    const ms_rect s = world.output.rect;
+    const std::set<uint64_t> all = pips_;
+    for (uint64_t id : all) {
+        auto it = world.windows.find(id);
+        if (it == world.windows.end() || pipVideoFor(it->second) || id == pipMove_ || id == pipResize_) continue;
+        if (auto r = pipRects_.find(id); r != pipRects_.end() && (r->second.x + r->second.w > s.w || r->second.y + r->second.h > s.h)) r->second = pipBox(it->second);
+        applyPip(it->second);
+    }
 }
 
 // Every window event: a window that turns out to be PiP (also by a title
@@ -153,14 +203,31 @@ bool Interface::pipWindow(uint32_t what, const Window &w) {
             pipApps_.erase(a);
         }
         pips_.erase(w.id);
+        if (films_.count(w.id)) filmFull(w, false);
+        films_.erase(w.id);
+        floatUser_.erase(w.id);
         pipRects_.erase(w.id);
         pipFolded_.erase(w.id);
         pipUnfolding_.erase(w.id);
+        onTopSeen_.erase(w.id);
+        onTopTries_.erase(w.id);
         return false;
     }
+    onTopCheck(w);  // roles/float_containers.cpp
     // A plugin app's window on the PiP layer: placed once, when it first shows up.
     if (ext_ && !pipApps_.count(w.id) && w.appId.rfind("sw.", 0) == 0) {
-        if (auto a = ext_->appPlace(w, false); a && a->pip) {
+        if (films_.count(w.id)) {
+            // The film's shape came, or another film: the box follows.
+            if (const double now = filmShape(w); std::abs(now - films_[w.id]) > 0.004 && pipMove_ != w.id && pipResize_ != w.id)
+                {
+                films_[w.id] = now;
+                if (world.output.rect.w > 0) pipRects_[w.id] = pipBox(w);
+            }
+            filmFull(w, w.fullscreen());
+        } else if (auto a = ext_->appPlace(w, false); a && a->video) {
+            films_[w.id] = 0;
+            films_[w.id] = filmShape(w);
+        } else if (a && a->pip) {
             a = ext_->appPlace(w, true);  // the opener is used up
             appMorphNote(w, *a);
             pipApps_[w.id] = *a;
@@ -176,6 +243,26 @@ bool Interface::pipWindow(uint32_t what, const Window &w) {
     }
     applyPip(w);
     return true;
+}
+
+// The keyboard goes along with the full screen (Space, the arrows, Escape), and back to who had it.
+void Interface::filmFull(const Window &w, bool full) {
+    if (full == (filmFull_ == w.id)) return;
+    if (full) {
+        const Window *f = world.focused();
+        filmFull_ = w.id, filmFocus_ = f && f->id != w.id ? f->id : 0;
+        host.activate(w.id);
+        mediaFocusSync();
+        return;
+    }
+    filmFull_ = 0;
+    mediaFocusSync();
+    const Window *f = world.focused();
+    if (f && f->id != w.id) return;  // the person is elsewhere by now
+    const auto back = world.windows.find(filmFocus_);
+    const bool there = back != world.windows.end() && back->second.mapped() && !back->second.minimized() &&
+                       (back->second.workspace == world.workspaces.active || back->second.output);
+    host.activate(there ? filmFocus_ : lastUsedOn(0, world.workspaces.active, w.id));  // 0: no window has the keyboard
 }
 
 // Folded away while the overview is open: its box closes to nothing at its
@@ -244,9 +331,13 @@ void Interface::pipMovePointer() {
     r.x += static_cast<int>(std::lround(pointerX_ - pipMovePress_.first));
     r.y += static_cast<int>(std::lround(pointerY_ - pipMovePress_.second));
     pipRects_[pipMove_] = r;
-    host.item(it->second.surface, Item().rect(r.x, r.y, r.w, r.h).instant());
+    const auto place = [&](ms_handle surface) {
+        const ms_rect at = pipHeld(pipMove_, surface, r);
+        host.item(surface, Item().rect(at.x, at.y, at.w, at.h).instant());
+    };
+    place(it->second.surface);
     for (auto &[id, o] : world.windows)
-        if (pipVideoFor(o) == pipMove_) host.item(o.surface, Item().rect(r.x, r.y, r.w, r.h).instant());
+        if (pipVideoFor(o) == pipMove_) place(o.surface);
 }
 
 // ---- resizing it (the client's own resize request, from its edges) ----
@@ -288,7 +379,8 @@ void Interface::pipResizePointer() {
         host.item(it->second.surface, Item().rect(r.x, r.y, r.w, r.h).configure(r.w, r.h).instant());
         return;
     }
-    const double aspect = f.h > 0 ? static_cast<double>(f.w) / f.h : 16.0 / 9.0;
+    const double film = filmShape(it->second);
+    const double aspect = film > 0 ? film : f.h > 0 ? static_cast<double>(f.w) / f.h : 16.0 / 9.0;
     const double dx = pointerX_ - pipMovePress_.first, dy = pointerY_ - pipMovePress_.second;
     // The width each dragged edge asks for; a corner takes the larger.
     double w = f.w;
@@ -330,6 +422,11 @@ bool Interface::pipGrabEnd() {
         applyPip(it->second);
         return true;
     }
+    if (floatUser_.count(id)) {  // a person's floating container: kept on screen, not remembered
+        pipRects_[id] = pipBox(it->second);
+        applyPip(it->second);
+        return true;
+    }
     pipSaved_ = pipRects_[id];
     pipRects_[id] = pipBox(it->second);
     pipSaved_ = pipRects_[id];
@@ -344,11 +441,11 @@ std::string Interface::pipMsg() const {
         auto w = world.windows.find(id);
         if (w == world.windows.end()) continue;
         auto r = pipRects_.find(id);
-        const ms_rect b = r != pipRects_.end() ? r->second : ms_rect{};
+        const ms_rect b = w->second.fullscreen() ? w->second.rect : r != pipRects_.end() ? r->second : ms_rect{};
         auto a = pipApps_.find(id);
         o += std::to_string(id) + (a != pipApps_.end() ? " app " + a->second.appId : std::string(" video")) + " " + w->second.appId + " " +
              std::to_string(b.x) + " " + std::to_string(b.y) + " " + std::to_string(b.w) + " " + std::to_string(b.h) +
-             (pipFolded_.count(id) ? " folded" : "") + (appMorphs_.count(id) && appMorphs_.at(id).opening ? " opening" : "") + "\n";
+             (w->second.fullscreen() ? " fullscreen" : "") + (pipFolded_.count(id) ? " folded" : "") + (appMorphs_.count(id) && appMorphs_.at(id).opening ? " opening" : "") + "\n";
     }
     return o.empty() ? "no PiP windows\n" : o;
 }

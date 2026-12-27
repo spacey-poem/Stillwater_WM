@@ -7,6 +7,7 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <signal.h>
+#include <sys/prctl.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -126,6 +127,31 @@ bool spawnDetachedReading(const std::vector<std::string> &argv, std::string &out
     }
     ::close(pfd[0]);
     return true;
+}
+
+bool spawnDetachedThen(const std::vector<std::string> &argv, const std::vector<std::string> &then) {
+    if (argv.empty() || then.empty()) return false;
+    std::vector<std::string> a = {"/proc/self/exe", "--then", std::to_string(then.size())};
+    a.insert(a.end(), then.begin(), then.end());
+    a.insert(a.end(), argv.begin(), argv.end());
+    return spawnDetached(a);
+}
+
+bool runThen(int argc, char **argv) {
+    if (argc < 5 || std::strcmp(argv[1], "--then") != 0) return false;
+    const int n = std::atoi(argv[2]);
+    if (n < 1 || n > argc - 4) return false;
+    ::prctl(PR_SET_CHILD_SUBREAPER, 1);  // what the program leaves running is this process's to wait for
+    const pid_t pid = ::fork();
+    if (pid == 0) {
+        ::execvp(argv[3 + n], argv + 3 + n);
+        ::_exit(127);
+    }
+    while (::waitpid(-1, nullptr, 0) > 0 || errno == EINTR) {}
+    std::vector<char *> then(argv + 3, argv + 3 + n);
+    then.push_back(nullptr);
+    ::execvp(then[0], then.data());
+    ::_exit(127);
 }
 
 extern "C" char **environ;

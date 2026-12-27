@@ -185,7 +185,7 @@ where
                 }
 
                 state.lock_state().locked_outputs.clear();
-                state.unlock();
+                state.unlock_by(_client);
             }
             Request::Destroy => {
                 // Ensure session is not locked.

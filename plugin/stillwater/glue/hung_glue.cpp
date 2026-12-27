@@ -1,4 +1,4 @@
-// "<App> is not responding" as cards on the critical overlay (ui/critical_overlay.hpp), in place
+// "<App> is not responding" as cards on the critical overlay (shell_ui/prompts/critical_overlay.hpp), in place
 // of the shell's HungAppPrompt.qml (told to stay shut: EVENT:SHELL_FLAG skia_hung 1).
 //
 // policy/heartbeat.cpp finds the hangs (pings to the focused window, to hung ones and to ones
@@ -14,7 +14,7 @@
 
 #if defined(MYSHELL_HAVE_SKIA)
 
-#include "ui/critical_overlay.hpp"
+#include "shell_ui/prompts/critical_overlay.hpp"
 
 namespace stillwater::iface {
 

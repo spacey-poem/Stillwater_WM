@@ -24,6 +24,8 @@ struct FpPam {
 FpPam fpPamProbe(const std::string &root = "");
 // Does `service`'s auth stack reach a line with `module`? Follows @include, include and substack.
 bool pamStackUses(const std::string &root, const std::string &service, const std::string &module);
+// The installed stillwater-system-setup, "" without one (also Settings' autologin switch's tool).
+std::string systemSetupPath(const std::string &root = "");
 // The install command for an /etc/os-release's text.
 std::string fpInstallHint(const std::string &osRelease);
 // What pkexec runs to turn it on or off (argv, the program first); empty when there's no tool.

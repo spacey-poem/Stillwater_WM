@@ -10,15 +10,14 @@
 //    over the last third; the icon grows with the box and comes in over
 //    the last 30 %. Carried at 1.4. With Skia one canvas draws it all
 //    (ui/carry_icon, Hero); without, the older core-node path below.
-//  - Outlines show what a drop would do, as the original's phantoms: the
-//    tree the drop would leave, worked out on a copy (so the outlines are
-//    the layout the drop commits). In its own workspace (the original's
-//    resolveOwnTarget): over a tile of the same size the two trade tiles;
-//    with three windows, a quarter over the half-sized one takes the part
-//    of that half under the pointer (its partner grows into the half it
-//    leaves); anything else, back to its own tile. Over another workspace,
-//    the half and quarter under the pointer (the original's overviewSlotAt);
-//    a full one takes nothing. Over the dock tray's open slot
+//  - Outlines show what a drop would do: the tiles the drop would leave
+//    (Lanes::dropAt, roles/lanes.hpp; the drop commits that very result).
+//    Over a tile's middle the two trade tiles; over its edge, the window
+//    goes beside it (a column of its own) or into that column; along the
+//    screen's edge, a column or row along all of it; what no smallest size
+//    allows, back to its own tile. The same on another workspace, in the
+//    overview (the workspaces zoomed out) and on an extra monitor; a full
+//    one takes nothing. Over the dock tray's open slot
 //    (SET_MINIMIZE_DROP) the drop minimizes it there and then. Each
 //    outline springs from tile to tile as the target moves, grows out of
 //    its window's tile (the carried one's out of the card) and fades out
@@ -58,14 +57,18 @@
 
 #include "interface.hpp"
 #ifdef MYSHELL_HAVE_SKIA
+#include "shell_ui/bar/topbar.hpp"
+#endif
+#ifdef MYSHELL_HAVE_SKIA
 #include "ui/bar_theme.hpp"
-#include "ui/carry_icon.hpp"
+#include "shell_ui/base/carry_icon.hpp"
 #include "ui/kit/palette.hpp"
 #include "ui/skia_gpu.hpp"
 #endif
 #include "util/icons.hpp"
 
 #include <algorithm>
+#include <utility>
 #include <chrono>
 #include <cmath>
 #include <sys/mman.h>
@@ -98,6 +101,7 @@ void cardZoom(const ms_rect &box, const ms_rect &card, ms_rect &zoomed, ms_rect 
 constexpr uint32_t kEscape = 0xff1b;
 // Outlines float just above the windows they mark.
 constexpr float kOutlineLift = 0.05f;
+constexpr double kEdgeSlack = 12.0;  // past the tiles' area this far is still its edge
 constexpr double kEdgePx = 3.0;   // the band at the top/bottom edge
 constexpr uint32_t kDwellMs = 450; // held there this long: zoom out / step
 constexpr uint32_t kIconDwellMs = 450;  // held over a bar icon: its workspace
@@ -112,12 +116,20 @@ constexpr uint32_t kGlideTickMs = 16;
 // and the handle's thickness (screen px).
 constexpr double kWsGapPx = 24.0, kGapReachPx = 14.0, kScanPx = 120.0, kHandlePx = 12.0;
 
+double nowMs() {
+    using namespace std::chrono;
+    return duration<double, std::milli>(steady_clock::now().time_since_epoch()).count();
+}
 bool inside(const ms_rect &r, double x, double y) { return x >= r.x && y >= r.y && x < r.x + r.w && y < r.y + r.h; }
 }  // namespace
 
 bool Interface::onMoveRequest(uint64_t id) {
     if (pipMoveRequest(id)) return true;
     auto it = world.windows.find(id);
+    if (it != world.windows.end() && drag_.phase == Drag::Landing && drag_.win == id && drag_.hero.heroing) {
+        again_ = {id, {pointerX_, pointerY_}};
+        return true;
+    }
     if (it == world.windows.end() || drag_.phase != Drag::Idle) return false;
     const Window &w = it->second;
     // Off an extra monitor too (roles/extra_outputs.cpp): its "own workspace" is then the one on screen.
@@ -133,6 +145,15 @@ bool Interface::onMoveRequest(uint64_t id) {
 }
 
 void Interface::dragPointer() {
+    if (again_.win && drag_.phase == Drag::Landing) {
+        if (std::hypot(pointerX_ - again_.press.first, pointerY_ - again_.press.second) < kBeginPx) return;
+        // From as far as it has come.
+        const float s = static_cast<float>(springAt(MS_CURVE_HERO, nowMs() - drag_.hero.start));
+        const float from = (1.f - drag_.hero.had) * (1.f - s);
+        dragFinish();  // (armed: again_)
+        if (drag_.phase != Drag::Armed) return;
+        dragBegin(std::clamp(from, 0.f, 1.f));
+    }
     if (drag_.phase == Drag::Armed) {
         if (std::hypot(pointerX_ - drag_.press.first, pointerY_ - drag_.press.second) < kBeginPx) return;
         dragBegin();
@@ -181,6 +202,9 @@ void Interface::dragPointer() {
 }
 
 int Interface::iconWorkspaceAt(double x, double y) const {
+#ifdef MYSHELL_HAVE_SKIA
+    if (skiaBar_ && skiaBar_->away()) return -1;  // past its edge: where its icons would be is a window
+#endif
     if (homeIcon_.w > 0 && inside(homeIcon_, x, y)) return 0;
     for (const auto &[id, r] : winIcons_) {
         auto it = world.windows.find(id);
@@ -201,7 +225,7 @@ void Interface::dragIcons() {
         hover = iconWorkspaceAt(pointerX_, pointerY_);
         // Room for one more: its own workspace always has room for it.
         const uint32_t ws = hover > 0 ? static_cast<uint32_t>(hover) : 0;
-        if (ws && ws != drag_.ws && tiles_.count(ws) && static_cast<int>(tiles_.at(ws).count()) >= mainLimit()) hover = -1;
+        if (ws && ws != drag_.ws && !roomOn(ws, drag_.win)) hover = -1;
     }
     if (hover == drag_.iconHover) return;
     drag_.iconHover = hover;
@@ -418,11 +442,7 @@ void Interface::slotSymbolic(uint32_t g, ms_handle &slotFrame, ms_handle &slotFi
         return c;
     };
     const ms_rect t = tileArea();
-    Dwindle alone;
-    alone.addWindow(drag_.win);
-    ms_rect tile = t;
-    for (auto &[id, r] : tileRects(alone))
-        if (id == drag_.win) tile = r;
+    const ms_rect tile = t;  // alone: all of it
     const float radius = windowRadius();
     const ui::Rgba tint = themePalette().primary;
     if (!slotFrame) {
@@ -472,12 +492,8 @@ ms_handle Interface::carryIcon(const std::string &appId) {
 #endif
 }
 
-namespace {
-double nowMs() {
-    using namespace std::chrono;
-    return duration<double, std::milli>(steady_clock::now().time_since_epoch()).count();
-}
 #ifdef MYSHELL_HAVE_SKIA
+namespace {
 // A capture's memfd as an image (ABGR8888 in DRM terms: R first in memory, premultiplied). Closes the fd.
 sk_sp<SkImage> captureImage(ms_capture &cap) {
     sk_sp<SkImage> img;
@@ -493,12 +509,23 @@ sk_sp<SkImage> captureImage(ms_capture &cap) {
     if (cap.fd >= 0) ::close(cap.fd);
     return img;
 }
-#endif
 }  // namespace
+#endif
 
-// Picked up with Skia: one canvas the window's size on screen carries the whole thing (the
-// window's capture, the card's body, the symbolic), so it all moves with the pointer as one.
-// False: no Skia, no canvases (the caller takes the core's path).
+// The window's picture in a SNAPSHOT node that is never shown (0: a core without node_texture). Fetched
+// at once, not by the first paint: in a process of its own that is a question, and what was asked for before
+// a question the core applies, and may draw, without what comes after: the window gone and its canvas not
+// painted yet, a frame of bare glass.
+ms_handle Interface::pictureOf(const Window &w) {
+    if (!host.canNodeTexture()) return 0;
+    const ms_handle snap = host.nodeCreate(MS_NODE_SNAPSHOT);
+    host.nodeSnapshot(snap, w.surface);
+    host.nodeSet(snap, Node().screen().rect(0, 0, 0, 0).opacity(0.f).shadow(false).rim(false).catchPointer(false).instant());
+    ms_texture t{};
+    host.nodeTexture(snap, t);
+    return snap;
+}
+
 // A carry canvas over `sb` (screen): the window's capture closing onto a card of cardW x cardH
 // about (gx, gy) under the fading-in symbolic, drawn over the Skia bar and islands but cast at the
 // carried height (its shadow under the popouts, over the windows). 0 without Skia or canvases.
@@ -510,17 +537,8 @@ ms_handle Interface::carryCanvas(const Window &w, const ms_rect &sb, float gx, f
     if (!carry_) carry_ = new ui::CarryIcon(host, *gpu_, [](const std::string &key) { return iconPathFor(key); });
     // The window's picture: on the GPU in a SNAPSHOT node that is never shown, sampled straight
     // from the core's texture; read back through memory only on a core without node_texture.
-    ms_handle snap = 0;
+    ms_handle snap = pictureOf(w);
     sk_sp<SkImage> picture;
-    if (host.canNodeTexture()) {
-        snap = host.nodeCreate(MS_NODE_SNAPSHOT);
-        if (snap && host.nodeSnapshot(snap, w.surface)) {
-            host.nodeSet(snap, Node().screen().rect(0, 0, 0, 0).opacity(0.f).shadow(false).rim(false).catchPointer(false).instant());
-        } else if (snap) {
-            host.nodeDestroy(snap);
-            snap = 0;
-        }
-    }
     if (!snap) {
         ms_capture cap{-1, 0, 0, 0, 0, 1.f};
         if (host.surfaceCapture(w.surface, cap)) picture = captureImage(cap);
@@ -532,6 +550,8 @@ ms_handle Interface::carryCanvas(const Window &w, const ms_rect &sb, float gx, f
     const ms_handle node = carry_->createPickup(rideRoot(w).appId, snap, picture, sb.w, sb.h, scale, gx, gy, cardW, cardH, cardRadius, iconPx,
                                                 windowRadius(), fill, hasGlass, picOpacity);
     if (!node) return 0;
+    decorationCarry(w, node, float(sb.h));
+    host.glassFrom(node, w.surface);
     host.nodeSet(node, Node().screen().rect(sb.x, sb.y, sb.w, sb.h).z(carriedZ()).order(heights_.zFor(2.f) + 0.01f).opacity(1.f).catchPointer(false).instant());
     return node;
 #else
@@ -543,10 +563,13 @@ ms_handle Interface::carryCanvas(const Window &w, const ms_rect &sb, float gx, f
 // Picked up with Skia: one canvas the window's size on screen carries the whole thing (the
 // window's capture, the card's body, the symbolic), so it all moves with the pointer as one.
 // False: no Skia, no canvases (the caller takes the core's path).
-bool Interface::carryPickup(const Window &w, const ms_rect &sb) {
+// `from`: how far it is the card already (picked up again as it landed), 0 the window.
+bool Interface::carryPickup(const Window &w, const ms_rect &sb, float from) {
     uint32_t material;
     float fill[4];
     motionBody(w, material, fill, true);  // the theme's glass colour (myshell-glass) over the blur
+    float opacity = 1.f;
+    windowGlass(w, &opacity);
 #ifdef MYSHELL_HAVE_SKIA
     if (!host.canCanvas() || sb.w <= 0 || sb.h <= 0) return false;
     if (!gpu_) gpu_ = new ui::Gpu(host);
@@ -554,42 +577,38 @@ bool Interface::carryPickup(const Window &w, const ms_rect &sb) {
     // The card turns up under the pointer, the window closing in on it from where it lies.
     const float gx = std::clamp(static_cast<float>(pointerX_ - sb.x), 0.f, float(sb.w));
     const float gy = std::clamp(static_cast<float>(pointerY_ - sb.y), 0.f, float(sb.h));
-    ms_handle snap = 0;
+    ms_handle snap = pictureOf(w);
     sk_sp<SkImage> picture;
-    if (host.canNodeTexture()) {
-        snap = host.nodeCreate(MS_NODE_SNAPSHOT);
-        if (snap && host.nodeSnapshot(snap, w.surface)) {
-            host.nodeSet(snap, Node().screen().rect(0, 0, 0, 0).opacity(0.f).shadow(false).rim(false).catchPointer(false).instant());
-        } else if (snap) {
-            host.nodeDestroy(snap);
-            snap = 0;
-        }
-    }
     if (!snap) {
         ms_capture cap{-1, 0, 0, 0, 0, 1.f};
         if (host.surfaceCapture(w.surface, cap)) picture = captureImage(cap);
     }
     const double scale = world.output.scale > 0 ? world.output.scale : 1.0;
     const ms_handle node = carry_->createHero(w.appId, snap, picture, sb.w, sb.h, scale, gx, gy, float(kCardPx), float(kCardPx), windowRadius(),
-                                              float(kCardIconPx), windowRadius(), fill);
+                                              float(kCardIconPx), windowRadius(), fill, opacity);
     float cx = 0, cy = 0;
     int nw = 0, nh = 0;
     if (!node || !carry_->heroOrigin(node, cx, cy, nw, nh)) {
         if (node) carry_->destroy(node);
         return false;
     }
+    decorationCarry(w, node, float(sb.h));
+    if (from > 0.f) carry_->setProgress(node, from);
+    host.glassFrom(node, w.surface);
+    host.nodeFollow(node, pointerX_, pointerY_);
     host.nodeSet(node, Node().screen().rectF(float(pointerX_ - cx), float(pointerY_ - cy), float(nw), float(nh)).z(carriedZ()).order(heights_.zFor(2.f) + 0.01f)
                            .opacity(1.f).catchPointer(false).instant());
     drag_.pickG = {cx, cy};
     drag_.icon = node;
     drag_.carry = true;
     drag_.pickFrom = {0, 0, nw, nh};
-    drag_.pickT = 0.f;
+    drag_.pickW = float(sb.w);
+    drag_.pickT = drag_.pickFromT = from;
     drag_.pickStart = nowMs();
     drag_.pickTimer = host.timerStart(kGlideTickMs, true);
     return true;
 #else
-    (void)w, (void)sb, (void)fill;
+    (void)w, (void)sb, (void)from, (void)fill, (void)opacity;
     return false;
 #endif
 }
@@ -599,13 +618,14 @@ bool Interface::carryPickup(const Window &w, const ms_rect &sb) {
 void Interface::carryPlace() {
     if (!drag_.carry || !drag_.icon) return;
     const ms_rect &f = drag_.pickFrom;
+    host.nodeFollow(drag_.icon, pointerX_, pointerY_);
     host.nodeSet(drag_.icon, Node().rectF(float(pointerX_ - drag_.pickG.first), float(pointerY_ - drag_.pickG.second), float(f.w), float(f.h)).instant());
 }
 
 void Interface::carryTick() {
     // The hero spring (HeroMotion): settled within a hair of the card.
     const double s = springAt(MS_CURVE_HERO, nowMs() - drag_.pickStart);
-    drag_.pickT = s >= 0.995 ? 1.f : static_cast<float>(s);
+    drag_.pickT = s >= 0.995 ? 1.f : drag_.pickFromT + (1.f - drag_.pickFromT) * static_cast<float>(s);
 #ifdef MYSHELL_HAVE_SKIA
     if (carry_) carry_->setProgress(drag_.icon, drag_.pickT);
 #endif
@@ -654,6 +674,7 @@ bool Interface::carryPaint(ms_handle node, const ms_canvas_target &t) {
 
 // A reload: the carried symbolic's canvases go (a drag in flight is not carried over).
 void Interface::carryUnload() {
+    growthUnload();
 #ifdef MYSHELL_HAVE_SKIA
     delete carry_;
     carry_ = nullptr;
@@ -667,7 +688,7 @@ void Interface::carryUnload() {
 // shrinks onto the card fading in; carried at 1.4 over the windows. When
 // the box has landed on the card the card node takes over there, the same
 // shape and body, and the window is hidden until the drop.
-void Interface::dragBegin() {
+void Interface::dragBegin(float from) {
     auto it = world.windows.find(drag_.win);
     if (it == world.windows.end()) {
         drag_ = Drag{};
@@ -682,10 +703,10 @@ void Interface::dragBegin() {
     outSymbolsSync();  // off its monitor's preview
     const ms_rect r = windowBox(w);
     const float radius = windowRadius();
-    // Its own tile outlined (a drop now puts it back there).
-    if (drag_.fromOutput) dragOutlines(MS_SPACE_OUTPUT(drag_.fromOutput), outPreview(drag_.fromOutput, Drag::None, 0, {}));
-    else dragOutlines(drag_.ws, dragPreview(Drag::None, drag_.ws, 0, {}));
-    if (host.canReveal() && carryPickup(w, dragHomeScreen(r))) {
+    // Its own tile first: where a drop would put it back.
+    if (drag_.fromOutput) dragOutlines(dragHome(), outPreview(drag_.fromOutput));
+    else if (auto t = tiles_.find(drag_.ws); t != tiles_.end()) dragOutlines(drag_.ws, dragPreview(&t->second, mainSpace(), true));
+    if (host.canReveal() && carryPickup(w, dragHomeScreen(decorated(w) ? decorationOuter(r) : r), from)) {
         // Skia draws the whole pick-up; the live window waits hidden at its tile for the drop.
         applyWindowLook(w);
         applyDecoration(w);
@@ -717,7 +738,9 @@ void Interface::dragBegin() {
     applyWindowLook(w);  // carried, the card's body
     applyDecoration(w);
     applyEdgeCover(w);
-    if (const ms_handle p = host.nodeCreate(MS_NODE_SNAPSHOT); p && host.nodeSnapshot(p, w.surface)) {
+    if (w.mapped()) {
+        const ms_handle p = host.nodeCreate(MS_NODE_SNAPSHOT);
+        host.nodeSnapshot(p, w.surface);
         // The window's picture carries it: the picture shrinks from the box
         // into the card, and the live window is hidden. It keeps its
         // motion in flight, unseen, so its settle still hands over to the card.
@@ -728,7 +751,6 @@ void Interface::dragBegin() {
         host.nodeSet(p, Node().screen().rect(sb.x, sb.y, sb.w, sb.h).z(carriedZ()).radius(radius).color(0, 0, 0, 0).shadow(true).rim(true).catchPointer(false).instant());
         host.item(w.surface, Item().opacity(0.f).passthrough(true).instant());
     } else {
-        if (p) host.nodeDestroy(p);
         host.item(w.surface, Item().passthrough(true).instant());
         const ms_rect full{0, 0, r.w, r.h};
         revealWindow(w, full, radius, full, radius, MS_CURVE_INSTANT);
@@ -757,7 +779,8 @@ void Interface::dragHandOver() {
         // four sides, held where it lies, into the card's centre until nothing is left behind the
         // icon. The card stays as the symbolic. Hidden, the picture waits there for the drop.
         const ms_frect pb = pictureBox(x, y), centre{x + kCardPx / 2.f, y + kCardPx / 2.f, 0.f, 0.f};
-        if (host.nodePictureF(drag_.picture, &pb, &pb, windowRadius(), MS_CURVE_INSTANT)) {
+        if (host.canNodePicture()) {
+            host.nodePictureF(drag_.picture, &pb, &pb, windowRadius(), MS_CURVE_INSTANT);
             host.nodeSet(drag_.picture, Node().z(carriedZ() + 0.005f).shadow(false).rim(false));
             host.nodePictureF(drag_.picture, &pb, &centre, 0.f, MS_CURVE_HERO);
         } else {
@@ -783,6 +806,7 @@ void Interface::placeCard(uint32_t curve) {
     }
     const float x = cardAt(pointerX_), y = cardAt(pointerY_);
     const float ix = x + (kCardPx - kCardIconPx) / 2.f, iy = y + (kCardPx - kCardIconPx) / 2.f;
+    for (ms_handle n : {drag_.card, drag_.picture, drag_.icon}) host.nodeFollow(n, pointerX_, pointerY_);
     if (drag_.picking) {
         auto it = world.windows.find(drag_.win);
         if (it == world.windows.end()) return;
@@ -877,104 +901,31 @@ uint32_t Interface::dragGapAt(double &gapPx) const {
     return g;
 }
 
-// The tiled window (not the carried one) whose tile in workspace ws (its
-// space) holds the point; 0 if none.
-uint64_t Interface::dragWindowAt(uint32_t ws, double lx, double ly) const {
-    auto t = tiles_.find(ws);
-    if (t == tiles_.end()) return 0;
-    for (auto &[id, r] : tileRects(t->second))
-        if (id != drag_.win && inside(r, lx, ly)) return id;
-    return 0;
+// The tiles of `t` (none: empty) in the room `s` with the carried window dropped at (lx, ly):
+// traded with the one under it, beside one, in its column, along an edge (Lanes::dropAt). None:
+// no drop there.
+std::vector<Lanes> Interface::dragPlace(const TileTree *t, const tiling::Space &s, double lx, double ly) const {
+    if (s.area.w <= 0) return {};
+    // The margin round the tiles is theirs (the screen's very edge).
+    const double r = s.area.x + s.area.w, b = s.area.y + s.area.h;
+    if (lx < s.area.x - kEdgeSlack || ly < s.area.y - kEdgeSlack || lx > r + kEdgeSlack || ly > b + kEdgeSlack) return {};
+    lx = std::clamp(lx, double(s.area.x), r - 1), ly = std::clamp(ly, double(s.area.y), b - 1);
+    return (t ? t->lanes() : Lanes{}).dropAt(drag_.win, s, lx, ly).to;
 }
 
-// In its own workspace (the original's resolveOwnTarget): over a tile of
-// the same size, the two trade (Swap); with three, a quarter over the
-// half-sized window takes the part of that half under the pointer (Split);
-// anything else, None.
-Drag::Target Interface::dragOwnTarget(uint32_t ws, double lx, double ly, uint64_t &other, DwindleSlot &slot) const {
-    auto t = tiles_.find(ws);
-    if (t == tiles_.end() || t->second.count() < 2) return Drag::None;
-    const uint64_t over = dragWindowAt(ws, lx, ly);
-    if (!over) return Drag::None;
-    const Dwindle &d = t->second;
-    const int mine = d.depthOf(drag_.win), theirs = d.depthOf(over);
-    other = over;
-    if (mine == theirs) return Drag::Swap;
-    if (d.count() == 3 && mine == 2 && theirs == 1) {
-        ms_rect box{};
-        for (auto &[id, r] : tileRects(d))
-            if (id == over) box = r;
-        slot = DwindleSlot{};
-        slot.firstHalf = d.halfOf(over) == 0;
-        slot.split = true;
-        slot.firstSub = landscape() ? ly < box.y + box.h / 2.0 : lx < box.x + box.w / 2.0;
-        return Drag::Split;
-    }
-    other = 0;
-    return Drag::None;
-}
-
-// Over another workspace (the original's overviewSlotAt): the primary half
-// under the pointer, and the secondary piece of it when it has to split to
-// make room, as the tree stands. False: no room there.
-bool Interface::dragSlotAt(uint32_t ws, double lx, double ly, DwindleSlot &slot) const {
-    const ms_rect b = tileArea();
-    if (b.w <= 0 || !inside(b, lx, ly)) return false;
-    const double fx = (lx - b.x) / b.w, fy = (ly - b.y) / b.h;
-    const bool land = landscape();
-    slot = DwindleSlot{};
-    slot.firstHalf = (land ? fx : fy) < 0.5;
-    slot.firstSub = (land ? fy : fx) < 0.5;
-    DwindleShape shape;
-    if (auto t = tiles_.find(ws); t != tiles_.end()) shape = t->second.shape(drag_.win);
-    switch (shape.total) {
-    case 0:
-        slot.whole = true;
-        return true;
-    case 1:
-        return true;  // a whole half
-    case 2:
-        slot.split = true;  // the half under it splits
-        return true;
-    case 3:
-        if ((slot.firstHalf ? shape.first : shape.second) != 1) return false;  // that half is split already
-        slot.split = true;
-        return true;
-    default:
-        return false;
-    }
-}
-
-// The tiles of the workspace a drop would change, as the drop would leave
-// them (worked out on a copy: exactly what it commits). In its own
-// workspace (None, Swap, Split): the tiles that move, and its own; on
-// another (Workspace): all of them.
-std::vector<std::pair<uint64_t, ms_rect>> Interface::dragPreview(Drag::Target target, uint32_t ws, uint64_t other, const DwindleSlot &slot) const {
-    Dwindle t;
-    if (auto it = tiles_.find(ws); it != tiles_.end()) t = it->second.clone();
-    const auto before = tileRects(t);
-    switch (target) {
-    case Drag::None:
-        break;
-    case Drag::Swap:
-        t.swap(drag_.win, other);
-        break;
-    case Drag::Split:
-        t.remove(drag_.win);
-        t.insertAt(drag_.win, slot);
-        break;
-    case Drag::Workspace:
-        t.insertAt(drag_.win, slot);
-        return tileRects(t);
-    default:
-        return {};
-    }
-    std::vector<std::pair<uint64_t, ms_rect>> out;
-    for (auto &[id, r] : tileRects(t)) {
-        bool moved = id == drag_.win;
+// The outlines there: the tiles as the drop leaves them (drag_.place: exactly what it commits). In
+// its own workspace those that change, and the carried window's always (no drop: back to its own
+// tile); elsewhere all of them.
+TileRects Interface::dragPreview(const TileTree *t, const tiling::Space &s, bool own) const {
+    const TileRects before = t && s.area.w > 0 ? t->lanes().layout(s) : TileRects{};
+    const TileRects after = drag_.place.empty() ? before : drag_.place[0].layout(s);
+    if (!own) return drag_.place.empty() ? TileRects{} : after;
+    TileRects out;
+    for (auto &[id, r] : after) {
+        bool changed = id == drag_.win;
         for (auto &[bid, br] : before)
-            if (bid == id && (br.x != r.x || br.y != r.y || br.w != r.w || br.h != r.h)) moved = true;
-        if (moved) out.emplace_back(id, r);
+            if (bid == id) changed |= br.x != r.x || br.y != r.y || br.w != r.w || br.h != r.h;
+        if (changed) out.emplace_back(id, r);
     }
     return out;
 }
@@ -982,8 +933,7 @@ std::vector<std::pair<uint64_t, ms_rect>> Interface::dragPreview(Drag::Target ta
 // What a drop here would do, and its outlines.
 void Interface::dragTarget() {
     Drag::Target target = Drag::None;
-    uint64_t other = 0;
-    DwindleSlot place{};
+    std::vector<Lanes> place;
     // Where the pointer is in workspace terms (zoomed out: whichever is
     // under it; at 1:1, the one on screen).
     uint32_t ws = drag_.zoomed ? drag_.ws : drag_.view;
@@ -1003,13 +953,17 @@ void Interface::dragTarget() {
     }
     if (const OutputInfo *o = outId ? world.extraOutput(outId) : nullptr) {
         if (outId == drag_.fromOutput) {
-            // Its own monitor: over a tile as deep as its own the two trade; anywhere else, back to its own.
-            const uint64_t over = outWindowAt(outId, olx, oly);
-            const Dwindle &d = outTiles_[outId];
-            if (over && d.depthOf(over) == d.depthOf(drag_.win)) other = over;
+            // Its own monitor: rearranged; no drop there, back to its own tile.
+            place = dragPlace(&outTiles_[outId], outSpace(*o), olx, oly);
             target = Drag::Output;
-        } else if (outSlotAt(*o, olx, oly, place)) {
-            target = Drag::Output;  // not onto a full one
+        } else {
+            // Anywhere on it (its edges are the tiles' too); not onto a full one.
+            const tiling::Space s = outSpace(*o);
+            const ms_rect a = s.area;
+            auto t = outTiles_.find(outId);
+            place = dragPlace(t != outTiles_.end() ? &t->second : nullptr, s, std::clamp(olx, double(a.x), double(a.x + a.w)),
+                              std::clamp(oly, double(a.y), double(a.y + a.h)));
+            if (!place.empty()) target = Drag::Output;
         }
     } else if (minimizeDrop_.w > 0 && inside(minimizeDrop_, pointerX_, pointerY_)) {
         target = Drag::Minimize;
@@ -1017,7 +971,8 @@ void Interface::dragTarget() {
         target = Drag::Gap;
         ws = gap;
     } else if (onSpace && ws == drag_.ws && !drag_.fromOutput) {
-        target = dragOwnTarget(ws, lx, ly, other, place);
+        if (auto t = tiles_.find(ws); t != tiles_.end()) place = dragPlace(&t->second, mainSpace(), lx, ly);
+        if (!place.empty()) target = Drag::Arrange;
     } else if (drag_.zoomed && drag_.fromOutput && onSpace && ws == 0) {
         // Off a monitor onto the desktop (all there is with the strip empty): a new first workspace.
         target = Drag::Gap;
@@ -1026,19 +981,16 @@ void Interface::dragTarget() {
     } else if (!drag_.zoomed && ws == 0) {
         target = Drag::Desktop;
     } else if (onSpace && ws != 0) {
-        // Not into a full workspace.
-        const bool full = tiles_.count(ws) && static_cast<int>(tiles_.at(ws).count()) >= mainLimit();
-        if (!full && dragSlotAt(ws, lx, ly, place)) target = Drag::Workspace;
+        // Not into a full workspace, nor a maximized window's.
+        auto t = tiles_.find(ws);
+        if (t == tiles_.end() || !holdsMaximized(t->second)) place = dragPlace(t != tiles_.end() ? &t->second : nullptr, mainSpace(), lx, ly);
+        if (!place.empty()) target = Drag::Workspace;
     }
     if (target != Drag::Workspace && target != Drag::Gap) ws = drag_.ws;
-    auto samePlace = [](const DwindleSlot &a, const DwindleSlot &b) {
-        return a.firstHalf == b.firstHalf && a.split == b.split && a.firstSub == b.firstSub && a.alongPrimary == b.alongPrimary;
-    };
     const uint32_t toOutput = target == Drag::Output ? outId : 0;
-    if (target == drag_.target && other == drag_.other && ws == drag_.targetWs && toOutput == drag_.targetOutput && samePlace(place, drag_.place)) return;
+    if (target == drag_.target && ws == drag_.targetWs && toOutput == drag_.targetOutput && place == drag_.place) return;
     drag_.target = target;
-    drag_.other = other;
-    drag_.place = place;
+    drag_.place = std::move(place);
     drag_.targetWs = ws;
     drag_.targetOutput = toOutput;
     const bool wasOver = outHover_ != 0;
@@ -1072,9 +1024,13 @@ void Interface::dragTarget() {
     // The tree as the drop would leave it (nothing for the tray, the
     // desktop or a gap: the slot's symbolic says that). An extra monitor's
     // in its own px; carried off one, its own tile there.
-    if (target == Drag::Output) dragOutlines(MS_SPACE_OUTPUT(toOutput), outPreview(toOutput, target, other, place));
-    else if (drag_.fromOutput && target == Drag::None) dragOutlines(MS_SPACE_OUTPUT(drag_.fromOutput), outPreview(drag_.fromOutput, Drag::None, 0, {}));
-    else dragOutlines(target == Drag::Workspace ? ws : drag_.ws, dragPreview(target, ws, other, place));
+    if (target == Drag::Output) dragOutlines(MS_SPACE_OUTPUT(toOutput), outPreview(toOutput));
+    else if (drag_.fromOutput && target == Drag::None) dragOutlines(MS_SPACE_OUTPUT(drag_.fromOutput), outPreview(drag_.fromOutput));
+    else {
+        const uint32_t on = target == Drag::Workspace ? ws : drag_.ws;
+        auto t = tiles_.find(on);
+        dragOutlines(on, dragPreview(t != tiles_.end() ? &t->second : nullptr, mainSpace(), target != Drag::Workspace));
+    }
 }
 
 // The space the carried window came from: its extra monitor's, else its workspace.
@@ -1106,6 +1062,7 @@ void Interface::onGrabEnd(bool cancelled) {
     if (skiaWidgetsGrabEnd()) return;  // the widgets popout drag
     if (desktopGrabEnd()) return;      // an icon or the shelf card being moved
     if (pipGrabEnd()) return;
+    if (std::exchange(again_, {}).win && drag_.phase == Drag::Landing) return;  // likewise: it lands on
     if (drag_.phase == Drag::Armed) {  // a click, not a drag
         drag_ = Drag{};
         return;
@@ -1161,13 +1118,12 @@ void Interface::onGrabEnd(bool cancelled) {
         return;
     }
     ms_rect to = windowBox(it->second);
-    if (drag_.target == Drag::Swap || drag_.target == Drag::Split) {
-        if (drag_.target == Drag::Swap) {
-            tiles_[drag_.ws].swap(drag_.win, drag_.other);
-        } else {
-            tiles_[drag_.ws].remove(drag_.win);
-            tiles_[drag_.ws].insertAt(drag_.win, drag_.place);
-        }
+    // What was there when the outlines were worked out may have changed since (a window opened): no
+    // room now, back to its own tile.
+    if (drag_.target == Drag::Workspace && !tileTree(drag_.targetWs).takes(drag_.win, drag_.place[0]) && !roomOn(drag_.targetWs, drag_.win))
+        drag_.target = Drag::None;
+    if (drag_.target == Drag::Arrange) {
+        tileTree(drag_.ws).take(drag_.win, drag_.place[0]);
         layoutWorkspace(drag_.ws);
         to = windowBox(world.windows[drag_.win]);
         dragZoomIn(drag_.ws);
@@ -1189,13 +1145,13 @@ void Interface::onGrabEnd(bool cancelled) {
         dragZoomIn(g);
     } else if (drag_.target == Drag::Output) {
         // Onto an extra monitor (roles/extra_outputs.cpp), into the tile
-        // under the pointer; or, on its own, traded with the one under it.
+        // under the pointer; or, on its own, rearranged.
         const uint32_t o = drag_.targetOutput;
         if (o == drag_.fromOutput) {
-            if (drag_.other) outTiles_[o].swap(drag_.win, drag_.other);
+            if (!drag_.place.empty()) outTree(o).take(drag_.win, drag_.place[0]);
             layoutOutput(o);
         } else {
-            moveToOutput(drag_.win, o, &drag_.place);
+            moveToOutput(drag_.win, o, &drag_.place[0]);
         }
         to = windowBox(world.windows[drag_.win]);
         dragZoomIn(drag_.ws);
@@ -1206,7 +1162,7 @@ void Interface::onGrabEnd(bool cancelled) {
         if (drag_.fromOutput) releaseFromOutput(drag_.win, drag_.targetWs);  // off its monitor, onto that workspace
         tiles_[drag_.ws].remove(drag_.win);
         layoutWorkspace(drag_.ws);
-        tiles_[drag_.targetWs].insertAt(drag_.win, drag_.place);
+        if (auto &t = tileTree(drag_.targetWs); !t.take(drag_.win, drag_.place[0])) t.addWindow(drag_.win);
         host.moveToWorkspace(drag_.win, drag_.targetWs);
         layoutWorkspace(drag_.targetWs, drag_.win);
         to = windowBox(world.windows[drag_.win]);
@@ -1244,26 +1200,47 @@ void Interface::onGrabEnd(bool cancelled) {
     }
     // The card, in the window's workspace from here (the view may move under it): its body
     // (the canvas becomes just the icon) and the icon on it.
-    carryToIcon();
-    drag_.picking = false;
+    // Dropped before it was the card: it goes on from what it is, the box and the picture where they are.
+    ms_frect box{}, pic{};
+    float had = 0.f;
+#ifdef MYSHELL_HAVE_SKIA
+    if (drag_.carry && carry_ && drag_.pickT < 0.98f && carry_->heroNow(drag_.icon, box, pic)) had = 1.f - drag_.pickT;
+#endif
     const float z = landOut ? 1.f : cameraZoom_ > 0.01f ? cameraZoom_ : 1.f;
-    const ms_rect card = cardIn(land, {0, 0, 0, 0});
+    ms_rect card = cardIn(land, {0, 0, 0, 0});
+    if (had > 0.f) {
+        // Node px to the landing's: about the pointer, which is the card's middle.
+        const float mx = card.x + card.w / 2.f, my = card.y + card.h / 2.f;
+        auto there = [&](const ms_frect &r) {
+            return ms_rect{px(mx + (r.x - drag_.pickG.first) / z), px(my + (r.y - drag_.pickG.second) / z), std::max(1, px(r.w / z)), std::max(1, px(r.h / z))};
+        };
+        card = there(box);
+        drag_.hero.pic = there(pic);
+    }
+    const ms_rect picAt = drag_.hero.pic;
     uint32_t material;
     float fill[4];
     motionBody(w, material, fill, true);
     if (!drag_.card) drag_.card = host.nodeCreate(MS_NODE_RECT);
     host.nodeSet(drag_.card, Node().rect(card.x, card.y, card.w, card.h).radius(radius / z).z(carriedZ()).color(fill[0], fill[1], fill[2], fill[3])
                                  .material(material).rim(true).shadow(true).opacity(1.f).space(land).catchPointer(false).instant());
+    host.glassFrom(drag_.card, drag_.icon);
+    carryToIcon();
+    drag_.picking = false;
+    if (!landOut) growthCard(drag_.win, drag_.card, card, radius / z, fill);
     CardHero &h = drag_.hero;
     h = CardHero{};
     h.ws = land;
     h.from = card;
     h.to = to;
     h.icon = drag_.icon;
-    h.iconPx = card.w * static_cast<float>(kCardIconPx) / kCardPx;
+    h.had = had;
+    if (had > 0.f) h.pic = picAt;
+    h.iconPx = std::min(card.w, card.h) * static_cast<float>(kCardIconPx) / kCardPx;
     const int ip = px(h.iconPx);
     host.nodeSet(drag_.icon, Node().rect(card.x + (card.w - ip) / 2, card.y + (card.h - ip) / 2, ip, ip).opacity(1.f).z(carriedZ() + 0.01f)
                                  .space(land).instant());
+    if (!landOut) host.glassView(drag_.icon, MS_GLASS_UNSEEN);
     // Flying to the tile (TileDrag's landing): the hero starts the moment the card is inside it
     // (a tile smaller than the card: its centre inside), worked out from the flight's spring.
     const float dx = std::abs(card.x + card.w / 2.f - (to.x + to.w / 2.f)), dy = std::abs(card.y + card.h / 2.f - (to.y + to.h / 2.f));
@@ -1271,7 +1248,7 @@ void Interface::onGrabEnd(bool cancelled) {
     double left = 1.0;  // how much of the way may still be left when it's inside
     if (dx > ax) left = std::min(left, double(ax) / dx);
     if (dy > ay) left = std::min(left, double(ay) / dy);
-    if (left >= 1.0) {
+    if (left >= 1.0 || had > 0.f) {
         dragExpand();
         return;
     }
@@ -1299,21 +1276,65 @@ void Interface::dragExpand() {
         h.from.y = px(h.from.y + (ty - h.from.y) * s);
     }
     const float z = MS_SPACE_IS_OUTPUT(h.ws) ? 1.f : cameraZoom_ > 0.01f ? cameraZoom_ : 1.f;
-    heroFromCard(it->second, h.to, h.from, windowRadius() / z);
+    // The window's picture as it sets out: zoomed about its tile's middle, or where a drop midway had it
+    // (at the size it has now).
+    const float k = h.pic.w > 0 ? std::clamp(float(h.pic.w) * z / std::max(1.f, float(drag_.pickW)), 0.5f, 1.f) : 0.92f;
+    const float mx = h.pic.w > 0 ? h.pic.x + h.pic.w / 2.f : h.to.x + h.to.w / 2.f, my = h.pic.w > 0 ? h.pic.y + h.pic.h / 2.f : h.to.y + h.to.h / 2.f;
+    // (With a titlebar of ours the picture is the two; the window's own part of it lies under the bar.)
+    const ms_rect whole = decorated(it->second) ? decorationOuter(h.to) : h.to;
+    const int over = h.to.y - whole.y;
+    const ms_rect pic{px(mx - h.to.w * k / 2), px(my - whole.h * k / 2 + over * k), std::max(1, px(h.to.w * k)), std::max(1, px(h.to.h * k))};
+    // (Before the window shows: it asks for its picture, and what was said before a question may be drawn alone.)
+    if (!MS_SPACE_IS_OUTPUT(h.ws)) {
+        growthStart(it->second, h.ws, h.from, windowRadius() / z, pic, h.to, false, MS_CURVE_HERO);
+        if (h.icon) host.glassView(h.icon, MS_GLASS_UNSEEN);
+    }
+    host.glassFrom(it->second.surface, drag_.card);
+    heroFromCard(it->second, h.to, h.from, windowRadius() / z, &pic);
+    // Down to its resting height as it grows: its glass turns from the popouts' blur into a tile's on the way.
+    host.item(it->second.surface, Item().z(restZ(it->second)).curve(MS_CURVE_HERO, true));
     // Its input back now: it is the window again as it grows, not a picture of one (waiting for
     // the reveal's settle left it deaf for a second after the drop).
     host.item(it->second.surface, Item().reset(MS_ITEM_INPUT));
     if (drag_.card) host.nodeDestroy(drag_.card);
     drag_.card = 0;
+    if (host.canNodeAttach()) {
+        // The card's body over it, on the same springs, going as the window's content comes (landLook).
+        uint32_t material;
+        float fill[4];
+        motionBody(it->second, material, fill, true);
+        const float q = float(std::max(1, pic.w)) / float(std::max(1, h.to.w));
+        drag_.card = host.nodeCreate(MS_NODE_RECT);
+        host.nodeAttach(drag_.card, it->second.surface);
+        host.nodeSet(drag_.card, Node().rectF((h.from.x - pic.x) / q, (h.from.y - pic.y) / q, h.from.w / q, h.from.h / q).radius(windowRadius())
+                                     .color(fill[0], fill[1], fill[2], fill[3]).material(MS_MATERIAL_NONE).shadow(false).rim(false).z(0.002f)
+                                     .catchPointer(false).instant());
+        host.nodeSet(drag_.card, Node().rectF(0, float(-over), float(whole.w), float(whole.h)).curve(MS_CURVE_HERO, true));
+        if (!MS_SPACE_IS_OUTPUT(h.ws)) host.glassView(drag_.card, MS_GLASS_UNSEEN);
+    }
     h.heroing = true;
     h.start = nowMs();
-    if (h.icon) {
-        heroIconTick(h);
-        h.tick = host.timerStart(kGlideTickMs, true);
-    }
+    landLook();
+    if (h.icon) heroIconTick(h);
+    h.tick = host.timerStart(kGlideTickMs / 2, true);
     // Landed when the hero spring is visually there (HeroMotion::settled), not on the reveal's
     // quarter-pixel settle, which comes ~0.3 s later.
     drag_.landTimer = host.timerStart(static_cast<uint32_t>(springTimeTo(MS_CURVE_HERO, 0.995)), false);
+}
+
+// The landing window's look now: its content coming, the card's body over it going (CarryIcon's, the other way).
+void Interface::landLook() {
+    auto it = world.windows.find(drag_.win);
+    if (it == world.windows.end()) return;
+    const CardHero &h = drag_.hero;
+    const float hero = h.had + (1.f - h.had) * static_cast<float>(springAt(MS_CURVE_HERO, nowMs() - h.start));
+    float opacity = 1.f, content = 1.f, body = 0.f;
+    windowGlass(it->second, &opacity);
+#ifdef MYSHELL_HAVE_SKIA
+    if (drag_.card) content = ui::CarryIcon::heroContent(hero), body = ui::CarryIcon::heroBody(hero);
+#endif
+    host.item(it->second.surface, Item().contentOpacity(opacity * content));
+    if (drag_.card) host.nodeSet(drag_.card, Node().opacity(body).instant());
 }
 
 bool Interface::dragSettled(ms_handle item) {
@@ -1373,9 +1394,9 @@ bool Interface::dragTimer(ms_handle t) {
         return true;
     }
     if (t && t == drag_.hero.tick) {
-        if (!heroIconTick(drag_.hero)) {
-            host.timerCancel(drag_.hero.tick);
-            drag_.hero.tick = 0;
+        landLook();
+        if (drag_.hero.icon && !heroIconTick(drag_.hero)) {
+            drag_.hero.icon = 0;  // (drag_.icon's: gone with it)
             host.nodeSet(drag_.icon, Node().opacity(0.f).instant());
         }
         return true;
@@ -1395,6 +1416,7 @@ bool Interface::dragTimer(ms_handle t) {
 // view stays where it is unless zoomed out.
 void Interface::dragMinimizeNow() {
     const uint64_t win = drag_.win;
+    growthStop(win);
     if (drag_.zoomed) dragZoomIn(drag_.ws);
     clearWsOutlines();
     if (drag_.slot) host.stripSlot(drag_.slot, 0.f);
@@ -1417,6 +1439,7 @@ void Interface::dragMinimizeNow() {
 
 // The window back in its tile, as it is at rest; the drag's nodes gone.
 void Interface::dragFinish() {
+    const auto again = std::exchange(again_, {});
     if (outHover_) {
         outHover_ = 0;  // no symbol lit (roles/extra_outputs.cpp)
         outSymbolsSync();
@@ -1442,6 +1465,7 @@ void Interface::dragFinish() {
     drag_ = Drag{};
     skiaBarSync();
     dockDragging();
+    if (limitsDue_) enforceLimits();  // a window's own smallest size changed meanwhile
     scheduleCleanup();  // held off while the drag was on (a workspace it emptied)
     auto it = world.windows.find(win);
     if (it == world.windows.end()) return;
@@ -1451,6 +1475,7 @@ void Interface::dragFinish() {
     host.item(it->second.surface, Item().rect(r.x, r.y, r.w, r.h).configure(r.w, r.h).reset(MS_ITEM_OPACITY | MS_ITEM_INPUT));
     applyWindowLook(it->second);
     decorationLand(it->second);
+    if (again.win && onMoveRequest(again.win)) drag_.press = again.press;  // held already
 }
 
 }  // namespace stillwater::iface

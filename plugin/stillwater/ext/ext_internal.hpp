@@ -4,6 +4,7 @@
 
 #include "ext/ext_host.hpp"
 #include "plugins/draw.hpp"
+#include "plugins/feeds.hpp"
 #include "plugins/package.hpp"
 #include "stillwater/plugin.hpp"
 #include "stillwater/swr.h"
@@ -51,9 +52,11 @@ struct Instance final : plugins::draw::Owner {
     Host::Impl *host = nullptr;
     plugins::Package pkg;
     uint32_t perms = 0;  // granted and asked for
-    // The offline tier (docs/plugins.md "Offline bars"): a third party's laid-out bar with no way out
-    // (offlineEligible): it sees what the bar shows (app ids, titles, the real theme) and sends nothing.
-    bool offline = false;
+    // Confined (docs/plugins.md "Connected and confined packages"; plugins::confined): a third party's that
+    // observes the desktop and has no way out. It gets the real theme and other widgets' snapshots.
+    bool confined = false;
+    // It may be told what the bar shows (app ids, titles): the scope as granted, not only asked for.
+    bool seesDesktop() const { return confined && (perms & plugins::PermWmRead); }
     std::unique_ptr<plugins::SettingsStore> settings;
     std::string error;               // why it isn't running ("" running)
     uint64_t loadMs = 0;             // how long its load and init took
@@ -65,13 +68,31 @@ struct Instance final : plugins::draw::Owner {
     std::vector<std::unique_ptr<Surface>> surfaces;
     std::vector<std::unique_ptr<desktop::DesktopWidgetPlugin>> cards;  // its desktop widgets' adapters
     std::map<std::string, std::string> faces;  // bar widget id -> "icon\tlabel\tbadge"
-    // bar widget id -> its last bar-widget-host.publish (shareWithBars widgets only; offline bars read it)
+    // bar widget id -> its last bar-widget-host.publish (shareWithBars widgets only; confined bars read it)
     std::map<std::string, std::vector<std::pair<std::string, std::string>>> published;
+    // feed kind -> its last snapshot that passed checkFeed (manifest "publishes"; feeds.wit)
+    plugins::FeedMap feeds;
+    plugins::FeedMap appFeeds;       // what its app part published (plugins::readAppFeeds)
+    int64_t appFeedsStamp = 0;       // that file's time as last read; 0 none
+    std::set<std::string> feedNoted;  // kinds whose problem is in the log already
     std::vector<std::unique_ptr<bar::BarStylePlugin>> styles;  // its bar styles' registry entries
     int paletteStrikes = 0;     // palette calls past the ceiling
     bool paletteOff = false;    // three strikes: its rows stay out until it is reloaded
     bool paletteClashLogged = false;
     bool publishRefusedLogged = false;
+    // system.act is only ever the answer to the person's input: each press, release, held motion, scroll or key its
+    // popout gets allows one action within kActMs (a toolkit answers a click in its next paint), two at most together.
+    static constexpr uint32_t kActMs = 500;
+    uint32_t actsLeft = 0;
+    uint64_t actsUntil = 0;
+    void allowAct(uint64_t now) { actsLeft = std::min(2u, (now < actsUntil ? actsLeft : 0u) + 1), actsUntil = now + kActMs; }
+    bool takeAct(uint64_t now) { return now < actsUntil && actsLeft > 0 ? (--actsLeft, true) : false; }
+    std::set<std::string> actNoted;  // refusals in the log already
+    std::string publisher;  // who signed the code that runs ("" nobody): its saved values are theirs
+    std::string kvWhy;
+    uint8_t kvKey[32]{};
+    bool haveKvKey = false;
+    uint64_t kvRetryAt = 0;
 
     Instance() = default;
     ~Instance() override;
@@ -84,7 +105,7 @@ struct Instance final : plugins::draw::Owner {
     // plugins::draw::Owner
     Surface *surface(uint64_t cookie) const override;  // null unless one of its own
     const ui::Theme &theme() const override;
-    bool blinded() const override { return !pkg.system && !offline; }  // a third party: the reference palette (draw.hpp)
+    bool blinded() const override { return !pkg.system && !confined; }  // a third party: the reference palette (draw.hpp)
     float windowRadius() const override;
     float scale() const override;
     ui::Gpu *gpu() const override;

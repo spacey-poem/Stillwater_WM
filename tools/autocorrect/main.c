@@ -30,9 +30,13 @@
 #include "corrector.h"
 #include "fixes.h"
 #include "learn.h"
+#include "personal.h"
 #include "decide.h"
 #include "popout.h"
 #include "pairs.h"
+#include "rules.h"
+#include "typed.h"
+#include "utf8.h"
 #include "im_bridge.h"
 #include "myshell-autocorrect-v1-client-protocol.h"
 #include "fractional-scale-v1-client-protocol.h"
@@ -48,6 +52,7 @@
 #include <time.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/timerfd.h>
 #include <poll.h>
 #include <errno.h>
 #include <unistd.h>
@@ -59,6 +64,7 @@ typedef struct {
     bool active;
     char text[MAX_TEXT];
     uint32_t cursor;
+    uint32_t anchor; // the selection's other end; the cursor's place without one
     uint32_t hint;
     uint32_t purpose;
 } ImState;
@@ -84,6 +90,7 @@ static bool g_running = true;
 static ImBridgeSource g_activeSource;
 static bool g_autocorrectDictReady = false;
 static bool g_wasmPopoutActive = false;
+static bool g_composing = false; // a WASM input method's composition is in the field
 static bool g_prevFieldActive = false;
 
 static ImState g_pending;
@@ -97,52 +104,44 @@ static char g_lastText[MAX_TEXT] = {0};
 static uint32_t g_lastCursor = 0;
 static bool g_haveLast = false;
 
+// What was typed to get to g_current (see typed.h): bytes before its cursor.
+static TypedState g_typedState;
+static size_t g_typed = 0;
+
+static bool hasSelection(const ImState *s) { return s->anchor != s->cursor; }
+
+// Settings > Input's switches, from input.conf (see readInputConf()).
+static bool g_correctOn = true;
+static bool g_autocloseOn = true;
+
 // --- user dictionary -------------------------------------------------
 
 // Where the user's vocabulary lives:
-//  * g_userDir: extra word lists (dicts/*.dic) and learning state, under
-//    ~/.local/share/MyShell/ beside the shell's own data — InputManager
-//    (inputmanager.cpp) reads and writes the same directory.
-//  * g_wordLists: Enchant's personal word lists, shared with GTK apps'
-//    spell checking ("Add to Dictionary") and Settings > Keyboard & input.
-static char g_dataDir[1024];
+//  * personal.h: their own words and what is being learned, in a folder for
+//    each language that Settings > IME reads and writes too.
+//  * g_userDir: extra word lists (dicts/*.dic), beside those folders.
 static char g_userDir[1024];
-static char g_enchantDir[1024];
-static char g_wordListPaths[2][1024];
-static const char *g_wordLists[3];
 static struct timespec g_userStamp;
 static time_t g_lastStampCheck = 0;
-
-static void updateWordListPaths(const char *locale) {
-    const char *loc = (locale && *locale) ? locale : "en_US";
-    snprintf(g_wordListPaths[0], sizeof(g_wordListPaths[0]), "%.1000s/%s.dic", g_enchantDir, loc);
-    g_wordLists[0] = g_wordListPaths[0];
-    if (strcmp(loc, "en_US") == 0) {
-        snprintf(g_wordListPaths[1], sizeof(g_wordListPaths[1]), "%.1000s/en_GB.dic", g_enchantDir);
-        g_wordLists[1] = g_wordListPaths[1];
-        g_wordLists[2] = NULL;
-    } else {
-        g_wordLists[1] = NULL;
-    }
-}
 
 static void resolveUserPaths(void) {
     const char *xdg = getenv("XDG_DATA_HOME");
     const char *home = getenv("HOME");
-    if (!home) home = "";
-    if (xdg && *xdg) {
-        snprintf(g_userDir, sizeof(g_userDir), "%s/MyShell/autocorrect", xdg);
-    } else {
-        snprintf(g_userDir, sizeof(g_userDir), "%s/.local/share/MyShell/autocorrect", home);
-    }
+    if (xdg && *xdg) snprintf(g_userDir, sizeof(g_userDir), "%s/MyShell/autocorrect", xdg);
+    else snprintf(g_userDir, sizeof(g_userDir), "%s/.local/share/MyShell/autocorrect", home ? home : "");
+}
 
-    // Enchant's own lookup order for its config directory.
-    const char *enchant = getenv("ENCHANT_CONFIG_DIR");
-    const char *config = getenv("XDG_CONFIG_HOME");
-    if (enchant && *enchant) snprintf(g_enchantDir, sizeof(g_enchantDir), "%s", enchant);
-    else if (config && *config) snprintf(g_enchantDir, sizeof(g_enchantDir), "%s/enchant", config);
-    else snprintf(g_enchantDir, sizeof(g_enchantDir), "%s/.config/enchant", home);
-    updateWordListPaths("en_US");
+// The words and the learning of the language now typed. Learning only starts
+// afresh with another language: it remembers what this field has had.
+static void openPersonal(void) {
+    static char learning[1024];
+    static bool started = false;
+    personalOpen(g_activeSource.locale);
+    if (started && strcmp(learning, personalDir()) == 0) return;
+    started = true;
+    snprintf(learning, sizeof(learning), "%s", personalDir());
+    learnInit(learning);
+    learnProcessDecisions();
 }
 
 static void newerStamp(struct timespec *latest, const char *path) {
@@ -154,45 +153,59 @@ static void newerStamp(struct timespec *latest, const char *path) {
     }
 }
 
-// Latest modification time across the personal word lists and the dicts/
-// directory (adding or removing a .dic file changes the directory's mtime).
+// The dicts/ directory (adding or removing a .dic file changes its mtime).
 static struct timespec userDirStamp(void) {
     struct timespec latest = {0, 0};
     char path[1100];
     snprintf(path, sizeof(path), "%s/dicts", g_userDir);
     newerStamp(&latest, path);
-    for (size_t i = 0; g_wordLists[i]; ++i) newerStamp(&latest, g_wordLists[i]);
     return latest;
 }
 
+// Who answers for a word: the pack's own corrector (true), or ours, which
+// needs words to go by.
+static bool g_ownCheck = false;
+static void setCheck(bool own) {
+    g_ownCheck = own;
+    decideSetCheck(own ? imBridgeCheck : NULL);
+    g_autocorrectDictReady = own || dictHasLexicon();
+}
+
 static bool loadDictionary(void) {
+    const bool corrector = imBridgeCorrectorLive();
     imBridgeActiveSource(&g_activeSource);
-    updateWordListPaths(g_activeSource.locale);
+    rulesLoad(g_activeSource.rulesPath);
+    const char *const *dictionaries = rulesDictionaries(g_activeSource.locale);
+    openPersonal();
     g_userStamp = userDirStamp();
 
     const char *extraPtrs[IM_BRIDGE_MAX_EXTRA_DICS + 1] = {0};
     for (int i = 0; i < g_activeSource.extraDicCount && i < IM_BRIDGE_MAX_EXTRA_DICS; ++i) {
         extraPtrs[i] = g_activeSource.extraDics[i];
     }
-    const bool isEnglish = g_activeSource.isDefault ||
-                           strcmp(g_activeSource.locale, "en") == 0 ||
-                           strncmp(g_activeSource.locale, "en_", 3) == 0 ||
-                           strncmp(g_activeSource.locale, "en-", 3) == 0;
+    // (A pack that keeps its words to itself still asks for these: the system's dictionary, the person's lists.)
+    const bool words = g_activeSource.freqPath[0] || g_activeSource.dicPath[0] || g_activeSource.hasCorrector;
+    // The lists in dicts/ (the medical vocabulary) are English ones.
+    const bool isEnglish = strncmp(g_activeSource.locale, "en", 2) == 0 && !isalpha((unsigned char)g_activeSource.locale[2]);
     DictConfig cfg = {
-        .freqPath = g_activeSource.freqPath[0] ? g_activeSource.freqPath : NULL,
-        .affPath = g_activeSource.affPath[0] ? g_activeSource.affPath : NULL,
-        .dicPath = g_activeSource.dicPath[0] ? g_activeSource.dicPath : NULL,
-        .userDir = isEnglish ? g_userDir : NULL,
-        .extraDics = g_activeSource.extraDicCount > 0 ? extraPtrs : NULL,
-        .wordLists = g_wordLists,
-        .utf8Mode = !isEnglish,
+        .freqPath = g_activeSource.freqPath,
+        .affPath = g_activeSource.affPath,
+        .dicPath = g_activeSource.dicPath,
+        .dictionaries = words ? dictionaries : NULL,
+        .userDir = isEnglish && words ? g_userDir : NULL,
+        .extraDics = extraPtrs,
+        .wordLists = personalLists(),
+        .wordListsOnly = g_activeSource.hasCorrector,
     };
-    g_autocorrectDictReady = (cfg.freqPath || cfg.dicPath) ? dictInitWithConfig(&cfg) : false;
+    dictFree();
+    const bool loaded = g_correctOn && words && dictInitWithConfig(&cfg);
     fixesFree();
     if (g_activeSource.fixesPath[0]) fixesInit(g_activeSource.fixesPath);
     correctorSetKeyboard(g_activeSource.keyboardPath[0] ? g_activeSource.keyboardPath : NULL);
+    setCheck(imBridgeCorrector(loaded));
+    if (corrector && !imBridgeCorrectorLive()) return loadDictionary(); // it doesn't start: ours, with ours to go by
 
-    if (!g_autocorrectDictReady && !g_activeSource.hasWasm) {
+    if (g_correctOn && !g_autocorrectDictReady && !g_activeSource.hasWasm) {
         fprintf(stderr, "[autocorrect] active source '%s' has no dictionary — autocorrect disabled, bracket pairs active\n",
                 g_activeSource.id);
     }
@@ -208,7 +221,7 @@ static void reloadUserDictionaryIfChanged(void) {
     g_lastStampCheck = now;
     learnProcessDecisions(); // answers to suggestions, from the shell
     struct timespec stamp = userDirStamp();
-    if (stamp.tv_sec == g_userStamp.tv_sec && stamp.tv_nsec == g_userStamp.tv_nsec) return;
+    if (stamp.tv_sec == g_userStamp.tv_sec && stamp.tv_nsec == g_userStamp.tv_nsec && !personalChanged()) return;
     fprintf(stderr, "[autocorrect] user dictionary changed — reloading\n");
     dictFree();
     if (!loadDictionary()) g_running = false;
@@ -249,6 +262,13 @@ static void setUndo(bool armed) {
 #define MAX_UNDONE 64
 static char g_undone[MAX_UNDONE][MAX_WORD];
 static size_t g_undoneCount = 0;
+static size_t g_undoneNext = 0; // the oldest makes room
+
+static void noteUndone(const char *word) {
+    snprintf(g_undone[g_undoneNext], MAX_WORD, "%s", word);
+    g_undoneNext = (g_undoneNext + 1) % MAX_UNDONE;
+    if (g_undoneCount < MAX_UNDONE) ++g_undoneCount;
+}
 
 static bool wasUndone(const char *word) {
     for (size_t i = 0; i < g_undoneCount; ++i) {
@@ -380,33 +400,12 @@ static void showRestoredPopout(const char *text, size_t start, const char *typed
     popoutShow(c);
 }
 
-// Appends `word` to Enchant's personal word list — the one GTK apps,
-// Settings and the browser sync all share (see resolveUserPaths()).
-static void addToPersonalDictionary(const char *word) {
-    const char *path = g_wordListPaths[0];
-    char dir[1024];
-    snprintf(dir, sizeof(dir), "%s", path);
-    char *slash = strrchr(dir, '/');
-    if (slash) {
-        *slash = '\0';
-        mkdir(dir, 0700);
-    }
-    bool needsNewline = false;
-    FILE *f = fopen(path, "r");
-    if (f) {
-        if (fseek(f, -1, SEEK_END) == 0) needsNewline = fgetc(f) != '\n';
-        fclose(f);
-    }
-    f = fopen(path, "a");
-    if (!f) {
-        fprintf(stderr, "[autocorrect] can't write %s\n", path);
-        return;
-    }
-    fprintf(f, "%s%s\n", needsNewline ? "\n" : "", word);
-    fclose(f);
+static bool addToPersonalDictionary(const char *word) {
+    if (!personalAdd(word)) return false;
     dictAddRuntimeWord(word);
     // Valid already; no need to reload everything for our own change.
-    g_userStamp = userDirStamp();
+    personalTake();
+    return true;
 }
 
 // Finds the popout's word again near the cursor: the occurrence of
@@ -422,8 +421,9 @@ static long locateAnchored(const char *text, size_t textLen, size_t cursor, cons
         size_t start = at + cl, end = at + need;
         if (start > cursor) break;
         if (memcmp(text + at, context, cl) != 0 || memcmp(text + start, word, wl) != 0) continue;
-        unsigned char next = (unsigned char)text[end];
-        if (isalpha(next) || next == '\'') continue; // only part of a longer word
+        size_t nextLen;
+        uint32_t next = utf8At(text + end, &nextLen);
+        if (utf8IsLetter(next) || next == '\'') continue; // only part of a longer word
         best = (long)start;
         if (end >= cursor) break; // the cursor is on this one
     }
@@ -442,7 +442,7 @@ static bool replaceTarget(const char *replacement, long *startOut) {
     const ImState *s = &g_current;
     size_t textLen = strlen(s->text);
     size_t cursor = s->cursor > textLen ? textLen : s->cursor;
-    long start = s->active ? locateTarget(s->text, textLen, cursor) : -1;
+    long start = s->active && !hasSelection(s) ? locateTarget(s->text, textLen, cursor) : -1;
     if (start < 0) {
         fprintf(stderr, "[autocorrect] popout pick skipped: the word has moved or changed\n");
         return false;
@@ -470,19 +470,38 @@ static bool replaceTarget(const char *replacement, long *startOut) {
     return true;
 }
 
+// What the Backspace the compositor gave us was for, when there's nothing
+// to undo after all: the app never saw the key.
+static void plainBackspace(void) {
+    const ImState *s = &g_current;
+    size_t len = 0, textLen = strlen(s->text), cursor = s->cursor > textLen ? textLen : s->cursor;
+    if (!s->active) return;
+    if (hasSelection(s)) zwp_input_method_v2_commit_string(g_im, ""); // it takes the selection's place
+    else if (cursor == 0) return;
+    else {
+        utf8Before(s->text, cursor, &len);
+        zwp_input_method_v2_delete_surrounding_text(g_im, (uint32_t)len, 0);
+    }
+    zwp_input_method_v2_commit(g_im, g_done_count);
+}
+
 // Backspace right after a correction (picks v3): the corrected word,
 // still just behind the cursor, goes back to what was typed, keeping
 // whatever followed it (the space that ended it). The text watch in
 // tryCorrect() then sees the original back and treats it as an undo.
 static void undoLastFix(void) {
-    if (!g_undo.armed) return;
+    if (!g_undo.armed) { // the cursor moved on just as the key was pressed
+        plainBackspace();
+        return;
+    }
     setUndo(false);
     const ImState *s = &g_current;
     size_t textLen = strlen(s->text);
     size_t cursor = s->cursor > textLen ? textLen : s->cursor;
     size_t start = g_undo.start, wordEnd = start + strlen(g_undo.corrected);
-    if (!s->active || wordEnd > cursor || memcmp(s->text + start, g_undo.corrected, wordEnd - start) != 0) {
+    if (!s->active || hasSelection(s) || wordEnd > cursor || memcmp(s->text + start, g_undo.corrected, wordEnd - start) != 0) {
         fprintf(stderr, "[autocorrect] undo skipped: the correction has moved or changed\n");
+        plainBackspace();
         return;
     }
     char text[MAX_TEXT];
@@ -493,9 +512,15 @@ static void undoLastFix(void) {
     zwp_input_method_v2_commit_string(g_im, text);
     zwp_input_method_v2_commit(g_im, g_done_count);
     // A case fix isn't watched by g_lastFix: keep it from coming back.
-    if (!g_lastFix.active && !wasUndone(g_undo.original) && g_undoneCount < MAX_UNDONE) {
-        snprintf(g_undone[g_undoneCount++], MAX_WORD, "%s", g_undo.original);
-    }
+    if (!g_lastFix.active && !wasUndone(g_undo.original)) noteUndone(g_undo.original);
+}
+
+// As much of `text` as fits, cut between letters.
+static void copyWhole(char *out, size_t size, const char *text) {
+    size_t at = 0, n;
+    while (text[at] && (utf8At(text + at, &n), at + n < size)) at += n;
+    memcpy(out, text, at);
+    out[at] = '\0';
 }
 
 static void applyWasmOutcome(const ImBridgeOutcome *out) {
@@ -509,24 +534,28 @@ static void applyWasmOutcome(const ImBridgeOutcome *out) {
         zwp_input_method_v2_commit_string(g_im, out->commit);
         commitNeeded = true;
     }
+    // No composition any more is news too: what was there goes.
     if (out->hasPreedit) {
         zwp_input_method_v2_set_preedit_string(g_im, out->preedit, (int32_t)out->preeditCursorBegin, (int32_t)out->preeditCursorEnd);
         commitNeeded = true;
-    } else if (commitNeeded) {
+    } else if (commitNeeded || g_composing) {
         zwp_input_method_v2_set_preedit_string(g_im, "", 0, 0);
+        commitNeeded = true;
     }
+    g_composing = out->hasPreedit && out->preedit[0];
     if (commitNeeded) {
         zwp_input_method_v2_commit(g_im, g_done_count);
     }
     if (out->candidateCount > 0) {
         PopoutContent pc;
         memset(&pc, 0, sizeof(pc));
-        pc.guessing = true;
-        snprintf(pc.shown, sizeof(pc.shown), "%.63s", out->hasPreedit && out->preedit[0] ? out->preedit : "IME");
+        pc.ime = true;
+        pc.selected = (int)out->selected;
+        copyWhole(pc.shown, sizeof(pc.shown), out->hasPreedit && out->preedit[0] ? out->preedit : "IME");
         int n = out->candidateCount < POPOUT_MAX_OFFERS ? out->candidateCount : POPOUT_MAX_OFFERS;
         pc.offerCount = n;
         for (int i = 0; i < n; ++i) {
-            snprintf(pc.offers[i], sizeof(pc.offers[i]), "%.63s", out->candidates[i].text);
+            copyWhole(pc.offers[i], sizeof(pc.offers[i]), out->candidates[i].text);
         }
         g_wasmPopoutActive = true;
         popoutShow(&pc);
@@ -534,6 +563,15 @@ static void applyWasmOutcome(const ImBridgeOutcome *out) {
         g_wasmPopoutActive = false;
         popoutHide();
     }
+}
+
+// The input method went (another source, a crash): what it was composing goes with it.
+static void dropComposition(void) {
+    if (g_composing && g_im && g_current.active) {
+        zwp_input_method_v2_set_preedit_string(g_im, "", 0, 0);
+        zwp_input_method_v2_commit(g_im, g_done_count);
+    }
+    g_composing = false;
 }
 
 static void applyPick(int pick) {
@@ -558,8 +596,7 @@ static void applyPick(int pick) {
         // Keep what was typed (undoing a correction if there was one) and
         // make it a real word from now on.
         if (!replaceTarget(typed, NULL)) return;
-        addToPersonalDictionary(typed);
-        learnNoteAdded(typed);
+        if (addToPersonalDictionary(typed)) learnNoteAdded(typed);
         return;
     }
     if (pick < 0 || pick >= content.offerCount) return; // the first chip: keep it as it is
@@ -572,7 +609,7 @@ static void applyPick(int pick) {
     // Putting back what was typed is an undo, with the same consequences —
     // including the follow-up popout offering to add it.
     if (content.lastIsUndo && pick == content.offerCount - 1) {
-        if (g_undoneCount < MAX_UNDONE) snprintf(g_undone[g_undoneCount++], MAX_WORD, "%s", typed);
+        noteUndone(typed);
         learnNoteUndo(typed);
         showRestoredPopout(before, (size_t)start, typed, content.shown);
     }
@@ -582,16 +619,18 @@ static void tryCorrect(void) {
     if (!g_autocorrectDictReady) return;
     ImState *s = &g_current;
     if (!s->active) return;
-    if (!contentIsEligible(s->hint, s->purpose)) return;
+    if (!contentIsProse(s->hint, s->purpose)) return;
     reloadUserDictionaryIfChanged();
 
     size_t textLen = strlen(s->text);
     uint32_t cursor = s->cursor;
     if (cursor > textLen) cursor = (uint32_t)textLen;
 
+    if (hasSelection(s)) setUndo(false); // Backspace is for the selection
     if (g_haveLast && cursor == g_lastCursor && strcmp(s->text, g_lastText) == 0) {
         return; // nothing changed since the last time we looked
     }
+    setUndo(false); // the text or the cursor moved on from the last correction
     settleSent(s->text, textLen, cursor);
     memcpy(g_lastText, s->text, textLen + 1);
     g_lastCursor = cursor;
@@ -607,9 +646,7 @@ static void tryCorrect(void) {
         if (w.start == g_lastFix.start && strcmp(w.word, g_lastFix.original) == 0) {
             // Our correction was reverted: suggest the word, and leave it be.
             g_lastFix.active = false;
-            if (g_undoneCount < MAX_UNDONE) {
-                memcpy(g_undone[g_undoneCount++], w.word, w.len + 1);
-            }
+            noteUndone(w.word);
             learnNoteUndo(w.word);
             showRestoredPopout(s->text, w.start, w.word, g_lastFix.corrected);
             return;
@@ -618,9 +655,9 @@ static void tryCorrect(void) {
     } else if (g_lastFix.active) {
         g_lastFix.active = false; // moved on to another word; no undo
     }
-    if (g_undo.armed && (w.start < g_undo.start || w.start >= g_undo.start + strlen(g_undo.corrected))) {
-        setUndo(false); // a word other than the correction ended
-    }
+    // Only a word the user just finished, not one the cursor went back to,
+    // or that was there when the field got the focus, or came by a paste.
+    if (g_typed == 0 || cursor - g_typed <= w.start) return;
     if (wasUndone(w.word)) return;
 
     Decision d;
@@ -670,16 +707,16 @@ static void tryCorrect(void) {
 
 // --- bracket pairs (see pairs.h) -------------------------------------------
 
-// Settings > Input's "Auto-close brackets & quotes": MYSHELL_AUTOCLOSE_ENABLED
-// in input.conf (on unless "0"). Found as Settings finds it
+// Settings > Input's switches, from input.conf: "Autocorrect"
+// (MYSHELL_AUTOCORRECT_ENABLED) and "Auto-close brackets"
+// (MYSHELL_AUTOCLOSE_ENABLED), each on unless "0". Found as Settings finds it
 // (tools/settings/ime_store.cpp): MYSHELL_INPUT_CONF, else the machine file
 // ($STILLWATER_STATE_DIR or /var/lib/stillwater, /machine/input.conf) when
 // that folder is writable, else ~/.config/myshell/input.conf. Read again
 // only when the file's mtime changes.
-static bool autocloseEnabled(void) {
+static void readInputConf(void) {
     static char path[1024];
     static struct timespec seen = { -1, 0 };
-    static bool on = true;
     if (!path[0]) {
         const char *o = getenv("MYSHELL_INPUT_CONF");
         const char *s = getenv("STILLWATER_STATE_DIR");
@@ -695,29 +732,29 @@ static bool autocloseEnabled(void) {
     struct stat st;
     if (stat(path, &st) != 0) {
         seen.tv_sec = -1;
-        return on = true;  // no file: the default
+        g_correctOn = g_autocloseOn = true; // no file: the defaults
+        return;
     }
-    if (st.st_mtim.tv_sec == seen.tv_sec && st.st_mtim.tv_nsec == seen.tv_nsec) return on;
+    if (st.st_mtim.tv_sec == seen.tv_sec && st.st_mtim.tv_nsec == seen.tv_nsec) return;
     seen = st.st_mtim;
-    on = true;
+    g_correctOn = g_autocloseOn = true;
     FILE *f = fopen(path, "r");
-    if (f) {
-        char line[256];
-        while (fgets(line, sizeof(line), f)) {
-            const char *t = line;
-            while (*t == ' ' || *t == '\t') t++;
-            if (strncmp(t, "MYSHELL_AUTOCLOSE_ENABLED=", 26) == 0) on = t[26] != '0';
-        }
-        fclose(f);
+    if (!f) return;
+    char line[256];
+    while (fgets(line, sizeof(line), f)) {
+        const char *t = line;
+        while (*t == ' ' || *t == '\t') t++;
+        if (strncmp(t, "MYSHELL_AUTOCLOSE_ENABLED=", 26) == 0) g_autocloseOn = t[26] != '0';
+        if (strncmp(t, "MYSHELL_AUTOCORRECT_ENABLED=", 28) == 0) g_correctOn = t[28] != '0';
     }
-    return on;
+    fclose(f);
 }
 
 // The closer goes in front of the cursor only with the compositor's
 // step_back (picks v4): input-method-v2 alone can only insert before it.
 static bool pairsAvailable(void) {
     return g_picks && zmyshell_autocorrect_v1_get_version(g_picks) >= ZMYSHELL_AUTOCORRECT_V1_STEP_BACK_SINCE_VERSION &&
-           autocloseEnabled();
+           g_autocloseOn;
 }
 
 // Before tryCorrect(), in the same fields autocorrect works in. True when
@@ -729,6 +766,7 @@ static bool runPairs(void) {
         pairsReset();
         return false;
     }
+    if (hasSelection(s)) return false;
     bool echo = false;
     PairAction a = pairsUpdate(s->text, s->cursor, &echo);
     switch (a.kind) {
@@ -750,7 +788,41 @@ static bool runPairs(void) {
 
 // --- keyboard grab + virtual keyboard for WASM IME ---------------------
 
+// Keys the input method took: the app never saw them pressed, so it isn't
+// told of their release either.
+#define MAX_KEY 768
+static bool g_taken[MAX_KEY];
+
+// A key held down that the input method takes repeats here: an app repeats
+// only the keys it gets. (repeat_info: rate a second, delay in ms.)
+static int g_repeatFd = -1, g_repeatRate = 0, g_repeatDelay = 0;
+static uint32_t g_repeatKey = 0;
+static bool g_repeating = false;
+
+static void repeatStop(void) {
+    if (!g_repeating) return;
+    g_repeating = false;
+    timerfd_settime(g_repeatFd, 0, &(struct itimerspec){0}, NULL);
+}
+
+static void repeatStart(uint32_t key) {
+    repeatStop();
+    if (g_repeatRate <= 0) return;
+    if (g_repeatFd < 0) g_repeatFd = timerfd_create(CLOCK_MONOTONIC, TFD_CLOEXEC | TFD_NONBLOCK);
+    if (g_repeatFd < 0) return;
+    const long every = 1000000000L / g_repeatRate, first = g_repeatDelay > 0 ? g_repeatDelay : 1;
+    const struct itimerspec t = {
+        .it_interval = {.tv_sec = every / 1000000000L, .tv_nsec = every % 1000000000L},
+        .it_value = {.tv_sec = first / 1000, .tv_nsec = first % 1000 * 1000000L},
+    };
+    if (timerfd_settime(g_repeatFd, 0, &t, NULL) < 0) return;
+    g_repeatKey = key;
+    g_repeating = true;
+}
+
 static void releaseGrab(void) {
+    repeatStop();
+    memset(g_taken, 0, sizeof(g_taken));
     if (g_grab) {
         zwp_input_method_keyboard_grab_v2_release(g_grab);
         g_grab = NULL;
@@ -786,9 +858,8 @@ static void grabKeymap(void *d, struct zwp_input_method_keyboard_grab_v2 *grab, 
     close(fd);
 }
 
-static void grabKey(void *d, struct zwp_input_method_keyboard_grab_v2 *grab, uint32_t serial, uint32_t time, uint32_t key, uint32_t state) {
-    (void)d; (void)grab; (void)serial;
-    bool pressed = state == WL_KEYBOARD_KEY_STATE_PRESSED;
+// Asks the input method about a key and does what it says; whether it took it.
+static bool imeKey(uint32_t key, bool pressed) {
     uint32_t sym = 0;
     uint32_t mods = 0;
     char utf8[64] = {0};
@@ -805,12 +876,50 @@ static void grabKey(void *d, struct zwp_input_method_keyboard_grab_v2 *grab, uin
     if (g_activeSource.hasWasm && imBridgeKey(sym, mods, pressed, utf8[0] ? utf8 : NULL, &out)) {
         if (out.handled) {
             applyWasmOutcome(&out);
-            return;
+            return true;
         }
     }
-    if (g_vk && g_vkHasKeymap) {
-        zwp_virtual_keyboard_v1_key(g_vk, time, key, state);
+    return false;
+}
+
+static void forwardKey(uint32_t time, uint32_t key, uint32_t state) {
+    if (g_vk && g_vkHasKeymap) zwp_virtual_keyboard_v1_key(g_vk, time, key, state);
+}
+
+static void grabKey(void *d, struct zwp_input_method_keyboard_grab_v2 *grab, uint32_t serial, uint32_t time, uint32_t key, uint32_t state) {
+    (void)d; (void)grab; (void)serial;
+    const bool pressed = state == WL_KEYBOARD_KEY_STATE_PRESSED;
+    if (!pressed && g_repeating && g_repeatKey == key) repeatStop();
+    const bool took = imeKey(key, pressed);
+    if (!pressed) {
+        // The release goes where the press went, whatever the input method makes of it.
+        const bool wasTaken = key < MAX_KEY && g_taken[key];
+        if (key < MAX_KEY) g_taken[key] = false;
+        if (!wasTaken) forwardKey(time, key, state);
+        return;
     }
+    if (key < MAX_KEY) g_taken[key] = took;
+    // (Shift and the like don't repeat, and leave alone what does.)
+    if (g_xkbKeymap && xkb_keymap_key_repeats(g_xkbKeymap, (xkb_keycode_t)(key + 8))) {
+        if (took) repeatStart(key);
+        else repeatStop();
+    }
+    if (!took) forwardKey(time, key, state);
+}
+
+// The held key again. Once the input method has no more use for it
+// (Backspace, with nothing left to compose) it is the app's, which repeats
+// it from there.
+static void repeatTimer(void) {
+    uint64_t times;
+    if (read(g_repeatFd, &times, sizeof(times)) != sizeof(times) || !g_repeating) return;
+    const uint32_t key = g_repeatKey;
+    if (imeKey(key, true)) return;
+    repeatStop();
+    if (key < MAX_KEY) g_taken[key] = false;
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    forwardKey((uint32_t)(now.tv_sec * 1000 + now.tv_nsec / 1000000), key, WL_KEYBOARD_KEY_STATE_PRESSED);
 }
 
 static void grabModifiers(void *d, struct zwp_input_method_keyboard_grab_v2 *grab, uint32_t serial,
@@ -829,7 +938,9 @@ static void grabModifiers(void *d, struct zwp_input_method_keyboard_grab_v2 *gra
 }
 
 static void grabRepeatInfo(void *d, struct zwp_input_method_keyboard_grab_v2 *grab, int32_t rate, int32_t delay) {
-    (void)d; (void)grab; (void)rate; (void)delay;
+    (void)d; (void)grab;
+    g_repeatRate = rate;
+    g_repeatDelay = delay;
 }
 
 static const struct zwp_input_method_keyboard_grab_v2_listener g_grab_listener = {
@@ -860,6 +971,7 @@ static void handleActivate(void *d, struct zwp_input_method_v2 *im) {
     memset(&g_pending, 0, sizeof(g_pending));
     g_pending.active = true;
     g_haveLast = false;
+    typedReset(&g_typedState);
     g_lastFix.active = false;
     g_sent.active = false;
     setUndo(false);
@@ -873,7 +985,6 @@ static void handleDeactivate(void *d, struct zwp_input_method_v2 *im) {
 
 static void handleSurroundingText(void *d, struct zwp_input_method_v2 *im,
                                    const char *text, uint32_t cursor, uint32_t anchor) {
-    (void)anchor;
     if (text) {
         strncpy(g_pending.text, text, MAX_TEXT - 1);
         g_pending.text[MAX_TEXT - 1] = '\0';
@@ -881,6 +992,7 @@ static void handleSurroundingText(void *d, struct zwp_input_method_v2 *im,
         g_pending.text[0] = '\0';
     }
     g_pending.cursor = cursor;
+    g_pending.anchor = anchor;
 }
 
 static void handleTextChangeCause(void *d, struct zwp_input_method_v2 *im, uint32_t cause) {
@@ -897,6 +1009,7 @@ static void handleDone(void *d, struct zwp_input_method_v2 *im) {
     (void)d; (void)im;
     g_done_count++;
     g_current = g_pending;
+    g_typed = g_current.active ? typedUpdate(&g_typedState, g_current.text, g_current.cursor, g_current.anchor) : 0;
     if (!g_current.active) {
         if (g_prevFieldActive && g_activeSource.hasWasm) {
             imBridgeReset();
@@ -904,6 +1017,7 @@ static void handleDone(void *d, struct zwp_input_method_v2 *im) {
         }
         g_prevFieldActive = false;
         g_wasmPopoutActive = false;
+        g_composing = false; // the field dropped it
         syncGrabState();
         popoutHide(); // the field lost focus
         pairsReset();
@@ -980,24 +1094,36 @@ static void handleSignal(int sig) {
     g_running = false;
 }
 
+// The active source (a new one, or its files were updated) loaded in place
+// of what was; a field being typed in goes on with it.
+static bool switchSource(void) {
+    releaseGrab();
+    dropComposition();
+    g_wasmPopoutActive = false;
+    popoutHide();
+    setUndo(false);
+    g_lastFix.active = g_sent.active = false;
+    g_undoneCount = g_undoneNext = 0; // the other language's words
+    dictFree();
+    if (!loadDictionary()) return false;
+    if (g_prevFieldActive && g_activeSource.hasWasm) imBridgeFocus(true, g_current.hint, g_current.purpose);
+    syncGrabState();
+    return true;
+}
+
 int main(void) {
     signal(SIGINT, handleSignal);
     signal(SIGTERM, handleSignal);
 
-    // MYSHELL_AUTOCORRECT_DATA overrides the installed data directory
-    // (e.g. to run straight out of a source tree: autocorrect/data).
-    const char *dataDir = getenv("MYSHELL_AUTOCORRECT_DATA");
-    snprintf(g_dataDir, sizeof(g_dataDir), "%s", dataDir && *dataDir ? dataDir : AUTOCORRECT_DATA_DIR);
     resolveUserPaths();
-    imBridgeInit(g_dataDir);
+    imBridgeInit();
     if (imBridgeExternalMode()) {
         fprintf(stderr, "[autocorrect] external IME mode active (Fcitx5/IBus) — exiting\n");
         imBridgeFree();
         return 0;
     }
+    readInputConf();
     if (!loadDictionary()) return 1;
-    learnInit(g_userDir);
-    learnProcessDecisions();
 
     struct wl_display *display = wl_display_connect(NULL);
     if (!display) {
@@ -1040,22 +1166,30 @@ int main(void) {
                     fprintf(stderr, "[autocorrect] switched to external IME mode — releasing slot\n");
                     break;
                 }
-                releaseGrab();
-                g_wasmPopoutActive = false;
-                popoutHide();
-                dictFree();
-                if (!loadDictionary()) break;
-                syncGrabState();
+                if (!switchSource()) break;
             }
+            const bool wasOn = g_correctOn;
+            readInputConf();
+            if (g_correctOn != wasOn && !switchSource()) break;
+        }
+        // A pack's corrector that keeps failing was given up: ours, if there are words for it (English's are built in).
+        if (g_ownCheck && !imBridgeCorrectorLive() && !loadDictionary()) break;
+        // An input method that crashed or hung was let go of: the keys go to apps again.
+        if (g_activeSource.hasWasm && !imBridgeWasmLive()) {
+            g_activeSource.hasWasm = false;
+            g_wasmPopoutActive = false;
+            dropComposition();
+            popoutHide();
+            syncGrabState();
         }
         while (wl_display_prepare_read(display) != 0) wl_display_dispatch_pending(display);
         if (wl_display_flush(display) < 0 && errno != EAGAIN) {
             wl_display_cancel_read(display);
             break;
         }
-        struct pollfd fds[2] = { { displayFd, POLLIN, 0 }, { popoutTimerFd(), POLLIN, 0 } };
-        int nfds = fds[1].fd >= 0 ? 2 : 1;
-        if (poll(fds, nfds, 1000) < 0) {
+        // (poll() passes over an fd below 0.)
+        struct pollfd fds[3] = { { displayFd, POLLIN, 0 }, { popoutTimerFd(), POLLIN, 0 }, { g_repeatFd, POLLIN, 0 } };
+        if (poll(fds, 3, 1000) < 0) {
             wl_display_cancel_read(display);
             if (errno == EINTR) continue;
             break;
@@ -1067,7 +1201,8 @@ int main(void) {
         }
         if (fds[0].revents & (POLLERR | POLLHUP)) break;
         if (wl_display_dispatch_pending(display) < 0) break;
-        if (nfds == 2 && (fds[1].revents & POLLIN)) popoutHandleTimer();
+        if (fds[1].revents & POLLIN) popoutHandleTimer();
+        if (fds[2].revents & POLLIN) repeatTimer(); // after the events: a release among them ended it
     }
 
     releaseGrab();

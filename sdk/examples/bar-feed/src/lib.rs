@@ -1,9 +1,10 @@
-//! Tidegauge: a bar widget that may use the network and shares what it shows with offline bars
-//! (docs/plugins.md "Bar widgets in an offline bar").
+//! Tidegauge: a bar widget that may use the network and shares what it shows with confined bars
+//! (docs/plugins.md "Bar widgets in a confined bar").
 //!
 //! Every second it publishes a made-up reading (`level`, `trend`, `count`) with
-//! `bar-widget-host.publish`. An offline bar (Driftdock) finds it in the widget's slot. Nothing comes
+//! `bar-widget-host.publish`. A confined bar (Driftdock) finds it in the widget's slot. Nothing comes
 //! back: the widget isn't told whether any bar reads it, where its slot is, or how big it is drawn.
+//! It also publishes a `weather` feed (sdk/wit/feeds.wit), made up, for plugins with `feeds.read`.
 //! Its popout counts clicks so a probe can see the host routes them to it.
 
 use std::cell::Cell;
@@ -19,7 +20,7 @@ use stillwater::plugin::draw::{Canvas, Paint, Radii};
 use stillwater::plugin::input_types::{ControlValue, KeyEvent, PointerEvent};
 use stillwater::plugin::surface::Surface;
 use stillwater::plugin::types::{Rect, Severity, Value};
-use stillwater::plugin::{bar_widget_host, host, theme, wm};
+use stillwater::plugin::{bar_widget_host, feeds, host, notify, theme, wm};
 
 thread_local! {
     static TICKS: Cell<u32> = Cell::new(0);
@@ -41,12 +42,30 @@ fn publish() {
     bar_widget_host::publish("gauge", &reading());
 }
 
+/// A made-up weather feed. A real one is what the package's app part fetched and left in storage.
+fn weather(what: &str) {
+    let mut d: Vec<(String, String)> = [("condition", "partly-cloudy"), ("temperature", "14.5"), ("place", "Harbour"), ("night", "false")]
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+    match what {
+        "good" => d[1].1 = "15".into(),
+        "bad" => d[0].1 = "sideways".into(),
+        "extra" => d.push(("tracking".into(), "x".into())),
+        "undeclared" => return feeds::publish("tides", &d),
+        "withdraw" => d.clear(),
+        _ => {}
+    }
+    feeds::publish("weather", &d);
+}
+
 struct Guest;
 
 impl plugin::Guest for Guest {
     fn init(_stash: Option<Vec<u8>>) -> Result<(), String> {
         host::timer_start(1000, true);
         publish();
+        weather("");
         Ok(())
     }
     fn stash() -> Vec<u8> {
@@ -57,7 +76,14 @@ impl plugin::Guest for Guest {
         publish();
     }
     fn setting_changed(_key: String, _v: Value) {}
-    fn run_command(id: String, _args: Vec<String>) -> Result<String, String> {
+    fn run_command(id: String, args: Vec<String>) -> Result<String, String> {
+        if id == "notify" {
+            return Ok(format!("notification {}", notify::send("Tidegauge", "High water in an hour.", Some("waves"))));
+        }
+        if id == "weather" {
+            weather(args.first().map(String::as_str).unwrap_or(""));
+            return Ok(format!("sees {} feeds", feeds::read().len())); // none: it may not read
+        }
         if id != "status" {
             return Err(format!("unknown command {id}"));
         }

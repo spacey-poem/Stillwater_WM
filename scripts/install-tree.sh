@@ -85,6 +85,7 @@ prefix=${tmdir#"$tree"}
 prefix=${prefix%/share/stillwater-core/manifest.d}
 mdir=$root$prefix/share/stillwater-core/manifest.d
 plugin=$prefix/lib/stillwater/libstillwater-interface.so
+relay=$prefix/lib/stillwater/libstillwater-relay.so  # the core's side, where the plugin runs in a process of its own
 
 # Every file the tree's manifests list (they must all be there).
 declare -A want=()
@@ -108,7 +109,8 @@ as_person() {
     fi
 }
 plugin_generation() {
-    as_person timeout 2 "$prefix/bin/stillwater-core" msg plugin status 2>/dev/null | sed -n 's/.*(generation \([0-9]*\)).*/\1/p' || true
+    as_person timeout 2 "$prefix/bin/stillwater-core" msg plugin status 2>/dev/null |
+        sed -n 's/.*(generation \([0-9]*\)).*/\1/p; s/^interface: .* start \([0-9]*\).*/start-\1/p' | tr '\n' ' ' | sed 's/ $//' || true
 }
 gen_before=""
 [[ -x $prefix/bin/stillwater-core ]] && gen_before=$(plugin_generation)
@@ -143,7 +145,7 @@ put() {  # PATH: from the tree to $root, by rename, when it differs
 
 echo "==> Installing Stillwater ($prefix) from $tree${root:+ onto $root}"
 for f in "${!want[@]}"; do
-    [[ $f == "$plugin" ]] || put "$f"
+    [[ $f == "$plugin" || $f == "$relay" ]] || put "$f"
 done
 
 # What the previous install of each manifest had and this tree no longer does.
@@ -162,6 +164,7 @@ done
 # The interface layer last: the running core reloads it within a second of this rename, and the
 # new version must find everything it reads (Skia, the icon font, the protocol XMLs, the
 # programs it starts) already in place. Then the manifests, which say what is installed.
+[[ -n ${want[$relay]:-} ]] && put "$relay"
 [[ -n ${want[$plugin]:-} ]] && put "$plugin"
 install -d "$mdir"
 for m in "$tmdir"/*; do
@@ -259,7 +262,7 @@ if [[ -n $gen_before ]]; then
     echo "==> The running session"
     if [[ -n $gen_after && $gen_after != "$gen_before" ]]; then
         echo "  plugin reloaded (generation $gen_before -> $gen_after)"
-    elif [[ -n $loaded && $loaded != "$plugin" ]]; then
+    elif [[ -n $loaded && $loaded != "$plugin" && $loaded != "$relay" ]]; then
         echo "  the session runs $loaded, not the installed plugin: log out and in once; from then on installs reload in place"
     else
         echo "  plugin unchanged (nothing to reload)"

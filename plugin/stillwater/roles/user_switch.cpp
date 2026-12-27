@@ -14,6 +14,10 @@
 // is locked (completeSwitch()), and SWITCH_GO lets the lock play its exit —
 // held until the arriving shell has drawn its desktop on a first switch.
 //
+// To act as a signed-in account the helper wants its token, which it gives
+// only for that account's password: the lock passes it on in SWITCH_READY.
+// A compositor that has none (it restarted) asks for the password again.
+//
 // Per account: the plugin's tiling trees and window origins, the
 // layer-shadow glass, the settings-v1 requests (replayed on every switch,
 // in the order last set), the shell layout (shell_layout.conf has a line
@@ -186,6 +190,7 @@ std::string Interface::usersJson() {
     refreshUsers();
     const uint32_t primary = primaryUid(), owner = ownerUid();
     std::ostringstream j;
+    if (canSwitchScreen()) return "{\"active\":\"" + jsonEscape(userName(owner)) + "\",\"activeUid\":" + std::to_string(owner) + ",\"switch\":true,\"users\":[]}";
     j << "{\"active\":\"" << jsonEscape(userName(owner)) << "\",\"activeUid\":" << owner << ",\"primary\":\"" << jsonEscape(userName(primary))
       << "\",\"remember\":" << (rememberUsers_ ? "true" : "false") << ",\"users\":[";
     // The compositor's own account (the greeter) isn't a person to switch to.
@@ -197,7 +202,7 @@ std::string Interface::usersJson() {
     }
     for (const auto &u : users_) {
         j << (first ? "{" : ",{") << "\"name\":\"" << jsonEscape(u.name) << "\",\"uid\":" << u.uid << ",\"display\":\"" << jsonEscape(u.display)
-          << "\",\"unlocked\":" << (u.unlocked ? "true" : "false") << ",\"primary\":false,\"active\":" << (owner == u.uid ? "true" : "false")
+          << "\",\"unlocked\":" << (u.unlocked && userTokens_.count(u.uid) ? "true" : "false") << ",\"primary\":false,\"active\":" << (owner == u.uid ? "true" : "false")
           << "}";
         first = false;
     }
@@ -238,7 +243,7 @@ void Interface::requestSwitch(const std::string &name) {
     if (it->uid == ownerUid()) return;
     // Under the greeter every person asks for their password (no account behind them to come
     // back to unlocked).
-    startSwitchLock(it->name, it->uid, greeterMode() || !(rememberUsers_ && it->unlocked));
+    startSwitchLock(it->name, it->uid, greeterMode() || !(rememberUsers_ && it->unlocked && userTokens_.count(it->uid)));
 }
 
 void Interface::startSwitchLock(const std::string &name, uint32_t uid, bool prompt) {
@@ -253,7 +258,12 @@ void Interface::startSwitchLock(const std::string &name, uint32_t uid, bool prom
 }
 
 // The lock checked the password: the swap, behind it.
-void Interface::switchReady(ms_handle conn, uint32_t uid) {
+std::string Interface::helperRequest(const char *verb, uint32_t uid) const {
+    const auto t = userTokens_.find(uid);
+    return std::string(verb) + " " + userName(uid) + (t == userTokens_.end() ? "" : " " + t->second);
+}
+
+void Interface::switchReady(ms_handle conn, uint32_t uid, const std::string &token) {
     // From the real lock's account tiles (tools/lock, docs/updates.md phase 4): it checked the
     // account's password itself (the helper for another account, PAM or the PIN for ours).
     if (!sw_.lock && !sw_.lockConn && conn && conn == greeterLockConn_) {
@@ -268,6 +278,7 @@ void Interface::switchReady(ms_handle conn, uint32_t uid) {
         sw_.uid = uid;
         sw_.name = userName(uid);
         sw_.fromLock = true;
+        if (!token.empty()) userTokens_[uid] = token;
         sw_.lockConn = conn;
         host.info("user switch: to " + sw_.name + " from the lock screen");
         if (uid != primaryUid() && !userWayland_.count(uid)) {
@@ -284,6 +295,7 @@ void Interface::switchReady(ms_handle conn, uint32_t uid) {
         return;
     }
     sw_.lockConn = conn;
+    if (!token.empty()) userTokens_[uid] = token;
     if (uid != primaryUid() && !userWayland_.count(uid)) {
         helperAsync(HelperJob::Start, uid, sw_.name);  // their sockets first
         return;
@@ -302,7 +314,7 @@ void Interface::switchSocketsReady(bool ok) {
         // Their sound goes through the primary account's audio server: the
         // helper (re)opens the way there.
         std::vector<std::string> lines;
-        if (!helperCall("GRANT " + userName(uid), lines, nullptr, kQuickTimeoutMs))
+        if (!helperCall(helperRequest("GRANT", uid), lines, nullptr, kQuickTimeoutMs))
             host.error("user switch: GRANT " + userName(uid) + ": " + (lines.empty() ? "no answer" : lines[0]));
     }
     else {
@@ -311,7 +323,7 @@ void Interface::switchSocketsReady(bool ok) {
         helperCall("ONSCREEN -", lines, nullptr, kQuickTimeoutMs);
     }
     completeSwitch(uid);
-    // The desktop is the plugin's own (ui/desktop.hpp): always up. Else the shell's surface.
+    // The desktop is the plugin's own (shell_ui/desktop/desktop.hpp): always up. Else the shell's surface.
     bool desktopUp = desktop_ != nullptr;
     for (auto &[h, l] : world.layers)
         if (l.nameSpace == kDesktopNamespace) desktopUp = true;
@@ -440,6 +452,7 @@ void Interface::requestLogout(const std::string &name) {
     helperAsync(HelperJob::Logout, uid, name);
     // The helper removes the sockets' paths; a later START makes new ones.
     userWayland_.erase(uid);
+    userTokens_.erase(uid);
     userSettings_.erase(uid);
     userStates_.erase(uid);
 }
@@ -459,10 +472,11 @@ void Interface::helperAsync(HelperJob::Kind kind, uint32_t uid, const std::strin
     job->kind = kind;
     job->uid = uid;
     job->name = name;
+    if (const auto t = userTokens_.find(uid); t != userTokens_.end()) job->token = t->second;
     helperJob_ = job;
     helperThread_ = std::thread([job]() {
         std::vector<std::string> lines;
-        const std::string req = (job->kind == HelperJob::Start ? "START " : "LOGOUT ") + job->name;
+        const std::string req = (job->kind == HelperJob::Start ? "START " + job->name + " " + job->token : "LOGOUT " + job->name);
         job->ok = helperCall(req, lines, job->kind == HelperJob::Start ? &job->fds : nullptr, kStartTimeoutMs);
         job->answer = lines.empty() ? "no answer from myshell-userswitchd" : lines[0];
         job->done.store(true);
@@ -562,6 +576,7 @@ void Interface::replaySettings(uint32_t uid) {
 void Interface::saveUsers(std::ostream &o) const {
     for (auto &[uid, l] : userSockets_) o << "user-socket\t" << uid << '\t' << l << '\n';
     for (uint32_t uid : userWayland_) o << "user-wayland\t" << uid << '\n';
+    for (auto &[uid, t] : userTokens_) o << "user-token\t" << uid << '\t' << t << '\n';  // the stash stays in the core's memory
     if (audioFocusStarted_) o << "audio-focus\t1\n";
     for (auto &[uid, st] : userStates_)
         if (!st.fixedShown.empty()) {
@@ -586,6 +601,10 @@ bool Interface::loadUsers(const std::string &kind, std::istream &f) {
     } else if (kind == "user-wayland") {
         uint32_t uid = 0;
         if (f >> uid) userWayland_.insert(uid);
+    } else if (kind == "user-token") {
+        uint32_t uid = 0;
+        std::string t;
+        if (f >> uid >> t) userTokens_[uid] = t;
     } else if (kind == "audio-focus") {
         audioFocusStarted_ = true;
     } else if (kind == "user-fixed") {
@@ -594,7 +613,7 @@ bool Interface::loadUsers(const std::string &kind, std::istream &f) {
             for (uint32_t n; f >> n;) userStates_[uid].fixedShown.push_back(n);
     } else if (kind == "user-tiles") {
         uint32_t uid = 0, ws = 0;
-        Dwindle d;
+        TileTree d;
         if (f >> uid >> ws && d.load(f)) userStates_[uid].tiles[ws] = std::move(d);
     } else {
         return false;

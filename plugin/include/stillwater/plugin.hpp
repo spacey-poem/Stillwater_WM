@@ -107,6 +107,7 @@ struct Item {
     Item &contentOpacity(float v) { raw.set |= MS_ITEM_CONTENT_OPACITY; raw.content_opacity = v; return *this; }
     Item &space(uint32_t workspace) { raw.set |= MS_ITEM_SPACE; raw.space = workspace; return *this; }
     Item &screen() { return space(MS_SPACE_SCREEN); }
+    Item &keyless() { raw.set |= MS_ITEM_INPUT; raw.input = MS_INPUT_KEYLESS; return *this; }  // never the keyboard by itself
     Item &passthrough(bool on) { raw.set |= MS_ITEM_INPUT; raw.input = on ? MS_INPUT_PASSTHROUGH : MS_INPUT_NORMAL; return *this; }
     Item &configure(int32_t w, int32_t h) { raw.set |= MS_ITEM_CONFIGURE; raw.configure_w = w; raw.configure_h = h; return *this; }
     Item &shadow(bool on) { raw.set |= MS_ITEM_SHADOW; raw.shadow = on; return *this; }
@@ -192,10 +193,15 @@ struct Node {
     // Drawn and hit where a z of this value would be, its shadow still cast from z().
     Node &order(float v) { raw.set |= MS_NODE_SET_ORDER; raw.order = v; return *this; }
     Node &desktop(bool on = true) { raw.set |= MS_NODE_SET_DESKTOP; raw.desktop = on ? 1u : 0u; return *this; }
+    // Out of screen captures for good (a plain box there).
+    Node &hideFromCaptures() { raw.set |= MS_NODE_SET_PRIVATE; return *this; }
     Node &catchPointer(bool on) { raw.set |= on ? MS_NODE_SET_CATCH : MS_NODE_SET_PASS; return *this; }
 };
 
 // The compositor's functions (plugin.h's ms_host) with C++ types.
+// What only asks the core to do something returns nothing, though the C function says whether it
+// took it: the interface is to run in a process of its own, where waiting for an answer isn't
+// possible (docs/split-plan.md section 2). Look at the World, or at canX() for an older core.
 class Host {
 public:
     explicit Host(const ms_host *h) : h_(h) {}
@@ -223,7 +229,7 @@ public:
     void moveToWorkspace(uint64_t id, uint32_t ws) const { h_->window_move_to_workspace(h_->ctx, id, ws); }
     void activateWorkspace(uint32_t ws) const { h_->workspace_activate(h_->ctx, ws); }
     void setOverview(bool on) const { h_->overview_set(h_->ctx, on); }
-    bool action(std::string_view name, int32_t a = 0, int32_t b = 0) const { return h_->action(h_->ctx, ms(name), a, b) != 0; }
+    void action(std::string_view name, int32_t a = 0, int32_t b = 0) const { h_->action(h_->ctx, ms(name), a, b); }
     void reserveArea(int32_t top, int32_t right, int32_t bottom, int32_t left) const {
         h_->reserve_area(h_->ctx, top, right, bottom, left);
     }
@@ -250,30 +256,35 @@ public:
     void setSocketTag(ms_handle conn, std::string_view tag) const { h_->socket_set_tag(h_->ctx, conn, ms(tag)); }
 
     ms_handle global(std::string_view xml, std::string_view iface, uint32_t version) const {
-        return h_->proto_global(h_->ctx, ms(xml), ms(iface), version);
+        const ms_handle own = pick();
+        const ms_handle h = h_->proto_global(h_->ctx, ms(xml), ms(iface), version);
+        return own ? own : h;
     }
-    bool send(ms_handle object, uint32_t opcode, std::initializer_list<ms_arg> args) const {
-        return h_->proto_send(h_->ctx, object, opcode, args.begin(), static_cast<uint32_t>(args.size())) != 0;
+    void send(ms_handle object, uint32_t opcode, std::initializer_list<ms_arg> args) const {
+        h_->proto_send(h_->ctx, object, opcode, args.begin(), static_cast<uint32_t>(args.size()));
     }
     ms_handle create(ms_handle client, std::string_view iface, uint32_t version) const {
-        return h_->proto_create(h_->ctx, client, ms(iface), version);
+        const ms_handle own = pick();
+        const ms_handle h = h_->proto_create(h_->ctx, client, ms(iface), version);
+        return own ? own : h;
     }
     void destroy(ms_handle object) const { h_->proto_destroy(h_->ctx, object); }
     void postError(ms_handle object, uint32_t code, std::string_view m) const { h_->proto_error(h_->ctx, object, code, ms(m)); }
     void setTag(ms_handle object, std::string_view tag) const { h_->proto_set_tag(h_->ctx, object, ms(tag)); }
 
     bool surfaceInfo(ms_handle surface, ms_surface_info &out) const { return h_->surface_info(h_->ctx, surface, &out) != 0; }
-    uint32_t clientPid(ms_handle client) const { return h_->client_pid(h_->ctx, client); }
+    // The pid of the client whose object or request is being told of.
+    uint32_t clientPid(ms_handle client) const { return now() ? now()->client_pid : h_->client_pid(h_->ctx, client); }
 
     // Scene items. An older core without them: false / no-op.
-    bool item(ms_handle surface, const Item &i) const {
-        if (!has(offsetof(ms_host, item_set))) return false;
-        if (!i.exact || !has(offsetof(ms_host, item_rect_f))) return h_->item_set(h_->ctx, surface, &i.raw) != 0;
+    void item(ms_handle surface, const Item &i) const {
+        if (!has(offsetof(ms_host, item_set))) return;
+        if (!i.exact || !has(offsetof(ms_host, item_rect_f))) return void(h_->item_set(h_->ctx, surface, &i.raw));
         // The rect with its fractions, after the rest (its curve and firmness are this call's).
         ms_item rest = i.raw;
         rest.set &= ~uint32_t(MS_ITEM_RECT);
-        if ((rest.set || rest.clear) && !h_->item_set(h_->ctx, surface, &rest)) return false;
-        return h_->item_rect_f(h_->ctx, surface, &i.frect, i.raw.curve, i.raw.firm) != 0;
+        if (rest.set || rest.clear) h_->item_set(h_->ctx, surface, &rest);
+        h_->item_rect_f(h_->ctx, surface, &i.frect, i.raw.curve, i.raw.firm);
     }
     // The window and popout z the plugin places things at (ms_host.shadow_heights).
     void shadowHeights(float windowZ, float popoutZ) const {
@@ -291,24 +302,31 @@ public:
     void lensParams(const ms_lens_params &p) const {
         if (has(offsetof(ms_host, lens_params))) h_->lens_params(h_->ctx, &p);
     }
-    // A wl_region's rectangles (surface-local): empty for none; `whole` the
-    // count the region has (more than `cap`: the list is cut short).
+    // The rectangles (surface-local) of the wl_region the request being told of names: empty for
+    // none; `whole` the count the region has (more than `cap`: the list is cut short).
     std::vector<ms_rect> regionRects(ms_handle region, uint32_t cap = 16, uint32_t *whole = nullptr) const {
         std::vector<ms_rect> out(cap);
-        const uint32_t n = has(offsetof(ms_host, region_rects)) && cap ? h_->region_rects(h_->ctx, region, out.data(), cap) : 0;
+        uint32_t n = 0;
+        if (const ms_now *t = now()) {
+            n = t->region == region ? t->region_count : 0;
+            std::copy_n(t->region_rects, std::min(n, cap), out.begin());
+        } else if (has(offsetof(ms_host, region_rects)) && cap) {
+            n = h_->region_rects(h_->ctx, region, out.data(), cap);
+        }
         if (whole) *whole = n;
-        out.resize(n < cap ? n : cap);
+        out.resize(std::min(n, cap));
         return out;
     }
     // `count` taps of the key typing `keysym` to the focused client, held
-    // modifiers let go meanwhile (see ms_host.key_tap). False on a core
+    // modifiers let go meanwhile (see ms_host.key_tap). Nothing on a core
     // without it, or with no focus.
-    bool keyTap(uint32_t keysym, uint32_t count = 1) const {
-        return has(offsetof(ms_host, key_tap)) && h_->key_tap(h_->ctx, keysym, count) != 0;
+    void keyTap(uint32_t keysym, uint32_t count = 1) const {
+        if (has(offsetof(ms_host, key_tap))) h_->key_tap(h_->ctx, keysym, count);
     }
-    // Pings the window's client unless a ping to it is still out (see
-    // ms_host.window_ping): 0 sent, >0 ms the outstanding one has waited,
-    // -1 no such window (or a core without it).
+    // Pings the window's client unless a ping to it is still out. onWindowPinged() says a little
+    // later: 0 sent, >0 ms the outstanding one has waited, -1 no such window. (An older core
+    // doesn't tell, only answers.)
+    bool tellsPing() const { return now() != nullptr; }
     int64_t windowPing(uint64_t window) const {
         return has(offsetof(ms_host, window_ping)) ? h_->window_ping(h_->ctx, window) : -1;
     }
@@ -326,13 +344,14 @@ public:
     bool canvasAsync(ms_handle node, bool on) const {
         return has(offsetof(ms_host, canvas_async)) && h_->canvas_async(h_->ctx, node, on ? 1u : 0u) != 0;
     }
-    bool canvasReady(ms_handle node, uint32_t texture, uint64_t sync) const {
-        return has(offsetof(ms_host, canvas_ready)) && h_->canvas_ready(h_->ctx, node, texture, sync) != 0;
+    void canvasReady(ms_handle node, uint32_t texture, uint64_t sync) const {
+        if (has(offsetof(ms_host, canvas_ready))) h_->canvas_ready(h_->ctx, node, texture, sync);
     }
     // The size a canvas node's reveal coordinates are in (ms_host.node_reveal_size; 0: its
-    // rect's), so its rect can zoom with the box scaling along. False on a core without it.
-    bool nodeRevealSize(ms_handle node, float w, float h) const {
-        return has(offsetof(ms_host, node_reveal_size)) && h_->node_reveal_size(h_->ctx, node, w, h) != 0;
+    // rect's), so its rect can zoom with the box scaling along.
+    bool canNodeRevealSize() const { return has(offsetof(ms_host, node_reveal_size)); }
+    void nodeRevealSize(ms_handle node, float w, float h) const {
+        if (has(offsetof(ms_host, node_reveal_size))) h_->node_reveal_size(h_->ctx, node, w, h);
     }
     // Paper grain over windows (ms_host.paper_grain); strength 0 is off.
     void paperGrain(uint32_t strengthPct, uint32_t speckPx, uint32_t texturePct) const {
@@ -347,16 +366,20 @@ public:
         if (has(offsetof(ms_host, cursor_config))) h_->cursor_config(h_->ctx, ms(theme), size);
     }
     // A screen node drawn on the extra outputs too, where its rect reaches
-    // (a drag card carried across monitors). False on a core without it.
-    bool nodeSpan(ms_handle node, bool on) const {
-        return has(offsetof(ms_host, node_span)) && h_->node_span(h_->ctx, node, on ? 1u : 0u) != 0;
+    // (a drag card carried across monitors).
+    void nodeSpan(ms_handle node, bool on) const {
+        if (has(offsetof(ms_host, node_span))) h_->node_span(h_->ctx, node, on ? 1u : 0u);
     }
     // The core knows extra outputs (MS_SPACE_OUTPUT, ms_window.output, outputs()).
     bool multiOutput() const { return has(offsetof(ms_host, node_span)); }
     // Glass only in these boxes of the item (surface-local); none: all of it.
-    bool itemGlassBoxes(ms_handle surface, const std::vector<ms_rect> &boxes) const {
-        return has(offsetof(ms_host, item_glass_boxes)) &&
-               h_->item_glass_boxes(h_->ctx, surface, boxes.empty() ? nullptr : boxes.data(), uint32_t(boxes.size())) != 0;
+    void itemGlassBoxes(ms_handle surface, const std::vector<ms_rect> &boxes) const {
+        if (has(offsetof(ms_host, item_glass_boxes))) h_->item_glass_boxes(h_->ctx, surface, boxes.empty() ? nullptr : boxes.data(), uint32_t(boxes.size()));
+    }
+    // A window's corners one by one ; a negative one: one radius again.
+    bool canItemFrame() const { return has(offsetof(ms_host, item_frame)); }
+    void itemFrame(ms_handle surface, float top, float topLeft, float topRight, float bottomRight, float bottomLeft) const {
+        if (canItemFrame()) h_->item_frame(h_->ctx, surface, top, topLeft, topRight, bottomRight, bottomLeft);
     }
     void lightParams(const ms_light_params &p) const {
         if (has(offsetof(ms_host, light_params))) h_->light_params(h_->ctx, &p);
@@ -366,10 +389,10 @@ public:
     ms_handle processSpawn(std::string_view cmd, std::string_view tag = {}) const {
         return has(offsetof(ms_host, process_spawn)) ? h_->process_spawn(h_->ctx, ms(cmd), ms(tag)) : 0;
     }
-    bool workspaceInsert(uint32_t at) const { return has(offsetof(ms_host, workspace_insert)) && h_->workspace_insert(h_->ctx, at) != 0; }
-    bool workspaceRemove(uint32_t at) const { return has(offsetof(ms_host, workspace_remove)) && h_->workspace_remove(h_->ctx, at) != 0; }
-    bool globalAllow(ms_handle global, uint32_t pid, std::string_view exe = {}) const {
-        return has(offsetof(ms_host, proto_global_allow)) && h_->proto_global_allow(h_->ctx, global, pid, ms(exe)) != 0;
+    void workspaceInsert(uint32_t at) const { if (has(offsetof(ms_host, workspace_insert))) h_->workspace_insert(h_->ctx, at); }
+    void workspaceRemove(uint32_t at) const { if (has(offsetof(ms_host, workspace_remove))) h_->workspace_remove(h_->ctx, at); }
+    void globalAllow(ms_handle global, uint32_t pid, std::string_view exe = {}) const {
+        if (has(offsetof(ms_host, proto_global_allow))) h_->proto_global_allow(h_->ctx, global, pid, ms(exe));
     }
     void captureBlank(uint32_t pid, bool on) const {
         if (has(offsetof(ms_host, capture_blank))) h_->capture_blank(h_->ctx, pid, on ? 1 : 0);
@@ -381,19 +404,19 @@ public:
         const std::string l = std::string(line) + '\n';
         return has(offsetof(ms_host, socket_send_fd)) && h_->socket_send_fd(h_->ctx, conn, l.data(), l.size(), fd) != 0;
     }
-    bool itemReveal(ms_handle surface, const ms_reveal *reveal) const {
-        return has(offsetof(ms_host, item_reveal)) && h_->item_reveal(h_->ctx, surface, reveal) != 0;
+    void itemReveal(ms_handle surface, const ms_reveal *reveal) const {
+        if (has(offsetof(ms_host, item_reveal))) h_->item_reveal(h_->ctx, surface, reveal);
     }
     bool canReveal() const { return has(offsetof(ms_host, item_reveal)); }
     // item_reveal with an outline: per-corner radii, a join with a fillet
-    // (ms_outline). False on a core without it.
-    bool itemRevealOutline(ms_handle surface, const ms_reveal *reveal, const ms_outline *outline) const {
-        return has(offsetof(ms_host, item_reveal_outline)) && h_->item_reveal_outline(h_->ctx, surface, reveal, outline) != 0;
+    // (ms_outline).
+    void itemRevealOutline(ms_handle surface, const ms_reveal *reveal, const ms_outline *outline) const {
+        if (has(offsetof(ms_host, item_reveal_outline))) h_->item_reveal_outline(h_->ctx, surface, reveal, outline);
     }
     bool canRevealOutline() const { return has(offsetof(ms_host, item_reveal_outline)); }
     // item_reveal / item_reveal_outline with fractions kept (whole px on an older core).
-    bool itemRevealF(ms_handle surface, const ms_freveal *reveal, const ms_foutline *outline = nullptr) const {
-        if (has(offsetof(ms_host, item_reveal_f))) return h_->item_reveal_f(h_->ctx, surface, reveal, outline) != 0;
+    void itemRevealF(ms_handle surface, const ms_freveal *reveal, const ms_foutline *outline = nullptr) const {
+        if (has(offsetof(ms_host, item_reveal_f))) return void(h_->item_reveal_f(h_->ctx, surface, reveal, outline));
         if (!reveal) return itemReveal(surface, nullptr);
         const ms_reveal r{roundRect(reveal->box), reveal->radius, roundRect(reveal->content), reveal->content_radius,
                           {reveal->fill[0], reveal->fill[1], reveal->fill[2], reveal->fill[3]}, reveal->curve, reveal->flags};
@@ -403,31 +426,51 @@ public:
         return itemRevealOutline(surface, &r, &o);
     }
     // Idle inhibited by the plugin on top of clients' idle-inhibit objects
-    // (kept by the core across reloads). False on a core without it.
-    bool idleInhibit(bool on) const {
-        if (!has(offsetof(ms_host, idle_inhibit))) return false;
+    // (kept by the core across reloads).
+    void idleInhibit(bool on) const {
+        if (!has(offsetof(ms_host, idle_inhibit))) return;
         h_->idle_inhibit(h_->ctx, on ? 1 : 0);
-        return true;
+    }
+    // The keys onKey() may take from now on (see ms_host.key_rules): the others don't wait for it,
+    // they come as onKeyPassed().
+    bool canKeyRules() const { return has(offsetof(ms_host, key_answer)); }
+    void keyRules(const std::vector<ms_key_rule> &rules) const {
+        if (canKeyRules()) h_->key_rules(h_->ctx, rules.data(), uint32_t(rules.size()));
+    }
+    void keyAnswer(uint64_t serial, bool taken) const {
+        if (canKeyRules()) h_->key_answer(h_->ctx, serial, taken ? 1 : 0);
+    }
+    // The swipes (bit n: n fingers) that are ours, and whether onAxis() wants every scroll rather than
+    // those over our own nodes (see ms_host.input_rules).
+    bool canAsk() const { return has(offsetof(ms_host, dnd_accept)); }
+    void inputRules(uint32_t swipeFingers, bool everyAxis) const {
+        if (canAsk()) h_->input_rules(h_->ctx, swipeFingers, everyAxis ? 1 : 0);
+    }
+    void answer(uint64_t serial, bool yes) const {
+        if (canAsk()) h_->answer(h_->ctx, serial, yes ? 1 : 0);
+    }
+    void dndAccept(ms_handle node, uint32_t mime, uint32_t action) const {
+        if (canAsk()) h_->dnd_accept(h_->ctx, node, mime, action);
     }
     // From onKey() for a press it takes: held back rather than swallowed,
-    // until keyHoldEnd() (see ms_host.key_hold). False on a core without it.
-    bool keyHold() const {
-        if (!has(offsetof(ms_host, key_hold))) return false;
+    // until keyHoldEnd() (see ms_host.key_hold).
+    bool canKeyHold() const { return has(offsetof(ms_host, key_hold)); }
+    void keyHold() const {
+        if (!has(offsetof(ms_host, key_hold))) return;
         h_->key_hold(h_->ctx);
-        return true;
     }
     void keyHoldEnd(bool deliver) const {
         if (has(offsetof(ms_host, key_hold_end))) h_->key_hold_end(h_->ctx, deliver ? 1 : 0);
     }
     // The core's open motion on a mapped window (see ms_host.window_open).
-    // False on a core without it, or when it didn't run.
-    bool windowOpen(uint64_t id) const { return has(offsetof(ms_host, window_open)) && h_->window_open(h_->ctx, id) != 0; }
-    bool nodePicture(ms_handle node, const ms_rect *picture, const ms_rect *clip, float clipRadius, uint32_t curve) const {
-        return has(offsetof(ms_host, node_picture)) && h_->node_picture(h_->ctx, node, picture, clip, clipRadius, curve) != 0;
+    void windowOpen(uint64_t id) const { if (has(offsetof(ms_host, window_open))) h_->window_open(h_->ctx, id); }
+    bool canNodePicture() const { return has(offsetof(ms_host, node_picture)); }
+    void nodePicture(ms_handle node, const ms_rect *picture, const ms_rect *clip, float clipRadius, uint32_t curve) const {
+        if (has(offsetof(ms_host, node_picture))) h_->node_picture(h_->ctx, node, picture, clip, clipRadius, curve);
     }
     // node_picture with fractions kept (whole px on an older core).
-    bool nodePictureF(ms_handle node, const ms_frect *picture, const ms_frect *clip, float clipRadius, uint32_t curve) const {
-        if (has(offsetof(ms_host, node_picture_f))) return h_->node_picture_f(h_->ctx, node, picture, clip, clipRadius, curve) != 0;
+    void nodePictureF(ms_handle node, const ms_frect *picture, const ms_frect *clip, float clipRadius, uint32_t curve) const {
+        if (has(offsetof(ms_host, node_picture_f))) return void(h_->node_picture_f(h_->ctx, node, picture, clip, clipRadius, curve));
         const ms_rect p = picture ? roundRect(*picture) : ms_rect{}, c = clip ? roundRect(*clip) : ms_rect{};
         return nodePicture(node, picture ? &p : nullptr, clip ? &c : nullptr, clipRadius, curve);
     }
@@ -445,13 +488,9 @@ public:
         std::string engine, appId, instanceId;
         explicit operator bool() const { return !engine.empty() || !appId.empty(); }
     };
-    Sandbox windowSandbox(uint64_t window) const {
+    static Sandbox sandboxOf(std::string_view text) {  // Window::sandbox
         Sandbox sb;
-        if (!has(offsetof(ms_host, window_sandbox))) return sb;
-        char buf[1024];
-        const uint32_t n = h_->window_sandbox(h_->ctx, window, buf, sizeof buf);
-        if (!n) return sb;
-        const std::string_view text(buf, n);
+        if (text.empty()) return sb;
         const size_t a = text.find('\n');
         const size_t b = a == std::string_view::npos ? a : text.find('\n', a + 1);
         sb.engine = std::string(text.substr(0, a));
@@ -460,44 +499,54 @@ public:
         if (sb.engine.empty() && sb.appId.empty()) sb.engine = "sandbox";
         return sb;
     }
+    // What a window's event tells beside ms_window's old fields; asked for on an older core.
+    struct WindowMore {
+        std::string sandbox, identifier;
+        int minW = 0, minH = 0;
+    };
+    WindowMore windowMore(const ms_window &w) const {
+        if (now()) return {std::string(sv(w.sandbox)), std::string(sv(w.identifier)), w.min_w, w.min_h};
+        WindowMore m;
+        char buf[1024];
+        if (has(offsetof(ms_host, window_sandbox))) m.sandbox.assign(buf, h_->window_sandbox(h_->ctx, w.id, buf, sizeof buf));
+        if (has(offsetof(ms_host, window_identifier))) m.identifier.assign(buf, std::min<size_t>(h_->window_identifier(h_->ctx, w.id, buf, sizeof buf), sizeof buf - 1));
+        if (has(offsetof(ms_host, window_min_size))) h_->window_min_size(h_->ctx, w.id, &m.minW, &m.minH);
+        return m;
+    }
     // Sandboxed clients see this proto global too (they don't by default): app-facing ones only.
-    bool globalSandboxed(ms_handle global, bool visible) const {
-        return has(offsetof(ms_host, proto_global_sandboxed)) && h_->proto_global_sandboxed(h_->ctx, global, visible ? 1u : 0u) != 0;
+    void globalSandboxed(ms_handle global, bool visible) const {
+        if (has(offsetof(ms_host, proto_global_sandboxed))) h_->proto_global_sandboxed(h_->ctx, global, visible ? 1u : 0u);
     }
     // A declared outline for a node's edge (node_edge_outline): n pieces (at most
     // MS_OUTLINE_PIECES_MAX, node px, one closed clockwise outline), `cut` the
     // neighbour's rounded box taken out of a covering node (nullptr: none), `bound`
     // what differs from the neighbour's own shape, `gap` px of content kept clear of
-    // the edge, flags MS_EDGE_COVER. n 0: none again. False on an older core.
-    bool nodeEdgeOutline(ms_handle node, const ms_outline_piece *pieces, uint32_t n, const ms_fshape *cut,
+    // the edge, flags MS_EDGE_COVER. n 0: none again.
+    void nodeEdgeOutline(ms_handle node, const ms_outline_piece *pieces, uint32_t n, const ms_fshape *cut,
                          const ms_frect &bound, float gap, uint32_t flags) const {
-        return has(offsetof(ms_host, node_edge_outline)) &&
-               h_->node_edge_outline(h_->ctx, node, pieces, n, cut, &bound, gap, flags) != 0;
+        if (has(offsetof(ms_host, node_edge_outline))) h_->node_edge_outline(h_->ctx, node, pieces, n, cut, &bound, gap, flags);
     }
     // node_edge_outline and frame_request are there (a declared outline can be driven frame by frame).
     bool canEdgeOutline() const { return has(offsetof(ms_host, node_edge_outline)) && has(offsetof(ms_host, frame_request)); }
     // nodeEdgeOutline() for a window's or a layer surface's item (its wl_surface handle), in the
-    // item's own px. False on an older core, or for anything else.
-    bool itemEdgeOutline(ms_handle item, const ms_outline_piece *pieces, uint32_t n, const ms_fshape *cut,
+    // item's own px. Nothing for anything else.
+    void itemEdgeOutline(ms_handle item, const ms_outline_piece *pieces, uint32_t n, const ms_fshape *cut,
                          const ms_frect &bound, float gap, uint32_t flags) const {
-        return has(offsetof(ms_host, item_edge_outline)) &&
-               h_->item_edge_outline(h_->ctx, item, pieces, n, cut, &bound, gap, flags) != 0;
+        if (has(offsetof(ms_host, item_edge_outline))) h_->item_edge_outline(h_->ctx, item, pieces, n, cut, &bound, gap, flags);
     }
     bool canItemEdgeOutline() const { return canEdgeOutline() && has(offsetof(ms_host, item_edge_outline)); }
     // Asks for onFrame() once, before the next frame is drawn (call it again from
-    // onFrame() to keep them coming). False on an older core.
-    bool frameRequest() const {
-        if (!has(offsetof(ms_host, frame_request))) return false;
+    // onFrame() to keep them coming).
+    void frameRequest() const {
+        if (!has(offsetof(ms_host, frame_request))) return;
         h_->frame_request(h_->ctx);
-        return true;
     }
     void motionTakeover(uint32_t mask) const {
         if (has(offsetof(ms_host, motion_takeover))) h_->motion_takeover(h_->ctx, mask);
     }
-    bool overviewScrub(float progress, bool done) const {
-        if (!has(offsetof(ms_host, overview_scrub))) return false;
+    void overviewScrub(float progress, bool done) const {
+        if (!has(offsetof(ms_host, overview_scrub))) return;
         h_->overview_scrub(h_->ctx, progress, done ? 1 : 0);
-        return true;
     }
     // Accounts (instant user switching): see plugin.h.
     uint32_t pidUid(uint32_t pid) const { return has(offsetof(ms_host, pid_uid)) ? h_->pid_uid(h_->ctx, pid) : 0xffffffffu; }
@@ -505,13 +554,13 @@ public:
     void ownerSet(uint32_t uid) const {
         if (has(offsetof(ms_host, owner_set))) h_->owner_set(h_->ctx, uid);
     }
-    uint32_t ownerGet() const { return has(offsetof(ms_host, owner_get)) ? h_->owner_get(h_->ctx) : 0xffffffffu; }
+    uint32_t ownerGet() const { return now() ? now()->owner : has(offsetof(ms_host, owner_get)) ? h_->owner_get(h_->ctx) : 0xffffffffu; }
     bool waylandListenFd(int fd) const { return has(offsetof(ms_host, wayland_listen_fd)) && h_->wayland_listen_fd(h_->ctx, fd) != 0; }
     ms_handle socketListenFd(int fd) const { return has(offsetof(ms_host, socket_listen_fd)) ? h_->socket_listen_fd(h_->ctx, fd) : 0; }
     void workspaceAxis(bool horizontal) const {
         if (has(offsetof(ms_host, workspace_axis))) h_->workspace_axis(h_->ctx, horizontal ? 1 : 0);
     }
-    bool pointerGrabBegin() const { return has(offsetof(ms_host, pointer_grab_begin)) && h_->pointer_grab_begin(h_->ctx) != 0; }
+    void pointerGrabBegin() const { if (has(offsetof(ms_host, pointer_grab_begin))) h_->pointer_grab_begin(h_->ctx); }
     void inputPopupPin(bool on) const {
         if (has(offsetof(ms_host, input_popup_pin))) h_->input_popup_pin(h_->ctx, on ? 1 : 0);
     }
@@ -521,54 +570,76 @@ public:
     void inputConfig(const ms_input_config &c) const {
         if (has(offsetof(ms_host, input_config))) h_->input_config(h_->ctx, &c);
     }
-    // Sticky modifiers, double taps and the Caps Lock key (plugin.h ms_key_modes). False on an older core.
-    bool keyModes(const ms_key_modes &m) const {
-        if (!has(offsetof(ms_host, key_modes))) return false;
+    // Sticky modifiers, double taps and the Caps Lock key (plugin.h ms_key_modes).
+    void keyModes(const ms_key_modes &m) const {
+        if (!has(offsetof(ms_host, key_modes))) return;
         h_->key_modes(h_->ctx, &m);
-        return true;
     }
     bool canKeyModes() const { return has(offsetof(ms_host, key_modes)); }
     // Screen capture by clients (plugin.h capture_clients): one executable path a line, '?' first
-    // for grant-only. False on an older core (which lets every unsandboxed client capture).
-    bool captureClients(const std::string &exes) const {
-        if (!has(offsetof(ms_host, capture_clients))) return false;
+    // for grant-only. An older core lets every unsandboxed client capture.
+    bool canCaptureClients() const { return has(offsetof(ms_host, capture_clients)); }
+    void captureClients(const std::string &exes) const {
+        if (!has(offsetof(ms_host, capture_clients))) return;
         h_->capture_clients(h_->ctx, exes.c_str());
-        return true;
     }
     void captureGrant(uint32_t pid, uint32_t kind, uint64_t id, bool on) const {
         if (has(offsetof(ms_host, capture_grant))) h_->capture_grant(h_->ctx, pid, kind, id, on ? 1 : 0);
     }
-    // A window's ext-foreign-toplevel identifier ("" if none, or an older core).
-    std::string windowIdentifier(uint64_t window) const {
-        if (!has(offsetof(ms_host, window_identifier))) return {};
-        char buf[256];
-        const uint32_t n = h_->window_identifier(h_->ctx, window, buf, sizeof buf);
-        return n && n < sizeof buf ? std::string(buf, n) : std::string();
+    void setKeymap(const ms_keymap &km) const {
+        if (!has(offsetof(ms_host, set_keymap))) return;
+        h_->set_keymap(h_->ctx, &km);
     }
-    bool setKeymap(const ms_keymap &km) const {
-        if (!has(offsetof(ms_host, set_keymap))) return false;
-        return h_->set_keymap(h_->ctx, &km) != 0;
-    }
-    bool setKeymap(std::string_view layout, std::string_view variant = {}, std::string_view options = {},
+    void setKeymap(std::string_view layout, std::string_view variant = {}, std::string_view options = {},
                    std::string_view keymapText = {}) const {
         const ms_keymap km{ms(layout), ms(variant), ms(options), ms(keymapText)};
         return setKeymap(km);
     }
     // Remote desktop (plugin.h remote_input): one event of a session the person allowed. False if
     // refused (locked) or on an older core.
-    bool remoteInput(uint32_t kind, uint32_t code = 0, bool pressed = false, double x = 0, double y = 0) const {
-        if (!has(offsetof(ms_host, remote_input))) return false;
+    void remoteInput(uint32_t kind, uint32_t code = 0, bool pressed = false, double x = 0, double y = 0) const {
+        if (!has(offsetof(ms_host, remote_input))) return;
         const ms_remote_input ev{kind, code, pressed ? 1u : 0u, 0, x, y};
-        return h_->remote_input(h_->ctx, &ev) != 0;
+        h_->remote_input(h_->ctx, &ev);
     }
     bool canRemoteInput() const { return has(offsetof(ms_host, remote_input_now)); }
     // The input hook running now is a remote session's event: no prompt takes it as an answer.
-    bool remoteInputNow() const { return has(offsetof(ms_host, remote_input_now)) && h_->remote_input_now(h_->ctx) != 0; }
+    bool remoteInputNow() const { return now() ? now()->remote_input != 0 : has(offsetof(ms_host, remote_input_now)) && h_->remote_input_now(h_->ctx) != 0; }
     // The pointer to (x, y) (main px, as onPointer's), right after this hook. False if refused
     // (locked) or on an older core.
-    bool pointerWarp(double x, double y) const { return has(offsetof(ms_host, pointer_warp)) && h_->pointer_warp(h_->ctx, x, y) != 0; }
+    void pointerWarp(double x, double y) const { if (has(offsetof(ms_host, pointer_warp))) h_->pointer_warp(h_->ctx, x, y); }
     // The core tells of subsurfaces' commits (onWindowContent): it came with pointer_warp.
     bool tellsWindowContent() const { return has(offsetof(ms_host, pointer_warp)); }
+
+    // A window out of every screen capture, or back in (plugin.h window_capture_hide). False: no
+    // such window, or an older core.
+    bool canCaptureHide() const { return has(offsetof(ms_host, window_capture_hide)); }
+    void captureHide(uint64_t win, bool on) const { if (canCaptureHide()) h_->window_capture_hide(h_->ctx, win, on ? 1 : 0); }
+    // Input for the plugin's own cards alone (plugin.h secure_input: MS_SECURE_KEYS | _POINTER; 0: over).
+    void secureInput(uint32_t mask) const {
+        if (has(offsetof(ms_host, secure_input))) h_->secure_input(h_->ctx, mask);
+    }
+    // A test run (plugin.h test_input). False on an older core, too.
+    bool testInput() const { return now() ? now()->test_input != 0 : has(offsetof(ms_host, test_input)) && h_->test_input(h_->ctx) != 0; }
+    // Every pop-up of the window closed, as by a click outside (plugin.h window_popups_dismiss).
+    bool canPopupsDismiss() const { return has(offsetof(ms_host, window_popups_dismiss)); }
+    // Whether it has any open (true if that isn't known: only the focused window's is told).
+    bool popupsOpen(uint64_t win) const { return now() && now()->popups_of == win ? now()->popups > 0 : canPopupsDismiss(); }
+    void popupsDismiss(uint64_t win) const { if (canPopupsDismiss()) h_->window_popups_dismiss(h_->ctx, win); }
+    // A drag and drop is going on, anyone's (plugin.h dnd_active; its changes: onDndChanged).
+    // The compositor's process, which isn't this one when the plugin runs in its own (apart()).
+    uint32_t corePid() const { return now() && now()->size >= sizeof(ms_now) && now()->core_pid ? now()->core_pid : uint32_t(::getpid()); }
+    bool apart() const { return now() && now()->size >= sizeof(ms_now) && now()->apart != 0; }
+    bool dndActive() const { return now() ? now()->dnd_active != 0 : has(offsetof(ms_host, dnd_active)) && h_->dnd_active(h_->ctx) != 0; }
+    // How the bars' glass sees a surface or a node (plugin.h glass_view); the glass's sigma, physical px.
+    bool canGlassView() const { return has(offsetof(ms_host, glass_view)); }
+    float glassView(ms_handle item, uint32_t view, ms_handle of = 0, float reach = 0.f) const {
+        return canGlassView() ? h_->glass_view(h_->ctx, item, view, of, reach) : 0.f;
+    }
+    // `item` stands where `from` was: its glass goes on from that one's (plugin.h glass_from).
+    void glassFrom(ms_handle item, ms_handle from) const {
+        if (item && from && has(offsetof(ms_host, glass_from))) h_->glass_from(h_->ctx, item, from);
+    }
     // Scroll capture (ms_host.window_damage / window_read / window_scroll).
     bool hasWindowProbe() const { return has(offsetof(ms_host, window_scroll)); }
     // Rects redrawn since the last call (the first starts watching); -1: no window.
@@ -608,19 +679,23 @@ public:
     void camera(float position, float zoom = 1.f, bool follow = false) const {
         if (has(offsetof(ms_host, camera_set))) h_->camera_set(h_->ctx, position, zoom, 0, follow ? 1 : 0);
     }
+    // The next camera() is for a swipe's fingers there: the core goes on with them (see plugin.h).
+    uint64_t gpuTime() const { return has(offsetof(ms_host, gpu_time)) ? h_->gpu_time(h_->ctx) : 0; }
+    void cameraFollow(const ms_camera_follow &f) const {
+        if (has(offsetof(ms_host, camera_follow))) h_->camera_follow(h_->ctx, &f);
+    }
     // The camera's strip (see ms_camera_params); nullptr: the core's.
-    // False on a core without it.
-    bool cameraParams(const ms_camera_params *p) const {
-        if (!has(offsetof(ms_host, camera_params))) return false;
+    bool canCameraParams() const { return has(offsetof(ms_host, camera_params)); }
+    void cameraParams(const ms_camera_params *p) const {
+        if (!has(offsetof(ms_host, camera_params))) return;
         h_->camera_params(h_->ctx, p);
-        return true;
     }
     // The surface the pointer is on, 0 if none (or a core that can't say).
-    ms_handle pointerFocus() const { return has(offsetof(ms_host, pointer_focus)) ? h_->pointer_focus(h_->ctx) : 0; }
+    ms_handle pointerFocus() const { return now() ? now()->pointer_focus : has(offsetof(ms_host, pointer_focus)) ? h_->pointer_focus(h_->ctx) : 0; }
     bool canPointerFocus() const { return has(offsetof(ms_host, pointer_focus)); }
     // A SNAPSHOT node's picture from w x h premultiplied RGBA bytes (R first).
-    bool nodePixels(ms_handle node, int32_t w, int32_t h, const uint8_t *rgba) const {
-        return has(offsetof(ms_host, node_pixels)) && h_->node_pixels(h_->ctx, node, w, h, rgba) != 0;
+    void nodePixels(ms_handle node, int32_t w, int32_t h, const uint8_t *rgba) const {
+        if (has(offsetof(ms_host, node_pixels))) h_->node_pixels(h_->ctx, node, w, h, rgba);
     }
     bool canNodePixels() const { return has(offsetof(ms_host, node_pixels)); }
     // Room for `open` (0..1) of a workspace in the strip before workspace
@@ -631,13 +706,13 @@ public:
     bool canStripSlot() const { return has(offsetof(ms_host, strip_slot)); }
     // A surface's glass and rim faded to `opacity` on `curve`, shadow and
     // content kept (see ms_host.item_fx_opacity); < 0: off.
-    bool itemFxOpacity(ms_handle surface, float opacity, uint32_t curve = MS_CURVE_WINDOW_FADE) const {
-        return has(offsetof(ms_host, item_fx_opacity)) && h_->item_fx_opacity(h_->ctx, surface, opacity, curve) != 0;
+    void itemFxOpacity(ms_handle surface, float opacity, uint32_t curve = MS_CURVE_WINDOW_FADE) const {
+        if (has(offsetof(ms_host, item_fx_opacity))) h_->item_fx_opacity(h_->ctx, surface, opacity, curve);
     }
     // A node drawn in an item's own px, z an offset from its (see
     // ms_host.node_attach); surface 0 detaches.
-    bool nodeAttach(ms_handle node, ms_handle surface) const {
-        return has(offsetof(ms_host, node_attach)) && h_->node_attach(h_->ctx, node, surface) != 0;
+    void nodeAttach(ms_handle node, ms_handle surface) const {
+        if (has(offsetof(ms_host, node_attach))) h_->node_attach(h_->ctx, node, surface);
     }
     bool canNodeAttach() const { return has(offsetof(ms_host, node_attach)); }
     // Every output's hardware gamma LUT: r, g, b of n entries each, in that
@@ -645,42 +720,36 @@ public:
     // took it, -1 on a core without it.
     // Adaptive brightness's shroud as a colour transform (see
     // ms_host.shroud_set): a full one's transmission, the default cover.
-    // False on a core without it.
-    bool shroudSet(float transmission, float defaultCover) const {
-        if (!has(offsetof(ms_host, shroud_set))) return false;
+    void shroudSet(float transmission, float defaultCover) const {
+        if (!has(offsetof(ms_host, shroud_set))) return;
         h_->shroud_set(h_->ctx, transmission, defaultCover);
-        return true;
     }
     // A window's, layer's or node's cover (< 0: the default).
-    bool itemShroud(ms_handle item, float cover) const {
-        return has(offsetof(ms_host, item_shroud)) && h_->item_shroud(h_->ctx, item, cover) != 0;
+    void itemShroud(ms_handle item, float cover) const {
+        if (has(offsetof(ms_host, item_shroud))) h_->item_shroud(h_->ctx, item, cover);
     }
     // Idle inhibited (a client's idle-inhibit object or the plugin's own);
     // false on a core without it.
-    bool idleInhibited() const {
-        return has(offsetof(ms_host, idle_inhibited)) && h_->idle_inhibited(h_->ctx) != 0;
-    }
-    bool sessionLocked() const {
-        return has(offsetof(ms_host, session_locked)) && h_->session_locked(h_->ctx) != 0;
-    }
+    bool idleInhibited() const { return now() ? now()->idle_inhibited != 0 : has(offsetof(ms_host, idle_inhibited)) && h_->idle_inhibited(h_->ctx) != 0; }
+    bool sessionLocked() const { return now() ? now()->locked != 0 : has(offsetof(ms_host, session_locked)) && h_->session_locked(h_->ctx) != 0; }
     // Canvases (see ms_host.canvas_size): a CANVAS node's texture size in
     // px (opaque: every pixel covered at alpha 1); canvas_paint() paints it
-    // whole before the next frame. False on a core without canvases.
-    bool canvasSize(ms_handle node, int32_t w, int32_t h, bool opaque = false) const {
-        return has(offsetof(ms_host, gl_make_current)) && h_->canvas_size(h_->ctx, node, w, h, opaque ? 1u : 0u) != 0;
+    // whole before the next frame.
+    void canvasSize(ms_handle node, int32_t w, int32_t h, bool opaque = false) const {
+        if (has(offsetof(ms_host, gl_make_current))) h_->canvas_size(h_->ctx, node, w, h, opaque ? 1u : 0u);
     }
     // Part of a canvas (texture px) to repaint before the next frame.
-    bool canvasDamage(ms_handle node, const ms_rect &r) const {
-        return has(offsetof(ms_host, gl_make_current)) && h_->canvas_damage(h_->ctx, node, &r) != 0;
+    void canvasDamage(ms_handle node, const ms_rect &r) const {
+        if (has(offsetof(ms_host, gl_make_current))) h_->canvas_damage(h_->ctx, node, &r);
     }
     // All of it.
-    bool canvasDamage(ms_handle node) const {
-        return has(offsetof(ms_host, gl_make_current)) && h_->canvas_damage(h_->ctx, node, nullptr) != 0;
+    void canvasDamage(ms_handle node) const {
+        if (has(offsetof(ms_host, gl_make_current))) h_->canvas_damage(h_->ctx, node, nullptr);
     }
     // Hard damage (actual layout / file / widget bounds change): signals the core to re-capture into desktop blur.
-    bool canvasHardDamage(ms_handle node) const {
+    void canvasHardDamage(ms_handle node) const {
         const ms_rect r{0, 0, -1, -1};
-        return has(offsetof(ms_host, gl_make_current)) && h_->canvas_damage(h_->ctx, node, &r) != 0;
+        if (has(offsetof(ms_host, gl_make_current))) h_->canvas_damage(h_->ctx, node, &r);
     }
     // A GL function of the core's context (for Skia's GrGLInterface).
     void *glProc(const char *name) const {
@@ -693,19 +762,19 @@ public:
     }
     bool canCanvas() const { return has(offsetof(ms_host, gl_make_current)); }
     // A VIEW node (MS_NODE_VIEW) showing `crop` (texture px) of CANVAS `source`, live; `source` 0: nothing.
-    bool nodeView(ms_handle node, ms_handle source, const ms_rect &crop) const {
-        return has(offsetof(ms_host, node_view)) && h_->node_view(h_->ctx, node, source, &crop) != 0;
+    void nodeView(ms_handle node, ms_handle source, const ms_rect &crop) const {
+        if (has(offsetof(ms_host, node_view))) h_->node_view(h_->ctx, node, source, &crop);
     }
     bool canView() const { return has(offsetof(ms_host, node_view)); }
     // A node's own edge bloom (strength 0-3, reach 1-16 px) springing there on `curve`; strength < 0: the global look.
-    bool nodeBloom(ms_handle node, float strength, float reachPx, uint32_t curve = MS_CURVE_DEFAULT) const {
-        return has(offsetof(ms_host, node_bloom)) && h_->node_bloom(h_->ctx, node, strength, reachPx, curve) != 0;
+    void nodeBloom(ms_handle node, float strength, float reachPx, uint32_t curve = MS_CURVE_DEFAULT) const {
+        if (has(offsetof(ms_host, node_bloom))) h_->node_bloom(h_->ctx, node, strength, reachPx, curve);
     }
     bool canBloom() const { return has(offsetof(ms_host, node_bloom)); }
     // Stretches of a node's edge another surface or the screen carries on from (ms_host.
-    // node_fused_edges; none: the core's own guesses). False on an older core.
-    bool nodeFusedEdges(ms_handle node, const ms_fused_span *spans, uint32_t n) const {
-        return has(offsetof(ms_host, node_fused_edges)) && h_->node_fused_edges(h_->ctx, node, spans, n) != 0;
+    // node_fused_edges; none: the core's own guesses).
+    void nodeFusedEdges(ms_handle node, const ms_fused_span *spans, uint32_t n) const {
+        if (has(offsetof(ms_host, node_fused_edges))) h_->node_fused_edges(h_->ctx, node, spans, n);
     }
     // The keyboard's repeat (keys a second, ms before the first); false on a core without it,
     // which sends no onKeyUp() either (a plugin must not repeat a key it can't see let go).
@@ -713,14 +782,14 @@ public:
     struct DndItem {
         std::string mime, data;
     };
-    bool dndStart(const std::vector<DndItem> &items, uint32_t actions = MS_DND_COPY) const {
-        if (!has(offsetof(ms_host, dnd_start))) return false;
+    void dndStart(const std::vector<DndItem> &items, uint32_t actions = MS_DND_COPY) const {
+        if (!has(offsetof(ms_host, dnd_start))) return;
         std::vector<ms_dnd_item> v;
         for (const DndItem &i : items) v.push_back({ms(i.mime), i.data.data(), i.data.size()});
-        return h_->dnd_start(h_->ctx, v.data(), uint32_t(v.size()), actions) != 0;
+        h_->dnd_start(h_->ctx, v.data(), uint32_t(v.size()), actions);
     }
     // The node takes drags (onDndOver, onDndDrop).
-    bool nodeDrop(ms_handle node, bool on) const { return has(offsetof(ms_host, node_drop)) && h_->node_drop(h_->ctx, node, on ? 1 : 0) != 0; }
+    void nodeDrop(ms_handle node, bool on) const { if (has(offsetof(ms_host, node_drop))) h_->node_drop(h_->ctx, node, on ? 1 : 0); }
     bool canDnd() const { return has(offsetof(ms_host, node_drop)); }
     // The primary output's picture (region logical px, nullptr: all of it)
     // after its next frame: onOutputCaptured(request, cap). 0 if refused.
@@ -731,31 +800,40 @@ public:
     // Recording (plugin.h record_start): the frames' size for a region, the encoder
     // spawned with them on its stdin (a process handle), and its end.
     bool recordSize(const ms_rect *region, int32_t &w, int32_t &h) const {
-        return has(offsetof(ms_host, record_stop)) && h_->record_size(h_->ctx, region, &w, &h) != 0;
+        const ms_now *t = now();
+        if (!t) return has(offsetof(ms_host, record_stop)) && h_->record_size(h_->ctx, region, &w, &h) != 0;
+        w = t->output_px_w, h = t->output_px_h;
+        if (region) {
+            const auto px = [&](int32_t v, int32_t most) { return std::clamp(int32_t(std::lround(v * t->output_scale)), 0, most); };
+            const int32_t x0 = px(region->x, w), y0 = px(region->y, h);
+            w = px(region->x + region->w, w) - x0, h = px(region->y + region->h, h) - y0;
+        }
+        return w > 0 && h > 0;
     }
     ms_handle recordStart(const ms_rect *region, bool cursor, uint32_t fps, std::string_view command, std::string_view tag = {}) const {
-        return has(offsetof(ms_host, record_stop)) ? h_->record_start(h_->ctx, region, cursor ? MS_CAPTURE_CURSOR : 0, fps, ms(command), ms(tag)) : 0;
+        if (!has(offsetof(ms_host, record_stop))) return 0;
+        const ms_handle own = pick();
+        const ms_handle h = h_->record_start(h_->ctx, region, cursor ? MS_CAPTURE_CURSOR : 0, fps, ms(command), ms(tag));
+        return own ? own : h;
     }
-    bool recordStop(ms_handle recording) const { return has(offsetof(ms_host, record_stop)) && h_->record_stop(h_->ctx, recording) != 0; }
+    void recordStop(ms_handle recording) const { if (has(offsetof(ms_host, record_stop))) h_->record_stop(h_->ctx, recording); }
     bool canRecord() const { return has(offsetof(ms_host, record_stop)); }
     // The character the key being handled in key() types, layout and modifiers applied
     // (Shift+8: '*'); 0: nothing, outside key(), or a core without it.
-    uint32_t keyChar() const { return has(offsetof(ms_host, key_char)) ? h_->key_char(h_->ctx) : 0; }
-    // The wallpaper the core draws under the desktop ("" built-in); false on a core without it.
-    bool wallpaperSet(std::string_view path) const {
-        if (!has(offsetof(ms_host, wallpaper_set))) return false;
+    uint32_t keyChar() const { return now() ? now()->key_char : has(offsetof(ms_host, key_char)) ? h_->key_char(h_->ctx) : 0; }
+    // The wallpaper the core draws under the desktop ("" built-in).
+    void wallpaperSet(std::string_view path) const {
+        if (!has(offsetof(ms_host, wallpaper_set))) return;
         h_->wallpaper_set(h_->ctx, ms(path));
-        return true;
     }
     // The node catching the pointer where it is (0: a surface or nothing gets it).
-    ms_handle pointerNode() const { return has(offsetof(ms_host, pointer_node)) ? h_->pointer_node(h_->ctx) : 0; }
+    ms_handle pointerNode() const { return now() ? now()->pointer_node : has(offsetof(ms_host, pointer_node)) ? h_->pointer_node(h_->ctx) : 0; }
     bool canPointerNode() const { return has(offsetof(ms_host, pointer_node)); }
-    // No pointer picture while hidden (it still moves and clicks); false on a core without it.
+    // No pointer picture while hidden (it still moves and clicks).
     // The flag outlives a reload: clear it in onUnload().
-    bool cursorHide(bool hidden) const {
-        if (!has(offsetof(ms_host, cursor_hide))) return false;
+    void cursorHide(bool hidden) const {
+        if (!has(offsetof(ms_host, cursor_hide))) return;
         h_->cursor_hide(h_->ctx, hidden ? 1u : 0u);
-        return true;
     }
     // A SNAPSHOT node's picture as the core's GL texture (borrowed; canvas_paint only).
     bool nodeTexture(ms_handle node, ms_texture &out) const {
@@ -763,28 +841,29 @@ public:
     }
     bool canNodeTexture() const { return has(offsetof(ms_host, node_texture)); }
     // Sets the seat's clipboard selection with one or more MIME types (empty clears it).
-    bool clipboardSet(const std::vector<DndItem> &items) const {
-        if (!has(offsetof(ms_host, clipboard_set))) return false;
+    bool canClipboardSet() const { return has(offsetof(ms_host, clipboard_set)); }
+    void clipboardSet(const std::vector<DndItem> &items) const {
+        if (!has(offsetof(ms_host, clipboard_set))) return;
         std::vector<ms_dnd_item> v;
         v.reserve(items.size());
         for (const DndItem &i : items) v.push_back({ms(i.mime), i.data.data(), i.data.size()});
-        return h_->clipboard_set(h_->ctx, v.empty() ? nullptr : v.data(), uint32_t(v.size())) != 0;
+        h_->clipboard_set(h_->ctx, v.empty() ? nullptr : v.data(), uint32_t(v.size()));
     }
-    bool canClipboardSet() const { return has(offsetof(ms_host, clipboard_set)); }
     // A compose canvas (see ms_host.canvas_backdrop): the plugin draws it whole, from what is
     // under `extent` (texture px) and `margin` px round it; onCanvasPaint() then records
-    // (MS_CANVAS_RECORD) and onCanvasCompose() draws. False on a core without it.
-    bool canvasBackdrop(ms_handle node, const ms_rect &extent, int32_t margin) const {
-        return has(offsetof(ms_host, canvas_backdrop)) && h_->canvas_backdrop(h_->ctx, node, &extent, margin) != 0;
+    // (MS_CANVAS_RECORD) and onCanvasCompose() draws.
+    void canvasBackdrop(ms_handle node, const ms_rect &extent, int32_t margin) const {
+        if (has(offsetof(ms_host, canvas_backdrop))) h_->canvas_backdrop(h_->ctx, node, &extent, margin);
     }
     // An ordinary canvas again.
-    bool canvasBackdropOff(ms_handle node) const {
-        return has(offsetof(ms_host, canvas_backdrop)) && h_->canvas_backdrop(h_->ctx, node, nullptr, 0) != 0;
+    void canvasBackdropOff(ms_handle node) const {
+        if (has(offsetof(ms_host, canvas_backdrop))) h_->canvas_backdrop(h_->ctx, node, nullptr, 0);
     }
     bool canCanvasCompose() const { return has(offsetof(ms_host, canvas_backdrop)); }
     bool keyRepeat(int32_t &rate, int32_t &delay) const {
         if (!has(offsetof(ms_host, key_repeat))) return false;
-        h_->key_repeat(h_->ctx, &rate, &delay);
+        if (const ms_now *t = now()) rate = t->repeat_rate, delay = t->repeat_delay;
+        else h_->key_repeat(h_->ctx, &rate, &delay);
         return true;
     }
     // onFdReady() while `fd` is readable (events & 1) / writable (& 2),
@@ -797,22 +876,27 @@ public:
         if (watch && has(offsetof(ms_host, fd_unwatch))) h_->fd_unwatch(h_->ctx, watch);
     }
     // An icon file rasterized by the core (premultiplied RGBA8, size x size,
-    // centred); false on an older core or an unreadable file.
+    // centred).
     bool iconRgba(std::string_view path, int32_t size, uint8_t *out) const {
         return has(offsetof(ms_host, icon_rgba)) && h_->icon_rgba(h_->ctx, ms(path), size, out) != 0;
     }
     // ms_window.parent exists (the core that has it also has session_locked()).
     bool windowParentValid() const { return has(offsetof(ms_host, session_locked)); }
     bool canShroud() const { return has(offsetof(ms_host, item_shroud)); }
-    int outputGamma(const std::vector<uint16_t> &ramp) const {
-        if (!has(offsetof(ms_host, output_gamma))) return -1;
-        return h_->output_gamma(h_->ctx, ramp.empty() ? nullptr : ramp.data(), static_cast<uint32_t>(ramp.size() / 3));
+    void outputGamma(const std::vector<uint16_t> &ramp) const {
+        if (!has(offsetof(ms_host, output_gamma))) return;
+        h_->output_gamma(h_->ctx, ramp.empty() ? nullptr : ramp.data(), static_cast<uint32_t>(ramp.size() / 3));
     }
 
     // Nodes (see Node).
-    ms_handle nodeCreate(uint32_t kind) const { return has(offsetof(ms_host, node_create)) ? h_->node_create(h_->ctx, kind) : 0; }
-    bool nodeSet(ms_handle node, Node n) const {
-        if (!has(offsetof(ms_host, node_set))) return false;
+    ms_handle nodeCreate(uint32_t kind) const {
+        if (!has(offsetof(ms_host, node_create))) return 0;
+        const ms_handle own = pick();
+        const ms_handle h = h_->node_create(h_->ctx, kind);
+        return own ? own : h;
+    }
+    void nodeSet(ms_handle node, Node n) const {
+        if (!has(offsetof(ms_host, node_set))) return;
         n.raw.icon = ms(n.iconBuf);
         const bool rectF = n.exact && has(offsetof(ms_host, node_rect_f));
         const bool shapesF = n.exactShapes && has(offsetof(ms_host, node_shapes_f));
@@ -823,24 +907,41 @@ public:
         // The rect and the shapes with their fractions, after the rest.
         if (rectF) n.raw.set &= ~uint32_t(MS_NODE_SET_RECT);
         if (shapesF) n.raw.set &= ~uint32_t(MS_NODE_SET_SHAPES);
-        if ((n.raw.set || (!rectF && !shapesF)) && !h_->node_set(h_->ctx, node, &n.raw)) return false;
-        if (rectF && !h_->node_rect_f(h_->ctx, node, &n.frect, n.raw.curve, n.raw.firm)) return false;
-        if (shapesF && !h_->node_shapes_f(h_->ctx, node, n.fshapes.data(), static_cast<uint32_t>(n.fshapes.size()))) return false;
-        return true;
+        if (n.raw.set || (!rectF && !shapesF)) h_->node_set(h_->ctx, node, &n.raw);
+        if (rectF) h_->node_rect_f(h_->ctx, node, &n.frect, n.raw.curve, n.raw.firm);
+        if (shapesF) h_->node_shapes_f(h_->ctx, node, n.fshapes.data(), static_cast<uint32_t>(n.fshapes.size()));
+    }
+    // The node's next rect is for the pointer at (x, y): it goes on with it by itself (see plugin.h).
+    bool canFollow() const { return has(offsetof(ms_host, node_follow)); }
+    void nodeFollow(ms_handle node, double x, double y) const {
+        if (node && has(offsetof(ms_host, node_follow))) h_->node_follow(h_->ctx, node, x, y);
     }
     // An item's shape (see plugin.h); shape nullptr: the whole item.
-    bool nodeSnapshot(ms_handle node, ms_handle surface, const ms_rect *crop = nullptr) const {
-        return has(offsetof(ms_host, node_snapshot)) && h_->node_snapshot(h_->ctx, node, surface, crop) != 0;
+    void nodeSnapshot(ms_handle node, ms_handle surface, const ms_rect *crop = nullptr) const {
+        if (has(offsetof(ms_host, node_snapshot))) h_->node_snapshot(h_->ctx, node, surface, crop);
     }
-    // The space under an output-local point at the camera now (see plugin.h).
+    // The workspace under an output-local point as the strip is drawn now, and where in it.
     bool spaceAt(double x, double y, uint32_t &space, double &lx, double &ly) const {
-        return has(offsetof(ms_host, space_at)) && h_->space_at(h_->ctx, x, y, &space, &lx, &ly) != 0;
+        const ms_now *t = now();
+        if (!t) return has(offsetof(ms_host, space_at)) && h_->space_at(h_->ctx, x, y, &space, &lx, &ly) != 0;
+        const ms_strip_now &s = t->strip;
+        const float z = std::max(s.zoom, 0.01f);
+        const auto slot = [&](uint32_t ws, uint32_t before, float open) { return !before ? 0.f : (ws >= before ? .5f : -.5f) * open * s.step; };
+        for (uint32_t ws = 0; ws < s.count; ++ws) {
+            const float along = (float(ws) - s.camera) * s.step + slot(ws, s.slot_before, s.slot) + slot(ws, s.slot_closing_before, s.slot_closing);
+            const float left = s.pivot_x * (1.f - s.zoom) + (s.horizontal ? along : 0.f), top = s.pivot_y * (1.f - s.zoom) + (s.horizontal ? 0.f : along);
+            const float px = float(x) - left, py = float(y) - top;
+            if (px < 0.f || py < 0.f || px >= s.w * s.zoom || py >= s.h * s.zoom) continue;
+            space = ws, lx = px / z, ly = py / z;
+            return true;
+        }
+        return false;
     }
     void pointerGrabEnd() const {
         if (has(offsetof(ms_host, pointer_grab_end))) h_->pointer_grab_end(h_->ctx);
     }
-    bool itemShape(ms_handle surface, const ms_rect *shape, float radius, float shadowStrength = 1.f) const {
-        return has(offsetof(ms_host, item_shape)) && h_->item_shape(h_->ctx, surface, shape, radius, shadowStrength) != 0;
+    void itemShape(ms_handle surface, const ms_rect *shape, float radius, float shadowStrength = 1.f) const {
+        if (has(offsetof(ms_host, item_shape))) h_->item_shape(h_->ctx, surface, shape, radius, shadowStrength);
     }
     void nodeDestroy(ms_handle node) const {
         if (has(offsetof(ms_host, node_destroy))) h_->node_destroy(h_->ctx, node);
@@ -849,6 +950,24 @@ public:
 private:
     // The core knows this function (its ms_host reaches past it).
     bool has(size_t offset) const { return h_->size >= offset + sizeof(void *); }
+
+    // What holds now, brought up to date by the core before each hook; null on an older core.
+    const ms_now *now() const {
+        static const ms_now *record = nullptr;
+        if (!record && has(offsetof(ms_host, now))) record = h_->now(h_->ctx);
+        return record;
+    }
+
+    // This side's own number for what the next call makes (ms_host.handle_next), so nothing waits
+    // for the core's answer. It starts from the core's clock: above all of an earlier version's,
+    // which can't have made 16384 things every millisecond. 0 on an older core.
+    ms_handle pick() const {
+        if (!has(offsetof(ms_host, handle_next))) return 0;
+        static ms_handle last = 0;  // (one for every copy of the Host)
+        if (!last) last = MS_HANDLE_PICKED + (h_->time_ms(h_->ctx) << 14);
+        h_->handle_next(h_->ctx, ++last);
+        return last;
+    }
 
     const ms_host *h_;
 };
@@ -861,6 +980,9 @@ struct Window {
     ms_rect rect{};
     uint64_t parent = 0;  // the window this is a child of (a dialog), 0 if none; needs Host::windowParentValid()
     uint32_t output = 0;  // the extra output it is on (OutputInfo::id; rect in its px), 0: the main one's workspaces
+    std::string sandbox;     // empty: not sandboxed (Host::sandboxOf)
+    std::string identifier;  // its ext-foreign-toplevel-list one, empty: none yet
+    int minW = 0, minH = 0;  // its client's own smallest size, 0 along an axis without one
     bool focused() const { return flags & MS_WIN_FOCUSED; }
     bool minimized() const { return flags & MS_WIN_MINIMIZED; }
     bool floating() const { return flags & MS_WIN_FLOATING; }
@@ -869,6 +991,7 @@ struct Window {
     bool fullscreen() const { return flags & MS_WIN_FULLSCREEN; }
     bool mapped() const { return flags & MS_WIN_MAPPED; }
     bool keysInhibit() const { return flags & MS_WIN_KEYS_INHIBIT; }      // holds the keyboard (shortcuts inhibit)
+    bool captureHidden() const { return flags & MS_WIN_CAPTURE_HIDDEN; }  // left out of screen captures
     bool pointerLocked() const { return flags & MS_WIN_POINTER_LOCKED; }  // its pointer is locked (mouse look)
 };
 
@@ -953,6 +1076,11 @@ public:
     virtual void onCamera(float /*position*/, float /*zoom*/, bool /*settled*/) {}
     // The release of a key onKey() let through (it reaches the client anyway).
     virtual void onKeyRelease(uint32_t /*keysym*/, uint32_t /*mods*/) {}
+    // A press none of Host::keyRules() names: it went on to the core's bindings and the client.
+    virtual void onKeyPassed(uint32_t /*keysym*/, uint32_t /*mods*/) {}
+    // After any of the hooks here, and before a key's answer: the place to say what changed about
+    // Host::keyRules(). Often: it must cost nothing when nothing changed.
+    virtual void onHookDone() {}
     // Input happened, locked or not (module `activity`, ≤ every 200 ms).
     virtual void onActivity() {}
     // A scroll before any client (see ms_module.axis): true takes it.
@@ -996,8 +1124,17 @@ public:
     virtual void onDndDrop(ms_handle /*node*/, double /*x*/, double /*y*/, std::string_view /*mime*/, std::string_view /*data*/, uint32_t /*action*/,
                            bool /*own*/) {}
     virtual void onDndEnd(bool /*dropped*/, uint32_t /*action*/) {}
+    // Any drag and drop began or was let go, a client's too (ms_module.dnd_changed).
+    virtual void onDndChanged(bool /*active*/) {}
+    // Ours is on screen now, or somebody else's (ms_module.desk_shown; only where several people can be signed in).
+    // Starts with "on screen"; what is the machine's (its lights, its monitors) is not ours while away.
+    virtual void onDeskShown(bool /*on*/) {}
+    // What became of a windowPing() (see it).
+    virtual void onWindowPinged(uint64_t /*window*/, int64_t /*waited*/) {}
     // An outputCapture() answered: cap (nullptr: it failed). Its fd is the
     // plugin's: close it (this default does).
+    // A frame shows what was last painted into this canvas: only in a process of its own, and not from one older than this.
+    virtual void onCanvasShown(ms_handle /*node*/) {}
     virtual void onOutputCaptured(ms_handle /*request*/, const ms_capture *cap) {
         if (cap && cap->fd >= 0) ::close(cap->fd);
     }
@@ -1006,6 +1143,8 @@ public:
     virtual void onWindowIcon(uint64_t /*window*/, std::string_view /*name*/, const uint8_t * /*rgba*/, int /*size*/) {}
     // A window asks to be activated with a good token (`kind`: MS_ACTIVATION_INPUT or
     // MS_ACTIVATION_LAUNCH): true for the core to bring it up and focus it.
+    // A window asked for full screen on another monitor than its own (0: the main one): moved there, or not.
+    virtual bool onFullscreenMonitor(uint64_t /*window*/, uint32_t /*output*/) { return false; }
     virtual bool onWindowActivation(uint64_t /*window*/, uint32_t /*kind*/, std::string_view /*token*/) { return true; }
     // A client set the clipboard selection (`appId` is "" for layer surfaces / data-control).
     virtual void onClipboardOwner(std::string_view /*appId*/) {}
@@ -1023,6 +1162,16 @@ namespace detail {
 // unwinds into the compositor.
 template <class F>
 inline auto guard(Plugin *p, const char *where, F &&f) -> decltype(f()) {
+    // On the way out, whatever way that is. Not of unload(), whose plugin is taken apart.
+    struct Done {
+        Plugin *p;
+        ~Done() {
+            try {
+                if (p) p->onHookDone();
+            } catch (...) {
+            }
+        }
+    } done{std::strcmp(where, "unload") ? p : nullptr};
     try {
         return f();
     } catch (const std::exception &e) {
@@ -1070,6 +1219,9 @@ inline void fill(ms_module *m, Plugin *p) {
             x.pid = w->pid;
             x.parent = p->host.windowParentValid() ? w->parent : 0;
             x.output = p->host.multiOutput() ? w->output : 0;
+            Host::WindowMore more = p->host.windowMore(*w);
+            x.sandbox = std::move(more.sandbox), x.identifier = std::move(more.identifier);
+            x.minW = more.minW, x.minH = more.minH;
             p->onWindow(what, x);
         });
     };
@@ -1104,7 +1256,44 @@ inline void fill(ms_module *m, Plugin *p) {
             guard(p, "key", [&] { p->onKeyRelease(sym, mods); });
             return 0;
         }
+        if (pressed == 3) {
+            guard(p, "key", [&] { p->onKeyPassed(sym, mods); });
+            return 0;
+        }
         return guard(p, "key", [&] { return p->onKey(sym, mods) ? 1 : 0; });
+    };
+    m->ask = [](void *s, uint64_t serial, const ms_ask *a) {
+        Plugin *p = self(s);
+        const bool yes = guard(p, "ask", [&] {
+            switch (a->what) {
+            case MS_ASK_MOVE: return p->onMoveRequest(a->window);
+            case MS_ASK_RESIZE: return p->onResizeRequest(a->window, a->arg);
+            case MS_ASK_DECORATION: return p->onDecoration(a->window, true);
+            case MS_ASK_CLOSING: return p->onClosing(a->window, a->node);
+            case MS_ASK_ACTIVATION: return p->onWindowActivation(a->window, a->arg, sv(a->token));
+            case MS_ASK_AXIS: return p->onAxis(a->dx, a->dy, a->v120_x, a->v120_y, a->source);
+            case MS_ASK_MONITOR: return p->onFullscreenMonitor(a->window, a->arg);
+            default: return false;
+            }
+        });
+        p->host.answer(serial, yes);
+    };
+    m->dnd_at = [](void *s, ms_handle node, double x, double y, const ms_str *mimes, uint32_t n, uint32_t actions, uint32_t own) {
+        Plugin *p = self(s);
+        guard(p, "dnd_at", [&] {
+            std::vector<std::string_view> v;
+            v.reserve(n);
+            for (uint32_t i = 0; i < n; ++i) v.push_back(sv(mimes[i]));
+            uint32_t chosen = UINT32_MAX;
+            const uint32_t action = p->onDndOver(node, x, y, v, actions, own != 0, chosen);
+            p->host.dndAccept(node, chosen, action);
+        });
+    };
+    m->key_ask = [](void *s, uint64_t serial, uint32_t sym, uint32_t mods) {
+        Plugin *p = self(s);
+        // guard() says the rules as this key left them; then the answer, which lets the next keys go.
+        const bool taken = guard(p, "key", [&] { return p->onKey(sym, mods); });
+        p->host.keyAnswer(serial, taken);
     };
     m->move_request = [](void *s, uint64_t w) -> int {
         Plugin *p = self(s);
@@ -1231,6 +1420,18 @@ inline void fill(ms_module *m, Plugin *p) {
         Plugin *p = self(s);
         guard(p, "window_content", [&] { p->onWindowContent(window); });
     };
+    m->dnd_changed = [](void *s, uint32_t active) {
+        Plugin *p = self(s);
+        guard(p, "dnd_changed", [&] { p->onDndChanged(active != 0); });
+    };
+    m->desk_shown = [](void *s, uint32_t on) {
+        Plugin *p = self(s);
+        guard(p, "desk_shown", [&] { p->onDeskShown(on != 0); });
+    };
+    m->window_pinged = [](void *s, uint64_t window, int64_t waited) {
+        Plugin *p = self(s);
+        guard(p, "window_pinged", [&] { p->onWindowPinged(window, waited); });
+    };
     m->dnd_over = [](void *s, ms_handle node, double x, double y, const ms_str *mimes, uint32_t n, uint32_t actions, uint32_t own, uint32_t *mime) -> uint32_t {
         Plugin *p = self(s);
         return guard(p, "dnd_over", [&] {
@@ -1253,6 +1454,10 @@ inline void fill(ms_module *m, Plugin *p) {
     m->dnd_end = [](void *s, uint32_t dropped, uint32_t action) {
         Plugin *p = self(s);
         guard(p, "dnd_end", [&] { p->onDndEnd(dropped != 0, action); });
+    };
+    m->canvas_shown = [](void *s, ms_handle node, uint32_t, uint32_t, int) {
+        auto *p = static_cast<Plugin *>(s);
+        guard(p, "canvas_shown", [&] { p->onCanvasShown(node); });
     };
     m->output_captured = [](void *s, ms_handle request, const ms_capture *cap) {
         Plugin *p = self(s);
@@ -1305,6 +1510,13 @@ int init(const ms_host *host, const void *stash, size_t len, ms_module *out) {
         if (!hostHas(offsetof(ms_host, frame_request))) room = offsetof(ms_module, frame);
         else if (!hostHas(offsetof(ms_host, key_modes))) room = offsetof(ms_module, key_gesture);
         else if (!hostHas(offsetof(ms_host, pointer_warp))) room = offsetof(ms_module, window_content);
+        else if (!hostHas(offsetof(ms_host, dnd_active))) room = offsetof(ms_module, dnd_changed);
+        else if (!hostHas(offsetof(ms_host, now))) room = offsetof(ms_module, window_pinged);
+        else if (!hostHas(offsetof(ms_host, key_answer))) room = offsetof(ms_module, key_ask);
+        else if (!hostHas(offsetof(ms_host, dnd_accept))) room = offsetof(ms_module, ask);
+        else if (!hostHas(offsetof(ms_host, command_answer))) room = offsetof(ms_module, command_ask);
+        else if (!hostHas(offsetof(ms_host, node_share))) room = offsetof(ms_module, canvas_shown);
+        else if (!hostHas(offsetof(ms_host, desk_add))) room = offsetof(ms_module, desk_shown);
         m.size = uint32_t(room);
         std::memcpy(out, &m, room);
         return 0;

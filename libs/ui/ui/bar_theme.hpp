@@ -63,10 +63,22 @@ struct Theme {
     float cardOpacity = 1.f;  // surfaceOpacity.card / 100 (Theme.glassCardOpacity)
     bool glassDock = false;   // blurDock (Settings > Blur > Dock): the dock and the islands on glass
     float dockOpacity = 0.6f; // surfaceOpacity.dock / 100 (Theme.dockOpacity: the dock's tint over its blur)
-    bool skiaUi = false;      // experimentalSkiaUi (Settings > Blur): the bar and its control sheet in one Skia canvas (ui/xp)
     bool glassBar = false;    // blurBar / [Blur] bar (Settings > Blur > Top bar): the top bar on glass, tinted by dockOpacity
     float sheetOpacity = -1;  // surfaceOpacity.shelf / 100 (Theme.glassSheetOpacity); -1 automatic
+    float barOpacity = -1;    // surfaceOpacity.bar / 100: a window's titlebar over its glass; -1 not set (titlebarOpacity())
+    float titlebarOpacity() const { return barOpacity >= 0 ? barOpacity : 0.65f; }  // Settings' default
     std::string font = "Sans Serif";
+    // The glass lens (TelemetryService.conf [Blur] lens*, Settings > Windows > Glass lens: what the
+    // compositor's glass uses), for glass an app draws itself (ui/glass_panel.hpp).
+    float lensBand = 14.f;    // px from the edge the bend reaches
+    float lensBend = 10.f;    // px at the edge (0: no lens)
+    float lensCurve = 2.2f;   // the bend's curve, 1 linear .. 8
+    bool lensRgbSplit = false;
+    // The rim's bloom ([Frame] bloomStrength*/bloomReflect*Pct; [0] light, [1] dark): how much a
+    // glass's ring is lit (0: not at all).
+    float bloomStrength[2] = {0.25f, 0.25f};
+    float bloomReflect[2] = {1.f, 1.f};
+    float ringLight() const { return bloomStrength[dark ? 1 : 0] * bloomReflect[dark ? 1 : 0]; }
 
     std::shared_ptr<const ThemeMaps> maps = emptyThemeMaps();
 
@@ -100,9 +112,14 @@ struct Theme {
             cardOpacity != o.cardOpacity ||
             glassDock != o.glassDock ||
             dockOpacity != o.dockOpacity ||
-            skiaUi != o.skiaUi ||
             glassBar != o.glassBar ||
             sheetOpacity != o.sheetOpacity ||
+            barOpacity != o.barOpacity ||
+            lensBand != o.lensBand ||
+            lensBend != o.lensBend ||
+            lensCurve != o.lensCurve ||
+            lensRgbSplit != o.lensRgbSplit ||
+            ringLight() != o.ringLight() ||
             font != o.font) {
             return false;
         }
@@ -112,7 +129,7 @@ struct Theme {
     }
 };
 
-// Reads ~/.config/myshell/app_theme.json (configPath). False if it isn't
+// Reads ~/.config/stillwater/app_theme.json (configPath). False if it isn't
 // there or didn't parse; `out` keeps its defaults then.
 bool loadTheme(Theme &out);
 // The file's modification stamp (0 if none), to poll for changes.

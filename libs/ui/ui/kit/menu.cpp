@@ -28,9 +28,9 @@ bool unfurl(Ui &ui, const std::string &id, const std::string &str, Box slot, Fon
     if (str.empty()) return false;
     const float full = textWidth(ui, str, font);
     const bool cut = full > slot.w + 0.5f;
-    // Open while the pointer is on the region and the text is cut; closing keeps drawing until it is gone.
-    const float a = ui.easeLinear("unfurl#" + id, cut && ui.hovered(id) ? 1.f : 0.f,
-                                  cut && ui.hovered(id) ? kOpenMs : kCloseMs);
+    const bool over = ui.hovered(id) || ui.ringed(id);
+    // Open while the pointer (or the keyboard) is on the region and the text is cut; closing keeps drawing until it is gone.
+    const float a = ui.easeLinear("unfurl#" + id, cut && over ? 1.f : 0.f, cut && over ? kOpenMs : kCloseMs);
     if (a <= 0.001f || !cut) return false;
 
     const SkPoint o = ui.origin();            // later() draws in canvas px
@@ -80,6 +80,14 @@ Box menuRow(Ui &ui, Box b, const MenuItem &it, float radius, float leftPadding) 
         .flags = kClick,
     });
     (void)slot;
+    if (ui.access()) {
+        Access a;
+        a.role = it.checked ? Role::CheckItem : Role::MenuItem;
+        a.name = it.label;
+        a.description = it.shortcut;
+        a.states = accIf(it.checked, kAccCheckable | kAccChecked);
+        ui.describe(it.id, b, std::move(a));
+    }
     // Where listRow put the label (kept in step with it)
     float x = b.x + leftPadding, right = b.right() - space3;
     if (!it.checked) {} else right -= 20 + space3;

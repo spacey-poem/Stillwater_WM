@@ -1,4 +1,5 @@
 #include "video.hpp"
+#include "outside.hpp"
 
 #include "util/json.hpp"
 
@@ -62,10 +63,23 @@ int onPlayerSignal(sd_bus_message *m, void *ud, sd_bus_error *) {
     return 0;
 }
 
+// Open's answer: an error means that there is no player (its package is turned off, it didn't start).
+int onOpened(sd_bus_message *m, void *ud, sd_bus_error *) {
+    if (sd_bus_message_is_method_error(m, nullptr)) static_cast<Video *>(ud)->onGone(true);
+    return 0;
+}
+
+int onNameOwner(sd_bus_message *m, void *ud, sd_bus_error *) {
+    const char *name = nullptr, *was = nullptr, *now = nullptr;
+    if (sd_bus_message_read(m, "sss", &name, &was, &now) >= 0 && was && *was && now && !*now) static_cast<Video *>(ud)->onGone(false);
+    return 0;
+}
+
 }  // namespace
 
-Video::Video(const stillwater::plugins::Manifest &m)
-    : pkgId_(m.id)
+Video::Video(const stillwater::plugins::Manifest &m, const Outside &outside)
+    : outside_(outside)
+    , pkgId_(m.id)
     , identity_(m.name.empty() ? m.id : m.name)
     , appId_(m.apps.empty() ? m.id : "sw." + m.id + "." + m.apps[0].id) {}
 
@@ -73,6 +87,7 @@ Video::~Video() {
     if (open_ && bus_) sendSimple("Close");
     clearRuntimeFiles();
     if (slot_) sd_bus_slot_unref(slot_);
+    if (names_) sd_bus_slot_unref(names_);
     if (bus_) sd_bus_unref(bus_);
 }
 
@@ -98,6 +113,8 @@ bool Video::ensureBus(std::string &err) {
     if (sd_bus_get_unique_name(bus_, &u) >= 0 && u) unique_ = u;
     const std::string match = std::string("type='signal',sender='") + kDest + "',path='" + kPath + "',interface='" + kIface + "'";
     sd_bus_add_match(bus_, &slot_, match.c_str(), onPlayerSignal, this);
+    const std::string names = std::string("type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged',arg0='") + kDest + "'";
+    sd_bus_add_match(bus_, &names_, names.c_str(), onNameOwner, this);
     return true;
 }
 
@@ -155,6 +172,13 @@ void Video::onSignal(const char *member, const char *owner, double d, int32_t b,
     }
 }
 
+void Video::onGone(bool never) {
+    if (!open_) return;
+    open_ = false;
+    if (never) events_.failed = true;
+    else events_.hasClosed = true, events_.closedReason = "crashed";
+}
+
 Video::Events Video::takeEvents() {
     Events e = std::move(events_);
     events_ = {};
@@ -165,6 +189,7 @@ bool Video::sendSimple(const char *method, const char *sig, double d, int b) {
     if (!bus_) return false;
     sd_bus_message *m = nullptr;
     if (sd_bus_message_new_method_call(bus_, &m, kDest, kPath, kIface, method) < 0) return false;
+    if (!open_) sd_bus_message_set_auto_start(m, 0);  // nothing to steer: no player is started for it
     int r = 0;
     if (sig && std::strcmp(sig, "d") == 0) r = sd_bus_message_append(m, "d", d);
     else if (sig && std::strcmp(sig, "b") == 0) r = sd_bus_message_append(m, "b", b);
@@ -201,8 +226,8 @@ int32_t Video::call(const swr_video_call &c, swr_out *err) {
         sendSimple("SetFullscreen", "b", 0, c.flag ? 1 : 0);
         return 0;
     case SWR_VIDEO_CLOSE:
-        open_ = false;
         sendSimple("Close");
+        open_ = false;
         clearRuntimeFiles();
         return 0;
     case SWR_VIDEO_PLAY: {
@@ -215,8 +240,13 @@ int32_t Video::call(const swr_video_call &c, swr_out *err) {
         const std::string artUrl = str(c.art_url);
         if (!artUrl.empty() && !isHttpUrl(artUrl)) return fail(err, "art url must be http(s)");
 
+        std::string why;
+        if (!outside_.streamAllowed(url, why) || (!audioUrl.empty() && !outside_.streamAllowed(audioUrl, why))) return fail(err, why);
+
         clearRuntimeFiles();
         std::vector<std::string> mpvOpts;
+        // The player is a process of its own; the stream still comes by this app's proxy, which knows its hosts.
+        if (const std::string via = outside_.proxyUrl(); !via.empty()) mpvOpts.push_back("http-proxy=" + via);
         mpvOpts.push_back(std::string("hls-bitrate=") + (c.max_bitrate ? std::to_string(c.max_bitrate) : "max"));
 
         const std::string cookies = str(c.cookies);
@@ -304,7 +334,7 @@ int32_t Video::call(const swr_video_call &c, swr_out *err) {
         sd_bus_message_close_container(m);
         sd_bus_message_close_container(m);
 
-        const int r = sd_bus_send(bus_, m, nullptr);
+        const int r = sd_bus_call_async(bus_, nullptr, m, onOpened, this, 0);
         sd_bus_message_unref(m);
         sd_bus_flush(bus_);
         if (r < 0) return fail(err, "failed to send Open");

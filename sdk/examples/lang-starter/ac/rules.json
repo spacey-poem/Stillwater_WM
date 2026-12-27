@@ -1,0 +1,8 @@
+{
+  "elisions": true,
+  "abbreviations": ["m", "mm", "mme", "mlle", "dr", "etc", "p.ex", "c.-à-d", "env", "av", "apr"],
+  "split": {
+    "short": ["à", "a", "y", "de", "du", "en", "et", "il", "je", "la", "le", "ne", "on", "ou", "où", "se", "tu", "un"],
+    "prefixes": ["anti", "auto", "inter", "micro", "multi", "pré", "sous", "sur", "télé"]
+  }
+}

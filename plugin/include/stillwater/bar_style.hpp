@@ -11,13 +11,13 @@
 // in the interface layer itself; WASM plugins' styles join them through ext/ext_bar.hpp. No .so
 // is loaded for a style.
 //
-// The bar's input is BarModel (ui/topbar.hpp): the workspaces and their windows, the status
+// The bar's input is BarModel (shell_ui/bar/topbar.hpp): the workspaces and their windows, the status
 // icons, what's playing, the pins and the quick actions, already gathered by the host. A style
 // draws what it likes of it; the keys it reports from hovered() / targetRect() ("start",
 // "clock", "status:<key>", "media", "quick:<n>", "cell:<window>", ...) are what the host opens
 // popouts and runs actions for.
 
-#include "ui/topbar.hpp"
+#include "shell_ui/bar/topbar.hpp"
 
 #include <functional>
 #include <string>
@@ -47,6 +47,13 @@ struct BarStyleSpec {
     // Logical px the bar keeps off the tiled area along its edge (0: the host's default for
     // that edge: the compact strip on top, the dock's width on a side or the bottom).
     int thickness = 0;
+    // A bottom bar's second part along the screen's top, this high (0: none): kept off the tiles too.
+    int strip = 0;
+    // It may float, if the person says so (Settings): it keeps no room (its strip still does) and stays
+    // past its edge until it is wanted (ui::BarModel::floats, summoned).
+    bool floats = false;
+    // It draws windows on their way into it and back, unless the person has them shrink to their icon.
+    bool flights = false;
     int position = 100;  // ordering in Settings
     // The heights a person may choose for it (Settings' slider; a plugin's style only), and a
     // plugin's: whether it is sealed (docs/plugins.md "Sealed bars") and whose it is.

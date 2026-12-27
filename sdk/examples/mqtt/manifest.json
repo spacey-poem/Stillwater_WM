@@ -1,0 +1,25 @@
+{
+  "id": "dev.example.topics",
+  "name": "Topics",
+  "version": "1.0.0",
+  "sdk": "1",
+  "author": "Example Dev",
+  "description": "Watch and send MQTT messages, on a broker at home or on the internet.",
+  "icon": "sensors",
+  "parts": { "app": "app.wasm" },
+  "permissions": ["sockets"],
+  "endpoints": [
+    { "id": "home", "title": "MQTT broker at home", "ask": true, "port": 1883, "find": "_mqtt._tcp" },
+    { "id": "internet", "title": "MQTT broker on the internet", "ask": true, "port": 8883, "tls": true }
+  ],
+  "contributes": {
+    "apps": [
+      { "id": "topics", "title": "Topics", "icon": "sensors",
+        "windows": [ { "id": "main", "title": "Topics", "kind": "window", "size": [760, 560], "minSize": [520, 420],
+                       "frame": { "top": true,
+                                  "left": { "width": 52, "fold": false, "opaque": true,
+                                            "pages": [ { "id": "messages", "title": "Messages", "icon": "forum" },
+                                                       { "id": "server", "title": "Broker", "icon": "lan" } ] } } } ] }
+    ]
+  }
+}

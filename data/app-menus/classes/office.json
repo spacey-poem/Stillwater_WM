@@ -1,0 +1,66 @@
+{
+  "version": 1,
+  "class": "office",
+  "search": { "include_native_menus": true, "include_unlisted": true },
+  "menus": [
+    {
+      "title": "File",
+      "items": [
+        { "label": "New", "match": { "keys": "Ctrl+N", "alt": ["Spreadsheet", "Text Document", "New"] } },
+        { "label": "Open", "match": { "keys": "Ctrl+O", "alt": ["Open"] } },
+        { "type": "separator" },
+        { "label": "Save", "match": { "keys": "Ctrl+S", "alt": ["Save"] } },
+        { "label": "Save As", "match": { "keys": "Ctrl+Shift+S", "alt": ["Save As"] } },
+        { "label": "Export as PDF", "match": { "alt": ["Export as PDF", "Export Directly as PDF", "Export PDF"] } },
+        { "type": "separator" },
+        { "label": "Print Preview", "match": { "alt": ["Print Preview"] } },
+        { "label": "Print", "match": { "keys": "Ctrl+P", "alt": ["Print"] } }
+      ]
+    },
+    {
+      "title": "Edit",
+      "items": [
+        { "label": "Undo", "match": { "keys": "Ctrl+Z", "alt": ["Undo"] } },
+        { "label": "Redo", "match": { "keys": "Ctrl+Y", "alt": ["Redo"] } },
+        { "type": "separator" },
+        { "label": "Cut", "match": { "keys": "Ctrl+X", "alt": ["Cut"] } },
+        { "label": "Copy", "match": { "keys": "Ctrl+C", "alt": ["Copy"] } },
+        { "label": "Paste", "match": { "keys": "Ctrl+V", "alt": ["Paste"] } },
+        { "label": "Paste Special", "match": { "alt": ["Paste Special"] } },
+        { "type": "separator" },
+        { "label": "Find and Replace", "match": { "keys": "Ctrl+H", "alt": ["Find and Replace", "Find & Replace", "Find"] } }
+      ]
+    },
+    {
+      "title": "View",
+      "items": [
+        { "label": "Freeze Rows and Columns", "match": { "alt": ["Freeze Rows and Columns", "Freeze Cells", "Freeze Panes"] } },
+        { "label": "Show Formulas", "match": { "alt": ["Show Formula", "Show Formulas"] } },
+        { "label": "Formula Bar", "match": { "alt": ["Formula Bar"] } },
+        { "type": "separator" },
+        { "label": "Zoom", "match": { "alt": ["Zoom", "Zoom & View Layout"] } },
+        { "label": "Full Screen", "match": { "keys": "F11", "alt": ["Full Screen", "Fullscreen"] } }
+      ]
+    },
+    {
+      "title": "Data",
+      "items": [
+        { "label": "AutoFilter", "match": { "alt": ["AutoFilter", "Filter"] } },
+        { "label": "Sort Ascending", "match": { "alt": ["Sort Ascending"] } },
+        { "label": "Sort Descending", "match": { "alt": ["Sort Descending"] } },
+        { "label": "Sort", "match": { "alt": ["Sort"] } },
+        { "type": "separator" },
+        { "label": "Pivot Table", "match": { "alt": ["Pivot Table", "Insert Pivot Table"] } },
+        { "label": "Chart", "match": { "alt": ["Chart", "Insert Chart"] } },
+        { "label": "Function", "match": { "alt": ["Function", "Insert Function"] } }
+      ]
+    },
+    {
+      "title": "Help",
+      "items": [
+        { "label": "Help", "match": { "keys": "F1", "alt": ["LibreOffice Help", "Help"] } },
+        { "label": "About", "match": { "alt": ["About LibreOffice", "About"] } }
+      ]
+    }
+  ]
+}

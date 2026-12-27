@@ -8,8 +8,11 @@ use std::time::Instant;
 use wasmtime::component::{Linker, ResourceAny};
 use wasmtime::Store;
 
+use crate::bindings::corrector::Corrector;
+use crate::bindings::files_archive::FilesArchive;
 use crate::bindings::files_plugin::FilesPlugin;
 use crate::bindings::ime::Ime;
+use crate::bindings::lock::Lock;
 use crate::bindings::settings_ui::SettingsUi;
 use crate::bindings::shell::Shell;
 use crate::bindings::standalone::Standalone;
@@ -23,6 +26,9 @@ pub enum Inst {
     App(Standalone),
     Ime(Ime),
     Files(FilesPlugin),
+    Lock(Lock),
+    Corrector(Corrector),
+    Archive(FilesArchive),
 }
 
 /// The worlds (swr_world).
@@ -31,6 +37,9 @@ pub const WORLD_SETTINGS_UI: u32 = 1;
 pub const WORLD_STANDALONE: u32 = 2;
 pub const WORLD_IME: u32 = 3;
 pub const WORLD_FILES_PLUGIN: u32 = 4;
+pub const WORLD_LOCK: u32 = 5;
+pub const WORLD_CORRECTOR: u32 = 6;
+pub const WORLD_FILES_ARCHIVE: u32 = 7;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Kind {
@@ -39,6 +48,7 @@ pub enum Kind {
     Bar,
     Page,
     Window,
+    Screen,
 }
 
 pub struct Plugin {
@@ -63,6 +73,7 @@ pub struct Config {
     pub storage_mib: u32,
     pub deadline_ms: u32,
     pub slow_ms: u32,
+    pub downloads_dir: Option<PathBuf>,
 }
 
 fn or(v: u32, d: u32) -> u32 {
@@ -79,13 +90,15 @@ impl Plugin {
         let bytes = std::fs::read(&cfg.wasm_path)
             .map_err(|e| anyhow::anyhow!("{}: {e}", cfg.wasm_path.display()))?;
         let (component, compiled) = engine::load_component(&bytes)?;
-        crate::state::make_private_dir(&cfg.data_dir)?;
+        if cfg.world != WORLD_LOCK && cfg.world != WORLD_CORRECTOR {
+            crate::state::make_private_dir(&cfg.data_dir)?; // those two have no storage
+        }
 
         // MiB of linear memory: what the host passes (it applies its own policy: the compositor at
         // most 256 for shell parts, stillwater-app the manifest's for an app in its own process), at
         // most 4096 (wasm32's whole address space); 64 when unset.
         let memory = (or(cfg.memory_mib, 64).min(4096) as usize) << 20;
-        let state = State::new(
+        let mut state = State::new(
             host,
             ctx,
             cfg.perms,
@@ -95,6 +108,8 @@ impl Plugin {
             memory,
             (or(cfg.storage_mib, 16) as u64) << 20,
         );
+        state.lock = cfg.world == WORLD_LOCK;
+        state.downloads_dir = cfg.downloads_dir.clone();
         let mut store = Store::new(engine, state);
         store.limiter(|s| &mut s.limits);
         let deadline = engine::ticks(or(cfg.deadline_ms, 250));
@@ -124,6 +139,18 @@ impl Plugin {
                 FilesPlugin::add_to_linker::<State, wasmtime::component::HasSelf<State>>(&mut linker, |s| s)?;
                 FilesPlugin::instantiate(&mut store, &component, &linker).map(Inst::Files)
             }
+            5 => {
+                Lock::add_to_linker::<State, wasmtime::component::HasSelf<State>>(&mut linker, |s| s)?;
+                Lock::instantiate(&mut store, &component, &linker).map(Inst::Lock)
+            }
+            6 => {
+                Corrector::add_to_linker::<State, wasmtime::component::HasSelf<State>>(&mut linker, |s| s)?;
+                Corrector::instantiate(&mut store, &component, &linker).map(Inst::Corrector)
+            }
+            7 => {
+                FilesArchive::add_to_linker::<State, wasmtime::component::HasSelf<State>>(&mut linker, |s| s)?;
+                FilesArchive::instantiate(&mut store, &component, &linker).map(Inst::Archive)
+            }
             w => Err(wasmtime::Error::msg(format!("unknown world {w}"))),
         };
         engine::leave();
@@ -150,6 +177,9 @@ impl Plugin {
             Inst::App(_) => WORLD_STANDALONE,
             Inst::Ime(_) => WORLD_IME,
             Inst::Files(_) => WORLD_FILES_PLUGIN,
+            Inst::Lock(_) => WORLD_LOCK,
+            Inst::Corrector(_) => WORLD_CORRECTOR,
+            Inst::Archive(_) => WORLD_FILES_ARCHIVE,
         }
     }
 

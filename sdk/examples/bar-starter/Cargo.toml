@@ -1,0 +1,22 @@
+# The template for a bar of your own (skills/stillwater-bar/SKILL.md walks through it). The probe: scripts/probe/plugin_bar_starter.sh.
+[package]
+name = "skiff-plugin"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+wit-bindgen = "0.64"
+stillwater-egui = { path = "../../rust/stillwater-egui" }
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
+
+[workspace]

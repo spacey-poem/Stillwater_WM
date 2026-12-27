@@ -105,6 +105,9 @@ public:
     // The folders on disk this plugin names now (mounted vaults): cheap, asked every frame.
     virtual std::vector<NamedRoot> namedRoots() const { return {}; }
 
+    // Tab left the settings page's text field: it no longer takes the keys.
+    virtual void settingsBlur() {}
+
 protected:
     std::function<void()> wake_;
     std::function<void(const std::string &path)> navigate_;

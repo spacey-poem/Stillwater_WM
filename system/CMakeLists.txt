@@ -12,9 +12,10 @@ find_package(PkgConfig REQUIRED)
 # Where system/install.sh puts the programs these daemons start (its PREFIX).
 set(STILLWATER_PREFIX "/usr/local" CACHE STRING "The install prefix (system/install.sh passes its PREFIX)")
 
-add_executable(myshell-userswitchd userswitch/userswitchd.cpp)
-target_link_libraries(myshell-userswitchd PRIVATE pam)
-target_compile_definitions(myshell-userswitchd PRIVATE STILLWATER_BINDIR="${STILLWATER_PREFIX}/bin")
+add_executable(myshell-userswitchd userswitch/userswitchd.cpp userswitch/pin_store.cpp userswitch/devices.cpp)
+# libcrypt (the PINs' hashes): the header only, it's opened at run time (.so.2 or .so.1).
+target_link_libraries(myshell-userswitchd PRIVATE pam ${CMAKE_DL_LIBS})
+target_compile_definitions(myshell-userswitchd PRIVATE STILLWATER_BINDIR="${STILLWATER_PREFIX}/bin" STILLWATER_DATADIR="${STILLWATER_PREFIX}/share/stillwater-core")
 
 # Network counters and fanotify writer pids (netmon/fswatch.h). The checked-in netmon.skel.h
 # embeds the BPF object, so only libbpf is needed.
@@ -63,3 +64,17 @@ if(OPENSSL_FOUND)
 else()
     message(WARNING "OpenSSL 3 not found: stillwater-storaged is not built")
 endif()
+
+# The network broker and the dialer (net/; docs/network.md). The rules for plugins' hosts are the hosts' own file.
+find_package(Threads REQUIRED)
+add_executable(stillwater-netd net/netd.cpp net/policy.cpp net/ways.cpp net/usage.cpp ${CMAKE_CURRENT_SOURCE_DIR}/../libs/net/net/mdns.cpp ${CMAKE_CURRENT_SOURCE_DIR}/../libs/plugins/plugins/net_rule.cpp)
+target_include_directories(stillwater-netd PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../libs/net ${CMAKE_CURRENT_SOURCE_DIR}/../libs/plugins
+    ${CMAKE_CURRENT_SOURCE_DIR}/../libs/util)
+target_compile_options(stillwater-netd PRIVATE -Wall -Wextra)
+# (sd-bus: whether NetworkManager calls the connection metered.)
+pkg_check_modules(SW_NETD_SYSTEMD REQUIRED IMPORTED_TARGET libsystemd)
+target_link_libraries(stillwater-netd PRIVATE Threads::Threads PkgConfig::SW_NETD_SYSTEMD)
+add_executable(stillwater-net-dialer net/dialer.cpp ${CMAKE_CURRENT_SOURCE_DIR}/../libs/net/net/mdns.cpp)
+target_include_directories(stillwater-net-dialer PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../libs/net ${CMAKE_CURRENT_SOURCE_DIR}/../libs/util)
+target_compile_options(stillwater-net-dialer PRIVATE -Wall -Wextra)
+target_link_libraries(stillwater-net-dialer PRIVATE Threads::Threads)

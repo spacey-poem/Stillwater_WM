@@ -1,0 +1,34 @@
+{
+  "id": "org.example.lang.corrector-starter",
+  "name": "German Corrector Starter",
+  "version": "1.0.0",
+  "sdk": "1",
+  "author": "Stillwater",
+  "description": "Sample language pack with autocorrect of its own (.swlang): German's compound words, and das or dass by the sentence.",
+  "parts": { "corrector": "corrector.wasm" },
+  "contributes": {
+    "languages": [
+      {
+        "locale": "de_DE",
+        "nativeName": "Deutsch (Starter)",
+        "direction": "ltr",
+        "inputs": [
+          {
+            "id": "de-qwertz",
+            "title": "Deutsch (Starter)",
+            "badge": "DE",
+            "xkb": { "layout": "de", "variant": "" },
+            "ime": { "kind": "none" },
+            "autocorrect": {
+              "kind": "wasm",
+              "context": true,
+              "freq": "assets/de.freq",
+              "keyboard": "assets/keyboard.json",
+              "rules": "assets/rules.json"
+            }
+          }
+        ]
+      }
+    ]
+  }
+}

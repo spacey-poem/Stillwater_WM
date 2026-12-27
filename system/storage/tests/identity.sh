@@ -14,7 +14,16 @@ if [[ ${1:-} != inside ]]; then
     trap 'rm -rf "$w"' EXIT
     cp "$b"/{stillwater-storaged,stillwater-storage,stillwater-storage-pass} "$root/system/storage/stillwater-storage.sysusers" "$here/identity.sh" "$w/"
     g++ -std=c++20 -O1 -static-libstdc++ -static-libgcc -I"$root/libs/plugins" "$here/fake_app.cpp" "$root/libs/plugins/plugins/storage_client.cpp" -o "$w/fake_app" &&
-        gcc -O1 "$here/attacks.c" -o "$w/attacks" && gcc -O1 -shared -fPIC "$here/attacks.c" -o "$w/attacks.so" || exit 1
+        gcc -O1 "$here/attacks.c" -o "$w/attacks" && gcc -O1 -shared -fPIC "$here/attacks.c" -o "$w/attacks.so" &&
+        gcc -O1 "$root/system/userswitch/tests/ask.c" -o "$w/ask" || exit 1
+    split=${SPLIT_DIR:-$root/build/split}
+    if [[ -x $split/stillwater-interface ]]; then  # with the graphics libraries it is linked with: the image has none
+        cp "$split/stillwater-interface" "$w/interface-process"; mkdir "$w/lib"
+        ldd "$split/stillwater-interface" | awk '$3 ~ /^\// && $1 !~ /^(libc|libm|libpthread|libdl|librt)\.so/ {print $3}' | xargs -I{} cp -L {} "$w/lib/"
+        gcc -O1 -shared -fPIC "$here/says_pass.c" -o "$w/says_pass.so" || exit 1
+    fi
+    argon=$(ldconfig -p | awk '/libargon2\.so\.1 .*x86-64/ {print $NF; exit}')  # (the image has none)
+    [[ -n $argon ]] && cp -L "$argon" "$w/libargon2.so.1" || { echo "no libargon2 here: a person's key can't be made" >&2; exit 1; }
     img=localhost/stillwater-storage-test
     podman image exists $img || printf 'FROM registry.fedoraproject.org/fedora:%s\nRUN dnf -y install systemd util-linux && dnf clean all\n' \
         "${FEDORA:-45}" | podman build -q -t $img - >/dev/null || exit 1
@@ -24,6 +33,7 @@ fi
 
 fails=0
 sock=/run/stillwater-storaged.sock
+interface=/usr/local/bin/stillwater-interface
 app=/usr/local/bin/stillwater-app files=/usr/local/bin/stillwater-files-neo pass=/usr/local/libexec/stillwater/stillwater-storage-pass
 as() { setpriv --reuid=u --regid=u --clear-groups env HOME=/home/u "$@" 2>&1; }
 want() {  # WHAT PATTERN OUTPUT
@@ -34,7 +44,8 @@ no='*ERR only the system*'
 
 useradd u; useradd other
 install -D -m 755 /w/stillwater-storage-pass $pass
-install -m 711 /w/fake_app $app; install -m 711 /w/fake_app $files
+install -m 711 /w/fake_app $app; install -m 711 /w/fake_app $files; install -m 711 /w/fake_app $interface
+install -m 755 /w/libargon2.so.1 /usr/lib64/; ldconfig; install -m 711 /w/fake_app /usr/local/lib/another-program
 install -m 755 /w/attacks /w/attacks.so /w/stillwater-storage /usr/local/lib/
 systemd-sysusers /w/stillwater-storage.sysusers
 start() { /w/stillwater-storaged 2>>/tmp/log & daemon=$!; for _ in $(seq 50); do [[ -S $sock ]] && as /usr/local/lib/stillwater-storage status | grep -q OK && return; sleep 0.1; done; }
@@ -52,6 +63,13 @@ want "the rest of it stays" "*GTK_THEME=Dark*LIBVA_DRIVER_NAME=iHD*" "$(as GTK_T
 as $app sleep 3 >/tmp/across & sleep 0.5
 kill $daemon; wait $daemon 2>/dev/null; rm -f $sock; start; sleep 3
 want "a pass outlives a restart of the daemon" "OK" "$(cat /tmp/across)"
+
+echo "-- another account's connections that say nothing"
+setpriv --reuid=other --regid=other --clear-groups /w/ask hold 40 $sock & holder=$!
+sleep 0.5; t0=${EPOCHREALTIME/./}
+want "are no wait for ours" "OK" "$(as $app list)"
+want "at all" "quick" "$( (((${EPOCHREALTIME/./} - t0) < 1000000)) && echo quick || echo slow)"
+kill $holder; wait $holder 2>/dev/null
 
 echo "-- other programs"
 A=/usr/local/lib/attacks
@@ -92,5 +110,51 @@ want "an app in Files' own space" "*Files' own*" "$(as $app open dev.stillwater.
 want "forgetting it takes root" "ERR not allowed" "$(as /usr/local/lib/stillwater-storage forget-publisher dev.test.app)"
 want "forgotten" "OK" "$(SUDO_UID=$uid /usr/local/lib/stillwater-storage forget-publisher dev.test.app)"
 want "then another may" "locked*" "$(as $app open dev.test.app "$k2")"
+
+echo "-- the key an app's saved values are encrypted with"
+mkdir -p /var/lib/stillwater-storage/$uid; cli=/usr/local/lib/stillwater-storage; kv() { as $app kv "$@"; }; hex='key [0-9a-f][0-9a-f]*'
+want "nobody signed in with a password yet" "locked*" "$(kv dev.test.kv "$k1" connected)"
+want "signing in makes the person's key" "OK*" "$(echo 'right horse' | $cli session-open $uid 2>&1)"
+a=$(kv dev.test.kv "$k1" connected)
+want "then it is given" "$hex" "$a"; [[ $a == key\ * ]] || a="no key"
+want "the same each time" "$a" "$(kv dev.test.kv "$k1" connected)"
+want "another app has another" "different" "$([[ $(kv dev.test.kv2 "$k1" connected) == key\ * && $(kv dev.test.kv2 "$k1" connected) != "$a" ]] && echo different)"
+want "another publisher, though it only ever saved values: none" "*another publisher*" "$(kv dev.test.kv "$k2" connected)"
+want "a connected app turned confined: none, until reset" "*changed class*" "$(kv dev.test.kv "$k1" confined)"
+want "any other program: none" "only the system*" "$(as /usr/local/lib/another-program kv dev.test.kv "$k1" connected)"
+want "signed out: none" "OK* locked*" "$($cli session-close $uid 2>&1) $(kv dev.test.kv "$k1" connected)"
+echo 'right horse' | $cli session-open $uid >/dev/null 2>&1
+want "signed in again: the same key" "$a" "$(kv dev.test.kv "$k1" connected)"
+
+echo "-- the interface, which runs plugins' bars and widgets"
+ui() { as $interface "$@"; }
+want "gets an app's key, the same one" "$a" "$(ui kv dev.test.kv "$k1" connected)"
+want "a plugin of its own" "$hex" "$(ui kv dev.test.bar "$k1" confined)"
+want "  that is its publisher's from then on" "*another publisher*" "$(ui kv dev.test.bar "$k2" confined)"
+want "  and stays confined" "*changed class*" "$(ui kv dev.test.bar "$k1" connected)"
+want "Files' own: none" "*Files' own*" "$(ui kv dev.stillwater.files "$k1" connected)"
+want "no app's files" "the interface has no app's files" "$(ui open dev.test.kv "$k1")"
+want "nor a list of them" "*the interface has no app's files*" "$(ui list)"
+want "under a tracer: nothing" "only the system*" "$(as $A trace $interface)"
+
+echo "-- and what it was given to run (plugin/split/process.cpp)"
+if [[ -f /w/interface-process ]]; then
+    mkdir -p /usr/local/lib/stillwater /usr/local/lib/theirs; cp /w/lib/* /usr/local/lib/theirs/; echo /usr/local/lib/theirs >/etc/ld.so.conf.d/theirs.conf; ldconfig
+    install -m 711 /w/interface-process $interface
+    so=/usr/local/lib/stillwater/libstillwater-interface.so
+    install -m 755 /w/says_pass.so $so; cp /w/says_pass.so /tmp/same.so; { cat /w/says_pass.so; echo x; } >/tmp/other.so; chmod 644 /tmp/*.so
+    # (Its three descriptors, as relay.cpp hands them over: the core, the interface layer, the program.)
+    run() { as bash -c "exec 3<>/dev/null 4<$1 5</dev/null; exec ${2:-$interface}"; }
+    want "root's installed one: with the pass" "*the pass is here*" "$(run $so)"
+    want "a copy, the same to the last byte" "*the pass is here*" "$(run /tmp/same.so)"
+    want "another: without" "*not the installed interface layer*no pass*" "$(run /tmp/other.so)"
+    chown u $so; want "the installed one not root's: without" "*no pass*" "$(run $so)"; chown root $so
+    chmod 775 $so; want "or for others to write: without" "*no pass*" "$(run $so)"; chmod 755 $so
+    cp /w/interface-process /tmp/theirs; chmod 755 /tmp/theirs
+    want "a copy of the process: without" "*no pass*" "$(run $so /tmp/theirs)"
+    want "a made-up descriptor" "*no pass*" "$(as bash -c "exec 3<>/dev/null 4</tmp/other.so 5</dev/null 9</etc/hostname; STILLWATER_STORAGE_PASS_FD=9 exec $interface")"
+else
+    echo "FAIL  no interface process (cmake -S plugin/split -B build/split)"; fails=$((fails + 1))
+fi
 
 ((fails == 0)) && echo "storage identity: all passed" || { echo "storage identity: $fails failed"; cat /tmp/log; exit 1; }

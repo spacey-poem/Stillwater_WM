@@ -1,5 +1,6 @@
 // The media interface's host side (media.hpp): the queue, libmpv, the scan and cover workers.
 #include "media.hpp"
+#include "outside.hpp"
 #include "mpris.hpp"
 #include "net.hpp"
 
@@ -326,6 +327,7 @@ struct Media::Impl {
         opt("gapless-audio", "weak");
         opt("prefetch-playlist", "yes");
         opt("audio-client-name", m.identity_.c_str());
+        if (const std::string via = m.outside_.proxyUrl(); !via.empty()) opt("http-proxy", via.c_str());
         if (const char *ao = std::getenv("STILLWATER_MEDIA_AO"); ao && *ao) opt("ao", ao);  // tests: null
         if (mpvLib().initialize(mpv) < 0) {
             mpvLib().terminate_destroy(mpv);
@@ -378,7 +380,7 @@ struct Media::Impl {
                 why = "stream url is empty";
                 return -1;
             }
-            if (!validateNetUrl(m.netRules_, it.url, why)) return -1;
+            if (!validateNetUrl(m.outside_.hosts(), it.url, why)) return -1;
             std::string ua, referer, fields;
             for (const auto &[k, v] : it.headers) {
                 std::string lk = k;
@@ -735,8 +737,8 @@ struct Media::Impl {
 
 // ---- Media ----
 
-Media::Media(Folders &folders, const stillwater::plugins::Manifest &m, std::vector<stillwater::plugins::NetRule> netRules, Hooks hooks)
-    : d(std::make_unique<Impl>(*this)), folders_(folders), netRules_(std::move(netRules)), hooks_(std::move(hooks)) {
+Media::Media(Folders &folders, const stillwater::plugins::Manifest &m, Outside &outside, Hooks hooks)
+    : d(std::make_unique<Impl>(*this)), folders_(folders), outside_(outside), hooks_(std::move(hooks)) {
     identity_ = m.name.empty() ? m.id : m.name;
     desktop_ = m.apps.empty() ? std::string() : "sw." + m.id + "." + m.apps.front().id;
     d->wakeFd = ::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
@@ -1120,8 +1122,8 @@ int32_t Media::call(const swr_media_call &c, swr_out *out, swr_out *err) {
                 it.uid = d->nextUid++;
                 it.path = it.url;
                 std::string why;
-                if (!it.url.empty() && !validateNetUrl(netRules_, it.url, why)) return fail(why);
-                if (!it.artUrl.empty() && !validateNetUrl(netRules_, it.artUrl, why)) return fail(why);
+                if (!it.url.empty() && !validateNetUrl(outside_.hosts(), it.url, why)) return fail(why);
+                if (!it.artUrl.empty() && !validateNetUrl(outside_.hosts(), it.artUrl, why)) return fail(why);
                 for (size_t h = 0; h < s.n_headers; ++h) {
                     const std::string k = str(s.headers[h].key), v = str(s.headers[h].value);
                     if (!validateNetHeader(k, v, why)) return fail(why);
@@ -1184,7 +1186,7 @@ int32_t Media::call(const swr_media_call &c, swr_out *out, swr_out *err) {
         const std::string url = str(s.url);
         if (url.empty()) return fail("stream url must not be empty");
         std::string why;
-        if (!validateNetUrl(netRules_, url, why)) return fail(why);
+        if (!validateNetUrl(outside_.hosts(), url, why)) return fail(why);
         std::vector<std::pair<std::string, std::string>> hdrs;
         hdrs.reserve(s.n_headers);
         for (size_t h = 0; h < s.n_headers; ++h) {

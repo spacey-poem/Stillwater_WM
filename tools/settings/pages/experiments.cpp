@@ -10,26 +10,6 @@ using namespace kit;
 
 // Experiments: switches for work in progress. Each is off until turned on here.
 void App::experiments(float x, float &y, float w) {
-    section("skiaui", "Skia UI", x, y, w);
-    const bool on = appearCfg_.experimentalSkiaUi;
-    card({x, y, w, 72});
-    listRow(ui_, "exp/skiaui", {x + 4, y + 4, w - 8, 64}, {
-        .icon = "science",
-        .text = "Experimental Skia UI",
-        .supportingText = on ? "On: the compact top bar and quick settings are one Skia canvas"
-                             : "Off: the bar and quick settings use the compositor's rendering",
-        .zoomHover = true,
-        .trailingWidth = 140.f,
-        .flags = kClick,
-    });
-    toggleSwitch(ui_, "exp/skiaui/sw", x + w - 64, y + 22, on, true, false);
-    y += 88;
-    card({x, y, w, 80});
-    row("exp/skiaui/note", "What it changes",
-        "Skia draws the bar, the sheet's grow animation and the glass blur in one canvas. Compact top bar layout only.",
-        "info", x, y, w);
-    y += 96;
-
     section("damage", "Damage overlay", x, y, w);
     const bool dmg = appearCfg_.experimentalDamageOverlay;
     card({x, y, w, 72});

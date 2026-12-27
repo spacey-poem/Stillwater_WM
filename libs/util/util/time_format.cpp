@@ -1,5 +1,6 @@
 #include "util/time_format.hpp"
 
+#include "util/account.hpp"
 #include "util/qsettings_ini.hpp"
 
 #include <algorithm>
@@ -71,8 +72,12 @@ bool is12Hour() {
     std::lock_guard<std::mutex> lock(g_fmtMutex);
     if (g_override12h.has_value()) return *g_override12h;
 
+    // (Another account's, all of a sudden: the login screen, util/account.hpp.)
+    static uint64_t account = 0;
+    const uint64_t accountNow = stillwater::account::generation();
     const int64_t nowMs = steadyNowMs();
-    if (g_lastFmtCheckMs != 0 && (nowMs - g_lastFmtCheckMs) < 1000) return g_cached12h;
+    if (account == accountNow && g_lastFmtCheckMs != 0 && (nowMs - g_lastFmtCheckMs) < 1000) return g_cached12h;
+    account = accountNow;
     g_lastFmtCheckMs = nowMs;
 
     const std::string path = stillwater::qs::shellConfPath();

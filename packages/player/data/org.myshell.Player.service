@@ -1,0 +1,3 @@
+[D-BUS Service]
+Name=org.myshell.Player
+Exec=@BINDIR@/stillwater-app dev.stillwater.player player

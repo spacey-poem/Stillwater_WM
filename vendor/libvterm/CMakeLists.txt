@@ -17,4 +17,4 @@ set_target_properties(vterm PROPERTIES
     POSITION_INDEPENDENT_CODE ON
     C_VISIBILITY_PRESET hidden)
 target_include_directories(vterm PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
-target_compile_options(vterm PRIVATE -w)   # upstream's code, unchanged: its warnings aren't ours to fix
+target_compile_options(vterm PRIVATE -w)   # upstream's code (two fixes: README.stillwater): its warnings aren't ours to fix

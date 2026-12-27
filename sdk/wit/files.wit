@@ -54,4 +54,12 @@ interface files {
     /// ("image/*"); empty for any file. The answer goes to the app's first open window
     /// as `control("files.picked", edited("<id>\n<id>..."))`, the opened files' ids ("" cancelled).
     pick: func(title: string, types: list<string>, multiple: bool) -> result<_, string>;
+
+    /// To open a handed-over file again after this run (a project that uses it, not a copy of it): `keep("opened:<n>")` gives a
+    /// name for it, to be stored; the same file gives the same name. `recall(name)`, in any later run, gives its opened id again,
+    /// read-only (nothing can be made beside it), or why not (it was moved, deleted, forgotten). Only files the person handed
+    /// over can be kept; the names mean nothing to another app. At most 5000; `forget` those no project uses.
+    keep: func(id: string) -> result<string, string>;
+    recall: func(name: string) -> result<string, string>;
+    forget: func(name: string);
 }

@@ -14,6 +14,7 @@
 #include "xdg-shell.h"
 #include "kde-appmenu.h"
 #include "myshell-autocorrect-v1.h"
+#include "xdg-decoration-unstable-v1.h"
 
 static struct wl_compositor *comp;
 static struct wl_shm *shm;
@@ -21,6 +22,7 @@ static struct xdg_wm_base *wm;
 static struct org_kde_kwin_appmenu_manager *menus;
 static struct zmyshell_autocorrect_v1 *ac;
 static struct wl_seat *seat;
+static struct zxdg_decoration_manager_v1 *deco;
 static int configured, cw = 400, ch = 300;
 
 static void global(void *d, struct wl_registry *r, uint32_t name, const char *iface, uint32_t v) {
@@ -29,6 +31,7 @@ static void global(void *d, struct wl_registry *r, uint32_t name, const char *if
     else if (!strcmp(iface, "xdg_wm_base")) wm = wl_registry_bind(r, name, &xdg_wm_base_interface, 1);
     else if (!strcmp(iface, "wl_seat")) seat = wl_registry_bind(r, name, &wl_seat_interface, 5);
     else if (!strcmp(iface, "org_kde_kwin_appmenu_manager")) menus = wl_registry_bind(r, name, &org_kde_kwin_appmenu_manager_interface, 2);
+    else if (!strcmp(iface, "zxdg_decoration_manager_v1")) deco = wl_registry_bind(r, name, &zxdg_decoration_manager_v1_interface, 1);
     else if (!strcmp(iface, "zmyshell_autocorrect_v1")) ac = wl_registry_bind(r, name, &zmyshell_autocorrect_v1_interface, 2);
 }
 static void global_remove(void *d, struct wl_registry *r, uint32_t n) {}
@@ -47,7 +50,9 @@ static void tl_configure(void *d, struct xdg_toplevel *t, int32_t w, int32_t h, 
         ch = h;
     }
 }
-static void tl_close(void *d, struct xdg_toplevel *t) {}
+static void tl_close(void *d, struct xdg_toplevel *t) {
+    if (getenv("PROBE_CLOSES")) exit(0);  // else it stays, as an app with unsaved work does
+}
 static const struct xdg_toplevel_listener tl_l = {tl_configure, tl_close};
 
 static void pick(void *d, struct zmyshell_autocorrect_v1 *a, uint32_t index) { printf("pick %u\n", index); fflush(stdout); }
@@ -99,6 +104,9 @@ int main(int argc, char **argv) {
     const char *app = getenv("PROBE_APP_ID");
     xdg_toplevel_set_app_id(tl, app && *app ? app : "probe");
     if (const char *title = getenv("PROBE_TITLE"); title && *title) xdg_toplevel_set_title(tl, title);
+    // PROBE_SSD: asks for a titlebar of the compositor's, and draws at each new size (as apps do).
+    const int ssd = deco && getenv("PROBE_SSD") != NULL;
+    if (ssd) zxdg_toplevel_decoration_v1_set_mode(zxdg_decoration_manager_v1_get_toplevel_decoration(deco, tl), ZXDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE);
     if (menus) {
         struct org_kde_kwin_appmenu *m = org_kde_kwin_appmenu_manager_create(menus, s);
         // PROBE_MENU_SERVICE: a real dbusmenu's bus name (scripts/probe/menu_server.py prints it).
@@ -143,6 +151,17 @@ int main(int argc, char **argv) {
     for (;;) {
         wl_display_flush(dpy);
         wl_display_roundtrip(dpy);
+        static int dw, dh;
+        if (ssd && (dw != cw || dh != ch)) {
+            if (dw) {
+                wl_surface_attach(s, buffer(cw, ch), 0, 0);
+                wl_surface_damage(s, 0, 0, cw, ch);
+                wl_surface_commit(s);
+                printf("size %d %d\n", cw, ch);
+                fflush(stdout);
+            }
+            dw = cw, dh = ch;
+        }
         usleep(50000);
         clock_gettime(CLOCK_MONOTONIC, &t);
         if (t.tv_sec - t0.tv_sec + (t.tv_nsec - t0.tv_nsec) / 1e9 > secs) break;

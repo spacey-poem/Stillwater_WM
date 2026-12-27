@@ -4,6 +4,7 @@
 //   stillwater-storage lock                      closes every image, forgets the key until you unlock
 //   stillwater-storage rekey                     old then new password (when passwd's PAM stack doesn't)
 //   sudo stillwater-storage forget-publisher <app>   another publisher's app of that id may have the space
+//   sudo stillwater-storage reset-class <app>        wipes the app's image and clears its class pin
 // Tests (system/storage/test.sh), with STILLWATER_STORAGED_SOCKET:
 //   stillwater-storage list
 //   stillwater-storage open <app> [write <name> <text> | read <name> | owner]
@@ -56,6 +57,7 @@ int answer(const std::string &reply) {
 int usage() {
     std::cerr << "usage: stillwater-storage status|unlock|lock|rekey\n"
                  "       sudo stillwater-storage forget-publisher <app>\n"
+                 "       sudo stillwater-storage reset-class <app>\n"
                  "       stillwater-storage open <app> [write <name> <text> | read <name> | owner]\n"
                  "       stillwater-storage session-open <uid> | session-close <uid>\n";
     return 2;
@@ -84,9 +86,10 @@ int main(int argc, char **argv) {
         if (verb == "session-open") req += readSecret("Password: ");
         return answer(sto::request(req));
     }
-    if (verb == "forget-publisher" && argc == 3) {
+    if ((verb == "forget-publisher" || verb == "reset-class") && argc == 3) {
         const char *who = std::getenv("SUDO_UID");
-        return answer(sto::request("FORGET-PUBLISHER " + std::string(who ? who : "0") + " " + argv[2] + "\n"));
+        const std::string cmd = verb == "reset-class" ? "RESET-CLASS " : "FORGET-PUBLISHER ";
+        return answer(sto::request(cmd + std::string(who ? who : "0") + " " + argv[2] + "\n"));
     }
     if (verb == "open" && argc >= 3) {
         std::string why;

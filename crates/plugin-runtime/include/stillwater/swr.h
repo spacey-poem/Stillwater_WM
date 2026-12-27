@@ -272,6 +272,9 @@ typedef enum {
     SWR_FILES_RENAME,      /* path -> path2 */
     SWR_FILES_PICK,        /* the host's file picker after the call: path = title, path2 = the types ('\n' between),
                               truncate = several; the answer goes to a window as control "files.picked" */
+    SWR_FILES_KEEP,        /* id "opened:<n>": a name to recall it by in later runs into out */
+    SWR_FILES_RECALL,      /* path = that name: its opened id into out */
+    SWR_FILES_FORGET,      /* path = that name */
 } swr_files_op;
 typedef struct {
     uint32_t op;
@@ -520,6 +523,8 @@ typedef enum {
     SWR_DRAW_SCROLL_BOX_BEGIN, /* canvas, text = id, r1 = viewport, r2.h = content_height, a = scroll_y,
                                   image = content_hash; returns 1 to record content, 0 when cached */
     SWR_DRAW_SCROLL_BOX_END,   /* canvas: finishes recording (if active) and blits FBO tiles */
+    SWR_DRAW_MESH,             /* canvas; image (0 none), vertices, indices, a = alpha, mode = swr_blend,
+                                  w = swr_sampling */
 } swr_draw_op;
 typedef enum {
     SWR_BLEND_NORMAL = 0, SWR_BLEND_MULTIPLY, SWR_BLEND_SCREEN, SWR_BLEND_OVERLAY, SWR_BLEND_DARKEN,
@@ -557,6 +562,7 @@ typedef struct {
     uint32_t width;           /* 1..9 (5 normal) */
     int32_t italic;
 } swr_font;
+typedef struct { float x, y, u, v; swr_color color; } swr_vertex; /* u, v: 0..1 across and down the image */
 typedef struct {
     uint32_t op;              /* swr_draw_op */
     swr_cookie canvas;
@@ -578,6 +584,10 @@ typedef struct {
     float *metrics_out;
     swr_bytes data;           /* appended: IMAGE_DECODE_LATER only (older runtimes pass a shorter struct and
                                  never that op) */
+    const swr_vertex *vertices; /* appended: MESH only, as `data` */
+    size_t n_vertices;
+    const uint16_t *indices;    /* three a triangle */
+    size_t n_indices;
 } swr_draw_call;
 
 /* ---- the clipboard (WIT clipboard, standalone) ---------------------------------------------- */
@@ -594,6 +604,7 @@ typedef enum {
                                  item, "<path>\t<name>\n" (the runtime refuses tabs and newlines in them) */
     SWR_STACK_WITHDRAW,       /* data: the id */
     SWR_STACK_ANSWER,         /* data: "<file id>\n<1 taken | 0 turned down>\n<reason>" */
+    SWR_STACK_PUBLISH_LIBRARY, /* SWR_STACK_PUBLISH, an item's line "<key>\t<folder>\t<path>\t<1 editable | 0>\t<name>\n" */
 } swr_stack_op;
 
 /* ---- system video player (WIT video, standalone, SWR_PERM_MEDIA) ---------------------------- */
@@ -683,6 +694,14 @@ typedef struct {
     size_t n_items;
     float *value_out;
 } swr_control_call;
+
+/* ---- the bar's own settings (WIT bar-settings, settings-ui) ------------------------------------ */
+typedef enum {
+    SWR_BAR_SETTINGS_GET = 0,
+    SWR_BAR_SETTINGS_THICKNESS, /* value: px */
+    SWR_BAR_SETTINGS_FLOATS,    /* value: 0|1 */
+    SWR_BAR_SETTINGS_SHRINKS,   /* value: 0|1 */
+} swr_bar_settings_op;
 
 typedef struct swr_host {
     size_t struct_size; /* sizeof(swr_host) as the host was built */
@@ -838,19 +857,153 @@ typedef struct swr_host {
     /* bar-widget-host.publish (shell, appended): data packed as u32 n, then n times u32 key length,
      * key bytes, u32 value length, value bytes (the runtime caps them first). */
     void (*bar_widget_publish)(void *ctx, swr_str widget_id, swr_bytes data);
+    /* feeds (shell, standalone; appended): op is swr_feeds_op, the formats are below. Returns < 0 when refused. */
+    int32_t (*feeds)(void *ctx, uint32_t op, swr_bytes in, swr_out *out);
+    /* system (shell, appended; WIT sdk/wit/system.wit): op is swr_system_op, the formats are below. Returns
+     * < 0 when refused. The host checks the permission each part and action needs. */
+    int32_t (*system)(void *ctx, uint32_t op, swr_bytes in, swr_out *out);
+    /* storage-kv (optional, appended): fills out[32] with this plugin's 256-bit KV encryption key
+     * (domain-separated by class and package id). Returns 1 when unlocked, 0 when locked or
+     * unavailable. */
+    int32_t (*storage_key)(void *ctx, uint8_t *out);
+    /* bar-settings (settings-ui, appended; WIT sdk/wit/bar-settings.wit): op is swr_bar_settings_op. GET writes
+     * "style thickness min max canFloat floats canShrink shrinks" (numbers in decimal, 0|1); the others take `value`.
+     * Returns < 0 when refused, with a reason into out. */
+    int32_t (*bar_settings)(void *ctx, uint32_t op, uint32_t value, swr_out *out);
+    /* lexicon (corrector, appended; WIT sdk/wit/corrector.wit): op is swr_lexicon_op, the formats are below. */
+    int32_t (*lexicon)(void *ctx, uint32_t op, swr_bytes in, swr_out *out);
+    /* sockets (SWR_PERM_SOCKETS, standalone, appended; WIT sdk/wit/sockets.wit): op is swr_socket_op. Returns < 0 on failure,
+     * with a reason into out. */
+    int64_t (*sockets)(void *ctx, uint32_t op, uint32_t id, uint32_t n, swr_bytes in, swr_out *out);
+    /* montage (SWR_PERM_MEDIA, standalone, appended; WIT sdk/wit/montage.wit): op is swr_montage_op. Returns < 0 on failure,
+     * with a reason into out. */
+    int64_t (*montage)(void *ctx, uint32_t op, uint32_t id, double a, double b, swr_bytes in, swr_out *out);
+    /* files-archive-host (world files-archive, appended; WIT sdk/wit/files-archive.wit): op is swr_archive_host_op.
+     * Returns < 0 on failure (reason into err), else 0. */
+    int32_t (*archive_host)(void *ctx, uint32_t op, uint32_t id, uint64_t offset, uint32_t len, int32_t flag,
+                            swr_str path, swr_bytes data, swr_out *out, swr_out *err);
+    /* player (standalone, appended; WIT sdk/wit/player.wit; the system's own video player only): op is swr_player_op.
+     * Returns < 0 when refused. */
+    int64_t (*player)(void *ctx, uint32_t op, double a, swr_str text, swr_out *out);
 } swr_host;
+
+/* player operations. Packed as feeds'.
+ *  STATUS:  0 nothing open; 1: "position duration volume speed flags" into out, flags 1 paused, 2 loading, 4 has video,
+ *           8 full screen, 16 filled.
+ *  STREAM:  0 nothing open; 1 with (swr_out_bytes): u32 serial, text title, text subtitle, u32 has (1 previous, 2 next,
+ *           4 details), previous and next: text title, text subtitle each (empty without); details: text description,
+ *           text channel, text published, u64 views; text subtitle shown; u32 n, per action: text id, icon, label, u32
+ *           checked; u32 n, per subtitle: text id, name; u32 n, per chapter: f64 start, text title.
+ *  FRAME, ART (a = 0 current, 1 previous, 2 next), PREVIEW (a = seconds): the image's cookie, 0 without one; "width height"
+ *           into out.
+ *  The rest does as its name says with a, or with text (ACTION, SUBTITLE: the id). */
+typedef enum {
+    SWR_PLAYER_STATUS = 0, SWR_PLAYER_STREAM, SWR_PLAYER_FRAME, SWR_PLAYER_ART, SWR_PLAYER_PREVIEW,
+    SWR_PLAYER_PAUSED, SWR_PLAYER_SEEK, SWR_PLAYER_STEP, SWR_PLAYER_VOLUME, SWR_PLAYER_SPEED, SWR_PLAYER_FULLSCREEN, SWR_PLAYER_FILL,
+    SWR_PLAYER_PREVIOUS, SWR_PLAYER_NEXT, SWR_PLAYER_ACTION, SWR_PLAYER_SUBTITLE, SWR_PLAYER_CLOSE, SWR_PLAYER_POINTER
+} swr_player_op;
+
+/* files-archive-host operations (SWR_WORLD_FILES_ARCHIVE). */
+typedef enum {
+    SWR_AH_HANDLE_STAT = 0,     /* id = handle -> out: swr_out_bytes with 16 bytes (u64 size, i64 mtime_sec) + name bytes */
+    SWR_AH_HANDLE_READ = 1,     /* id = handle, offset, len (capped at 4 MiB) -> out: swr_out_bytes */
+    SWR_AH_EXTRACT_MKDIR = 2,   /* id = job, path = rel_path */
+    SWR_AH_EXTRACT_WRITE = 3,   /* id = job, path = rel_path, offset, data, flag = truncate */
+    SWR_AH_EXTRACT_PROGRESS = 4,/* id = job, offset = done, len = (0: use data u64 total), path = current */
+    SWR_AH_TOAST = 5,           /* id = severity (0..3), path = message */
+    SWR_AH_DIR_LIST = 6,        /* id = dir handle, path = rel_path -> out: packed (u32 name_len, u8 is_dir, u64 size, name) */
+    SWR_AH_DIR_READ = 7,        /* id = dir handle, path = rel_path, offset, len (<= 4 MiB) -> out: bytes */
+} swr_archive_host_op;
+
+/* montage operations. `id` is a source or a ticket; JSON is described at tools/app-host/montage_graph.hpp. */
+typedef enum {
+    SWR_MONTAGE_OPEN = 0,    /* in = folder id '\n' path: the source */
+    SWR_MONTAGE_ABOUT,       /* 0 being read, 1 with "duration width height fps video audio" into out, 2 no use, the reason into out */
+    SWR_MONTAGE_CLOSE,
+    SWR_MONTAGE_STILL,       /* a = seconds, b = height: a ticket */
+    SWR_MONTAGE_TAKE_STILL,  /* the image's cookie, "width height" into out */
+    SWR_MONTAGE_PEAKS,       /* a = how many a second: a ticket */
+    SWR_MONTAGE_TAKE_PEAKS,  /* swr_out_bytes into out */
+    SWR_MONTAGE_FORGET,
+    SWR_MONTAGE_SHOW,        /* in = JSON {"at", "playing", "timeline"} */
+    SWR_MONTAGE_SHOW_SOURCE, /* in = JSON {"from", "to", "at", "playing"} */
+    SWR_MONTAGE_RANGE,       /* a to b */
+    SWR_MONTAGE_HIDE,
+    SWR_MONTAGE_PLAY,        /* id = 1 play, 0 pause */
+    SWR_MONTAGE_SEEK,        /* a */
+    SWR_MONTAGE_MUTE,        /* id = 1 muted */
+    SWR_MONTAGE_STATUS,      /* "position duration playing loading error" into out */
+    SWR_MONTAGE_FRAME,       /* the image's cookie (0 none), "width height" into out */
+    SWR_MONTAGE_LISTEN,
+    SWR_MONTAGE_UNLISTEN,
+    SWR_MONTAGE_SAVE,        /* id = 0 mp4, 1 mkv, 2 webm; in = JSON {"folder", "path", "timeline"} */
+    SWR_MONTAGE_SAVING,      /* "running done error" into out */
+    SWR_MONTAGE_CANCEL_SAVE,
+} swr_montage_op;
+
+/* sockets operations; `in` is an endpoint's id for the first three, `id` a socket for the others.
+ *  ADDRESS: out: its address. Returns 1, or 0 without one.    ASK: returns 0.    CONNECT: returns the socket's id.
+ *  STATUS:  returns 0 connecting, 1 open, 2 closed (out: why).
+ *  READ:    at most n bytes into out (swr_out_bytes).         WRITE: in: the bytes. Returns how many were taken.    CLOSE. */
+typedef enum {
+    SWR_SOCKET_ADDRESS = 0, SWR_SOCKET_ASK = 1, SWR_SOCKET_CONNECT = 2, SWR_SOCKET_STATUS = 3, SWR_SOCKET_READ = 4, SWR_SOCKET_WRITE = 5, SWR_SOCKET_CLOSE = 6
+} swr_socket_op;
+
+/* lexicon operations. Packed as feeds'; out by swr_out_bytes.
+ *  CONTAINS:    in: text word. Returns 1 or 0.
+ *  PROBABILITY: in: text word. Out: f32. Returns 1 when it has the word, else 0.
+ *  NEAREST:     in: u32 max, text word. Out per word: text, f32 log probability, f32 cost, f32 confidence.
+ *  STANDARD:    in: u32 sentence start, text word. Returns 1 when that is a word, else 0 with, per suggestion:
+ *               text, f32 confidence. */
+typedef enum {
+    SWR_LEXICON_CONTAINS = 0, SWR_LEXICON_PROBABILITY = 1, SWR_LEXICON_NEAREST = 2, SWR_LEXICON_STANDARD = 3
+} swr_lexicon_op;
+
+/* system operations. Packed as feeds'.
+ *  READ:  in: the part's name. Out (swr_out_bytes) per item: text id, data.
+ *  COVER: in: the player's id. Out: u64 image cookie, u32 width, u32 height.
+ *  ACT:   in: f64 value, text action, text target. Returns 1 when it will be done, 0 when not. */
+typedef enum { SWR_SYSTEM_READ = 0, SWR_SYSTEM_COVER = 1, SWR_SYSTEM_ACT = 2 } swr_system_op;
+
+/* feeds operations. Packed, host order; "text" is u32 length then its bytes; data as bar_widget_publish.
+ *  PUBLISH: in: text kind, data (none: withdrawn).
+ *  READ (SWR_PERM_FEEDS_READ): out (swr_out_bytes) per feed: text source, text name, text kind, i64
+ *        published (seconds since the epoch), data. */
+typedef enum { SWR_FEEDS_PUBLISH = 0, SWR_FEEDS_READ = 1 } swr_feeds_op;
 
 /* bar-layout operations. Packed, host order, no padding beyond what is written:
  *  SLOTS: out (swr_out_bytes) per slot: u32 handle, u8 kind (swr_bar_slot_kind), u8 flags
  *         (1 pinned, 2 running, 4 focused, 8 minimized), u16 0, u32 group, u32 status length, status bytes,
- *         u32 app id length, app id bytes, u32 title length, title bytes (both empty unless offline),
+ *         u32 app id length, app id bytes, u32 title length, title bytes (both empty without desktop.read),
  *         u32 widget length, widget bytes, then the widget's data as bar_widget_publish packs it.
  *  PLACE: in: u8 axis (0 horizontal, 1 vertical), u8 scroll, u16 0, f32 x y w h (the scroll area), u32 n,
  *         then n times: u32 handle, f32 x y w h, f32 icon size, f32 opacity, u32 scrolls.
  *  SCROLL: out: one f32, the scroll offset. */
 /*  PAINTING (any sealed bar): out: one u32, what bar.paint paints now: 0 the bar, 1 the launcher's
  *         backdrop, 2 a popout's frame, 3 a desktop card's frame. */
-typedef enum { SWR_BAR_LAYOUT_SLOTS = 0, SWR_BAR_LAYOUT_PLACE = 1, SWR_BAR_LAYOUT_SCROLL = 2, SWR_BAR_LAYOUT_PAINTING = 3 } swr_bar_layout_op;
+/*  DRAWS: out: one u32, 1 when the plugin draws the slots' content.
+ *  LOOKS: out per slot: u32 handle, u32 flags (1 hovered, 2 pressed, 4 open, 8 active, 16 has a colour),
+ *         u32 colour, u32 icon length, icon bytes, u32 label length, label bytes.
+ *  DRAW:  in: u64 canvas, u32 handle, f32 x y w h, u32 has tint, u32 tint. */
+/*  FLIGHT (window-motion.flying): out: u64 window, u32 flags (1 minimizing, 2 translucent), f32 progress,
+ *         f32 x y w h (the window), f32 its radius, f32 x y w h (its tile), f32 its radius, f32 icon size,
+ *         u32 body colour, u32 app id length, app id bytes. Refused while nothing flies.
+ *  FLIGHT_WINDOW: in: u64 canvas, f32 alpha, u32 vertices, u32 indices, the vertices (swr_vertex), the
+ *         indices (u16).
+ *  FLIGHT_ICON: in: u64 canvas, f32 x y w h, f32 alpha.
+ *  FLIGHT_GLASS: in: u64 canvas, f32 alpha, u32 points (3 to 512), then f32 x y each.
+ *  WORKSPACES: out per workspace on the strip: u32 group, u32 its number (0: none), u32 1 when on screen.
+ *  MENUS: out per menu title: u32 handle, u32 kind (0 the app, 1 a menu, 2 more), u32 flags (1 hovered, 2 pressed,
+ *         4 open), u32 label length, label bytes.
+ *  TRAY: out per tray icon among the slots: u32 handle, u32 flags (1 asks for attention).
+ *  FIT: the surface is a popout's of the bar's own; in: f32 its width (0: as it is), f32 its height. */
+typedef enum {
+    SWR_BAR_LAYOUT_SLOTS = 0, SWR_BAR_LAYOUT_PLACE = 1, SWR_BAR_LAYOUT_SCROLL = 2, SWR_BAR_LAYOUT_PAINTING = 3,
+    SWR_BAR_LAYOUT_DRAWS = 4, SWR_BAR_LAYOUT_LOOKS = 5, SWR_BAR_LAYOUT_DRAW = 6,
+    SWR_BAR_LAYOUT_FLIGHT = 7, SWR_BAR_LAYOUT_FLIGHT_WINDOW = 8, SWR_BAR_LAYOUT_FLIGHT_ICON = 9,
+    SWR_BAR_LAYOUT_WORKSPACES = 10, SWR_BAR_LAYOUT_FLIGHT_GLASS = 11,
+    SWR_BAR_LAYOUT_MENUS = 12, SWR_BAR_LAYOUT_FIT = 13, SWR_BAR_LAYOUT_TRAY = 14
+} swr_bar_layout_op;
 typedef enum {
     SWR_BAR_SLOT_START = 0, SWR_BAR_SLOT_APP, SWR_BAR_SLOT_STATUS, SWR_BAR_SLOT_SHORTCUT, SWR_BAR_SLOT_CLOCK,
     SWR_BAR_SLOT_NOTIFICATIONS
@@ -882,6 +1035,9 @@ typedef enum {
     SWR_WORLD_STANDALONE = 2,
     SWR_WORLD_IME = 3,
     SWR_WORLD_FILES_PLUGIN = 4,
+    SWR_WORLD_LOCK = 5, /* has no storage: data_dir is not made */
+    SWR_WORLD_CORRECTOR = 6, /* the same */
+    SWR_WORLD_FILES_ARCHIVE = 7, /* lazy headless archive provider (world files-archive) */
 } swr_world;
 
 enum {
@@ -894,6 +1050,18 @@ enum {
     SWR_PERM_NET = 1u << 6,
     SWR_PERM_MEDIA = 1u << 7,
     SWR_PERM_MOUNTS = 1u << 8,
+    SWR_PERM_FEEDS_READ = 1u << 9,
+    SWR_PERM_BACKGROUND = 1u << 10, /* the hosts' to keep: the runtime has no call for it */
+    SWR_PERM_SYSTEM_READ = 1u << 11,
+    SWR_PERM_MEDIA_READ = 1u << 12,
+    SWR_PERM_CALENDAR_READ = 1u << 13,
+    SWR_PERM_SYSTEM_CONTROL = 1u << 14,
+    SWR_PERM_APPS_READ = 1u << 15,
+    SWR_PERM_APPS_CONTROL = 1u << 16,
+    SWR_PERM_NOTES_READ = 1u << 17,
+    SWR_PERM_WINDOWS_ANIMATE = 1u << 18, /* the host's to keep, as BACKGROUND */
+    SWR_PERM_MENUS_READ = 1u << 19,      /* the same */
+    SWR_PERM_SOCKETS = 1u << 21,
 };
 
 typedef struct swr_plugin_config {
@@ -908,6 +1076,7 @@ typedef struct swr_plugin_config {
     uint32_t storage_mib; /* storage quota; 0: 16 */
     uint32_t deadline_ms; /* a call past this traps; 0: 250 */
     uint32_t slow_ms;     /* a call past this is logged; 0: 8 */
+    swr_str downloads_dir; /* ime-assets reads "downloads/..." here; optional. A host from before it is served too */
 } swr_plugin_config;
 
 /* Compiled plugins. A plugin is compiled when it is loaded, in memory, once per process. A host may
@@ -989,6 +1158,9 @@ swr_status swr_app_activate(swr_plugin *p, swr_str app_id, const swr_str *args, 
 /* A window the plugin asked for (app_open_window); the frame/paint/pointer/key/control/drop calls
    take it as any object. */
 swr_status swr_window_new(swr_plugin *p, swr_str window_id, swr_cookie surface, swr_obj *out);
+/* A lock screen (lock.wasm, run by stillwater-lock-view), one per monitor: the frame/paint/pointer/key/
+   control/drop calls take it as any object. */
+swr_status swr_screen_new(swr_plugin *p, swr_str screen_id, swr_cookie surface, swr_obj *out);
 /* *close: 1 when the plugin agrees to close it (it saved), 0 to keep it open. */
 swr_status swr_window_close_requested(swr_plugin *p, swr_obj window, int32_t *close);
 
@@ -1036,6 +1208,19 @@ swr_status swr_ime_key(swr_plugin *p, const swr_key_event *e, swr_ime_outcome_fn
 swr_status swr_ime_surrounding(swr_plugin *p, swr_str text, uint32_t cursor, int32_t *has_outcome,
                                swr_ime_outcome_fn cb, void *ud);
 swr_status swr_ime_pick(swr_plugin *p, uint32_t index, swr_ime_outcome_fn cb, void *ud);
+
+/* ---- corrector (corrector.wasm, world corrector) ------------------------------------------ */
+typedef struct {
+    swr_str before, word, after;
+    int32_t sentence_start;
+} swr_check_request;
+typedef struct {
+    swr_str text;
+    float confidence; /* as the plugin gave it: any float */
+} swr_check_suggestion;
+/* known: a word. Else at most 16 suggestions, valid during the call. */
+typedef void (*swr_check_fn)(void *ud, int32_t known, const swr_check_suggestion *s, size_t n);
+swr_status swr_corrector_check(swr_plugin *p, const swr_check_request *r, uint32_t deadline_ms, swr_check_fn cb, void *ud);
 
 /* ---- files-plugin (files.wasm, world files-plugin) ---------------------------------------- */
 
@@ -1092,6 +1277,78 @@ swr_status swr_files_execute_action(swr_plugin *p, swr_str action_id, const swr_
 swr_status swr_files_tick(swr_plugin *p);
 swr_status swr_files_on_service_start(swr_plugin *p);
 swr_status swr_files_settings_pages(swr_plugin *p, void (*cb)(void *ud, const swr_files_settings_page *items, size_t n), void *ud);
+
+/* ---- files-archive (archive.wasm, world files-archive) ------------------------------------ */
+
+typedef struct {
+    swr_str format, method, one_folder;
+    uint64_t file_count, folder_count, unpacked_bytes;
+    int32_t encrypted, has_unsafe_paths;
+} swr_archive_meta;
+
+typedef struct {
+    swr_str name, path;
+    int32_t is_dir, is_hidden, encrypted;
+    uint64_t size_bytes, packed_bytes;
+    int64_t mtime_sec;
+} swr_archive_entry;
+
+typedef struct {
+    int32_t ok;
+    const swr_str *created;
+    size_t n_created;
+    const swr_str *skipped;
+    size_t n_skipped;
+    swr_str message;
+} swr_archive_job_result;
+
+swr_status swr_archive_extensions(swr_plugin *p, void (*cb)(void *ud, const swr_str *exts, size_t n), void *ud);
+swr_status swr_archive_open(swr_plugin *p, uint32_t handle, swr_str archive_name, swr_str password /* NULL ptr = none */,
+                            void (*cb)(void *ud, const swr_archive_meta *meta), void *ud, swr_buf *err);
+swr_status swr_archive_close(swr_plugin *p, uint32_t handle);
+swr_status swr_archive_list_dir(swr_plugin *p, uint32_t handle, swr_str inner_path, int32_t show_hidden,
+                                void (*cb)(void *ud, const swr_archive_entry *items, size_t n), void *ud, swr_buf *err);
+swr_status swr_archive_peek_entry(swr_plugin *p, uint32_t handle, swr_str inner_path, uint32_t max_bytes,
+                                  swr_buf *out, swr_buf *err);
+swr_status swr_archive_extract(swr_plugin *p, uint32_t handle, swr_str inner_path, uint32_t job,
+                               void (*cb)(void *ud, const swr_archive_job_result *res), void *ud);
+swr_status swr_archive_verify(swr_plugin *p, uint32_t handle, uint32_t job,
+                              void (*cb)(void *ud, const swr_archive_job_result *res), void *ud);
+
+/* Declarative right-click inspector page structs (reusable across file-type plugins). */
+typedef struct {
+    swr_str label, value;
+} swr_inspector_stat;
+
+typedef struct {
+    swr_str label, value, tone;
+} swr_inspector_row;
+
+typedef struct {
+    swr_str id, label, icon;
+    int32_t primary;
+} swr_inspector_action;
+
+typedef struct {
+    swr_str title, icon, tone, body;
+    const swr_inspector_row *rows;
+    size_t n_rows;
+    const swr_inspector_action *actions;
+    size_t n_actions;
+} swr_inspector_card;
+
+typedef struct {
+    swr_str format, subtitle;
+    const swr_inspector_stat *stats;
+    size_t n_stats;
+    const swr_inspector_card *cards;
+    size_t n_cards;
+    const swr_inspector_action *actions;
+    size_t n_actions;
+} swr_inspector_doc;
+
+swr_status swr_archive_inspect(swr_plugin *p, uint32_t handle,
+                               void (*cb)(void *ud, const swr_inspector_doc *doc), void *ud, swr_buf *err);
 
 #ifdef __cplusplus
 }

@@ -1,7 +1,7 @@
 #include "bar_style_registry.hpp"
 
-#include "ui/sidebar.hpp"
-#include "ui/topbar.hpp"
+#include "shell_ui/bar/sidebar.hpp"
+#include "shell_ui/bar/topbar.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -10,7 +10,7 @@
 namespace stillwater::bar {
 namespace {
 
-// The four built-ins: the compact top bar (ui/topbar.cpp), and the sidebar (ui/sidebar.cpp)
+// The four built-ins: the compact top bar (shell_ui/bar/topbar.cpp), and the sidebar (shell_ui/bar/sidebar.cpp)
 // as islands, as an edge-to-edge bar on the right or left, or as the thin bottom bar. The
 // SideBar reads which of its looks from the model (BarModel::bar, ::edge), which the host fills
 // from the spec.
@@ -125,7 +125,7 @@ std::string BarStyleRegistry::json() const {
              (e.spec.frame == PopoutFrame::Island ? "island" : "fused") + "\",\"builtin\":" + (e.builtin ? "true" : "false") +
              (e.external ? ",\"plugin\":true,\"sealed\":" + std::string(e.spec.sealed ? "true" : "false") +
                                ",\"thickness\":" + std::to_string(e.spec.thickness) + ",\"min\":" + std::to_string(e.spec.minThickness) +
-                               ",\"max\":" + std::to_string(e.spec.maxThickness) + ",\"package\":" + jsonStr(e.spec.package) +
+                               ",\"max\":" + std::to_string(e.spec.maxThickness) + ",\"floats\":" + (e.spec.floats ? "true" : "false") + ",\"flights\":" + (e.spec.flights ? "true" : "false") + ",\"package\":" + jsonStr(e.spec.package) +
                                ",\"packageName\":" + jsonStr(e.spec.packageName)
                          : "") +
              "}";

@@ -15,6 +15,8 @@ struct Stages {
     /// GPU ns per bucket (render::gputime) over `gpu_frames` read-back frames.
     gpu: [u64; crate::render::gputime::BUCKETS],
     gpu_frames: u32,
+    /// Frames under a full-screen window, by Shown.
+    shown: [u32; 6],
 }
 
 impl Stages {
@@ -92,6 +94,12 @@ impl StatsCollector {
         }
     }
 
+    /// How a frame of a covered monitor got there (render::cover).
+    pub fn record_shown(&mut self, how: crate::render::cover::Shown) {
+        self.stages.shown[how as usize] += 1;
+        self.phase_stages.shown[how as usize] += 1;
+    }
+
     /// A frame composed for nothing (render_frame found no damage).
     pub fn record_idle_compose(&mut self) {
         self.stages.idle += 1;
@@ -104,6 +112,7 @@ impl StatsCollector {
         sorted.sort_by(|a, b| a.partial_cmp(b).unwrap());
         let mean = |v: &[f32]| if v.is_empty() { 0.0 } else { v.iter().sum::<f32>() / v.len() as f32 };
         let secs = elapsed.as_secs_f32().max(1e-3);
+        use crate::render::cover::Shown as S;
         use crate::render::gputime::Bucket as B;
         // Mean GPU ms per read-back frame in bucket `b`.
         let g = |b: B| if stages.gpu_frames == 0 { 0.0 } else { stages.gpu[b as usize] as f32 / 1e6 / stages.gpu_frames as f32 };
@@ -138,6 +147,13 @@ impl StatsCollector {
             gpu_window_ms: g(B::Window),
             gpu_otherfx_ms: g(B::OtherFx),
             gpu_other_ms: g(B::Other),
+            full_screen: stages.shown.iter().sum(),
+            direct: stages.shown[S::Direct as usize],
+            drawn_over: stages.shown[S::Over as usize],
+            drawn_pointer: stages.shown[S::Pointer as usize],
+            drawn_format: stages.shown[S::Format as usize],
+            drawn_refused: stages.shown[S::Refused as usize],
+            drawn_other: stages.shown[S::Other as usize],
         }
     }
 

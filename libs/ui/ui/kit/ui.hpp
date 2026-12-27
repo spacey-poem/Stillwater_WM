@@ -20,15 +20,18 @@
 #pragma once
 
 #include "ui/bar_theme.hpp"
+#include "ui/kit/access.hpp"
 #include "ui/kit/palette.hpp"
 #include "ui/motion.hpp"
 
+#include "include/core/SkMatrix.h"
 #include "include/core/SkPoint.h"
 #include "include/core/SkRect.h"
 
 #include <algorithm>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -179,6 +182,8 @@ public:
 
     // Another frame, please (a caret, a spinner, a delay counting down).
     void wake() { wake_ = true; }
+    // The same for something named as ease() keys are ("spin:status:wifi"): only its place is redrawn.
+    void wakeFor(const std::string &key) { moving_ = true, movingKeys_.push_back(key); }
     // After end(): something is still on its way.
     bool moving() const { return moving_ || wake_; }
     const std::vector<std::string> &movingKeys() const { return movingKeys_; }
@@ -196,6 +201,68 @@ public:
     // line: the first is the title, the rest are dimmer.
     enum class TipSide { Above, Below, Right, Left };
     void tip(const std::string &id, const std::string &text, TipSide side = TipSide::Above);
+
+    // ── What assistive technology is told (kit/access.hpp) ──
+    // On while someone reads the window, or the keyboard goes through its controls (setFocus): frames
+    // note what they draw. Takes effect with the next one.
+    enum AccessFor : uint32_t { kForReader = 1, kForKeyboard = 2 };
+    void setAccess(bool on, AccessFor who = kForReader);
+    // Ask before making an Access for describe(): off, nothing is to be made.
+    bool access() const { return log_ && log_->quiet == 0; }
+    bool accessOn() const { return log_ != nullptr; }
+    // What the region `id` is. After its hit(), or without one (a disabled control). The last said counts.
+    // `part`: it is drawn in another region that takes its press (a row's switch), and says it of that one.
+    void describe(const std::string &id, Box b, Access a, bool part = false);
+    // The nodes of the frame that end() finished.
+    std::vector<AccessNode> accessNodes() const;
+    // What is drawn while it lives belongs together: a sidebar, a dialog. `key` stays the same between frames.
+    class Group {
+    public:
+        Group(Ui &ui, const char *key, Role role, const std::string &name = {});
+        ~Group();
+        Group(const Group &) = delete;
+        Group &operator=(const Group &) = delete;
+
+    private:
+        Ui &ui_;
+        int was_ = -1;
+        bool on_ = false;
+    };
+    // What is drawn while it lives isn't told: a component that said it all in describe().
+    class Quiet {
+    public:
+        explicit Quiet(Ui &ui) : log_(ui.log_.get()) { if (log_) ++log_->quiet; }
+        ~Quiet() { if (log_) --log_->quiet; }
+        Quiet(const Quiet &) = delete;
+        Quiet &operator=(const Quiet &) = delete;
+
+    private:
+        AccessLog *log_;
+    };
+    // The next text drawn is a heading.
+    void nextIsHeading() { if (log_) log_->heading = true; }
+    // For paint.cpp: text drawn (in the current scope's coordinates, through the canvas's matrix), a
+    // glyph by its name, and what an elided text was cut from.
+    void noteText(const std::string &s, float x, float baseline, float w, float size);
+    void noteGlyph(const std::string &name, float cx, float cy, float size);
+    void noteCut(const std::string &shown, const std::string &from);
+
+    // A press that comes from no pointer: puts the pointer on `id` (`along`: 0..1 between an
+    // AccessRange's ends) so that press() and release() are about it, wherever it is: scrolled out of
+    // view too. Its place in canvas px in `where`. False: the last frame had no such region.
+    bool aim(const std::string &id, SkPoint *where, float along = -1.f, const AccessRange &r = {});
+    // The pointer back where it was.
+    void unaim();
+
+    // ── The keyboard's place (kit/focus_map.hpp says where it goes; needs setAccess) ──
+    // The control with this AccessNode key has the keyboard: end() draws the ring around it. "": none does.
+    void setFocus(const std::string &key);
+    // The app moves the keyboard through its controls: they are told as focusable.
+    void setFocusable(bool on) { focusable_ = on; }
+    // It has the ring now: what hovering shows (a tip, a cut label unfurled) shows for it too.
+    bool ringed(const std::string &id) const { return !ringId_.empty() && ringId_ == id; }
+    // After end(): the control wasn't in that frame.
+    bool focusLost() const { return focusLost_; }
 
     // ── Input (between frames; canvas logical px) ──
     // The pointer moved. True: a repaint is due (the hover changed, a drag moved).
@@ -242,6 +309,7 @@ private:
         std::string id, text;
         Box box;
         TipSide side = TipSide::Above;
+        uint64_t since = 0;
     };
     const Hit *find(const std::string &id) const;
     const Hit *topHit(float x, float y, uint32_t want) const;
@@ -249,6 +317,7 @@ private:
     void rehover();
     Event eventFor(Event::Kind kind, const Hit &h, uint32_t button) const;
     void drawTip();
+    void drawRing();
 
     SkCanvas *canvas_ = nullptr;
     bool smoothText_ = false;
@@ -285,6 +354,17 @@ private:
     std::vector<std::function<void()>> later_;
     std::vector<std::string> movingKeys_;
     bool moving_ = false, wake_ = false, dirty_ = false;
+
+    std::unique_ptr<AccessLog> log_;
+    uint32_t accessWanted_ = 0;
+    std::string focusKey_, ringId_;
+    uint64_t ringSince_ = 0;
+    bool focusable_ = false, focusLost_ = false;
+    SkMatrix accessBase_;
+    struct Aimed {
+        bool on = false, in = false;
+        float x = 0, y = 0;
+    } aimed_;
 };
 
 // Converts a compositor / Wayland pointer axis event into logical scroll pixels.

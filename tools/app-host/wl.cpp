@@ -2,6 +2,8 @@
 
 #include "stillwater/plugin.h"
 
+#include "ui/kit/egl_back.hpp"
+
 #include <chrono>
 #include <GLES2/gl2.h>
 
@@ -33,7 +35,19 @@ Display::Display() {
     if (!std::strcmp(iface, #type) && !d.field)                                                                    \
     d.field = static_cast<type *>(wl_registry_bind(r, name, &type##_interface, std::min({ver, uint32_t(cap), uint32_t(type##_interface.version)})))
             BIND(compositor, wl_compositor, 6);
-            else BIND(seat, wl_seat, 9);
+            else if (!std::strcmp(iface, "wl_seat") && !d.seat) {
+                d.seat = static_cast<wl_seat *>(wl_registry_bind(r, name, &wl_seat_interface, std::min({ver, uint32_t(9), uint32_t(wl_seat_interface.version)})));
+                // Heard from here on: what it has is said once, and behind stillwater-between with a busy core it comes
+                // within the roundtrip below. An event nobody listens for is thrown away: no pointer, no keyboard.
+                static const wl_seat_listener listener = {
+                    [](void *q, wl_seat *, uint32_t caps) {
+                        auto &disp = *static_cast<Display *>(q);
+                        disp.seatCaps_ = caps;
+                        if (disp.xkb_) disp.capabilities(caps);
+                    },
+                    [](void *, wl_seat *, const char *) {}};
+                wl_seat_add_listener(d.seat, &listener, &d);
+            }
             else BIND(shm, wl_shm, 1);
             else BIND(data, wl_data_device_manager, 3);
             else BIND(wm, xdg_wm_base, 6);
@@ -42,6 +56,7 @@ Display::Display() {
             else BIND(cursors, wp_cursor_shape_manager_v1, 1);
             else BIND(decorations, zxdg_decoration_manager_v1, 1);
             else BIND(texts, zwp_text_input_manager_v3, 1);
+            else BIND(idle, zwp_idle_inhibit_manager_v1, 1);
             else if (!std::strcmp(iface, "ext_background_effect_manager_v1") && !d.effects) {
                 d.effects = static_cast<ext_background_effect_manager_v1 *>(
                     wl_registry_bind(r, name, &ext_background_effect_manager_v1_interface, 1));
@@ -60,32 +75,6 @@ Display::Display() {
         [](void *, xdg_wm_base *w, uint32_t serial) { xdg_wm_base_pong(w, serial); }};
     xdg_wm_base_add_listener(wm, &wmListener, this);
 
-    // EGL: one context for every window (each has its own EGLSurface).
-    egl = eglGetDisplay(reinterpret_cast<EGLNativeDisplayType>(display));
-    if (!eglInitialize(egl, nullptr, nullptr) || !eglBindAPI(EGL_OPENGL_ES_API))
-        throw std::runtime_error("EGL initialization failed");
-    const EGLint attrs[] = {EGL_SURFACE_TYPE, EGL_WINDOW_BIT, EGL_RENDERABLE_TYPE, EGL_OPENGL_ES2_BIT,
-                            EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8, EGL_ALPHA_SIZE, 8, EGL_NONE};
-    EGLint count = 0;
-    if (!eglChooseConfig(egl, attrs, &config, 1, &count) || count != 1) throw std::runtime_error("no RGBA EGL config");
-    const EGLint ctx[] = {EGL_CONTEXT_CLIENT_VERSION, 2, EGL_NONE};
-    context = eglCreateContext(egl, config, EGL_NO_CONTEXT, ctx);
-    if (context == EGL_NO_CONTEXT) throw std::runtime_error("cannot create an EGL context");
-    if (const char *ext = eglQueryString(egl, EGL_EXTENSIONS)) {
-        if (std::strstr(ext, "EGL_KHR_swap_buffers_with_damage"))
-            swapWithDamage = reinterpret_cast<PFNEGLSWAPBUFFERSWITHDAMAGEKHRPROC>(eglGetProcAddress("eglSwapBuffersWithDamageKHR"));
-        bufferAge = std::strstr(ext, "EGL_EXT_buffer_age") != nullptr;
-    }
-    if (const char *v = std::getenv("STILLWATER_APP_DAMAGE")) logDamage = *v && std::strcmp(v, "0") != 0;
-    if (const char *v = std::getenv("STILLWATER_APP_PROFILE")) logProfile = *v && std::strcmp(v, "0") != 0;
-    // Surfaceless until the first window (Mesa has EGL_KHR_surfaceless_context): Skia's context
-    // is made here, once.
-    if (!eglMakeCurrent(egl, EGL_NO_SURFACE, EGL_NO_SURFACE, context))
-        throw std::runtime_error("EGL has no surfaceless context");
-    gpu_ = std::make_unique<stillwater::ui::Gpu>(stillwater::ui::GpuEnv{
-        [](const char *name) { return reinterpret_cast<void *>(eglGetProcAddress(name)); },
-        [](int level, const std::string &s) { std::cerr << "stillwater-app/skia[" << level << "]: " << s << '\n'; }});
-
     // Input.
     repeatFd_ = timerfd_create(CLOCK_MONOTONIC, TFD_CLOEXEC | TFD_NONBLOCK);
     if (repeatFd_ < 0) throw std::runtime_error("cannot create the key repeat timer");
@@ -94,12 +83,7 @@ Display::Display() {
     std::setlocale(LC_CTYPE, "");
     composeTable_ = xkb_compose_table_new_from_locale(xkb_, std::setlocale(LC_CTYPE, nullptr), XKB_COMPOSE_COMPILE_NO_FLAGS);
     if (composeTable_) compose_ = xkb_compose_state_new(composeTable_, XKB_COMPOSE_STATE_NO_FLAGS);
-    if (seat) {
-        static const wl_seat_listener listener = {
-            [](void *p, wl_seat *, uint32_t caps) { static_cast<Display *>(p)->capabilities(caps); },
-            [](void *, wl_seat *, const char *) {}};
-        wl_seat_add_listener(seat, &listener, this);
-    }
+    capabilities(seatCaps_);  // said already, perhaps
     // The input method: its events land on the window it entered and take effect at `done`.
     if (texts && seat) {
         text_ = zwp_text_input_manager_v3_get_text_input(texts, seat);
@@ -359,9 +343,50 @@ void Display::repeat() {
 
 void Display::cursor(uint32_t shape) {
     if (cursor_ && enterSerial_ && shape_ != shape) {
-        wp_cursor_shape_device_v1_set_shape(cursor_, enterSerial_, shape);
+        if (shape == kNoCursor) wl_pointer_set_cursor(pointer_, enterSerial_, nullptr, 0, 0);
+        else wp_cursor_shape_device_v1_set_shape(cursor_, enterSerial_, shape);
         shape_ = shape;
     }
+}
+
+// Made at the first use: an app that runs with no window (App::background_) draws nothing.
+void Display::startDrawing() {
+    // EGL: one context for every window (each has its own EGLSurface).
+    egl = eglGetDisplay(reinterpret_cast<EGLNativeDisplayType>(display));
+    if (!eglInitialize(egl, nullptr, nullptr) || !eglBindAPI(EGL_OPENGL_ES_API))
+        throw std::runtime_error("EGL initialization failed");
+    const EGLint attrs[] = {EGL_SURFACE_TYPE, EGL_WINDOW_BIT, EGL_RENDERABLE_TYPE, EGL_OPENGL_ES2_BIT,
+                            EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8, EGL_ALPHA_SIZE, 8, EGL_NONE};
+    EGLint count = 0;
+    if (!eglChooseConfig(egl, attrs, &config, 1, &count) || count != 1) throw std::runtime_error("no RGBA EGL config");
+    const EGLint ctx[] = {EGL_CONTEXT_CLIENT_VERSION, 2, EGL_NONE};
+    context = eglCreateContext(egl, config, EGL_NO_CONTEXT, ctx);
+    if (context == EGL_NO_CONTEXT) throw std::runtime_error("cannot create an EGL context");
+    if (const char *ext = eglQueryString(egl, EGL_EXTENSIONS)) {
+        if (std::strstr(ext, "EGL_KHR_swap_buffers_with_damage"))
+            swapWithDamage = reinterpret_cast<PFNEGLSWAPBUFFERSWITHDAMAGEKHRPROC>(eglGetProcAddress("eglSwapBuffersWithDamageKHR"));
+        bufferAge = std::strstr(ext, "EGL_EXT_buffer_age") != nullptr;
+    }
+    if (const char *v = std::getenv("STILLWATER_APP_DAMAGE")) logDamage = *v && std::strcmp(v, "0") != 0;
+    if (const char *v = std::getenv("STILLWATER_APP_PROFILE")) logProfile = *v && std::strcmp(v, "0") != 0;
+    // Surfaceless until the first window (Mesa has EGL_KHR_surfaceless_context): Skia's context
+    // is made here, once.
+    if (!eglMakeCurrent(egl, EGL_NO_SURFACE, EGL_NO_SURFACE, context))
+        throw std::runtime_error("EGL has no surfaceless context");
+    gpu_ = std::make_unique<stillwater::ui::Gpu>(stillwater::ui::GpuEnv{
+        [](const char *name) { return reinterpret_cast<void *>(eglGetProcAddress(name)); },
+        [](int level, const std::string &s) { std::cerr << "stillwater-app/skia[" << level << "]: " << s << '\n'; }});
+    if (!family_.empty()) gpu_->setUiFamily(family_);
+}
+
+stillwater::ui::Gpu &Display::gpu() {
+    if (!gpu_) startDrawing();
+    return *gpu_;
+}
+
+void Display::setUiFamily(const std::string &family) {
+    family_ = family;
+    if (gpu_) gpu_->setUiFamily(family);
 }
 
 Display::~Display() {
@@ -376,6 +401,7 @@ Display::~Display() {
     if (text_) zwp_text_input_v3_destroy(text_);
     if (texts) zwp_text_input_manager_v3_destroy(texts);
     if (effects) ext_background_effect_manager_v1_destroy(effects);
+    if (idle) zwp_idle_inhibit_manager_v1_destroy(idle);
     if (pointer_) wl_pointer_destroy(pointer_);
     if (keyboard_) wl_keyboard_destroy(keyboard_);
     if (compose_) xkb_compose_state_unref(compose_);
@@ -445,11 +471,12 @@ Window::Window(Display &d, const WindowSpec &spec) : d_(d) {
             auto &win = *static_cast<Window *>(p);
             if (w > 0) win.width = w;
             if (h > 0) win.height = h;
-            win.maximized = false;
+            win.maximized = win.fullscreen = false;
             win.activated = false;
             const uint32_t *st = static_cast<const uint32_t *>(states->data);
             for (size_t i = 0; i < states->size / sizeof(uint32_t); ++i) {
                 if (st[i] == XDG_TOPLEVEL_STATE_MAXIMIZED || st[i] == XDG_TOPLEVEL_STATE_FULLSCREEN) win.maximized = true;
+                if (st[i] == XDG_TOPLEVEL_STATE_FULLSCREEN) win.fullscreen = true;
                 if (st[i] == XDG_TOPLEVEL_STATE_ACTIVATED) win.activated = true;
             }
         },
@@ -472,6 +499,7 @@ Window::Window(Display &d, const WindowSpec &spec) : d_(d) {
         zxdg_toplevel_decoration_v1_add_listener(decoration_, &listener, this);
         zxdg_toplevel_decoration_v1_set_mode(decoration_, ZXDG_TOPLEVEL_DECORATION_V1_MODE_CLIENT_SIDE);
     }
+    d.gpu();  // EGL, before its first surface
     egl_ = wl_egl_window_create(surface, std::max(1, width), std::max(1, height));
     es_ = eglCreateWindowSurface(d.egl, d.config, reinterpret_cast<EGLNativeWindowType>(egl_), nullptr);
     if (es_ == EGL_NO_SURFACE) throw std::runtime_error("cannot create the window's EGL surface");
@@ -482,7 +510,7 @@ Window::Window(Display &d, const WindowSpec &spec) : d_(d) {
 SkSurface *Window::begin() {
     const int w = std::max(1, int(std::ceil(width * scale)));
     const int h = std::max(1, int(std::ceil(height * scale)));
-    const bool fresh = w != bw_ || h != bh_;
+    const bool fresh = resized_ = w != bw_ || h != bh_;
     if (fresh) {
         bw_ = w;
         bh_ = h;
@@ -506,7 +534,8 @@ SkSurface *Window::begin() {
 int Window::bufferAge() const {
     if (!d_.bufferAge) return 0;
     EGLint age = 0;
-    return eglQuerySurface(d_.egl, es_, EGL_BUFFER_AGE_EXT, &age) ? int(age) : 0;
+    if (!eglQuerySurface(d_.egl, es_, EGL_BUFFER_AGE_EXT, &age)) return 0;
+    return stillwater::ui::kit::backHasSize(d_.egl, es_, bw_, bh_) ? int(age) : 0;
 }
 
 SkCanvas *Window::record() {
@@ -553,10 +582,15 @@ bool Window::present(const std::function<void(SkSurface *)> &onSurface) {
         w.framePending = false;
     }};
     wl_callback_add_listener(frame_, &listener, this);
+    const bool wrongSize = resized_ && !stillwater::ui::kit::backHasSize(d_.egl, es_, bw_, bh_);
     const bool ok = d_.swapWithDamage && !rects.empty()
                         ? d_.swapWithDamage(d_.egl, es_, rects.data(), EGLint(rects.size() / 4))
                         : eglSwapBuffers(d_.egl, es_);
     if (!ok) throw std::runtime_error("EGL swap failed");
+    if (wrongSize) {  // seen in a buffer of the old size: once more, whole
+        damage_.invalidate();
+        if (changed) changed();
+    }
     if (d_.logProfile)
         std::fprintf(stderr, "stillwater-app: profile damage %.2f replay %.2f swap %.2f\n", ms(t0, t1), ms(t1, t2), ms(t2, clock::now()));
     return true;
@@ -573,6 +607,25 @@ void Window::resize(uint32_t serial, uint32_t edges) {
 void Window::setMaximized(bool on) {
     if (on) xdg_toplevel_set_maximized(top_);
     else xdg_toplevel_unset_maximized(top_);
+}
+
+void Window::setFullscreen(bool on) {
+    if (on) xdg_toplevel_set_fullscreen(top_, nullptr);
+    else xdg_toplevel_unset_fullscreen(top_);
+}
+
+void Window::setMinSize(int w, int h) {
+    if (w == minW_ && h == minH_) return;
+    minW_ = w, minH_ = h;
+    xdg_toplevel_set_min_size(top_, w, h);
+    commitOwed_ = true;
+    if (configured && !framePending) wl_surface_commit(surface), commitOwed_ = false;
+}
+
+void Window::keepAwake(bool on) {
+    if (on == (awake_ != nullptr) || !d_.idle) return;
+    if (on) awake_ = zwp_idle_inhibit_manager_v1_create_inhibitor(d_.idle, surface);
+    else zwp_idle_inhibitor_v1_destroy(awake_), awake_ = nullptr;
 }
 
 void Window::minimize() { xdg_toplevel_set_minimized(top_); }
@@ -621,6 +674,7 @@ Window::~Window() {
     if (frame_) wl_callback_destroy(frame_);
     if (decoration_) zxdg_toplevel_decoration_v1_destroy(decoration_);
     if (effect_) ext_background_effect_surface_v1_destroy(effect_);
+    if (awake_) zwp_idle_inhibitor_v1_destroy(awake_);
     if (fractional_) wp_fractional_scale_v1_destroy(fractional_);
     if (viewport_) wp_viewport_destroy(viewport_);
     if (top_) xdg_toplevel_destroy(top_);

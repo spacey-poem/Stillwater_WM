@@ -767,7 +767,16 @@ void networkCheck(BusState &st) {
         // NetworkManager checks by itself every 5 minutes and on each link change; a minute is
         // what the bar should lag behind an upstream that died with the link still up. Its
         // Connectivity changes arrive as a property change; the reply is not needed.
-        sdbus::callAsync(st.sys, kNM, kRoot, kNM, "CheckConnectivity", nullptr, nullptr);
+        // Only when it may be done without a password (GetPermissions never asks for one): nobody asked
+        // for this, and somebody whose desk is away would find a password card for each minute of it.
+        sdbus::callAsync(st.sys, kNM, kRoot, kNM, "GetPermissions", nullptr, [&st](sd_bus_message *m, const sd_bus_error *) {
+            if (!m || sd_bus_message_enter_container(m, 'a', "{ss}") <= 0) return;
+            bool may = false;
+            const char *what = nullptr, *answer = nullptr;
+            while (sd_bus_message_read(m, "{ss}", &what, &answer) > 0)
+                may |= !std::strcmp(what, "org.freedesktop.NetworkManager.network-control") && !std::strcmp(answer, "yes");
+            if (may) sdbus::callAsync(st.sys, kNM, kRoot, kNM, "CheckConnectivity", nullptr, nullptr);
+        });
         return;
     }
     if (st.concheckOff || st.probing.exchange(true)) return;

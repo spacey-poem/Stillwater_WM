@@ -220,4 +220,19 @@ std::string imageKeyHex(const Master &master, const std::string &id) {
     return out;
 }
 
+bool kvKey(const Master &master, const std::string &cls, const std::string &id, Master &out) {
+    if (cls != "confined" && cls != "connected") return false;
+    const std::string label = "stillwater-storage kv " + cls + " " + id;
+    uint8_t mac[64];
+    unsigned len = 0;
+    const Crypto *L = cryptoLib();
+    const bool ok = L && L->hmac(L->sha512(), master.data(), int(master.size()),
+                                 reinterpret_cast<const uint8_t *>(label.data()), label.size(), mac, &len) &&
+                    len == 64;
+    if (ok) std::memcpy(out.data(), mac, out.size());
+    else wipe(out.data(), out.size());
+    wipe(mac, sizeof mac);
+    return ok;
+}
+
 }  // namespace stillwater::storage

@@ -216,8 +216,8 @@ void popoutDraw(cairo_t *cr, const PopoutContent *c, const PopoutTheme *t,
             drawText(cr, t, label, NUMBER_PX, false, ch->x + GAP, cy, t->textDim);
             continue;
         }
-        if (first && !c->guessing && !c->restored) {
-            // What autocorrect put in: the filled, primary chip.
+        if (c->ime ? ch->pick == c->selected : first && !c->guessing && !c->restored) {
+            // What autocorrect put in, or the input method would: the filled, primary chip.
             roundedRect(cr, ch->x, ch->y, ch->w, ch->h, inner);
             setRgb(cr, t->primary);
             cairo_fill(cr);
@@ -235,7 +235,7 @@ void popoutDraw(cairo_t *cr, const PopoutContent *c, const PopoutTheme *t,
         if (!first) {
             char number[4];
             snprintf(number, sizeof(number), "%d", chipNumber(c, ch->pick));
-            drawText(cr, t, number, NUMBER_PX, false, x, cy, hover ? t->onHover : t->textDim);
+            drawText(cr, t, number, NUMBER_PX, false, x, cy, c->ime && ch->pick == c->selected ? t->onPrimary : hover ? t->onHover : t->textDim);
             x += textWidth(cr, t, number, NUMBER_PX, false) + NUMBER_GAP;
         }
         drawText(cr, t, label, FONT_PX, first, x, cy, fg);
@@ -532,7 +532,7 @@ void popoutShow(const PopoutContent *content) {
     // picture, so it appears in its new place (see the protocol).
     if (g.picks) zmyshell_autocorrect_v1_set_choices(g.picks, (uint32_t)popoutChoiceCount(&g_content));
     render();
-    struct itimerspec it = { .it_value = { .tv_sec = HIDE_AFTER_SEC } };
+    struct itimerspec it = { .it_value = { .tv_sec = content->ime ? 0 : HIDE_AFTER_SEC } };
     timerfd_settime(g_timerFd, 0, &it, NULL);
 }
 

@@ -25,9 +25,29 @@ namespace stillwater::iface {
 
 namespace sc = stillwater::shortcuts;
 
+std::string canonicalPath(const std::string &p);  // cast_pick_glue.cpp
+std::string besideCore(const std::string &name);     // cast_pick_glue.cpp
+
+namespace {
+// Settings, installed beside the core (MYSHELL_KEY_CAPTURE_EXE: another program, for test rigs):
+// the only one that may read the keys it is not focused for.
+bool isKeySetter(std::string exe) {
+    constexpr std::string_view gone = " (deleted)";  // replaced by an update while it runs
+    if (exe.size() > gone.size() && exe.compare(exe.size() - gone.size(), gone.size(), gone) == 0) exe.resize(exe.size() - gone.size());
+    std::string ours;
+    if (const char *e = std::getenv("MYSHELL_KEY_CAPTURE_EXE"); e && *e) {
+        ours = canonicalPath(e);
+    } else {
+        ours = besideCore("stillwater-settings");
+    }
+    return !ours.empty() && !exe.empty() && canonicalPath(exe) == ours;
+}
+}  // namespace
+
 void Interface::loadShortcuts() {
     // The person on screen's (their mirror once it has come; the compositor's own account has none).
     shortcuts_ = sc::load(accountConfigPath("shortcuts.conf"));
+    ++shortcutsGen_;
     host.debug("shortcuts: " + std::to_string(shortcuts_.size()) + " bindings");
 }
 
@@ -40,7 +60,8 @@ bool Interface::shortcutCommand(ms_handle conn, const std::string &cmd, std::ist
     if (cmd == "CAPTURE_KEYS") {
         int on = 0;
         args >> on;
-        if (on) keyCapture_ = conn;
+        const auto c = clients_.find(conn);
+        if (on && c != clients_.end() && c->second.exeVerified && isKeySetter(c->second.exe)) keyCapture_ = conn;
         else if (keyCapture_ == conn) keyCapture_ = 0;
         reply(conn, std::string("EVENT:CAPTURE_KEYS ") + (keyCapture_ == conn ? "1" : "0"));
         return true;
@@ -49,7 +70,7 @@ bool Interface::shortcutCommand(ms_handle conn, const std::string &cmd, std::ist
 }
 
 bool Interface::captureKey(uint32_t sym, uint32_t mods) {
-    if (!keyCapture_) return false;
+    if (!keyCapture_ || overlayHasKeys()) return false;  // what a card is typed is nobody else's
     if (!host.sendLine(keyCapture_, "EVENT:CAPTURED_KEY " + sc::hex(sym) + " " + std::to_string(mods))) {
         keyCapture_ = 0;  // gone: keys are the session's again
         return false;
@@ -58,7 +79,7 @@ bool Interface::captureKey(uint32_t sym, uint32_t mods) {
 }
 
 bool Interface::captureKeyRelease(uint32_t sym, uint32_t mods) {
-    if (!keyCapture_) return false;
+    if (!keyCapture_ || overlayHasKeys()) return false;
     host.sendLine(keyCapture_, "EVENT:CAPTURED_KEY_UP " + sc::hex(sym) + " " + std::to_string(mods));
     superTap_ = false;  // a Super pressed for the setter opens nothing
     return true;
@@ -68,6 +89,7 @@ bool Interface::userShortcut(uint32_t sym, uint32_t mods) {
     if (shortcuts_.empty() || sc::isModifierSym(sym)) return false;
     for (const sc::Binding &b : shortcuts_) {
         if (!sc::matches(b, sym, mods)) continue;
+        superTap_ = false;  // Super's release after Super+something isn't a tap
         runShortcut(b);
         return true;
     }
@@ -119,6 +141,7 @@ void Interface::runShortcutAction(const std::string &id) {
     else if (id == "mic_mute")
         host.spawn("wpctl set-mute @DEFAULT_AUDIO_SOURCE@ toggle 2>/dev/null || pactl set-source-mute @DEFAULT_SOURCE@ toggle");
     else if (id == "lock") lockSession(0);
+    else if (id == "lock_awake") lockSession(0, true);
     else if (id == "suspend") host.spawn("systemctl suspend");
     else if (id == "screenshot") {
         // The internal screenshot editor, opened straight on the whole screen (no menu).

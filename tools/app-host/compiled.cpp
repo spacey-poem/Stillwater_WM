@@ -72,8 +72,10 @@ int precompileEnabled() {
     on.load();
     int failed = 0;
     for (const auto &p : plugins::discover()) {
-        if (!p.error.empty() || p.manifest.appPart.empty() || !on.enabled(p.manifest.id)) continue;
-        const std::string wasm = p.dir + "/" + p.manifest.appPart;
+        // An app's part, or a lock screen's: it must be up as the screen locks.
+        const std::string &part = p.manifest.appPart.empty() ? p.manifest.lockPart : p.manifest.appPart;
+        if (!p.error.empty() || part.empty() || !on.enabled(p.manifest.id)) continue;
+        const std::string wasm = p.dir + "/" + part;
         if (swr_has_compiled({wasm.data(), wasm.size()})) continue;
         const std::string why = requestCompiled(wasm);
         std::cerr << "stillwater-app: --precompile: " << p.manifest.id << ": " << (why.empty() ? "compiled" : why) << '\n';

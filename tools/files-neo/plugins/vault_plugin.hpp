@@ -77,6 +77,7 @@ public:
     bool handleSettingsEvent(const kit::Event &e, const std::string &pageId) override;
     bool settingsKey(uint32_t sym, uint32_t mods, const std::string &utf8, const std::string &pageId) override;
     bool settingsTextInput(const std::string &text, const std::string &pageId) override;
+    void settingsBlur() override { settingsFocus_ = 0; }
 
     bool hasOverlay() const override { return overlayOpen_; }
     void renderOverlay(kit::Ui &ui, float winW, float winH) override;

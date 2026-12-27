@@ -23,7 +23,8 @@ public:
     // 0: nothing to drop here; otherwise the action to prefer (kCopy / kMove)
     std::function<uint32_t(double, double)> motion;
     std::function<void()> leave;
-    std::function<void(double, double, std::vector<std::string>, uint32_t action)> drop;
+    // false: refused, the drag ends as cancelled (the source keeps its files)
+    std::function<bool(double, double, std::vector<std::string>, uint32_t action)> drop;
     // Our drag finished (dropped somewhere or cancelled)
     std::function<void()> sourceEnded;
 

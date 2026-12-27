@@ -1,0 +1,8 @@
+[Desktop Entry]
+Name=Stillwater display
+Comment=Stillwater's own login screen, in an account of its own (stillwater-system-setup display on)
+Exec=@LIBEXECDIR@/stillwater/stillwater-display --session
+TryExec=@LIBEXECDIR@/stillwater/stillwater-display
+Type=Application
+NoDisplay=true
+DesktopNames=Stillwater;MyShell

@@ -14,9 +14,11 @@ struct sd_bus_slot;
 
 namespace swapp {
 
+class Outside;
+
 class Video {
 public:
-    explicit Video(const stillwater::plugins::Manifest &m);
+    Video(const stillwater::plugins::Manifest &m, const Outside &outside);
     ~Video();
     Video(const Video &) = delete;
     Video &operator=(const Video &) = delete;
@@ -46,6 +48,7 @@ public:
     Events takeEvents();
     bool hasEvents() const { return events_.any(); }
 
+    void onGone(bool never);  // the player's process ended, or was never there
     void onSignal(const char *member, const char *owner, double d, int32_t b, const char *s1, const char *s2);
 
 private:
@@ -54,11 +57,12 @@ private:
     void clearRuntimeFiles();
     bool sendSimple(const char *method, const char *sig = nullptr, double d = 0, int b = 0);
 
+    const Outside &outside_;
     std::string pkgId_;
     std::string identity_;
     std::string appId_;
     sd_bus *bus_ = nullptr;
-    sd_bus_slot *slot_ = nullptr;
+    sd_bus_slot *slot_ = nullptr, *names_ = nullptr;
     std::string unique_;
     bool open_ = false;
     bool paused_ = false;

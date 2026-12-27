@@ -97,11 +97,6 @@ fn step_grid(last: Option<Instant>, interval: Duration, now: Instant) -> Instant
     }
 }
 
-fn interval_of(output: &Output) -> Duration {
-    let refresh = output.current_mode().map_or(60_000, |m| m.refresh).max(1);
-    Duration::from_micros(1_000_000_000 / refresh as u64)
-}
-
 fn make_target(renderer: &mut GlesRenderer, mode: Mode) -> Result<GlesTexture, String> {
     renderer
         .create_buffer(Fourcc::Abgr8888, Size::from((mode.size.w, mode.size.h)))
@@ -244,7 +239,7 @@ impl State {
             if v.dirty == Dirty::No || self.output_power.is_off(&v.output) {
                 continue;
             }
-            let interval = interval_of(&v.output);
+            let interval = crate::clock::shortest(&v.output);
             if let Some(due) = v.last.map(|l| l + interval).filter(|due| *due > now) {
                 if !v.timer {
                     v.timer = true;
@@ -252,7 +247,9 @@ impl State {
                 }
                 continue;
             }
-            v.last = Some(step_grid(v.last, interval, now));
+            let due = step_grid(v.last, interval, now);
+            v.last = Some(due);
+            crate::clock::shown(&v.output, due);
             let what = std::mem::replace(&mut v.dirty, Dirty::No);
             self.virtual_render_one(i, what == Dirty::Cursor);
         }
@@ -274,6 +271,7 @@ impl State {
     }
 
     fn virtual_render_one(&mut self, i: usize, cursor_only: bool) {
+        let _at = crate::crash::drawing();
         self.plugin_paint_canvases();
         let t0 = Instant::now();
         let output = self.virtual_outputs[i].output.clone();
@@ -302,12 +300,14 @@ impl State {
                 false
             }
         };
-        screencopy.serve(renderer, &output, &elements, damaged, now);
+        let redacted = crate::render::compose_redacted(renderer, fx, wm, cursors, input, screencopy.wants(&output, damaged, now));
+        screencopy.serve(renderer, &output, redacted.as_ref().unwrap_or(&elements), damaged, now);
         if primary {
             luminance.sample(renderer, &output, &elements, wm.is_moving());
         }
         fx.keep_frame(&output, elements);
         if damaged {
+            self.count_covered(&output, None);
             // The frame statistics are the main output's.
             self.post_frame(&output, if primary { t0.elapsed() } else { Duration::ZERO });
         } else {

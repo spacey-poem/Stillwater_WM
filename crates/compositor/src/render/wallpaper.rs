@@ -18,7 +18,8 @@ impl Wallpaper {
             return None;
         }
         let (pixels, w, h) = if !path.is_empty() {
-            match image::open(path) {
+            // (By what it holds: it may have been handed over open, /proc/self/fd/N.)
+            match std::fs::read(path).map_err(image::ImageError::from).and_then(|d| image::load_from_memory(&d)) {
                 Ok(img) => {
                     let rgba = img.to_rgba8();
                     let (w, h) = rgba.dimensions();

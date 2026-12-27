@@ -155,6 +155,7 @@ bool Interface::brightnessFdReady(ms_handle watch) {
     if (!watch || watch != brightnessWatch_) return false;
     if (brightness_ && brightness_->drain()) {
         broadcast("EVENT:BRIGHTNESS " + brightness_->json());
+        if (ext_) ext_->systemChanged({"brightness"});
         if (skiaControl_) skiaBarSync();
     }
     return true;

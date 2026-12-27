@@ -24,6 +24,8 @@ public:
     wl_display *display = nullptr;
     wl_compositor *compositor = nullptr;
     wl_seat *seat = nullptr;
+    uint32_t seatCaps = 0;                      // what the seat has, as last said: it may be said before there is an Input
+    std::function<void(uint32_t)> seatChanged;  // Input's
     wl_shm *shm = nullptr;
     wl_data_device_manager *dataManager = nullptr;
     wl_surface *surface = nullptr;
@@ -34,7 +36,7 @@ public:
     int width = 960, height = 640;
     int outputWidth = 0;  // logical width of the active output (0 until known)
     float scale = 1;
-    bool running = true, configured = false, maximized = false, fullscreen = false, ready = true, blur = false;
+    bool running = true, configured = false, maximized = false, activated = false, fullscreen = false, ready = true, blur = false;
     std::function<void()> changed;
     void frame();
     void geometry(bool sidebarGlass, int sidebarWidth, bool titlebarGlass, int titlebarHeight);

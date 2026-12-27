@@ -21,7 +21,7 @@
 //     even the pointer stays put. The core drops all of it behind the lock;
 //   - while it lasts the bar's privacy indicator shows it, with Stop.
 #include "interface.hpp"
-#include "ui/critical_overlay.hpp"
+#include "shell_ui/prompts/critical_overlay.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -31,7 +31,8 @@
 namespace stillwater::iface {
 
 std::string canonicalPath(const std::string &p);  // cast_pick_glue.cpp
-std::string exeOfPid(uint32_t pid);               // cast_pick_glue.cpp
+std::string besideCore(const std::string &name);  // cast_pick_glue.cpp
+std::string exeOfPid(uint32_t pid, bool *verified = nullptr);               // cast_pick_glue.cpp
 
 namespace {
 constexpr int kAskPriority = 96;  // above the share picker (95), below polkit (100)
@@ -44,13 +45,13 @@ constexpr size_t kMaxAsks = 4;
 // one, for test rigs).
 std::string backendExe() {
     if (const char *e = std::getenv("MYSHELL_REMOTE_DESKTOP_EXE"); e && *e) return canonicalPath(e);
-    const std::string core = canonicalPath("/proc/self/exe");
-    const size_t slash = core.rfind('/');
-    return slash == std::string::npos ? std::string() : canonicalPath(core.substr(0, slash) + "/stillwater-remote-desktop");
+    return besideCore("stillwater-remote-desktop");
 }
 
 bool isBackend(uint32_t pid) {
-    std::string exe = exeOfPid(pid);
+    bool verified = false;  // the kernel's word: anyone can put the backend's name in argv[0]
+    std::string exe = exeOfPid(pid, &verified);
+    if (!verified) return false;
     // Replaced by an update while it runs.
     constexpr std::string_view gone = " (deleted)";
     if (exe.size() > gone.size() && exe.compare(exe.size() - gone.size(), gone.size(), gone) == 0) exe.resize(exe.size() - gone.size());

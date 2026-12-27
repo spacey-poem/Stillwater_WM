@@ -48,7 +48,7 @@ click \${SW_X:-1069} \${SW_Y:-145}
 shot consent
 {
 echo "--- Allow and turn on"
-click \${OK_X:-1000} \${OK_Y:-434}
+click \${OK_X:-1000} \${OK_Y:-409}
 sleep 3
 cat "\${XDG_CONFIG_HOME:-\$HOME/.config}/stillwater/plugins.json"; echo
 m pkg list
@@ -83,7 +83,7 @@ shot schema-changed
 {
 echo "--- Reset to defaults (Escape leaves the field, Page Down shows the footer)"
 key 1; key 109; sleep 1
-click \${RESET_X:-860} \${RESET_Y:-760}
+click \${RESET_X:-895} \${RESET_Y:-417}
 sleep 2
 cat "\${XDG_CONFIG_HOME:-\$HOME/.config}/stillwater/plugins/dev.stillwater.hello.json"; echo
 } >>\$run/answers.txt 2>&1

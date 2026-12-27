@@ -93,6 +93,21 @@ impl State {
         None
     }
 
+    /// A drag began or was let go (ms_module.dnd_changed): said once the pointer's grab is done with.
+    pub fn dnd_set(&mut self, on: bool) {
+        if self.dnd_on == on {
+            return;
+        }
+        self.dnd_on = on;
+        self.loop_handle.insert_idle(move |state| {
+            state.plugin_call(|m| {
+                if let Some(f) = m.dnd_changed {
+                    unsafe { f(m.this, on as u32) }
+                }
+            });
+        });
+    }
+
     /// The patched smithay grab: a drag over no client surface.
     pub fn dnd_motion_foreign(&mut self, location: Point<f64, Logical>, metadata: &SourceMetadata, own: bool) -> Option<(Option<String>, DndAction)> {
         let Some(over) = self.drop_node_under(location) else {
@@ -102,22 +117,59 @@ impl State {
         if let Some(old) = self.drop_over.filter(|o| o.node != over.node) {
             self.plugin_dnd_leave(old.node);
         }
+        if self.drop_over.is_none_or(|o| o.node != over.node) {
+            self.drop_answer = None;
+        }
         self.drop_over = Some(over);
         let mimes: Vec<MsStr> = metadata.mime_types.iter().map(|m| MsStr::new(m)).collect();
         let mut chosen = u32::MAX;
         let actions = metadata.dnd_action.bits();
-        let taken = self
+        // It is told where the drag is and says what it makes of it with dnd_accept; until then what
+        // it last said of this node holds.
+        let told = self
+            .plugin_call(|m| m.dnd_at.map(|f| unsafe { f(m.this, over.node, over.x, over.y, mimes.as_ptr(), mimes.len() as u32, actions, own as u32) }))
+            .flatten()
+            .is_some();
+        let taken = if told {
+            let (_, mime, action) = self.drop_answer.filter(|a| a.0 == over.node).unwrap_or((0, u32::MAX, 0));
+            chosen = mime;
+            action
+        } else {
+            self
             .plugin_call(|m| {
                 m.dnd_over.map(|f| unsafe { f(m.this, over.node, over.x, over.y, mimes.as_ptr(), mimes.len() as u32, actions, own as u32, &mut chosen) })
             })
             .flatten()
-            .unwrap_or(0);
+            .unwrap_or(0)
+        };
         let action = DndAction::from_bits_truncate(taken) & metadata.dnd_action;
         let mime = metadata.mime_types.get(chosen as usize).cloned();
         Some((mime.filter(|_| !action.is_empty()), action))
     }
 
+    /// ms_host.dnd_accept. The drag is looked at again when that changed: said after the motion
+    /// it is about, the source hasn't heard yet.
+    pub fn dnd_accept(&mut self, node: Handle, mime: u32, action: u32) {
+        let now = Some((node, mime, action));
+        if self.drop_over.is_none_or(|o| o.node != node) || self.drop_answer == now {
+            return;
+        }
+        self.drop_answer = now;
+        self.loop_handle.insert_idle(move |state| {
+            if state.drop_over.is_none() || state.drop_answer != now {
+                return;
+            }
+            let pointer = state.pointer.clone();
+            let location = pointer.current_location();
+            let under = state.surface_under(location);
+            let time = state.time_ms();
+            pointer.motion(state, under, &smithay::input::pointer::MotionEvent { location, serial: SERIAL_COUNTER.next_serial(), time });
+            pointer.frame(state);
+        });
+    }
+
     pub fn dnd_leave_foreign(&mut self) {
+        self.drop_answer = None;
         if let Some(old) = self.drop_over.take() {
             self.plugin_dnd_leave(old.node);
         }
@@ -198,6 +250,7 @@ impl State {
             let (dh, seat) = (state.display_handle.clone(), state.seat.clone());
             let start = smithay::input::pointer::GrabStartData { focus: None, button: start.button, location: start.location };
             start_dnd(&dh, &seat, state, SERIAL_COUNTER.next_serial(), Some(start), None, metadata);
+            state.dnd_set(true);
         });
         true
     }

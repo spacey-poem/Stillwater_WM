@@ -12,7 +12,8 @@ Files), while other apps can't.
 | `stillwater-storage-pass` | `system/storage/storage_pass.cpp`, setgid `stillwater-storage` | Starts stillwater-app or Files with the pass the daemon asks for |
 | the client | `libs/plugins/plugins/storage_client.{hpp,cpp}` | Lets stillwater-app, Files and `stillwater-storage` ask the daemon |
 | apps | folder id `"app"` in `files.wit` | The app's own storage. It is granted without asking and needs no `files` permission |
-| Files | `tools/files-neo/app_storage.cpp` | Shows a "Protected" section: "Private" (Files' own space) and one entry per app |
+| Files | `tools/files-neo/app_storage.cpp` | Opens an app's space only to show that app's stack (docs/plugins.md "Stacks in Files"). Spaces aren't places: none is in the sidebar |
+| `90-stillwater-storage.rules` | `system/storage`, udev | Keeps the images out of udisks (`UDISKS_IGNORE`), or Nautilus and file dialogs list them as volumes to mount |
 | `stillwater-storage` | `system/storage/storage_cli.cpp` | `status`, `unlock`, `lock`, `rekey` and `forget-publisher` from a terminal |
 
 ## Why LUKS2 images
@@ -60,7 +61,8 @@ The other options cost more:
 - **Signing out.** When your last session closes (`SESSION-CLOSE`), or when you run
   `stillwater-storage lock`, every image is trimmed, unmounted and closed (`--deferred` while
   something still holds one), and the key is wiped.
-- **No password at sign-in** (autologin, a fingerprint): the session is counted but storage stays
+- **No password at sign-in** (autologin, a fingerprint, a face; `stillwater-system-setup signin-password on`
+  makes the login screen ask for the password): the session is counted but storage stays
   locked. `stillwater-storage unlock` asks for the password, and an unlock prompt in the shell can
   be added later.
 - **Daemon stops** (shutdown, `systemctl stop`): everything is closed. After a crash, the next start
@@ -74,7 +76,7 @@ anywhere on the system leads to one. The asking program gets the mounted folder 
 descriptor (SCM_RIGHTS) and works beneath it:
 - **stillwater-app** uses openat2 with `RESOLVE_BENEATH` for the folder id `"app"`, as it does for
   granted folders.
-- **Files** browses the space as `/proc/self/fd/<n>`.
+- **Files** reads the items of an app's stack as `/proc/self/fd/<n>/<path>`.
 
 What this protects:
 - **At rest.** With you signed out, the machine off or the disk taken out, the images are ciphertext,
@@ -98,7 +100,7 @@ shows a **pass**:
    (`system/storage/storage_pass.cpp`). It is set-group-ID `stillwater-storage`, a group with no
    members, so only a connection it makes carries that group (SO_PEERCRED). The kernel ignores the bit
    for a traced process, and the loader ignores `LD_*` for such a program.
-2. The daemon answers `PASS app|files` on such a connection only: an HMAC of the process (uid, pid,
+2. The daemon answers `PASS app|files|interface` on such a connection only: an HMAC of the process (uid, pid,
    start time) and the role, under a secret of this boot (`/run/stillwater-storage/pass-key`). It is
    worth nothing to another process, and still good after the daemon restarts.
 3. The pass program gives the group up, drops the environment variables that make a library load
@@ -111,10 +113,25 @@ shows a **pass**:
 
 Without the service, or run from a build tree, both programs run as before, without storage.
 
+### Saved values, and the interface
+
+What a plugin saves with `storage.set` isn't in its image: each value is a file in `plugin-data/<id>/storage`, sealed with a key
+of the plugin's own (`KV-KEY`; `crates/plugin-runtime/src/kv_crypto.rs`). Plugins' bars, widgets and popouts save values too, and
+they run in the interface's process, so that one has a pass as well, for those keys and nothing else: no folder, no list of apps.
+
+The interface's code comes to it from the core's side (`plugin/split/relay.cpp`), and any program can play the core. So
+`stillwater-interface`, mode 711 as the other two, keeps its pass only if what it was given is, to the last byte, root's installed
+`libstillwater-interface.so`, and then loads that file (`prove()` in `plugin/split/process.cpp`). It asks for a key as the plugin's
+publisher, having checked the code it runs against the signature.
+
+Without a key, and so unable to save: plugins in an interface that runs in the core (`interface=core`), one from a build tree
+(tests use `STILLWATER_STORAGE_DIR`), and one started after an update replaced the program under a running session, until the next
+sign-in.
+
 ### Whose package a space is
 
 `stillwater-app` sends the key of the package's signature (docs/plugins.md "Signed packages") with
-`OPEN`, after checking the manifest and code against it; the checked code runs from sealed memory, not
+`OPEN` and `KV-KEY`, after checking the manifest and code against it; the checked code runs from sealed memory, not
 from the unpacked copy in `~/.cache`. The daemon keeps the first key a space is opened with
 (`<state>/<uid>/<app id>.publisher`, root's). From then on a package of that id signed by someone else,
 or not signed, gets "this space belongs to another publisher's app of that name". The system's own
@@ -145,8 +162,10 @@ descriptor.
 | `REKEY\n<old>\n<new>` | you, or PAM's chauthtok | Re-wraps the key for a new password |
 | `LOCK` | you | Closes everything and forgets the key |
 | `STATUS` | you | `OK unset\|locked\|unlocked <images open>` |
-| `PASS app\|files` | `stillwater-storage-pass` (by its group) | `OK <pass>`, for the asking process |
+| `PASS app\|files\|interface` | `stillwater-storage-pass` (by its group) | `OK <pass>`, for the asking process |
+| `CHECK-PASS <uid> <pid>\n<pass>` | root, and the network broker (docs/network.md) | `OK app\|files\|interface` if that pass is that process's |
 | `OPEN <app id>\n<pass>\n<key>` | a process with a pass | `OK` plus the folder's descriptor. `<key>`: who signed the app, "" nobody (role `app` only) |
+| `KV-KEY <app id>\n<pass>\n<key>\n<confined\|connected>` | a process with a pass | `OK <64 hex digits>`: the key of what that plugin saves. All the interface's pass is good for |
 | `CLOSE <app id>\n<pass>` | a process with a pass | Unmounts that image |
 | `LIST\n<pass>` | a process with a pass | `OK <app id> ...` |
 | `FORGET-PUBLISHER <uid> <app id>` | root | The next signed package of that id may have the space |
@@ -177,13 +196,15 @@ the key store opens libcrypto (`libcrypto.so.4` or `.so.3`: AES-GCM, HMAC) and l
 ```
 system/storage/test.sh               # as you; asks sudo. The daemon on its own folders: every step above
 system/storage/tests/identity.sh     # podman, no root: who may open a space, and who tries to
-system/storage/install.sh            # the daemon, socket, CLI and PAM module ($PREFIX/lib/stillwater/pam/)
-system/storage/install.sh --pam      # also unlock at sign-in (stillwater-system-setup pam on)
-stillwater-system-setup pam on|off|status
+system/storage/tests/setup.sh        # podman, no root: what turning it on leaves: PAM, restarts, `pam off`
+system/storage/install.sh            # the daemon, socket, CLI and PAM module ($PREFIX/lib/stillwater/pam/), unlocked at sign-in
+stillwater-system-setup pam on|off|status   # in $PREFIX/libexec/stillwater; off is kept by later installs
 ```
 
-Run `./install.sh` (the two programs) first, then this. A running daemon isn't restarted (that would lock
-everyone's storage): the new one runs from the next boot. Restart open Files windows and apps then.
+`./install.sh` does all this by itself whenever something of it changed (`system/services-current.sh`), so the apps and
+the daemon are of the same version. The key is made the first time you sign in with your password after that. A running
+daemon is restarted only while nobody has a key (it would lock everyone's storage): else the new one runs from the next
+boot. Restart open Files windows and apps then.
 
 `pam on` changes no other package's file:
 - **Fedora, RHEL** (authselect): a custom profile, `custom/stillwater`, made from the current one with
@@ -198,7 +219,7 @@ path. The leading `-` means a missing module is skipped, and the module itself n
 failure, so a broken daemon can't stop a sign-in. The lines an earlier install appended straight into
 gdm-password, passwd and myshell-switch are taken out the next time storage is turned on.
 
-Without the daemon, apps' `"app"` folder isn't granted, and Files shows no Protected section.
+Without the daemon, apps' `"app"` folder isn't granted, and the items of apps' stacks show as not found.
 
 For tests and development, `STILLWATER_STORAGE_DIR=/some/dir` makes the client use plain folders,
 `<dir>/<app id>`, instead of the daemon. These folders are **not encrypted**. The headless probe

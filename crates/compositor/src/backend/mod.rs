@@ -13,7 +13,7 @@ use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
 use smithay::reexports::wayland_protocols::wp::presentation_time::server::wp_presentation_feedback;
 use smithay::reexports::wayland_server::backend::GlobalId;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
-use smithay::wayland::presentation::Refresh;
+use smithay::desktop::utils::OutputPresentationFeedback;
 
 use crate::state::State;
 
@@ -80,7 +80,11 @@ impl State {
     /// stop drawing), presentation feedback, and the stats.
     pub fn post_frame(&mut self, output: &Output, cpu: Duration) {
         self.lock_frame_done();
-        self.send_frames(output, None);
+        let feedback = self.send_frames(output, None);
+        // A monitor's frame is seen at its vblank, which tells the programs; any other's now.
+        if let Some(feedback) = self.udev_feedback_later(output, feedback) {
+            self.presented_now(output, feedback);
+        }
         self.take_waiters(output);
 
         self.stats.windows = self.wm.wins.iter().filter(|w| w.mapped).count() as u32;
@@ -102,24 +106,33 @@ impl State {
         if waiters.is_empty() {
             return;
         }
-        self.send_frames(output, Some(&waiters));
+        let feedback = self.send_frames(output, Some(&waiters));
+        self.presented_now(output, feedback);
         self.popups.cleanup();
     }
 
-    /// Frame callbacks and presentation feedback to every on-screen
-    /// surface, or (`only`) to those whose root is listed.
-    fn send_frames(&mut self, output: &Output, only: Option<&[WlSurface]>) {
+    /// A frame of `output` drawn: if a full-screen window covers it, how it was shown (None: drawn).
+    pub fn count_covered(&mut self, output: &Output, how: Option<crate::render::cover::Shown>) {
+        use crate::render::cover::Shown;
+        let Some(over) = self.fx.cover(output).map(|c| c.over) else { return };
+        self.stats.record_shown(how.unwrap_or(if over > 0 { Shown::Over } else { Shown::Other }));
+    }
+
+    /// Frame callbacks to every on-screen surface, or (`only`) to those whose root is listed; returned:
+    /// who wants to know when this frame is seen.
+    fn send_frames(&mut self, output: &Output, only: Option<&[WlSurface]>) -> OutputPresentationFeedback {
         let wanted = |s: &WlSurface| only.is_none_or(|o| o.contains(s));
         let time = self.clock.now();
         let throttle = Some(Duration::from_secs(1));
         let visible = self.wm.visible_workspaces();
-        let mut feedback = smithay::desktop::utils::OutputPresentationFeedback::new(output);
+        let mut feedback = OutputPresentationFeedback::new(output);
         for w in &self.wm.wins {
             // Paced by the output it is shown on (an extra output's own, else the main one).
             let here = self.outputs.len() <= 1 || self.win_screen_output(w).as_ref() == Some(output);
             // Captured (image_capture.rs) off screen: paced by the main output.
-            let captured = !self.wm.on_screen(w, &visible) && self.primary_output() == Some(output) && (self.screencopy.ext.captures_window(w.id) || self.probe.watches(w.id));
-            if ((here && self.wm.on_screen(w, &visible)) || captured) && wanted(w.toplevel().wl_surface()) {
+            let seen = self.wm.on_screen(w, &visible) && !self.fx.window_covered(w.id);
+            let captured = !seen && self.primary_output() == Some(output) && (self.screencopy.ext.captures_window(w.id) || self.probe.watches(w.id));
+            if ((here && seen) || captured) && wanted(w.toplevel().wl_surface()) {
                 w.window.send_frame(output, time, throttle, |_, _| Some(output.clone()));
                 w.window.take_presentation_feedback(&mut feedback, |_, _| Some(output.clone()), |_, _| {
                     wp_presentation_feedback::Kind::Vsync
@@ -151,14 +164,24 @@ impl State {
         if let Some(icon) = &self.dnd_icon {
             tree(&icon.surface);
         }
-        let refresh = self.frame_interval();
-        feedback.presented::<_, smithay::utils::Monotonic>(time, Refresh::fixed(refresh), 0, wp_presentation_feedback::Kind::Vsync);
+        feedback
+    }
+
+    fn presented_now(&self, output: &Output, mut feedback: OutputPresentationFeedback) {
+        feedback.presented(self.clock.now(), crate::clock::refresh(output), 0, wp_presentation_feedback::Kind::Vsync);
+    }
+
+    /// The desk in place is away and was drawn small (desk_pictures.rs): callbacks for what is on it.
+    pub fn send_desk_frames(&mut self, output: &Output) {
+        let feedback = self.send_frames(output, None);
+        self.presented_now(output, feedback);
     }
 
     /// Once per event-loop iteration.
     pub fn on_loop_iteration(&mut self) {
         log_resume();
         self.plugin_iteration();
+        self.desks_iteration();
         self.plugin_luminance();
         self.sync_foreign_toplevels();
         self.screencopy.owner = self.wm.owner;

@@ -1,3 +1,4 @@
+#include "util/config.hpp"
 #include "appearance_prefs.hpp"
 
 #if SETTINGS_HAVE_SKIA
@@ -345,7 +346,7 @@ void spawnDetachedArgs(const char *const argv[]) {
 
 std::string appThemeJsonPath() {
     const std::string root = configRoot();
-    return root.empty() ? std::string() : root + "/myshell/app_theme.json";
+    return root.empty() ? std::string() : stillwater::iface::accountConfigPath("app_theme.json");
 }
 
 std::string appearanceTelemetryConfPath() {
@@ -461,8 +462,6 @@ AppearanceConfig readAppearanceConfig(const std::string &themeJsonPath, const st
 
     if (const auto *v = objGet(cfg.rawJson, "blurBar"); v && v->kind == json::Value::Bool) cfg.blurBar = v->b;
     else if (const std::string s = iniVal("Blur", "bar"); !s.empty()) cfg.blurBar = parseBoolStr(s, cfg.blurBar);
-    if (const auto *v = objGet(cfg.rawJson, "experimentalSkiaUi"); v && v->kind == json::Value::Bool) cfg.experimentalSkiaUi = v->b;
-    else if (const std::string s = iniVal("Blur", "experimentalSkiaUi"); !s.empty()) cfg.experimentalSkiaUi = parseBoolStr(s, cfg.experimentalSkiaUi);
     if (const auto *v = objGet(cfg.rawJson, "experimentalDamageOverlay"); v && v->kind == json::Value::Bool) cfg.experimentalDamageOverlay = v->b;
     else if (const std::string s = iniVal("Blur", "experimentalDamageOverlay"); !s.empty())
         cfg.experimentalDamageOverlay = parseBoolStr(s, cfg.experimentalDamageOverlay);
@@ -649,7 +648,6 @@ bool writeAppearanceConfig(const AppearanceConfig &cfg, const std::string &theme
     setJsonKey(doc, "blurPopouts", jsonBool(cfg.blurPopouts));
     setJsonKey(doc, "blurDock", jsonBool(cfg.blurDock));
     setJsonKey(doc, "blurBar", jsonBool(cfg.blurBar));
-    setJsonKey(doc, "experimentalSkiaUi", jsonBool(cfg.experimentalSkiaUi));
     setJsonKey(doc, "experimentalDamageOverlay", jsonBool(cfg.experimentalDamageOverlay));
     setJsonKey(doc, "experimentalBlurBoxes", jsonBool(cfg.experimentalBlurBoxes));
     setJsonKey(doc, "blurRadius", jsonNum(std::clamp(cfg.blurRadius, 1, 20)));
@@ -759,7 +757,6 @@ bool writeAppearanceConfig(const AppearanceConfig &cfg, const std::string &theme
         iniUpd["Blur"]["popouts"] = cfg.blurPopouts ? "true" : "false";
         iniUpd["Blur"]["dock"] = cfg.blurDock ? "true" : "false";
         iniUpd["Blur"]["bar"] = cfg.blurBar ? "true" : "false";
-        iniUpd["Blur"]["experimentalSkiaUi"] = cfg.experimentalSkiaUi ? "true" : "false";
         iniUpd["Blur"]["experimentalDamageOverlay"] = cfg.experimentalDamageOverlay ? "true" : "false";
         iniUpd["Blur"]["experimentalBlurBoxes"] = cfg.experimentalBlurBoxes ? "true" : "false";
         iniUpd["Blur"]["radius"] = std::to_string(std::clamp(cfg.blurRadius, 1, 20));

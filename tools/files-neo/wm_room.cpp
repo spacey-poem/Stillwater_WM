@@ -46,24 +46,22 @@ WorkspaceRoom queryWorkspaceRoom() {
     const int fd = connectWm();
     if (fd < 0) return r;
     std::string got;
-    if (sendAll(fd, "GET_WORKSPACE_ROOM\nGET_MAX_WINDOWS_PER_WORKSPACE\n")) {
+    if (sendAll(fd, "GET_WORKSPACE_ROOM\n")) {
         char buf[1024];
-        // Other events may be broadcast in between: read until both answers are in.
+        // Other events may be broadcast in between: read until the answer is in.
         for (int i = 0; i < 16; ++i) {
             const ssize_t n = ::recv(fd, buf, sizeof buf, 0);
             if (n <= 0) break;
             got.append(buf, size_t(n));
-            const size_t a = got.find("EVENT:SPAWN_LIMIT");
-            if (got.find("EVENT:WORKSPACE_ROOM") != std::string::npos && a != std::string::npos && got.find('\n', a) != std::string::npos) break;
+            const size_t a = got.find("EVENT:WORKSPACE_ROOM");
+            if (a != std::string::npos && got.find('\n', a) != std::string::npos) break;
         }
     }
     ::close(fd);
-    int c = 0, m = 0, s = 0;
+    int c = 0, m = 0;
     const size_t a = got.find("EVENT:WORKSPACE_ROOM");
-    const size_t b = got.find("EVENT:SPAWN_LIMIT");
-    if (a != std::string::npos && std::sscanf(got.c_str() + a, "EVENT:WORKSPACE_ROOM %d %d", &c, &m) == 2 &&
-        b != std::string::npos && std::sscanf(got.c_str() + b, "EVENT:SPAWN_LIMIT %d", &s) == 1) {
-        r = {true, c, s, m};
+    if (a != std::string::npos && std::sscanf(got.c_str() + a, "EVENT:WORKSPACE_ROOM %d %d", &c, &m) == 2) {
+        r = {true, c, m};
     }
     return r;
 }

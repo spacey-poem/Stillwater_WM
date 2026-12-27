@@ -19,6 +19,7 @@
 #include "util.hpp"
 
 #include <curl/curl.h>
+#include "net/client.hpp"
 
 #include "util/curl_compat.hpp"
 
@@ -113,7 +114,8 @@ private:
         if (worker_.joinable()) worker_.join();  // it has answered: this returns at once
         worker_ = std::thread([this, urls = splitOn(envOr("STILLWATER_TZ_URLS", kUrls), ' ')] {
             std::string found;
-            for (const std::string &url : urls) {
+            const std::string own = stillwater::net::urlFor("timezone.lookup", "");
+            for (const std::string &url : own.empty() ? urls : std::vector<std::string>{own}) {
                 if (quit_ || !found.empty()) break;
                 CURL *c = curl_easy_init();
                 if (!c) break;
@@ -129,7 +131,10 @@ private:
                 curl_easy_setopt(c, CURLOPT_NOPROGRESS, 0L);
                 curl_easy_setopt(c, CURLOPT_XFERINFOFUNCTION, onProgress);
                 curl_easy_setopt(c, CURLOPT_XFERINFODATA, &quit_);
-                if (curl_easy_perform(c) == CURLE_OK) found = tz::fromReply(body);
+                const stillwater::net::Via via(c, "timezone.lookup");
+                const CURLcode rc = curl_easy_perform(c);
+                via.done(rc);
+                if (rc == CURLE_OK) found = tz::fromReply(body);
                 curl_easy_cleanup(c);
                 // A zone this machine doesn't know can't be set.
                 if (!found.empty() && !exists("/usr/share/zoneinfo/" + found)) found.clear();

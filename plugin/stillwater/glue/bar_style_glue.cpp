@@ -47,7 +47,8 @@ void Interface::barStyleAdopt(const std::string &id) {
     if (!e) {
         if (pluginBarStyle(id)) {  // its plugin isn't here (yet): kept; the words stand
             settings_.barStyle = id;
-            styleThickness_ = 0;
+            styleThickness_ = styleStrip_ = 0;
+            styleFloats_ = false;
             styleRow_ = -1;
         }
         return;
@@ -67,14 +68,26 @@ void Interface::barStyleAdopt(const std::string &id) {
     styleThickness_ = e->builtin ? 0
                       : settings_.barStyleHeight > 0 ? std::clamp(settings_.barStyleHeight, s.minThickness, s.maxThickness)
                                                      : s.thickness;
+    styleStrip_ = e->builtin ? 0 : s.strip;
+    styleFloats_ = !e->builtin && s.floats && settings_.barStyleFloat;
     styleRow_ = e->builtin ? -1 : s.horizontalWorkspaces ? 1 : 0;  // the strip's way (horizontal())
 }
 
-bool Interface::setBarStyle(const std::string &id, const std::string &edge) {
+bool Interface::setBarStyle(const std::string &wanted, const std::string &wantedEdge) {
+    std::string id = wanted, edge = wantedEdge;
+    if (id == "builtin") {  // the built-in as the person had it, else the nearest to the plugin's
+        if (settings_.barStyle.empty()) return true;
+        const std::string &had = settings_.barBuiltin;
+        const size_t colon = std::min(had.find(':'), had.size());
+        id = had.substr(0, colon);
+        if (const auto *b = barStyles().find(id); b && b->builtin) edge = had.substr(std::min(colon + 1, had.size()));
+        else id = builtinBarStyleId();
+    }
     const bar::BarStyleRegistry::Entry *e = barStyles().find(id);
     if (!e) return false;
     const std::string was = barStyleId(), wasEdge = settings_.barEdge;
-    if (id != was) settings_.barStyleHeight = 0;  // another style: its own height until the person picks one
+    if (settings_.barStyle.empty() && !e->builtin) settings_.barBuiltin = was + ":" + wasEdge;
+    if (id != was) settings_.barStyleHeight = 0, settings_.barStyleFloat = false;  // another style: its own height until the person picks one
     barStyleAdopt(id);
     if (e->spec.mirrorable && (edge == "left" || edge == "right")) settings_.barEdge = edge;
     if (was == barStyleId() && wasEdge == settings_.barEdge) return true;
@@ -82,9 +95,7 @@ bool Interface::setBarStyle(const std::string &id, const std::string &edge) {
     applyReservedArea();
     if (skiaBar_) {
         // The new style's bar, its popouts anchored there.
-        skiaBarStop();
-        skiaBarOn_ = true;
-        skiaBarStart();
+        skiaBarRemake();
     }
     broadcast("EVENT:SHELL_LAYOUT " + settings_.shellLayout);
     broadcast("EVENT:SHELL_COMPACT " + std::to_string(settings_.shellCompact));
@@ -105,13 +116,47 @@ bool Interface::setBarStyleHeight(int px) {
         saveShellLayout();
         applyReservedArea();
         if (skiaBar_) {
-            skiaBarStop();
-            skiaBarOn_ = true;
-            skiaBarStart();
+            skiaBarRemake();
         }
     }
     broadcast("EVENT:BAR_STYLE_HEIGHT " + std::to_string(styleThickness_));
     return true;
+}
+
+// The plugin style in force floating (Settings' switch), or keeping its room again. Saved with it. False when it can't.
+bool Interface::setBarStyleFloat(bool on) {
+    const bar::BarStyleRegistry::Entry *e = barStyles().find(settings_.barStyle);
+    if (!e || e->builtin || !e->spec.floats) return false;
+    if (on != settings_.barStyleFloat) {
+        settings_.barStyleFloat = on;
+        barStyleAdopt(e->spec.id);
+        saveShellLayout();
+        applyReservedArea();
+        skiaBarSync();
+    }
+    broadcast(std::string("EVENT:BAR_STYLE_FLOAT ") + (on ? "1" : "0"));
+    return true;
+}
+
+// Windows on their way into the bar and back: the host's own flights, or the bar's where it draws them (barFlight).
+// The person's choice, kept whatever the bar. False when the one in force draws none.
+bool Interface::setBarStyleShrink(bool on) {
+    const bar::BarStyleRegistry::Entry *e = barStyles().find(settings_.barStyle);
+    if (!e || e->builtin || !e->spec.flights) return false;
+    if (on != settings_.barShrink) {
+        settings_.barShrink = on;
+        saveShellLayout();
+    }
+    broadcast(std::string("EVENT:BAR_STYLE_SHRINK ") + (on ? "1" : "0"));
+    return true;
+}
+
+void Interface::barSummon(uint32_t ms) {
+    if (!barFloats()) return;
+    barSummonUntil_ = host.timeMs() + ms;
+    if (barSummonTimer_) host.timerCancel(barSummonTimer_);
+    barSummonTimer_ = host.timerStart(ms, false);
+    skiaBarSync();
 }
 
 std::string Interface::barStyleMsg(std::string_view args) {
@@ -120,6 +165,10 @@ std::string Interface::barStyleMsg(std::string_view args) {
     in >> id >> edge;
     // barstyle height <px>: the plugin style in force at that height (as Settings' slider).
     if (id == "height") return setBarStyleHeight(std::atoi(edge.c_str())) ? "height " + std::to_string(styleThickness_) + "\n" : "no plugin style in force\n";
+    // barstyle float on|off: that style floating (as Settings' switch).
+    if (id == "float") return setBarStyleFloat(edge == "on") ? "float " + edge + "\n" : "no plugin style in force that floats\n";
+    // barstyle shrink on|off: windows shrink straight to their icon, or go as the bar draws them.
+    if (id == "shrink") return setBarStyleShrink(edge == "on") ? "shrink " + edge + "\n" : "no plugin style in force that draws them\n";
     if (id.empty() || id == "list") {
         std::string out;
         const std::string cur = barStyleId();
@@ -134,7 +183,7 @@ std::string Interface::barStyleMsg(std::string_view args) {
                 out += std::string(" ") + key + " " + std::to_string(r.x) + "," + std::to_string(r.y) + " " + std::to_string(r.w) + "x" +
                        std::to_string(r.h);
         }
-        return out + "\n";
+        return out + (barFloats() ? skiaBar_->away() ? " floats away" : " floats out" : "") + " glass " + (skiaBar_->glass() == MS_MATERIAL_LIVE ? "live" : skiaBar_->glass() ? "desktop" : "none") + "\n";
     }
     if (id == "json") return barStyles().json();
     if (!setBarStyle(id, edge)) return "no such bar style: " + id;

@@ -166,6 +166,7 @@ const std::vector<BuiltinShortcut> &builtinShortcuts() {
         {0, XKB_KEY_Super_L, "Super (tap)", "Open the launcher"},
         {kSuper, XKB_KEY_Tab, "Super + Tab", "Open the app grid"},
         {kSuper, XKB_KEY_q, "Super + Q", "Close the window"},
+        {kSuper, XKB_KEY_l, "Super + L", "Lock the screen"},
         {kSuper | kCtrl | kAlt, XKB_KEY_Left, "Super + Ctrl + Alt + Arrows", "Go to the monitor that way"},
         {kSuper | kCtrl | kAlt | kShift, XKB_KEY_Left, "Super + Ctrl + Alt + Shift + Arrows", "Move the window to the monitor that way"},
         {kSuper | kCtrl | kShift, XKB_KEY_r, "Super + Ctrl + Shift + R", "Restart the shell and its services"},

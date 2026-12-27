@@ -13,9 +13,11 @@
 
 namespace swapp {
 
+class Outside;
+
 class Resolver {
 public:
-    Resolver(std::vector<stillwater::plugins::NetRule> rules, std::string pkgId);
+    Resolver(Outside &outside, std::string pkgId);
     ~Resolver();
     Resolver(const Resolver &) = delete;
     Resolver &operator=(const Resolver &) = delete;
@@ -37,10 +39,9 @@ public:
     struct Job;
 
 private:
-    static std::string findHelper(const char *envName, const char *fileName);
     void finishJob(Job &j);
 
-    std::vector<stillwater::plugins::NetRule> rules_;
+    Outside &outside_;  // starts the helpers; learns where they found a stream
     std::string pkgId_;
     std::string helperPath_;
     std::string extractPath_;

@@ -1,6 +1,7 @@
 #include "net.hpp"
 
 #include <curl/curl.h>
+#include "plugins/storage_client.hpp"
 #include "util/curl_compat.hpp"
 #include <arpa/inet.h>
 #include <sys/eventfd.h>
@@ -58,8 +59,9 @@ bool methodAllowed(const std::string &m) {
     return std::any_of(std::begin(kMethods), std::end(kMethods), [&](const char *k) { return m == k; });
 }
 
-// The scheme, host (lower case, IPv6 without brackets) and port of `url`, or why not.
-bool splitUrl(const std::string &url, std::string &scheme, std::string &host, uint16_t &port, std::string &why) {
+}  // namespace
+
+bool splitNetUrl(const std::string &url, std::string &scheme, std::string &host, uint16_t &port, std::string &why) {
     CURLU *u = curl_url();
     if (!u) return why = "out of memory", false;
     bool ok = false;
@@ -86,8 +88,6 @@ bool splitUrl(const std::string &url, std::string &scheme, std::string &host, ui
     return ok;
 }
 
-}  // namespace
-
 bool validateNetHeader(const std::string &name, const std::string &value, std::string &why) {
     return headerAllowed(name, value, why);
 }
@@ -95,7 +95,7 @@ bool validateNetHeader(const std::string &name, const std::string &value, std::s
 bool validateNetUrl(const std::vector<stillwater::plugins::NetRule> &rules, const std::string &url, std::string &why) {
     std::string scheme, host;
     uint16_t port = 0;
-    if (!splitUrl(url, scheme, host, port, why)) return false;
+    if (!splitNetUrl(url, scheme, host, port, why)) return false;
     if (!plugins::netAllowed(rules, scheme, host, port)) {
         why = scheme + "://" + host + (port == (scheme == "https" ? 443 : 80) ? "" : ":" + std::to_string(port)) +
               " is not on the plugin's list";
@@ -115,6 +115,7 @@ struct Net::Job {
     // the transfer
     void *easy = nullptr;   // CURL*
     curl_slist *sent = nullptr;
+    std::unique_ptr<stillwater::net::Via> via;  // the hop's way through the broker
     char errbuf[CURL_ERROR_SIZE] = {};
     // the answer
     uint32_t cacheTtlS = 0;
@@ -129,6 +130,7 @@ struct Net::Job {
 
     ~Job() {
         if (easy) curl_easy_cleanup(static_cast<CURL *>(easy));
+        via.reset();  // after the handle that points into it
         curl_slist_free_all(sent);
     }
 };
@@ -175,20 +177,23 @@ size_t onHeader(char *data, size_t size, size_t n, void *p) {
 // host's next address, if any, then fails with j->error.
 curl_socket_t onSocket(void *p, curlsocktype purpose, curl_sockaddr *a) {
     auto *j = static_cast<Net::Job *>(p);
-    if (purpose != CURLSOCKTYPE_IPCXN || !a) return CURL_SOCKET_BAD;
-    char ip[INET6_ADDRSTRLEN] = "?";
-    if (a->family == AF_INET) inet_ntop(AF_INET, &reinterpret_cast<sockaddr_in *>(&a->addr)->sin_addr, ip, sizeof ip);
-    else if (a->family == AF_INET6) inet_ntop(AF_INET6, &reinterpret_cast<sockaddr_in6 *>(&a->addr)->sin6_addr, ip, sizeof ip);
-    else return CURL_SOCKET_BAD;
-    std::string why;
-    if (!plugins::netAddressAllowed(j->rule, plugins::addressKind(ip), why)) {
-        j->error = j->host + " resolved to " + ip + ", " + why;
-        return CURL_SOCKET_BAD;
-    }
-    return ::socket(a->family, a->socktype | SOCK_CLOEXEC, a->protocol);
+    return purpose == CURLSOCKTYPE_IPCXN && a ? openAllowed(j->rule, j->host, *a, j->error) : CURL_SOCKET_BAD;
 }
 
 }  // namespace
+
+curl_socket_t openAllowed(const plugins::NetRule &rule, const std::string &host, const curl_sockaddr &a, std::string &error) {
+    char ip[INET6_ADDRSTRLEN] = "?";
+    if (a.family == AF_INET) inet_ntop(AF_INET, &reinterpret_cast<const sockaddr_in *>(&a.addr)->sin_addr, ip, sizeof ip);
+    else if (a.family == AF_INET6) inet_ntop(AF_INET6, &reinterpret_cast<const sockaddr_in6 *>(&a.addr)->sin6_addr, ip, sizeof ip);
+    else return CURL_SOCKET_BAD;
+    std::string why;
+    if (!plugins::netAddressAllowed(rule, plugins::addressKind(ip), why)) {
+        error = host + " resolved to " + ip + ", " + why;
+        return CURL_SOCKET_BAD;
+    }
+    return ::socket(a.family, a.socktype | SOCK_CLOEXEC, a.protocol);
+}
 
 namespace {
 
@@ -213,8 +218,8 @@ void writePod(std::ostream &out, const void *src, size_t n) {
 
 }  // namespace
 
-Net::Net(std::vector<plugins::NetRule> rules, std::string cacheDir)
-    : rules_(std::move(rules)), cacheDir_(std::move(cacheDir)) {
+Net::Net(std::vector<plugins::NetRule> rules, std::string pkgId, std::string cacheDir)
+    : rules_(std::move(rules)), pkgId_(std::move(pkgId)), cacheDir_(std::move(cacheDir)) {
     curl_global_init(CURL_GLOBAL_DEFAULT);
     if (const char *t = std::getenv("STILLWATER_TEST_RESOLVE"); t && *t) {
         std::string list = t;
@@ -253,7 +258,7 @@ Net::~Net() {
 const plugins::NetRule *Net::check(const std::string &url, std::string &host, std::string &why) const {
     std::string scheme;
     uint16_t port = 0;
-    if (!splitUrl(url, scheme, host, port, why)) return nullptr;
+    if (!splitNetUrl(url, scheme, host, port, why)) return nullptr;
     const plugins::NetRule *r = plugins::netAllowed(rules_, scheme, host, port);
     if (!r) why = scheme + "://" + host + (port == (scheme == "https" ? 443 : 80) ? "" : ":" + std::to_string(port)) + " is not on the plugin's list";
     return r;
@@ -479,6 +484,7 @@ bool Net::start(Job &j) {
     CURL *e = static_cast<CURL *>(j.easy);
     if (!e) j.easy = e = curl_easy_init();
     else curl_easy_reset(e);
+    j.via.reset();
     if (!e) return j.error = "out of memory", false;
     curl_slist_free_all(j.sent);
     j.sent = nullptr;
@@ -520,6 +526,8 @@ bool Net::start(Job &j) {
             curl_easy_setopt(e, CURLOPT_POSTFIELDS, j.body.data());
         }
     }
+    if (stillwater::net::brokered())
+        j.via = std::make_unique<stillwater::net::Via>(e, stillwater::net::App{pkgId_, j.rule.text, stillwater::storage::passText()});
     if (curl_multi_add_handle(static_cast<CURLM *>(multi_), e) != CURLM_OK) return j.error = "could not start it", false;
     return true;
 }
@@ -527,6 +535,7 @@ bool Net::start(Job &j) {
 void Net::ended(Job *j, int code) {
     CURL *e = static_cast<CURL *>(j->easy);
     curl_multi_remove_handle(static_cast<CURLM *>(multi_), e);
+    if (j->via) j->via->done(CURLcode(code));
     if (code == CURLE_OK) {
         curl_easy_getinfo(e, CURLINFO_RESPONSE_CODE, &j->status);
         char *next = nullptr;
@@ -558,6 +567,10 @@ void Net::ended(Job *j, int code) {
         }
     } else if (code == CURLE_FILESIZE_EXCEEDED) {
         j->error = "the answer is larger than 16 MiB";
+    } else if (const std::string no = j->via ? j->via->refusal() : std::string(); j->error.empty() && !no.empty()) {
+        j->error = j->host + ": " + no;
+        if (no == stillwater::net::refusalText(403) && !j->rule.local && !j->rule.lan)
+            j->error += " (one in the local network must be listed as \"lan:" + j->rule.text + "\")";
     } else if (j->error.empty()) {
         j->error = j->errbuf[0] ? j->errbuf : curl_easy_strerror(CURLcode(code));
     }

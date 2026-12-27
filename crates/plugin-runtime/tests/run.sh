@@ -49,9 +49,15 @@ RUSTFLAGS="${flags[*]:-}" cargo build --release --target wasm32-unknown-unknown 
 "$wasm_tools" component new "$out/guest-target/wasm32-unknown-unknown/release/swr_test_app.wasm" -o "$out/app.wasm"
 "$wasm_tools" validate "$out/app.wasm"
 
+echo "== test lock screen (world lock)"
+RUSTFLAGS="${flags[*]:-}" cargo build --release --target wasm32-unknown-unknown \
+    --manifest-path "$here/lock-guest/Cargo.toml" --target-dir "$out/guest-target"
+"$wasm_tools" component new "$out/guest-target/wasm32-unknown-unknown/release/swr_test_lock.wasm" -o "$out/lock.wasm"
+"$wasm_tools" validate "$out/lock.wasm"
+
 echo "== harness"
 cc -std=c11 -Wall -Wextra -Werror -O1 -g -I "$here/../include" "$here/harness.c" \
     -L "$lib" -lstillwater_wasm -Wl,-rpath,"$lib" -o "$out/harness"
 
 echo "== run"
-"$out/harness" "$out/guest.wasm" "$here/guest/assets" "$out/run" "$out/app.wasm"
+"$out/harness" "$out/guest.wasm" "$here/guest/assets" "$out/run" "$out/app.wasm" "$out/lock.wasm"

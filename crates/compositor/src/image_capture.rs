@@ -214,6 +214,11 @@ impl ImageCapture {
         self.stop_where(|d| matches!(d.source, Source::Window(w, _) if w == id));
     }
 
+    /// A frame of `output` itself is waited for.
+    pub fn waits_on(&self, output: &Output) -> bool {
+        self.pending.iter().any(|p| session_data(&p.session).is_some_and(|d| matches!(&d.source, Source::Output(o) if o == output)))
+    }
+
     /// An output went away.
     pub fn output_gone(&mut self, output: &Output) {
         self.stop_where(|d| matches!(&d.source, Source::Output(o) if o == output));
@@ -266,7 +271,7 @@ impl Screencopy {
                 continue;
             }
             let granted = d.source.grant().is_some_and(|g| self.granted(d.pid, &g));
-            let blank = d.uid != owner || self.blank.contains(&d.pid) || (d.grant_only && !granted);
+            let blank = d.uid != owner || self.blank.contains(&d.pid) || (d.grant_only && !granted) || matches!(&d.source, Source::Window(id, _) if self.hidden.contains(id));
             let result = match &d.source {
                 Source::Output(o) => {
                     let els: Vec<&OutputElement> = if blank {

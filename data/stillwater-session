@@ -15,7 +15,35 @@
 # The plugin: only the installed one, $prefix/lib/myshell/libmyshell-interface.so
 # (/usr/local/lib/myshell for the default prefix). Nothing is loaded from
 # ~/.local/lib/myshell.
+#
+# With --person (from root's myshell-userswitchd, on a core that is the display manager: docs/split-plan.md,
+# section 15) it is the same session without a compositor: the screen is another account's, and what this
+# ends in is stillwater-person, which talks to it over descriptor 3.
 set -u
+person=""
+[ "${1:-}" = --person ] && person=1
+if [ -n "$person" ]; then
+    # What GDM would have set: their language (AccountsService's), else the system's.
+    if [ -z "${LANG:-}" ]; then
+        LANG="$(busctl --system --timeout=2 get-property org.freedesktop.Accounts "/org/freedesktop/Accounts/User$(id -u)" \
+            org.freedesktop.Accounts.User Language 2>/dev/null | sed -n 's/^s "\(..*\)"$/\1/p')"
+        # (It may be "en" only, which is no locale.)
+        [ -n "$LANG" ] && [ "$(LC_ALL="$LANG" locale charmap 2>/dev/null)" != UTF-8 ] && LANG=""
+        for f in /etc/locale.conf /etc/default/locale; do
+            [ -z "$LANG" ] && [ -r "$f" ] && LANG="$(. "$f" >/dev/null 2>&1; echo "${LANG:-}")"
+        done
+        [ -n "$LANG" ] && export LANG || export LANG=C.UTF-8
+    fi
+    # And through their login shell, as GDM starts a session: /etc/profile and their own say where the snaps' and Flatpaks'
+    # programs and desktop files are. (Another kind of shell takes other arguments: bash then.)
+    if [ -z "${STILLWATER_LOGIN_SHELL:-}" ]; then
+        export STILLWATER_LOGIN_SHELL=1
+        case "$(basename "${SHELL:-sh}")" in bash|zsh|fish|ksh|dash|sh) _login="$SHELL" ;; *) _login=/bin/bash ;; esac
+        [ -x "$_login" ] || _login=/bin/bash
+        exec "$_login" -l -c "exec '$(readlink -f "$0")' --person"
+    fi
+    unset STILLWATER_LOGIN_SHELL
+fi
 
 here="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
 prefix="$(dirname "$here")"
@@ -63,6 +91,34 @@ core="$here/stillwater-core"
 # core reloads it (hot reload).
 plugin="$prefix/lib/stillwater/libstillwater-interface.so"
 plugin_note=""
+# The interface in a process of its own, so that a crash in it is a blink and no app is lost (docs/split-plan.md):
+# as shipped. A line `interface=core` in core-session.conf (or STILLWATER_INTERFACE_APART=0) puts it in the core. Were the last
+# sign-in's never up for 20 s (its mark is still there), this one is the old way.
+unset STILLWATER_INTERFACE STILLWATER_INTERFACE_HOST STILLWATER_INTERFACE_MARK
+apart="${STILLWATER_INTERFACE_APART:-}"
+if [ -z "$apart" ]; then
+    apart="$(sed -n 's/^[[:space:]]*interface[[:space:]]*=[[:space:]]*\([a-z]*\).*/\1/p' \
+        "${XDG_CONFIG_HOME:-$HOME/.config}/stillwater/core-session.conf" 2>/dev/null | tail -n1)"
+    [ -n "$apart" ] || apart=apart
+fi
+relay="$prefix/lib/stillwater/libstillwater-relay.so"
+apart_mark="$_state_base/stillwater-core/interface-apart.starting"
+# (Nor for the older compositor account, "greeter" below: tried only the old way.)
+[ "$(id -un)" = "${MYSHELL_DISPLAY_ACCOUNT:-myshell}" ] && apart=""
+[ -n "$person" ] && apart="" plugin_note="in a process of its own, for the core of another account"
+case "$apart" in
+    apart|1)
+        if [ -e "$apart_mark" ]; then
+            plugin_note="in the core: in a process of its own it didn't come up last time; the next sign-in tries again"
+            rm -f "$apart_mark"
+        elif [ ! -r "$relay" ] || [ ! -x "$here/stillwater-interface" ] || ldd "$here/stillwater-interface" 2>/dev/null | grep -q 'not found'; then
+            plugin_note="in the core: a process of its own needs $relay and $here/stillwater-interface, with their libraries"
+        else
+            mkdir -p "$_state_base/stillwater-core" && : >"$apart_mark"
+            export STILLWATER_INTERFACE="$plugin" STILLWATER_INTERFACE_HOST="$here/stillwater-interface" STILLWATER_INTERFACE_MARK="$apart_mark"
+            plugin_note="in a process of its own: $here/stillwater-interface"
+        fi ;;
+esac
 autostart="$here/stillwater-autostart"
 [ -x "$autostart" ] || autostart="$(command -v stillwater-autostart || true)"
 shell_bin="$(command -v telemetry-service || true)"
@@ -187,7 +243,7 @@ mdir="${STILLWATER_STATE_DIR:-${MYSHELL_STATE_DIR:-/var/lib/stillwater}}/machine
 if [ -z "$greeter" ] && [ -d "$mdir" ] && [ -w "$mdir" ]; then
     udir="${XDG_CONFIG_HOME:-$HOME/.config}/stillwater"
     mkdir -p "$udir"
-    for f in dock_width.conf workspace_limits.conf input.conf adaptive_brightness.conf; do
+    for f in dock_width.conf input.conf adaptive_brightness.conf; do
         u="$udir/$f"
         m="$mdir/$f"
         if [ -L "$u" ] && [ "$(readlink "$u")" = "$m" ]; then continue; fi
@@ -215,6 +271,8 @@ export XDG_SESSION_DESKTOP=MyShell
 # X11 second: apps that bundle their own Qt or GTK without Wayland (many AppImages) fall
 # back to xwayland-satellite instead of failing
 export QT_QPA_PLATFORM="wayland;xcb"
+# A core that is the display manager may be followed by another while the session stays (docs/split-plan.md, section 18).
+[ -z "$person" ] || export QT_WAYLAND_RECONNECT=1
 export GDK_BACKEND="wayland,x11"
 export MOZ_ENABLE_WAYLAND=1
 export ELECTRON_OZONE_PLATFORM_HINT=auto
@@ -242,7 +300,10 @@ components="${XDG_RUNTIME_DIR:-/tmp}/myshell-core-components-$$.conf"
     [ -n "$shell_bin" ] && echo "shell=$autostart --run-shell $shell_bin"
     [ -n "$popout" ] && echo "media:6=$autostart --run-shell $popout media"
     [ -n "$settingsd" ] && echo "settingsd=$autostart --run-shell $settingsd"
-    [ -n "$files_neo" ] && echo "files=$files_neo --service"
+    # Where another core may follow this one, behind the go-between: its windows stay (crates/between).
+    between=""
+    [ -z "${STILLWATER_PERSON:-}" ] || [ ! -x "$here/stillwater-between" ] || between="$here/stillwater-between "
+    [ -n "$files_neo" ] && echo "files=$between$files_neo --service"
     [ -n "$agent_bin" ] && echo "agent=$agent_bin"
 } >"$components"
 [ -n "$settingsd" ] && export MYSHELL_SETTINGSD=1
@@ -278,7 +339,7 @@ export MYSHELL_SPLIT_COMPONENTS="$([ -n "$popout" ] && echo media)"
 # GDM (50) waits for a session to say it has started, as gnome-session does: unregistered, it
 # brings up its own login screen over this one about 10 s later (seen with autologin). Said
 # here, from inside the GDM session (before the core leaves it for a scope of its own).
-if command -v busctl >/dev/null 2>&1 && busctl --system --timeout=2 call org.gnome.DisplayManager /org/gnome/DisplayManager/Manager \
+if [ -z "$person" ] && command -v busctl >/dev/null 2>&1 && busctl --system --timeout=2 call org.gnome.DisplayManager /org/gnome/DisplayManager/Manager \
         org.gnome.DisplayManager.Manager RegisterSession >/dev/null 2>&1; then
     echo "gdm:       session registered" >>"$log"
 fi
@@ -300,14 +361,17 @@ if [ -n "${MYSHELL_GREETER:-}" ] && [ -n "${XDG_SESSION_ID:-}" ] && command -v l
 fi
 
 # STILLWATER_CORE_BACKEND=headless|winit: the same session without a screen (scripts/dist/smoke-test.sh).
-run=("$core" "--${STILLWATER_CORE_BACKEND:-tty}" --plugin "$plugin" -c "$autostart")
+run=("$core" "--${STILLWATER_CORE_BACKEND:-tty}" --plugin "$([ -n "${STILLWATER_INTERFACE:-}" ] && echo "$relay" || echo "$plugin")" -c "$autostart")
+
+# (Descriptor 3 goes along: neither systemd-run --scope nor setpriv closes it.)
+[ -n "$person" ] && run=("$here/stillwater-person" "$autostart")
 
 # Frames before builds: nice -15 from rtkit (no privileges needed) on this
 # pid, which the core keeps (systemd-run --scope and setpriv exec in
 # place). Reset-on-fork first, so the shell and every app it starts are
 # born at nice 0 again. Under an 8-core CPU burn this took the frame p99
 # from 6-18 ms to 2 ms headless.
-if command -v chrt >/dev/null 2>&1 && command -v busctl >/dev/null 2>&1 \
+if [ -z "$person" ] && command -v chrt >/dev/null 2>&1 && command -v busctl >/dev/null 2>&1 \
         && chrt --other --reset-on-fork -p 0 $$ 2>/dev/null; then
     busctl --system call org.freedesktop.RealtimeKit1 /org/freedesktop/RealtimeKit1 \
         org.freedesktop.RealtimeKit1 MakeThreadHighPriorityWithPID tti -- $$ $$ -15 >/dev/null 2>&1 \

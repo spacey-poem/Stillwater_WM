@@ -1,0 +1,35 @@
+{
+  "id": "dev.example.skiff",
+  "name": "Skiff",
+  "version": "0.1.0",
+  "sdk": "^1.0",
+  "author": "Example",
+  "description": "A plain bottom bar to start your own from: its own drawing, two popouts, a widget, and windows that fold into it.",
+  "icon": "sailing",
+  "preview": [
+    { "box": [0, 0, 100, 100], "fill": ["surfaceContainerHigh", "primaryContainer"] },
+    { "path": "M46 14L46 48L20 48Z", "fill": "primary", "opacity": 0.85 },
+    { "path": "M51 22L51 48L72 48Z", "fill": "tertiary", "opacity": 0.7 },
+    { "box": [6, 60, 88, 30], "fill": "surface", "round": 1.4 },
+    { "box": [12, 66, 18, 18], "fill": "primary" },
+    { "box": [34, 66, 18, 18], "fill": "secondaryContainer" },
+    { "box": [56, 73, 14, 4], "fill": "onSurfaceVariant", "round": "full" },
+    { "box": [76, 73, 12, 4], "fill": "onSurface", "round": "full" }
+  ],
+  "parts": { "shell": "shell.wasm", "settings": "settings.wasm" },
+  "permissions": ["desktop.read", "system.read", "system.control", "calendar.read", "windows.animate"],
+  "contributes": {
+    "barStyles": [
+      { "id": "deck", "title": "Skiff", "description": "A 52 px bottom bar: start, apps, status, clock",
+        "edge": "bottom", "frame": "island", "thickness": 52, "settingsPage": "deck",
+        "sealed": { "layout": true, "drawsContent": true, "iconSize": 26, "radius": 12, "indicator": "none",
+          "popouts": { "control": { "width": 340, "height": 330 }, "calendar": { "width": 340, "height": 380 } },
+          "windowMotion": { "minimize": 380, "restore": 360 },
+          "popoutMotion": { "open": 320, "close": 260 } } }
+    ],
+    "barWidgets": [
+      { "id": "tally", "title": "Tally", "icon": "add_circle", "popout": { "width": 260, "height": 190 } }
+    ],
+    "commands": [ { "id": "state", "title": "What is on the bar and in the popout, and what did the frames cost? (tests)" } ]
+  }
+}

@@ -1,4 +1,5 @@
 #include "plugins/package.hpp"
+#include "plugins/feeds.hpp"
 
 #include "plugins/image.hpp"
 #include "util/appimage.hpp"
@@ -7,7 +8,6 @@
 #include "util/json.hpp"
 
 #include <algorithm>
-#include <arpa/inet.h>
 #include <cctype>
 #include <cmath>
 #include <cstdio>
@@ -47,7 +47,9 @@ using JV = json::Value;
 
 namespace {
 
-constexpr const char *kPermNames[] = {"wm.read", "wm.manage", "wm.rules", "notify", "launch", "files", "net", "media", "mounts"};
+constexpr const char *kPermNames[] = {"desktop.read", "wm.manage", "wm.rules", "notify", "launch", "files", "net", "media", "mounts", "feeds.read", "background",
+                                     "system.read", "media.read", "calendar.read", "system.control", "apps.read", "apps.control", "notifications.read", "windows.animate", "menus.read", "menus.control",
+                                     "sockets"};
 
 bool lowerAlnum(char c) { return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9'); }
 
@@ -282,6 +284,8 @@ void parseContributes(const JV &c, Manifest &m) {
             d.opens = e.str("opens");
             if (!d.opens.empty()) d.hasPopout = false;
             d.shareWithBars = boolOf(e, "shareWithBars", false);
+            d.motion = e.str("motion", "bar");
+            if (d.motion != "bar" && d.motion != "host" && d.motion != "none") d.motion = "bar", m.warnings.push_back("bar widget '" + d.id + "': motion is bar, host or none");
             d.slot = e.str("slot", "status");
             if (d.slot != "status" && d.slot != "shortcut") d.slot = "status", m.warnings.push_back("bar widget '" + d.id + "': slot is status or shortcut");
             if (d.slot == "shortcut" && d.opens.empty()) d.slot = "status", m.warnings.push_back("bar widget '" + d.id + "': only an opener can be a shortcut");
@@ -305,6 +309,19 @@ void parseContributes(const JV &c, Manifest &m) {
             m.desktopWidgets.push_back(std::move(d));
         }
     }
+    if (const JV *a = member(c, "lockScreens", JV::Array)) {
+        for (const JV &e : a->a) {
+            LockScreenDecl d;
+            d.id = e.str("id");
+            if (!validLocalId(d.id) || std::any_of(m.lockScreens.begin(), m.lockScreens.end(), [&](const auto &x) { return x.id == d.id; })) {
+                m.warnings.push_back("lock screen: bad or repeated id '" + d.id + "'");
+                continue;
+            }
+            d.title = e.str("title", d.id).substr(0, 60);
+            d.description = e.str("description").substr(0, 200);
+            m.lockScreens.push_back(std::move(d));
+        }
+    }
     if (const JV *a = member(c, "barStyles", JV::Array)) {
         for (const JV &e : a->a) {
             if (!e.isObject()) continue;
@@ -320,6 +337,11 @@ void parseContributes(const JV &c, Manifest &m) {
             d.horizontalWorkspaces = boolOf(e, "horizontalWorkspaces", d.edge == "top" || d.edge == "bottom");
             d.mirrorable = (d.edge == "left" || d.edge == "right") && boolOf(e, "mirrorable", false);
             d.thickness = std::clamp(float(e.num("thickness", 32)), 16.f, 160.f);
+            d.settingsPage = e.str("settingsPage");
+            if (!d.settingsPage.empty() && (!validLocalId(d.settingsPage) || m.settingsPart.empty())) {
+                m.warnings.push_back("bar style '" + d.id + "': settingsPage needs parts.settings and an id of a page it draws");
+                d.settingsPage.clear();
+            }
             if (const JV *h = e.get("sealed"); h && (h->isObject() || h->kind == JV::Bool)) {
                 d.sealed = h->kind != JV::Bool || h->b;
                 if (h->isObject()) {
@@ -331,6 +353,67 @@ void parseContributes(const JV &c, Manifest &m) {
                     d.hints.indicator = h->str("indicator", "dot");
                     if (d.hints.indicator != "dot" && d.hints.indicator != "line" && d.hints.indicator != "none") d.hints.indicator = "dot";
                     d.hints.layout = boolOf(*h, "layout", false);
+                    d.hints.drawsContent = d.hints.layout && boolOf(*h, "drawsContent", false);
+                    if (h->get("strip")) {
+                        if (d.hints.layout && d.edge == "bottom") d.hints.strip = int(std::clamp(h->num("strip", 0), 20.0, 48.0));
+                        else m.warnings.push_back("bar style '" + d.id + "': strip needs layout and the bottom edge");
+                    }
+                    if (h->get("headroom")) {
+                        if (d.hints.strip) d.hints.headroom = int(std::clamp(h->num("headroom", 0), 0.0, 96.0));
+                        else m.warnings.push_back("bar style '" + d.id + "': headroom needs strip");
+                    }
+                    if (const JV *l = member(*h, "settings", JV::Array))
+                        for (const JV &k : l->a)
+                            if (k.kind == JV::String && d.hints.settings.size() < 4) d.hints.settings.push_back(k.s);
+                    if (boolOf(*h, "floats", false)) {
+                        if (d.hints.layout) d.hints.floats = true;
+                        else m.warnings.push_back("bar style '" + d.id + "': floats needs layout");
+                    }
+                    if (boolOf(*h, "mediaButtons", false)) {
+                        if (d.hints.drawsContent) d.hints.mediaButtons = true;
+                        else m.warnings.push_back("bar style '" + d.id + "': mediaButtons needs drawsContent");
+                    }
+                    if (const JV *po = h->get("popouts"); po && po->isObject()) {
+                        if (!d.hints.drawsContent) m.warnings.push_back("bar style '" + d.id + "': popouts need drawsContent");
+                        else
+                            for (const auto &[kind, v] : po->o) {
+                                if (!popoutNeeds(kind) || !v.isObject()) {
+                                    m.warnings.push_back("bar style '" + d.id + "': popouts are control, calendar, media, launcher, notifications, menu, app-menu");
+                                    continue;
+                                }
+                                const uint32_t needs = popoutNeeds(kind);
+                                if ((m.permissions & needs) != needs) {
+                                    m.warnings.push_back("bar style '" + d.id + "': its " + kind + " popout needs " + [&] {
+                                        std::string s;
+                                        for (const auto &n : permNames(needs)) s += (s.empty() ? "" : ", ") + n;
+                                        return s;
+                                    }());
+                                    continue;
+                                }
+                                if (kind == "app-menu") d.hints.menuGlideMs = uint32_t(std::clamp(v.num("glide", 0), 0.0, 600.0));
+                                if (kind == "menu") {
+                                    d.hints.menuHeader = std::clamp(float(v.num("header", 64)), 0.f, 200.f);
+                                    d.hints.menuStrip = std::clamp(float(v.num("strip", 64)), 0.f, 200.f);
+                                    d.hints.menuRow = std::clamp(float(v.num("row", 40)), 24.f, 80.f);
+                                }
+                                d.hints.popouts[kind] = {std::clamp(float(v.num("width", 380)), 200.f, 720.f), std::clamp(float(v.num("height", 480)), 120.f, 900.f)};
+                            }
+                    }
+                    if (const JV *wm = h->get("windowMotion"); wm && wm->isObject()) {
+                        if (!d.hints.drawsContent) m.warnings.push_back("bar style '" + d.id + "': windowMotion needs drawsContent");
+                        else if (!(m.permissions & PermWindowsAnimate)) m.warnings.push_back("bar style '" + d.id + "': windowMotion needs windows.animate");
+                        else {
+                            auto ms = [&](const char *k) { return wm->get(k) ? uint32_t(std::clamp(wm->num(k, 0), 120.0, 900.0)) : 0u; };
+                            d.hints.minimizeMs = ms("minimize"), d.hints.restoreMs = ms("restore");
+                        }
+                    }
+                    if (const JV *pm = h->get("popoutMotion"); pm && pm->isObject()) {
+                        if (!d.hints.drawsContent) m.warnings.push_back("bar style '" + d.id + "': popoutMotion needs drawsContent");
+                        else {
+                            auto ms = [&](const char *k) { return pm->get(k) ? uint32_t(std::clamp(pm->num(k, 0), 120.0, 900.0)) : 0u; };
+                            d.hints.popoutOpenMs = ms("open"), d.hints.popoutCloseMs = ms("close");
+                        }
+                    }
                     if (const JV *fr = h->get("frames"); fr && fr->isArray())
                         for (const JV &f : fr->a) {
                             const std::string k = f.kind == JV::String ? f.s : std::string();
@@ -421,7 +504,7 @@ void parseContributes(const JV &c, Manifest &m) {
                     w.minHeight = std::min(w.minHeight, w.height);
                     w.resizable = boolOf(we, "resizable", true);
                     w.layer = we.str("layer", "normal");
-                    if (w.layer != "normal" && w.layer != "pip") {
+                    if (w.layer != "normal" && w.layer != "pip" && w.layer != "video") {
                         m.warnings.push_back("window '" + w.id + "': layer must be normal or pip");
                         w.layer = "normal";
                     }
@@ -541,6 +624,14 @@ void parseContributes(const JV &c, Manifest &m) {
                 takeRel("dic", in.autocorrect.dic);
                 takeRel("fixes", in.autocorrect.fixes);
                 takeRel("keyboard", in.autocorrect.keyboard);
+                takeRel("rules", in.autocorrect.rules);
+                if (const std::string kind = ac->str("kind", "builtin"); kind == "wasm") {
+                    in.autocorrect.corrector = ac->str("part", "*");  // "*": parts.corrector
+                    const JV *ctx = ac->get("context");
+                    in.autocorrect.context = ctx && ctx->kind == JV::Bool && ctx->b;
+                } else if (kind != "builtin") {
+                    m.warnings.push_back("input '" + in.id + "': unknown autocorrect.kind '" + kind + "'");
+                }
                 in.autocorrect.wordChars = ac->str("wordChars").substr(0, 256);
                 if (const JV *hs = member(*ac, "hunspell", JV::Array); hs && hs->a.size() == 2) {
                     if (hs->a[0].kind == JV::String && validRelPath(hs->a[0].s)) in.autocorrect.aff = hs->a[0].s;
@@ -606,6 +697,7 @@ bool validPart(const std::string &s) {
 }  // namespace
 
 uint32_t permFromName(std::string_view name) {
+    if (name == "wm.read") return PermWmRead;  // its name before the observing scopes (docs/plugins.md)
     for (uint32_t i = 0; i < std::size(kPermNames); ++i)
         if (name == kPermNames[i]) return 1u << i;
     return 0;
@@ -616,134 +708,6 @@ std::vector<std::string> permNames(uint32_t perms) {
     for (uint32_t i = 0; i < std::size(kPermNames); ++i)
         if (perms & (1u << i)) out.emplace_back(kPermNames[i]);
     return out;
-}
-
-// ---- net (docs/plugins.md "Access") ----
-
-namespace {
-
-bool hostChar(char c) { return lowerAlnum(c) || c == '-' || c == '.'; }
-
-bool endsWith(std::string_view s, std::string_view tail) {
-    return s.size() >= tail.size() && s.compare(s.size() - tail.size(), tail.size(), tail) == 0;
-}
-
-}  // namespace
-
-AddressKind addressKind(std::string_view ip) {
-    const std::string s(ip);
-    unsigned char a[16];
-    if (inet_pton(AF_INET, s.c_str(), a) == 1) {
-        if (a[0] == 127 || a[0] == 0 || (a[0] == 169 && a[1] == 254)) return AddressKind::Machine;
-        if (a[0] == 10 || (a[0] == 172 && (a[1] & 0xf0) == 16) || (a[0] == 192 && a[1] == 168) || (a[0] == 100 && (a[1] & 0xc0) == 64))
-            return AddressKind::Network;
-        return AddressKind::Public;
-    }
-    if (inet_pton(AF_INET6, s.c_str(), a) == 1) {
-        static const unsigned char loop[16] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1};
-        static const unsigned char none[16] = {};
-        if (std::equal(a, a + 16, loop) || std::equal(a, a + 16, none)) return AddressKind::Machine;
-        if (a[0] == 0xfe && (a[1] & 0xc0) == 0x80) return AddressKind::Machine;  // fe80::/10 link local
-        if ((a[0] & 0xfe) == 0xfc) return AddressKind::Network;                   // fc00::/7 unique local
-        static const unsigned char mapped[12] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff};
-        if (std::equal(a, a + 12, mapped)) {  // ::ffff:a.b.c.d: the IPv4 address's kind
-            char v4[INET_ADDRSTRLEN];
-            if (inet_ntop(AF_INET, a + 12, v4, sizeof v4)) return addressKind(v4);
-        }
-    }
-    return AddressKind::Public;
-}
-
-bool addressIsLocal(std::string_view ip) { return addressKind(ip) != AddressKind::Public; }
-
-bool netAddressAllowed(const NetRule &r, AddressKind k, std::string &why) {
-    switch (k) {
-    case AddressKind::Public:
-        if (!r.https && !r.local) return why = "plain http:// to an internet address", false;
-        return true;
-    case AddressKind::Network:
-        if (r.local || r.lan) return true;
-        return why = "a local-network address: the plugin must list it as \"lan:" + r.text + "\" to reach it there", false;
-    case AddressKind::Machine:
-        if (r.local) return true;
-        return why = "this computer or a link-local address: refused", false;
-    }
-    return false;
-}
-
-std::string netRuleLabel(const NetRule &r) {
-    if (!r.lan) return r.text;
-    return r.text.substr(4) + " (may be on your network)";
-}
-
-bool hostIsLocal(std::string_view host) {
-    if (host == "localhost" || endsWith(host, ".localhost")) return true;
-    for (std::string_view tail : {".local", ".lan", ".home.arpa", ".internal"})
-        if (endsWith(host, tail)) return true;
-    return addressIsLocal(host);
-}
-
-bool parseNetRule(std::string_view text, NetRule &out, std::string &why) {
-    out = {};
-    out.text = std::string(text);
-    std::string_view t = text;
-    if (t.size() > 260) return why = "too long", false;
-    if (t.substr(0, 4) == "lan:") t.remove_prefix(4), out.lan = true;
-    if (t.substr(0, 8) == "https://") t.remove_prefix(8);
-    else if (t.substr(0, 7) == "http://") t.remove_prefix(7), out.https = false;
-    else if (t.find("://") != std::string_view::npos) return why = "only https:// or http://", false;
-    if (t.substr(0, 2) == "*.") t.remove_prefix(2), out.wildcard = true;
-    std::string_view host = t, port;
-    if (!t.empty() && t[0] == '[') {  // [IPv6]:port
-        const size_t close = t.find(']');
-        if (close == std::string_view::npos) return why = "an unclosed [", false;
-        host = t.substr(1, close - 1);
-        std::string_view rest = t.substr(close + 1);
-        if (!rest.empty()) {
-            if (rest[0] != ':') return why = "a host, then :port", false;
-            port = rest.substr(1);
-        }
-        unsigned char a[16];
-        if (inet_pton(AF_INET6, std::string(host).c_str(), a) != 1) return why = "not an IPv6 address", false;
-        if (out.wildcard) return why = "*. before an address", false;
-    } else {
-        if (const size_t colon = t.find(':'); colon != std::string_view::npos) host = t.substr(0, colon), port = t.substr(colon + 1);
-        if (host.empty() || host.size() > 253) return why = "no host", false;
-        for (char c : host)
-            if (!hostChar(c)) return why = "a host is lower-case letters, digits, '-' and '.'", false;
-        if (host.front() == '.' || host.back() == '.' || host.find("..") != std::string_view::npos) return why = "not a host name", false;
-        if (out.wildcard && host.find('.') == std::string_view::npos) return why = "*. needs a domain with a dot (*.example.com)", false;
-    }
-    if (!port.empty()) {
-        if (port.size() > 5 || !std::all_of(port.begin(), port.end(), [](char c) { return c >= '0' && c <= '9'; }))
-            return why = "not a port", false;
-        const int p = std::stoi(std::string(port));
-        if (p <= 0 || p > 65535) return why = "not a port", false;
-        out.port = uint16_t(p);
-    }
-    out.host = std::string(host);
-    out.local = !out.wildcard && hostIsLocal(out.host);
-    if (out.wildcard)
-        for (std::string_view tail : {"local", "lan", "home.arpa", "internal", "localhost"})
-            if (out.host == tail || endsWith(out.host, "." + std::string(tail))) out.local = true;
-    if (!out.https && !out.local && !out.lan)
-        return why = "plain http:// only for local hosts (localhost, *.local, *.lan, a private address, or lan:)", false;
-    if (out.lan && out.local) out.lan = false;  // already local by its name: lan: adds nothing
-    return true;
-}
-
-const NetRule *netAllowed(const std::vector<NetRule> &rules, std::string_view scheme, std::string_view host, uint16_t port) {
-    const bool https = scheme == "https";
-    if (!https && scheme != "http") return nullptr;
-    const NetRule *found = nullptr;
-    for (const NetRule &r : rules) {
-        if (r.https != https) continue;
-        if ((r.port ? r.port : (https ? 443 : 80)) != port) continue;
-        if (!(r.wildcard ? (host.size() > r.host.size() + 1 && endsWith(host, "." + r.host)) : host == r.host)) continue;
-        if (r.lan) return &r;
-        if (!found) found = &r;
-    }
-    return found;
 }
 
 bool validLocalId(std::string_view id) {
@@ -780,6 +744,16 @@ const BarWidgetDecl *Manifest::barWidget(std::string_view wid) const {
 const DesktopWidgetDecl *Manifest::desktopWidget(std::string_view wid) const {
     for (const auto &w : desktopWidgets)
         if (w.id == wid) return &w;
+    return nullptr;
+}
+std::string endpointLabel(const EndpointDecl &d) {
+    if (d.address.empty()) return d.title + (d.find.empty() ? ": you give its address" : ": you pick it on your network or give its address") + (d.tls ? " (encrypted)" : "");
+    const bool lan = d.address.rfind("lan:", 0) == 0;
+    return d.address.substr(lan ? 4 : 0) + (lan ? " (may be on your network)" : "") + (d.tls ? " (encrypted)" : "");
+}
+const EndpointDecl *Manifest::endpoint(std::string_view id) const {
+    for (const EndpointDecl &e : endpoints)
+        if (e.id == id) return &e;
     return nullptr;
 }
 const FolderDecl *Manifest::folder(std::string_view id) const {
@@ -843,6 +817,12 @@ const AppDecl *Manifest::app(std::string_view aid) const {
         if (a.id == aid) return &a;
     return nullptr;
 }
+const AppWindowDecl *videoWindow(const std::vector<AppDecl> &apps) {
+    for (const AppDecl &a : apps)
+        if (!a.windows.empty() && a.windows.front().layer == "video") return &a.windows.front();
+    return nullptr;
+}
+
 const AppWindowDecl *AppDecl::window(std::string_view wid) const {
     for (const auto &w : windows)
         if (w.id == wid) return &w;
@@ -855,6 +835,127 @@ const CommandDecl *Manifest::command(std::string_view cid) const {
     return nullptr;
 }
 
+bool previewRole(std::string_view n) {
+    static constexpr std::string_view roles[] = {
+        "background", "onBackground", "surface", "onSurface", "surfaceVariant", "onSurfaceVariant",
+        "surfaceContainerLowest", "surfaceContainerLow", "surfaceContainer", "surfaceContainerHigh", "surfaceContainerHighest",
+        "primary", "onPrimary", "primaryContainer", "onPrimaryContainer", "secondary", "onSecondary", "secondaryContainer",
+        "onSecondaryContainer", "tertiary", "onTertiary", "tertiaryContainer", "onTertiaryContainer", "error", "onError",
+        "errorContainer", "onErrorContainer", "outline", "outlineVariant"};
+    return std::find(std::begin(roles), std::end(roles), n) != std::end(roles);
+}
+
+namespace {
+
+constexpr size_t kPreviewShapes = 48, kPreviewPath = 2048;
+
+// Drawn by the host's own code: numbers within bounds, a path of SVG's letters and digits, names of roles.
+void parsePreview(const JV &list, Manifest &m) {
+    for (size_t i = 0; i < list.a.size(); ++i) {
+        const auto bad = [&](const std::string &why) { m.warnings.push_back("preview: shape " + std::to_string(i + 1) + ": " + why); };
+        if (m.preview.size() >= kPreviewShapes) {
+            m.warnings.push_back("preview: more than " + std::to_string(kPreviewShapes) + " shapes");
+            return;
+        }
+        const JV &e = list.a[i];
+        if (!e.isObject()) { bad("not an object"); continue; }
+        PreviewShape s;
+        const auto numbers = [&](const char *key, size_t n) {
+            const JV *v = member(e, key, JV::Array);
+            if (!v || v->a.size() != n) return false;
+            for (size_t k = 0; k < n; ++k) {
+                if (v->a[k].kind != JV::Number || !(v->a[k].n >= -200 && v->a[k].n <= 300)) return false;
+                s.at[k] = float(v->a[k].n);
+            }
+            return true;
+        };
+        if (e.get("box")) {
+            if (!numbers("box", 4) || s.at[2] <= 0 || s.at[3] <= 0) { bad("box is [x, y, width, height]"); continue; }
+        } else if (e.get("circle")) {
+            if (!numbers("circle", 3) || s.at[2] <= 0) { bad("circle is [x, y, radius]"); continue; }
+            const float r = s.at[2];
+            s.at[0] -= r, s.at[1] -= r, s.at[2] = s.at[3] = 2 * r, s.round = -1;
+        } else if (e.get("path")) {
+            s.kind = PreviewShape::Path, s.text = e.str("path");
+            const bool fine = !s.text.empty() && s.text.size() <= kPreviewPath &&
+                              s.text.find_first_not_of("MmLlHhVvCcSsQqTtAaZz0123456789 .,+-e") == std::string::npos;
+            if (!fine) { bad("path is SVG path data, at most " + std::to_string(kPreviewPath) + " bytes"); continue; }
+        } else if (e.get("icon")) {
+            s.kind = PreviewShape::Icon, s.text = e.str("icon");
+            if (!validLocalId(s.text) || !numbers("at", 3) || s.at[2] <= 0) { bad("icon is a glyph's name, with \"at\": [x, y, size]"); continue; }
+        } else {
+            bad("needs box, circle, path or icon");
+            continue;
+        }
+        if (const JV *two = member(e, "fill", JV::Array); two && two->a.size() == 2) {
+            if (two->a[0].kind == JV::String) s.fill = two->a[0].s;
+            if (two->a[1].kind == JV::String) s.fillTo = two->a[1].s;
+            if (!previewRole(s.fillTo)) s.fill.clear();
+        } else {
+            s.fill = e.str("fill", "onSurface");
+        }
+        if (!previewRole(s.fill)) { bad("fill is a colour of the theme, or two (docs/plugins.md \"Icon and preview\")"); continue; }
+        s.opacity = float(std::clamp(e.num("opacity", 1), 0.0, 1.0));
+        s.stroke = float(std::clamp(e.num("stroke", 0), 0.0, 50.0));
+        if (s.kind == PreviewShape::Box && s.round >= 0) s.round = e.str("round") == "full" ? -1.f : float(std::clamp(e.num("round", 1), 0.0, 3.0));
+        m.preview.push_back(std::move(s));
+    }
+}
+
+}  // namespace
+
+namespace {
+// An address fit to show and to ask: https, a public name, nothing that hides where it leads.
+bool webUrl(const std::string &u) {
+    constexpr std::string_view kScheme = "https://";
+    if (u.size() > 1000 || u.rfind(kScheme, 0) != 0) return false;
+    if (std::any_of(u.begin(), u.end(), [](unsigned char c) { return c <= ' ' || c >= 0x7f || std::string_view("\"<>\\^`{|}@").find(char(c)) != std::string_view::npos; })) return false;
+    const std::string host = u.substr(kScheme.size(), u.find_first_of("/?#", kScheme.size()) - kScheme.size());
+    NetRule r;
+    std::string why;
+    return parseNetRule(host, r, why) && r.https && !r.wildcard && !r.lan && !r.local;
+}
+
+void parseDownloads(const JV &list, Manifest &m) {
+    for (const JV &e : list.a) {
+        DownloadDecl d;
+        std::string why;
+        if (e.isObject()) {
+            d.id = e.str("id");
+            d.title = e.str("title");
+            d.description = e.str("description");
+            d.source = e.str("source");
+            if (const JV *l = e.get("license"); l && l->isObject()) d.license = l->str("name"), d.licenseUrl = l->str("url");
+            if (const JV *files = member(e, "files", JV::Array))
+                for (const JV &f : files->a) {
+                    if (!f.isObject()) continue;
+                    const double size = f.num("size", 0);
+                    DownloadFile x{f.str("url"), f.str("sha256"), size >= 1 && size <= double(kMaxDownloadBytes) ? uint64_t(size) : 0, f.str("as"), f.str("member")};
+                    const bool hex = x.sha256.size() == 64 && x.sha256.find_first_not_of("0123456789abcdef") == std::string::npos;
+                    const bool name = !x.as.empty() && x.as.size() <= 64 && x.as[0] != '.' &&
+                                      std::all_of(x.as.begin(), x.as.end(), [](unsigned char c) { return std::isalnum(c) || c == '.' || c == '_' || c == '-'; });
+                    if (!webUrl(x.url)) why = "url is an https address on the internet";
+                    else if (!hex) why = "sha256 is 64 hex digits, lower case";
+                    else if (!x.size) why = "size is the file's exact bytes, 64 MiB at most";
+                    else if (!name || std::any_of(d.files.begin(), d.files.end(), [&](const DownloadFile &o) { return o.as == x.as; })) why = "'as' is a plain file name of its own";
+                    else if (x.member.size() > 200) why = "member is too long";
+                    d.files.push_back(std::move(x));
+                }
+        }
+        if (!why.empty()) {
+        } else if (!validLocalId(d.id) || std::any_of(m.downloads.begin(), m.downloads.end(), [&](const DownloadDecl &o) { return o.id == d.id; })) why = "bad or repeated id";
+        else if (d.title.empty() || d.title.size() > 80 || d.description.size() > 300) why = "a title (80 bytes at most) and a description (300)";
+        else if (d.files.empty() || d.files.size() > 8) why = "1 to 8 files";
+        else if (d.license.empty() || d.license.size() > 80) why = "license.name says what it is under";
+        else if ((!d.source.empty() && !webUrl(d.source)) || (!d.licenseUrl.empty() && !webUrl(d.licenseUrl))) why = "source and license.url are https addresses";
+        else if (m.downloads.size() == 8) why = "more than 8";
+        else if (!hasCorrector(m) && !hasImePart(m)) why = "only a corrector or an input method can read one";
+        if (why.empty()) m.downloads.push_back(std::move(d));
+        else m.warnings.push_back("download '" + d.id + "': " + why);
+    }
+}
+}  // namespace
+
 bool parseManifest(std::string_view text, Manifest &m, std::string &err) {
     m = {};
     const JV root = json::parse(text);
@@ -866,6 +967,9 @@ bool parseManifest(std::string_view text, Manifest &m, std::string &err) {
     m.sdk = root.str("sdk");
     m.author = root.str("author");
     m.description = root.str("description");
+    m.icon = root.str("icon");
+    if (!validIcon(m.icon)) m.icon.clear(), m.warnings.push_back("bad icon (a glyph's name or assets/<file>)");
+    if (const JV *a = member(root, "preview", JV::Array)) parsePreview(*a, m);
     if (!m.sdk.empty() && m.sdk != "^1.0" && m.sdk != "1" && m.sdk.rfind("^1.", 0) != 0 && m.sdk.rfind("1.", 0) != 0)
         return err = "needs SDK " + m.sdk + "; this host has 1.0", false;
     if (const JV *p = root.get("parts"); p && p->isObject()) {
@@ -874,11 +978,17 @@ bool parseManifest(std::string_view text, Manifest &m, std::string &err) {
         m.appPart = p->str("app");
         m.imePart = p->str("ime");
         m.filesPart = p->str("files");
+        m.lockPart = p->str("lock");
+        m.correctorPart = p->str("corrector");
+        m.archivePart = p->str("archive");
         if (!m.appPart.empty() && !validPart(m.appPart)) return err = "parts.app must be a .wasm file in the package", false;
         if (!m.shellPart.empty() && !validPart(m.shellPart)) return err = "parts.shell must be a .wasm file in the package", false;
         if (!m.settingsPart.empty() && !validPart(m.settingsPart)) return err = "parts.settings must be a .wasm file in the package", false;
         if (!m.imePart.empty() && !validPart(m.imePart)) return err = "parts.ime must be a .wasm file in the package", false;
         if (!m.filesPart.empty() && !validPart(m.filesPart)) return err = "parts.files must be a .wasm file in the package", false;
+        if (!m.lockPart.empty() && !validPart(m.lockPart)) return err = "parts.lock must be a .wasm file in the package", false;
+        if (!m.correctorPart.empty() && !validPart(m.correctorPart)) return err = "parts.corrector must be a .wasm file in the package", false;
+        if (!m.archivePart.empty() && !validPart(m.archivePart)) return err = "parts.archive must be a .wasm file in the package", false;
     }
     if (const JV *a = member(root, "permissions", JV::Array)) {
         for (const JV &e : a->a) {
@@ -923,6 +1033,8 @@ bool parseManifest(std::string_view text, Manifest &m, std::string &err) {
                 m.warnings.push_back("net: an entry is not a string");
             } else if (!parseNetRule(e.s, r, why)) {
                 m.warnings.push_back("net: '" + e.s + "': " + why);
+            } else if (r.tcp) {
+                m.warnings.push_back("net: '" + e.s + "': tcp:// belongs in \"endpoints\"");
             } else if (m.net.size() >= 32) {
                 m.warnings.push_back("net: more than 32 hosts; '" + e.s + "' ignored");
             } else if (std::none_of(m.net.begin(), m.net.end(), [&](const NetRule &o) { return o.text == r.text; })) {
@@ -930,6 +1042,62 @@ bool parseManifest(std::string_view text, Manifest &m, std::string &err) {
             }
         }
         if (!m.net.empty() && !(m.permissions & PermNet)) m.warnings.push_back("net hosts without the net permission: never reached");
+    }
+    if (const JV *a = member(root, "endpoints", JV::Array)) {
+        for (const JV &e : a->a) {
+            EndpointDecl d;
+            if (e.isObject()) d.id = e.str("id");
+            const auto bad = [&](const std::string &why) { m.warnings.push_back("endpoint '" + d.id + "': " + why); };
+            if (!validLocalId(d.id)) { bad("not an id"); continue; }
+            if (m.endpoint(d.id)) { bad("listed twice"); continue; }
+            if (m.endpoints.size() == 16) { bad("more than 16: ignored"); continue; }
+            d.title = e.str("title", d.id);
+            if (d.title.size() > 80) d.title.resize(80);
+            d.tls = boolOf(e, "tls", false);
+            const double port = e.num("port", 0);
+            if (port < 0 || port > 65535 || port != double(uint16_t(port))) { bad("not a port"); continue; }
+            d.port = uint16_t(port);
+            std::string address = e.str("address"), why;
+            if (address.empty() != boolOf(e, "ask", false)) { bad("either \"address\" or \"ask\": true"); continue; }
+            if (!address.empty()) {
+                const bool lan = address.rfind("lan:", 0) == 0;
+                if (!parseAddress(lan ? address.substr(4) : address, d.port, d.address, why)) { bad(why); continue; }
+                if (lan) d.address = "lan:" + d.address;
+            }
+            if (const JV *f = e.get("find")) {
+                const auto type = [&](const JV &t) {
+                    // (net/mdns.hpp's mdnsType)
+                    const std::string &s = t.s;
+                    const bool good = t.kind == JV::String && s.size() > 6 && s.size() <= 21 && s[0] == '_' && s.compare(s.size() - 5, 5, "._tcp") == 0 &&
+                                      std::all_of(s.begin() + 1, s.end() - 5, [](char c) { return lowerAlnum(c) || c == '-'; });
+                    if (!good) bad("\"find\": '" + s + "' isn't a service type as in \"_mqtt._tcp\"");
+                    else if (d.find.size() == 4) bad("\"find\": more than 4 types");
+                    else d.find.push_back(s);
+                };
+                if (!d.address.empty()) bad("\"find\" is for one the person picks (\"ask\")");
+                else if (f->kind != JV::Array) type(*f);
+                else
+                    for (const JV &t : f->a) type(t);
+            }
+            m.endpoints.push_back(std::move(d));
+        }
+        if (!m.endpoints.empty() && !(m.permissions & PermSockets)) m.warnings.push_back("endpoints without the sockets permission: never reached");
+    }
+    if ((m.permissions & PermSockets) && m.appPart.empty()) m.warnings.push_back("the sockets permission without parts.app: only an app connects");
+    if (const JV *a = member(root, "publishes", JV::Array)) {
+        for (const JV &e : a->a) {
+            if (e.kind != JV::String || !validFeedKind(e.s)) m.warnings.push_back("publishes: " + (e.kind == JV::String ? "'" + e.s + "'" : std::string("an entry")) + " isn't a feed kind a package may publish");
+            else if (m.publishes.size() == 8) m.warnings.push_back("publishes: more than 8 kinds; '" + e.s + "' ignored");
+            else if (std::find(m.publishes.begin(), m.publishes.end(), e.s) == m.publishes.end()) m.publishes.push_back(e.s);
+        }
+        if (!m.publishes.empty() && m.shellPart.empty() && m.appPart.empty()) m.warnings.push_back("publishes without parts.shell or parts.app: nothing publishes");
+    }
+    if (const JV *b = root.get("background"); b && b->isObject()) {
+        const std::string run = b->str("run");
+        if (run != "always" && run != "interval") m.warnings.push_back("background: run is \"always\" or \"interval\"");
+        else if (m.appPart.empty()) m.warnings.push_back("background without parts.app: nothing to run");
+        else m.background = BackgroundDecl{run == "always", uint32_t(std::clamp(b->num("everyMinutes", 30), 5.0, 1440.0))};
+        if (m.background && !(m.permissions & PermBackground)) m.warnings.push_back("background without the background permission: never run");
     }
     if (const JV *a = member(root, "events", JV::Array)) {
         for (const JV &e : a->a) {
@@ -942,6 +1110,13 @@ bool parseManifest(std::string_view text, Manifest &m, std::string &err) {
     }
     if (const JV *c = root.get("contributes"); c && c->isObject()) parseContributes(*c, m);
     if (const JV *s = member(root, "settings", JV::Array)) parseSettings(*s, m);
+    for (BarStyleDecl &b : m.barStyles)
+        std::erase_if(b.hints.settings, [&](const std::string &k) {
+            const SettingDecl *d = m.setting(k);
+            const bool shows = d && (d->type == Value::Boolean || ((d->type == Value::Integer || d->type == Value::Number) && d->min && d->max));
+            if (!shows) m.warnings.push_back("bar style '" + b.id + "': setting '" + k + "' is no switch or number with a range here");
+            return !shows;
+        });
     m.enabledByDefault = boolOf(root, "enabledByDefault", false);
     if (m.palette && m.palette->group.empty()) m.palette->group = m.name.empty() ? m.id : m.name;
     if (const JV *l = root.get("limits"); l && l->isObject()) {
@@ -970,16 +1145,25 @@ bool parseManifest(std::string_view text, Manifest &m, std::string &err) {
         }
     }
     const bool needsShell = codeWidgets || !m.desktopWidgets.empty() || !m.barStyles.empty() || !m.commands.empty() || m.palette;
+    if (const JV *a = member(root, "downloads", JV::Array)) parseDownloads(*a, m);
     if (needsShell && m.shellPart.empty()) return err = "contributes widgets, styles, commands or a palette group but has no parts.shell", false;
+    if (!m.lockScreens.empty() && m.lockPart.empty()) return err = "contributes lockScreens but has no parts.lock", false;
+    if (!m.lockPart.empty() && m.lockScreens.empty()) return err = "parts.lock without contributes.lockScreens: nothing to choose", false;
     for (const auto &p : m.settingsPages)
         if (p.from == "settings.wasm" && m.settingsPart.empty()) return err = "settings page '" + p.id + "' needs parts.settings", false;
-    for (const auto &l : m.languages)
-        for (const auto &in : l.inputs)
+    for (auto &l : m.languages)
+        for (auto &in : l.inputs) {
+            if (std::string &part = in.autocorrect.corrector; !part.empty()) {
+                if (part == "*") part = m.correctorPart;
+                if (part.empty()) return err = "input '" + in.id + "' uses a wasm corrector but has no parts.corrector", false;
+                if (!validPart(part)) return err = "input '" + in.id + "' autocorrect.part must be a .wasm file in the package", false;
+            }
             if (in.imeKind == "wasm") {
                 const std::string &part = in.imePart.empty() ? m.imePart : in.imePart;
                 if (part.empty()) return err = "input '" + in.id + "' uses a wasm IME but has no parts.ime", false;
                 if (!validPart(part)) return err = "input '" + in.id + "' ime.part must be a .wasm file in the package", false;
             }
+        }
     return true;
 }
 
@@ -1039,19 +1223,109 @@ std::vector<std::string> rootsOf(int kind) {
 std::vector<std::string> systemRoots() { return rootsOf(1); }
 std::vector<std::string> preinstalledRoots() { return rootsOf(2); }
 
-// No network, files, mounts, media, launches (an app id is a choice the person sees), notifications,
-// window changes or rules (the runtime refuses each without its bit), no open-url (the interface layer
-// refuses it), no other part (an app process or a files part has exits of its own). Its storage and
-// settings are its own: plugin folders refuse hidden paths (tools/app-host/folders.cpp).
-bool offlineBar(const Package &pkg) {
-    const Manifest &m = pkg.manifest;
-    if (pkg.system || !pkg.error.empty() || m.shellPart.empty() || !m.appPart.empty() || !m.filesPart.empty() ||
-        !m.imePart.empty() || !m.settingsPart.empty())
-        return false;
-    if (m.permissions & ~uint32_t(PermWmRead)) return false;
-    for (const auto &d : m.barStyles)
-        if (d.hints.layout) return true;
+// The parts besides the shell's are ways out of their own (an app or files part has the network's and the
+// files' interfaces, a settings page can notify and open links), and every part shares the package's
+// storage. That storage and the settings are its own: granted folders refuse hidden paths
+// (tools/app-host/folders.cpp). open-url needs no permission: the interface layer refuses it.
+uint32_t popoutNeeds(std::string_view kind) {
+    if (kind == "control") return PermSystemRead | PermSystemControl;
+    if (kind == "calendar") return PermCalendarRead;
+    if (kind == "media") return PermMediaRead | PermSystemControl;
+    if (kind == "launcher") return PermAppsRead | PermAppsControl;
+    if (kind == "menu") return PermAppsControl;
+    if (kind == "app-menu") return PermMenusRead | PermMenusControl;
+    if (kind == "notifications") return PermNotesRead | PermSystemControl;
+    return 0;
+}
+
+uint32_t systemPartNeeds(std::string_view part) {
+    for (const char *p : {"sound", "outputs", "inputs", "streams", "network", "networks", "bluetooth", "devices", "battery", "brightness", "tailscale", "timers"})
+        if (part == p) return PermSystemRead;
+    if (part == "players" || part == "up-next") return PermMediaRead;
+    if (part == "events") return PermCalendarRead;
+    if (part == "apps") return PermAppsRead;
+    if (part == "menu") return PermAppsControl;
+    if (part == "app-menu") return PermMenusControl;
+    if (part == "notifications") return PermNotesRead;
+    if (part == "open-apps") return PermWmRead;  // a lock screen's (tools/lock-view)
+    return 0;
+}
+
+bool lockActionAllowed(uint32_t perms, std::string_view action) {
+    for (const char *a : {"reveal", "submit", "clear", "pick-account", "use-pin"})  // the field's own: as the person's keys do
+        if (action == a) return true;
+    uint32_t needs = 0;
+    for (const char *a : {"play-pause", "next", "previous", "seek", "play-item"})
+        if (action == a) needs = PermMediaRead | PermSystemControl;
+    for (const char *a : {"suspend", "screen-off", "restart", "shut-down", "switch-user"})
+        if (action == a) needs = PermSystemControl;
+    for (const char *a : {"show-apps", "unlock"})  // unlock: from the list of apps, past the password
+        if (action == a) needs = PermWmRead;
+    for (const char *a : {"close-app", "close-all"})
+        if (action == a) needs = PermWmRead | PermAppsControl;
+    return needs && (perms & needs) == needs;
+}
+
+bool hasImePart(const Manifest &m) {
+    if (!m.imePart.empty()) return true;
+    for (const auto &l : m.languages)
+        for (const auto &in : l.inputs)
+            if (in.imeKind == "wasm") return true;
     return false;
+}
+
+bool hasCorrector(const Manifest &m, bool *context) {
+    bool any = !m.correctorPart.empty(), told = false;
+    for (const auto &l : m.languages)
+        for (const auto &in : l.inputs)
+            if (!in.autocorrect.corrector.empty()) any = true, told |= in.autocorrect.context;
+    if (context) *context = told;
+    return any;
+}
+
+std::string classConflict(const Manifest &m) {
+    const uint32_t sees = m.permissions & kPermObserve;
+    const bool lock = !m.lockPart.empty();
+    const bool corrects = hasCorrector(m), ime = hasImePart(m) || corrects;  // told what is typed
+    if (!sees && !lock && !ime) return {};
+    std::string out;
+    auto add = [&](const std::string &s) { out += (out.empty() ? "" : ", ") + s; };
+    for (const std::string &n : permNames(m.permissions & kPermExits)) add(n);
+    if (!m.appPart.empty()) add("an app part");
+    if (!m.filesPart.empty()) add("a files part");
+    if (!m.archivePart.empty()) add("an archive part");
+    if (!ime && !m.imePart.empty()) add("an input method part");
+    if (lock && ime) add(corrects ? "a corrector" : "an input method part");
+    // A settings part is no way out: Settings runs a confined package's with no notifications and no open-url, and its
+    // world has nothing else (tools/settings/plugin_ui.cpp). Lock screens and input methods still hold no other part.
+    if ((lock || ime) && !m.settingsPart.empty()) add("a settings part");
+    for (const auto &w : m.barWidgets)
+        if (w.shareWithBars) {
+            add("a widget that shares with bars");
+            break;
+        }
+    if (!m.publishes.empty()) add("a published feed");
+    if ((lock || ime) && !m.shellPart.empty()) add("a shell part");  // it could keep in its storage what the lock/ime part may not
+    if (ime && !lock && sees)
+        for (const std::string &n : permNames(sees)) add(n);
+    if (out.empty()) return {};
+    if (lock) return "it is a lock screen, which may be told what is typed there, and has more than that (" + out + "): a lock screen's package holds nothing else";
+    if (corrects && !hasImePart(m))
+        return "it corrects what you type, which it receives, and has more than that (" + out + "): a corrector's package holds nothing else";
+    if (ime) return "it is an input method, which receives what you type, and has more than that (" + out + "): an input method's package holds nothing else";
+    std::string in;
+    for (const std::string &n : permNames(sees)) in += (in.empty() ? "" : ", ") + n;
+    return "it asks to see your desktop (" + in + ") and has ways to send that out (" + out + "): a plugin may have one or the other";
+}
+
+bool confined(const Package &pkg) {
+    return !pkg.system && pkg.error.empty() && ((pkg.manifest.permissions & kPermObserve) || !pkg.manifest.lockPart.empty() || hasImePart(pkg.manifest) || hasCorrector(pkg.manifest)) &&
+           classConflict(pkg.manifest).empty();
+}
+
+std::string packageClass(const Manifest &m, bool isSystem) {
+    if (isSystem || !classConflict(m).empty()) return {};
+    return ((m.permissions & kPermObserve) || !m.lockPart.empty() || hasImePart(m) || hasCorrector(m)) ? "confined" : "connected";
 }
 
 std::vector<std::string> packageRoots() {
@@ -1118,8 +1392,9 @@ void addImages(std::vector<Package> &out, std::set<std::string> &seen) {
                 p.error = "an application package (.swapp) has no app part";
             if (image::kindOf(p.image) == image::Kind::Lang && p.manifest.languages.empty())
                 p.error = "a language package (.swlang) has no contributes.languages";
-            for (const std::string *part : {&p.manifest.shellPart, &p.manifest.settingsPart, &p.manifest.appPart, &p.manifest.imePart, &p.manifest.filesPart})
+            for (const std::string *part : {&p.manifest.shellPart, &p.manifest.settingsPart, &p.manifest.appPart, &p.manifest.imePart, &p.manifest.filesPart, &p.manifest.lockPart, &p.manifest.archivePart})
                 if (p.error.empty() && !part->empty() && !found.idx.find(*part)) p.error = "the manifest's part " + *part + " isn't in the image";
+            if (p.error.empty()) p.error = classConflict(p.manifest);
             const std::string id = p.manifest.id;
             // The system's own packages keep their names.
             if (std::any_of(sysRoots.begin(), sysRoots.end(), [&](const std::string &r) { return fs::exists(r + "/" + id + "/manifest.json", ec); })) continue;
@@ -1203,6 +1478,7 @@ std::vector<Package> discover() {
                 p.error = "the folder is named " + name + " but the manifest's id is " + p.manifest.id;
                 p.manifest.id = name;
             }
+            if (!p.system && p.error.empty()) p.error = classConflict(p.manifest);
             if (!p.system && p.error.empty() && !image::folderSigner(p.dir, p.publisher, err)) p.error = err;
             if (p.preinstalled) p.shippedVersion = p.manifest.version;
             out.push_back(std::move(p));
@@ -1214,6 +1490,30 @@ std::vector<Package> discover() {
 
 std::string dataDir(const std::string &id) { return join(account::dataHome(), "/stillwater/plugin-data/") + id; }
 std::string settingsPath(const std::string &id) { return join(account::configHome(), "/stillwater/plugins/") + id + ".json"; }
+std::string lockChoicePath() { return join(account::configHome(), "/stillwater/lock_screen.conf"); }
+LockChoice lockChoice() {
+    std::string text;
+    LockChoice c;
+    if (!readFile(lockChoicePath(), text, 4096)) return c;
+    for (size_t at = 0; at < text.size();) {
+        const size_t end = std::min(text.find('\n', at), text.size());
+        const std::string line = text.substr(at, end - at);
+        at = end + 1;
+        const size_t slash = line.find('/');
+        if (line.rfind("screen=", 0) != 0 || slash == std::string::npos) continue;
+        const std::string pkg = line.substr(7, slash - 7), id = line.substr(slash + 1);
+        if (validPackageId(pkg) && validLocalId(id)) c = {pkg, id};
+    }
+    return c;
+}
+bool setLockChoice(const LockChoice &c) {
+    const std::string path = lockChoicePath();
+    if (path.empty()) return false;
+    std::error_code ec;
+    if (c.package.empty()) return fs::remove(path, ec) || !fs::exists(path, ec);
+    if (!validPackageId(c.package) || !validLocalId(c.screen)) return false;
+    return writeFileAtomic(path, "screen=" + c.package + "/" + c.screen + "\n");
+}
 std::string enabledPath() { return join(account::configHome(), "/stillwater/plugins.json"); }
 std::string statusPath() { return join(account::stateHome(), "/stillwater/plugin-status.json"); }
 std::string placesPath() { return join(account::stateHome(), "/stillwater/app-places.conf"); }
@@ -1336,14 +1636,19 @@ void EnabledList::load() {
     granted_.clear();
     folders_.clear();
     hosts_.clear();
+    endpoints_.clear();
     actions_.clear();
     publishers_.clear();
+    classes_.clear();
     std::string text;
     if (!readFile(enabledPath(), text)) return;
     const JV root = json::parse(text);
     if (const JV *pub = root.isObject() ? member(root, "publishers", JV::Object) : nullptr)
         for (const auto &[id, v] : pub->o)
             if (validPackageId(id) && v.kind == JV::String && !v.s.empty()) publishers_[id] = v.s;  // a damaged key: nobody's
+    if (const JV *cls = root.isObject() ? member(root, "classes", JV::Object) : nullptr)
+        for (const auto &[id, v] : cls->o)
+            if (validPackageId(id) && v.kind == JV::String && (v.s == "confined" || v.s == "connected")) classes_[id] = v.s;
     const JV *en = root.isObject() ? member(root, "enabled", JV::Object) : nullptr;
     if (!en) return;
     for (const auto &[id, v] : en->o) {
@@ -1364,6 +1669,9 @@ void EnabledList::load() {
         if (const JV *a = member(v, "net", JV::Array))
             for (const JV &e : a->a)
                 if (e.kind == JV::String && e.s.size() <= 260) hosts_[id].push_back(e.s);
+        if (const JV *o = member(v, "endpoints", JV::Object))
+            for (const auto &[eid, g] : o->o)
+                if (validLocalId(eid) && g.isObject() && !g.str("address").empty()) endpoints_[id][eid] = {g.str("address"), boolOf(g, "tls", false)};
         if (const JV *a = member(v, "fileActions", JV::Array))
             for (const JV &e : a->a)
                 if (e.kind == JV::String && validLocalId(e.s)) actions_[id].push_back(e.s);
@@ -1379,6 +1687,21 @@ std::string EnabledList::publisher(const std::string &id) const {
     return it == publishers_.end() ? std::string() : it->second;
 }
 
+std::string EnabledList::pluginClass(const std::string &id) const {
+    auto it = classes_.find(id);
+    return it == classes_.end() ? std::string() : it->second;
+}
+
+void EnabledList::setPluginClass(const std::string &id, const std::string &cls) {
+    if (cls == "confined" || cls == "connected") classes_[id] = cls;
+}
+
+bool EnabledList::classChanged(const Package &pkg) const {
+    const std::string was = pluginClass(pkg.manifest.id);
+    const std::string now = packageClass(pkg.manifest, pkg.system);
+    return !was.empty() && !now.empty() && was != now;
+}
+
 bool EnabledList::adoptDefaults(const std::vector<Package> &pkgs) {
     bool changed = false;
     for (const Package &p : pkgs) {
@@ -1388,12 +1711,17 @@ bool EnabledList::adoptDefaults(const std::vector<Package> &pkgs) {
             publishers_[p.manifest.id] = p.publisher;
             changed = true;
         }
+        // Pin the class of already-enabled packages on first sight so a later update cannot switch quietly.
+        if (p.error.empty() && granted_.count(p.manifest.id) && !classes_.count(p.manifest.id)) {
+            const std::string cls = packageClass(p.manifest, p.system);
+            if (!cls.empty()) classes_[p.manifest.id] = cls, changed = true;
+        }
         if (!(p.system || p.preinstalled) || !p.error.empty() || !p.manifest.enabledByDefault) continue;
         const std::string &id = p.manifest.id;
         if (std::find(seen_.begin(), seen_.end(), id) != seen_.end()) continue;
         seen_.push_back(id);
         if (!granted_.count(id)) {
-            enable(id, p.manifest.permissions, p.manifest.net);
+            enable(p.manifest, p.manifest.permissions);
             std::vector<std::string> acts;
             for (const auto &fa : p.manifest.fileActions) acts.push_back(fa.id);
             setFileActions(id, std::move(acts));
@@ -1446,6 +1774,19 @@ bool EnabledList::save() const {
             }
             entry.o.emplace_back("net", std::move(ha));
         }
+        if (auto h = endpoints_.find(id); h != endpoints_.end() && !h->second.empty()) {
+            JV eo;
+            eo.kind = JV::Object;
+            for (const auto &[eid, g] : h->second) {
+                JV go, address, tls;
+                go.kind = JV::Object, address.kind = JV::String, tls.kind = JV::Bool;
+                address.s = g.address, tls.b = g.tls;
+                go.o.emplace_back("address", std::move(address));
+                go.o.emplace_back("tls", std::move(tls));
+                eo.o.emplace_back(eid, std::move(go));
+            }
+            entry.o.emplace_back("endpoints", std::move(eo));
+        }
         if (auto f = actions_.find(id); f != actions_.end() && !f->second.empty()) {
             JV fa;
             fa.kind = JV::Array;
@@ -1481,6 +1822,17 @@ bool EnabledList::save() const {
             pub.o.emplace_back(id, std::move(v));
         }
         root.o.emplace_back("publishers", std::move(pub));
+    }
+    if (!classes_.empty()) {
+        JV cls;
+        cls.kind = JV::Object;
+        for (const auto &[id, c] : classes_) {
+            JV v;
+            v.kind = JV::String;
+            v.s = c;
+            cls.o.emplace_back(id, std::move(v));
+        }
+        root.o.emplace_back("classes", std::move(cls));
     }
     return writeFileAtomic(enabledPath(), json::dump(root) + "\n");
 }
@@ -1523,6 +1875,43 @@ void EnabledList::enable(const std::string &id, uint32_t perms, const std::vecto
     h.clear();
     if (perms & PermNet)
         for (const NetRule &r : hosts) h.push_back(r.text);
+}
+
+void EnabledList::enable(const Manifest &m, uint32_t perms) {
+    enable(m.id, perms, m.net);
+    std::map<std::string, EndpointGrant> now;
+    if (perms & PermSockets)
+        for (const EndpointDecl &d : m.endpoints)
+            if (!d.address.empty()) now[d.id] = {d.address, d.tls};
+            else if (std::string a = endpoint(m, d.id); !a.empty()) now[d.id] = {std::move(a), d.tls};
+    endpoints_[m.id] = std::move(now);
+}
+
+std::string EnabledList::endpoint(const Manifest &m, const std::string &e) const {
+    const EndpointDecl *d = m.endpoint(e);
+    const auto p = endpoints_.find(m.id);
+    if (!d || !(granted(m.id) & m.permissions & PermSockets) || p == endpoints_.end()) return {};
+    const auto g = p->second.find(e);
+    if (g == p->second.end() || g->second.tls != d->tls || (!d->address.empty() && g->second.address != d->address)) return {};
+    return g->second.address;
+}
+
+std::optional<NetRule> EnabledList::endpointRule(const Manifest &m, const std::string &e) const {
+    const std::string a = endpoint(m, e);
+    if (a.empty()) return std::nullopt;
+    const bool lan = a.rfind("lan:", 0) == 0;
+    // The person's own address may turn out to be on their network whatever its name.
+    NetRule r;
+    std::string why;
+    if (!parseNetRule((lan || m.endpoint(e)->address.empty() ? "lan:tcp://" : "tcp://") + a.substr(lan ? 4 : 0), r, why)) return std::nullopt;
+    return r;
+}
+
+void EnabledList::setEndpoint(const Manifest &m, const std::string &e, const std::string &address) {
+    const EndpointDecl *d = m.endpoint(e);
+    if (!d || !d->address.empty() || !enabled(m.id)) return;
+    if (address.empty()) endpoints_[m.id].erase(e);
+    else endpoints_[m.id][e] = {address, d->tls};
 }
 
 std::vector<NetRule> EnabledList::hosts(const Manifest &m) const {
@@ -1612,6 +2001,14 @@ bool SettingsStore::save() const {
 }
 
 
+std::string backgroundLine(const std::optional<BackgroundDecl> &b) {
+    if (!b) return {};
+    if (b->always) return "All the time while you're signed in, with no window open";
+    const uint32_t n = b->everyMinutes;
+    const std::string every = n == 60 ? "hour" : n % 60 == 0 ? std::to_string(n / 60) + " hours" : std::to_string(n) + " minutes";
+    return "Every " + every + ", for 2 minutes at most, with no window open";
+}
+
 // What each permission lets a plugin do, in words (Settings' consent card, the installer).
 const char *permTitle(uint32_t bit) {
     switch (bit) {
@@ -1624,6 +2021,19 @@ const char *permTitle(uint32_t bit) {
     case PermNet: return "Reach these websites";
     case PermMedia: return "Play audio";
     case PermMounts: return "Connect cloud storage";
+    case PermFeedsRead: return "Read what other plugins publish";
+    case PermBackground: return "Run in the background";
+    case PermSystemRead: return "See your system's state";
+    case PermMediaRead: return "See what is playing";
+    case PermCalendarRead: return "See your calendar";
+    case PermSystemControl: return "Change system settings when you click";
+    case PermAppsRead: return "See your apps";
+    case PermAppsControl: return "Open apps and close windows when you click";
+    case PermNotesRead: return "Read your notifications";
+    case PermWindowsAnimate: return "Animate windows";
+    case PermMenusRead: return "Show the app's menus";
+    case PermMenusControl: return "Open the app's menus when you click";
+    case PermSockets: return "Connect to these servers";
     default: return "Unknown";
     }
 }
@@ -1638,7 +2048,40 @@ const char *permDetail(uint32_t bit) {
     case PermNet: return "Only the hosts it lists";
     case PermMedia: return "Play music from its folders, shown in your media controls";
     case PermMounts: return "Sign in through your browser and show those accounts as folders in Files";
+    case PermFeedsRead: return "Such as the weather. They aren't told that it reads them";
+    case PermBackground: return "With no window open";
+    case PermSystemRead: return "Volume and apps making sound, network and device names, battery, brightness";
+    case PermMediaRead: return "Titles, artists, covers and what is next, in every player";
+    case PermCalendarRead: return "The events of the calendars you subscribed to";
+    case PermSystemControl: return "Volume, Wi-Fi, Bluetooth, power mode, brightness, playback: only as you click in it";
+    case PermAppsRead: return "Every installed app, which are pinned, running or opened often";
+    case PermAppsControl: return "The launcher and the menus of apps, windows and tray icons: only as you click in it";
+    case PermNotesRead: return "Who sent them, what they say and their pictures";
+    case PermWindowsAnimate: return "Draws them as they minimize and come back. It can't read what is in them";
+    case PermMenusRead: return "Their names (File, Edit...), not what is in them";
+    case PermSockets: return "Only those listed and those whose address you give it";
+    case PermMenusControl: return "What is in the menu you open, which can name files, tabs and folders, and what you pick in it";
     default: return "";
+    }
+}
+const char *permTitle(uint32_t bit, const Manifest &m) {
+    if (m.lockPart.empty()) return permTitle(bit);
+    switch (bit) {
+    case PermWmRead: return "See your open apps";
+    case PermSystemRead: return "See the battery";
+    case PermSystemControl: return "Pause, sleep and shut down when you click";
+    case PermAppsControl: return "Close apps when you click";
+    default: return permTitle(bit);
+    }
+}
+const char *permDetail(uint32_t bit, const Manifest &m) {
+    if (m.lockPart.empty()) return permDetail(bit);
+    switch (bit) {
+    case PermWmRead: return "While locked, only how many. Their names once you give your password";
+    case PermSystemRead: return "Its charge, and whether it is plugged in";
+    case PermSystemControl: return "Playback and the power button. Restart and Shut down take a second click";
+    case PermAppsControl: return "On the second click. One with unsaved work stays open";
+    default: return permDetail(bit);
     }
 }
 const char *permIcon(uint32_t bit) {
@@ -1652,6 +2095,19 @@ const char *permIcon(uint32_t bit) {
     case PermNet: return "language";
     case PermMedia: return "music_note";
     case PermMounts: return "cloud";
+    case PermFeedsRead: return "input";
+    case PermBackground: return "autorenew";
+    case PermSystemRead: return "monitor_heart";
+    case PermMediaRead: return "queue_music";
+    case PermCalendarRead: return "calendar_month";
+    case PermSystemControl: return "tune";
+    case PermAppsRead: return "apps";
+    case PermAppsControl: return "rocket_launch";
+    case PermNotesRead: return "notifications";
+    case PermWindowsAnimate: return "animation";
+    case PermMenusRead: return "menu";
+    case PermMenusControl: return "menu_open";
+    case PermSockets: return "lan";
     default: return "help";
     }
 }

@@ -4,7 +4,6 @@
 //
 //   EVENT:SHELL_OPEN palette opened                      the palette opened (lazy providers fill in)
 //   EVENT:SHELL_OPEN palette activate <pid> <item> <action> <recent|->
-//   EVENT:SHELL_OPEN palette copy <text>                 to the clipboard and its history
 //   EVENT:SHELL_OPEN palette settings <page>             the Settings app on that page
 //   EVENT:SHELL_OPEN palette sync                        push everything again
 //
@@ -134,8 +133,12 @@ std::string Interface::palettePump() {
             // A group the shell still serves: its provider carries it out (Recent is kept here).
             line = "palette activate " + enc(a.a) + ' ' + enc(a.b) + ' ' + enc(a.c) + " -";
             break;
+        case svc::PaletteAction::Entered:
+            if (a.a == "plugin.appmenu") paletteAtspiEntered(a.c);
+            break;
         case svc::PaletteAction::Copy:
-            line = "palette copy " + enc(a.a);
+            clipboard_.copyText(a.a, "stillwater.palette");  // (the old shell did it once: nobody else does)
+            said += "copied " + a.a + '\n';
             break;
         case svc::PaletteAction::Settings:
             // The Skia Settings app (ui/shell_actions.cpp), no longer the shell's QML one.
@@ -143,7 +146,7 @@ std::string Interface::palettePump() {
             said += "settings " + a.a + '\n';
             break;
         case svc::PaletteAction::Timer:
-            // The timer editor is the clock popout's (ui/calendar_timers.cpp) for now: the
+            // The timer editor is the clock popout's (shell_ui/popouts/calendar_timers.cpp) for now: the
             // palette's sheet turns into it.
             said += "timer " + a.a + " " + a.b + (paletteUiTimer(a.a, a.b) ? "\n" : " (no clock popout)\n");
             break;
@@ -157,6 +160,7 @@ std::string Interface::palettePump() {
             said += "sent " + line + '\n';
         }
     }
+    paletteAtspiSettle();
     return said;
 }
 

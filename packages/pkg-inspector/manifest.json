@@ -1,0 +1,13 @@
+{
+  "id": "dev.stillwater.pkg-inspector",
+  "name": "Package Inspector",
+  "version": "0.1.0",
+  "sdk": "^1.0",
+  "author": "Stillwater",
+  "description": "Sandboxed pure-Rust inspector for .deb, .rpm, .flatpakref, and .flatpakrepo files running lazily on a worker thread. Falls back to the built-in package page for install/remove and Flatpak bundles.",
+  "icon": "package_2",
+  "enabledByDefault": true,
+  "parts": { "archive": "pkg-inspector.wasm" },
+  "memoryMiB": 96,
+  "callMs": 30000
+}

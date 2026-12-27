@@ -105,9 +105,12 @@ pub struct State {
     pub cursor_named: Option<CursorImageStatus>,
     pub cursors: Cursors,
     pub dnd_icon: Option<DndIcon>,
+    pub dnd_on: bool,
     /// The plugin's own drag in flight, and the drop-target node a drag is over (dnd.rs).
     pub plugin_drag: Option<crate::dnd::PluginDrag>,
     pub drop_over: Option<crate::dnd::DropOver>,
+    /// What the interface last said of a drag over that node: the node, the type's index, the action.
+    pub drop_answer: Option<(u64, u32, u32)>,
     pub plugin_drag_serial: u64,
     /// Keys whose press we swallowed (a binding), so their release is too.
     pub suppressed_keys: Vec<u32>,
@@ -119,6 +122,10 @@ pub struct State {
     /// so the held press lands before the key being handled.
     pub hold_end_pending: Option<bool>,
     pub in_key_hook: bool,
+    /// Which keys the interface layer may want, and the ones waiting for its answer (key_rules.rs).
+    pub key_rules: crate::key_rules::KeyRules,
+    /// The other questions to it, and what waits for their answers (asks.rs).
+    pub asks: crate::asks::Asks,
     /// The character the key in the hook types with the modifiers applied (plugin.h key_char).
     pub hook_char: u32,
     /// Double-tap-and-hold sentence gestures (Backspace, Left, Right) state.
@@ -166,6 +173,13 @@ pub struct State {
     pub shell_child: Option<std::process::Child>,
     /// The interface layer (a hot-reloaded C ABI library).
     pub plugin: crate::plugin::PluginHost,
+    /// The desks of those signed in who aren't on screen, by account (desks.rs); when all were last looked
+    /// after; whether one of them is swapped in just now; and GL names left by one that went.
+    pub desks: std::collections::HashMap<u32, crate::desks::Desk>,
+    pub desks_looked: Instant,
+    pub desk_pics: crate::desk_pictures::DeskPictures,
+    pub desk_away: bool,
+    pub gl_leftovers: (Vec<u32>, Vec<u64>),
     /// The standard protocols beyond the basics (protocols.rs).
     pub protocols: crate::protocols::Protocols,
     /// Where a locked pointer asked to reappear (pointer-constraints hint,
@@ -202,6 +216,8 @@ pub struct State {
     pub caps_down: Option<Option<u32>>,
     /// Input from a remote desktop session (ms_host.remote_input).
     pub remote: crate::remote_input::Remote,
+    /// Input that is the overlay's alone (ms_host.secure_input).
+    pub secure: crate::secure_input::SecureInput,
     /// Scroll capture's damage watches (window_probe.rs).
     pub probe: crate::window_probe::WindowProbe,
     /// The latched mask last told to the plugin (MS_KEY_LATCHED).
@@ -383,14 +399,18 @@ impl State {
             cursor_named: None,
             cursors: Cursors::load(),
             dnd_icon: None,
+            dnd_on: false,
             plugin_drag: None,
             drop_over: None,
+            drop_answer: None,
             plugin_drag_serial: 0,
             suppressed_keys: Vec::new(),
             held_key: None,
             hold_requested: false,
             hold_end_pending: None,
             in_key_hook: false,
+            key_rules: Default::default(),
+            asks: Default::default(),
             hook_char: 0,
             gesture: crate::input::SentenceGestureState::default(),
             outputs: Vec::new(),
@@ -414,6 +434,11 @@ impl State {
             layer_kbi: std::collections::HashMap::new(),
             shell_child: None,
             plugin: crate::plugin::PluginHost::new(config.plugin_path()),
+            desks: Default::default(),
+            desks_looked: Instant::now(),
+            desk_pics: Default::default(),
+            desk_away: false,
+            gl_leftovers: Default::default(),
             protocols,
             pointer_hint: None,
             pointer_lock: None,
@@ -433,6 +458,7 @@ impl State {
             remote: Default::default(),
             probe: Default::default(),
             sticky_told: 0,
+            secure: Default::default(),
             luminance: crate::luminance::Luminance::default(),
             plugin_gesture_kind: None,
             monitor_colors: crate::config::load_persisted_monitors()
@@ -679,6 +705,9 @@ impl State {
 
     /// The surface under a point (global logical), and where its origin is.
     pub fn surface_under(&self, pos: Point<f64, Logical>) -> Option<(WlSurface, Point<f64, Logical>)> {
+        if self.secure.pointer() && !self.wm.locked {
+            return None; // a modal card has the pointer, on every monitor
+        }
         self.under(pos, &std::cell::Cell::new(0))
     }
 
@@ -743,23 +772,36 @@ impl State {
                         continue;
                     }
                     let geo = w.window.geometry();
+                    // Smaller than the screen it fills: the point as if it weren't scaled up.
+                    let resting = e.band == crate::scene::BAND_FULLSCREEN;
+                    let at_real = if resting && geo.size.w > 0 && geo.size.h > 0 && e.rect[2] > 0.0 && e.rect[3] > 0.0 {
+                        let k = (e.rect[2] as f64 / geo.size.w as f64, e.rect[3] as f64 / geo.size.h as f64);
+                        let at = |v: f64, o: f32, k: f64| if (k - 1.0).abs() < 1e-4 { v } else { o as f64 + (v - o as f64) / k };
+                        Point::from((at(local.x, e.rect[0], k.0), at(local.y, e.rect[1], k.1)))
+                    } else {
+                        local
+                    };
                     // Surface origin, screen space (at rest the rect is the real size).
                     let origin = Point::<f64, Logical>::from((e.rect[0] as f64, e.rect[1] as f64)) - geo.loc.to_f64();
-                    let rel = local - origin;
+                    let rel = at_real - origin;
+                    let og_loc = og.loc.to_f64() + (local - at_real);
                     // Popups reach past the window; the rest is cropped to
                     // its declared geometry, as the original's subsurface
                     // clip did: a CSD client's shadow margin (its resize
                     // zone) never gets the pointer, so no resize cursors.
                     if let Some((s, p)) = w.window.surface_under(rel, WindowSurfaceType::POPUP) {
-                        return Some((s, p.to_f64() + origin + og.loc.to_f64()));
+                        return Some((s, p.to_f64() + origin + og_loc));
                     }
                     let r = e.rect;
                     let inside = local.x >= r[0] as f64 && local.y >= r[1] as f64 && local.x < (r[0] + r[2]) as f64 && local.y < (r[1] + r[3]) as f64;
                     if !inside {
+                        if resting {
+                            return None; // the black beside it: what it covers isn't there
+                        }
                         continue;
                     }
                     if let Some((s, p)) = w.window.surface_under(rel, WindowSurfaceType::TOPLEVEL | WindowSurfaceType::SUBSURFACE) {
-                        return Some((s, p.to_f64() + origin + og.loc.to_f64()));
+                        return Some((s, p.to_f64() + origin + og_loc));
                     }
                 }
                 _ => {}
@@ -817,8 +859,7 @@ impl State {
     }
 
     pub fn frame_interval(&self) -> Duration {
-        let refresh = self.primary_output().and_then(|o| o.current_mode()).map(|m| m.refresh).unwrap_or(60_000);
-        Duration::from_micros(1_000_000_000 / refresh.max(1) as u64)
+        self.primary_output().map_or(Duration::from_micros(16_667), crate::clock::shortest)
     }
 }
 

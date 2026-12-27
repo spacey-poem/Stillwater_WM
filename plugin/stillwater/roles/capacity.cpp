@@ -1,15 +1,15 @@
-// How many windows each monitor tiles, from its room (util/tile_capacity.hpp:
-// 640x480 logical px cells, so its scale counts) and the person's per-monitor
-// choice (Settings > Display, ms_output_info.max_windows, monitors.json by
-// connector):
-//  - the main monitor's limit caps every strip workspace (numbered ones too),
-//    an extra monitor's its own desktop;
-//  - each tree is told its monitor's grid (Dwindle::setGrid): new windows
-//    fill the long axis first (columns on a landscape monitor), then rows;
-//  - when a monitor changes (scale, mode, the bar's room, plugged, the
-//    person's choice) and a workspace holds more than now fits, its newest
-//    windows over the limit go, each alone, onto new workspaces at the
-//    dynamic ones' end (an extra monitor's, as on unplugging).
+// How many windows each monitor tiles, from its room (util/tile_capacity.hpp: 640x480 logical px
+// cells, so its scale counts) and the person's per-monitor choice (Settings > Display,
+// ms_output_info.max_windows, monitors.json by connector), the one place a limit is set:
+//  - the main monitor's caps every strip workspace (numbered ones too), an extra monitor's its own
+//    desktop; new windows, drops and restores all go by it;
+//  - no tile is smaller than the cell, nor than its window's own smallest size (xdg_toplevel's
+//    min_size, ms_host.window_min_size) where that is larger: each tree is told its Space, and
+//    nothing that doesn't fit it is ever made (roles/lanes.hpp);
+//  - when that changes (scale, mode, the bar's room, a monitor plugged, the person's choice, a
+//    window's own size) and a workspace no longer fits, its windows are arranged another way, else
+//    the newest go, each alone, onto new workspaces at the dynamic ones' end (an extra monitor's,
+//    as on unplugging).
 
 #include "interface.hpp"
 #include "util/tile_capacity.hpp"
@@ -22,11 +22,14 @@ namespace {
 constexpr int kGap = 10;  // between tiles (tiling.cpp's)
 }  // namespace
 
-DwindleGrid Interface::gridIn(ms_rect area) const {
-    if (area.w <= 0 || area.h <= 0) return {};
-    const auto c = tiles::capacity(area.w, area.h, kGap);
-    const bool land = area.w >= area.h;
-    return {land ? c.cols : c.rows, land ? c.rows : c.cols, tiles::kFloorW, tiles::kFloorH};
+tiling::Space Interface::tileSpace(ms_rect area, int limit) const {
+    tiling::Space s;
+    s.area = area;
+    s.gap = kGap;
+    s.rules.least = {tiles::kFitW - kGap, tiles::kFitH - kGap};
+    s.rules.limit = limit;
+    s.own = ownSizes_;
+    return s;
 }
 
 const OutputInfo *Interface::mainOutputInfo() const {
@@ -37,7 +40,7 @@ const OutputInfo *Interface::mainOutputInfo() const {
 
 int Interface::mainLimit() const {
     const ms_rect a = tileArea();
-    if (a.w <= 0) return std::clamp(settings_.maxWindowsPerWorkspace, 1, tiles::kMostTiles);  // no output yet
+    if (a.w <= 0) return 4;  // no output yet
     const OutputInfo *m = mainOutputInfo();
     return tiles::limit(tiles::capacity(a.w, a.h, kGap), m ? static_cast<int>(m->maxWindows) : 0);
 }
@@ -48,68 +51,101 @@ int Interface::outLimit(const OutputInfo &o) const {
     return tiles::limit(tiles::capacity(a.w, a.h, kGap), static_cast<int>(o.maxWindows));
 }
 
-Dwindle &Interface::tileTree(uint32_t ws) {
+TileTree &Interface::tileTree(uint32_t ws) {
     auto &t = tiles_[ws];
-    t.setGrid(gridIn(tileArea()));
+    t.setSpace(mainSpace());
     return t;
 }
 
-Dwindle &Interface::outTree(uint32_t id) {
+TileTree &Interface::outTree(uint32_t id) {
     auto &t = outTiles_[id];
-    if (const OutputInfo *o = world.extraOutput(id)) t.setGrid(gridIn(outTileArea(*o)));
+    if (const OutputInfo *o = world.extraOutput(id)) t.setSpace(outSpace(*o));
     return t;
 }
 
-void Interface::syncGrids() {
-    const DwindleGrid main = gridIn(tileArea());
-    for (auto &[ws, t] : tiles_) t.setGrid(main);
-    for (auto &[id, t] : outTiles_)
-        if (const OutputInfo *o = world.extraOutput(id)) t.setGrid(gridIn(outTileArea(*o)));
+// A maximized window has its workspace (or monitor) to itself: nothing else opens or is dropped there.
+bool Interface::holdsMaximized(const TileTree &t) const {
+    for (uint64_t id : t.windows())
+        if (auto w = world.windows.find(id); w != world.windows.end() && w->second.maximized()) return true;
+    return false;
 }
 
-// The newest window of a tree (window ids only grow).
-static uint64_t newest(const Dwindle &t) {
-    const auto wins = t.windows();
-    return wins.empty() ? 0 : *std::max_element(wins.begin(), wins.end());
+bool Interface::roomOn(uint32_t ws, uint64_t win) const {
+    auto it = tiles_.find(ws);
+    if (it == tiles_.end()) return true;
+    if (!it->second.contains(win) && holdsMaximized(it->second)) return false;
+    TileTree t = it->second;
+    t.setSpace(mainSpace());
+    return t.hasRoom(win);
+}
+
+void Interface::syncSpaces() {
+    const tiling::Space main = mainSpace();
+    for (auto &[ws, t] : tiles_) t.setSpace(main);
+    for (auto &[id, t] : outTiles_)
+        if (const OutputInfo *o = world.extraOutput(id)) t.setSpace(outSpace(*o));
+}
+
+// Before the window is placed, and whenever its client says another one.
+void Interface::ownSize(uint32_t what, const Window &w) {
+    tiling::Size s;
+    if (what != MS_REMOVED) s.w = w.minW, s.h = w.minH;
+    if (s.w > 0 && s.h > 0 && decorated(w)) {  // the tile holds our frame too
+        const ms_rect o = decorationOuter({0, 0, s.w, s.h});
+        s = {o.w, o.h};
+    }
+    if (s.w <= tiles::kFitW - kGap && s.h <= tiles::kFitH - kGap) s = {};
+    auto it = ownSizes_.find(w.id);
+    const tiling::Size was = it != ownSizes_.end() ? it->second : tiling::Size{};
+    if (s.w == was.w && s.h == was.h) return;
+    if (s.w || s.h) ownSizes_[w.id] = s;
+    else ownSizes_.erase(it);
+    syncSpaces();
+    if (what == MS_CHANGED) limitsDue_ = true;
 }
 
 void Interface::enforceLimits() {
     if (enforcing_ || tileArea().w <= 0) return;
     enforcing_ = true;
-    syncGrids();
-    // One window at a time: an insert renumbers the workspaces after it.
+    limitsDue_ = false;
+    syncSpaces();
+    // One workspace at a time: an insert renumbers those after it.
     for (int guard = 0; guard < 256; ++guard) {
-        uint64_t win = 0;
         uint32_t from = kNoWorkspace;
-        const int lim = mainLimit();
         for (auto &[ws, t] : tiles_)
-            if (ws != 0 && static_cast<int>(t.count()) > lim) {
-                win = newest(t), from = ws;
+            if (ws != 0 && !t.fits()) {
+                from = ws;
                 break;
             }
-        if (win) {
-            tiles_[from].remove(win);
-            layoutWorkspace(from);
+        if (from == kNoWorkspace) break;
+        const std::string was = tiles_[from].text();
+        const std::vector<uint64_t> out = tiles_[from].refit();
+        const ms_rect a = tileArea();
+        host.info("tiles: workspace " + std::to_string(from) + " " + was + " doesn't fit " + std::to_string(a.w) + "x" + std::to_string(a.h) + ", limit " +
+                  std::to_string(mainLimit()) + ": " + tiles_[from].text() + ", " + std::to_string(out.size()) + " out");
+        layoutWorkspace(from);
+        for (uint64_t win : out) {
             uint32_t at = firstFixed();
             if (!insertWorkspace(at)) {
                 tileTree(from).addWindow(win);  // nowhere to go: stays (over the limit)
-                layoutWorkspace(from);
-                break;
+                guard = 256;
+                continue;
             }
+            if (at <= from) ++from;
             tileTree(at).addWindow(win);
             host.moveToWorkspace(win, at);
             layoutWorkspace(at, win);
-            continue;
         }
-        uint32_t out = 0;
-        for (auto &[id, t] : outTiles_)
-            if (const OutputInfo *o = world.extraOutput(id); o && static_cast<int>(t.count()) > outLimit(*o)) {
-                win = newest(t), out = id;
-                break;
-            }
-        if (!win) break;
-        outputToStrip(win);
-        if (outputOf(win) == out) break;  // didn't move
+        if (guard >= 256) layoutWorkspace(from);
+    }
+    for (auto &[id, t] : outTiles_) {
+        if (!world.extraOutput(id) || t.fits()) continue;
+        const std::vector<uint64_t> out = t.refit();
+        for (uint64_t win : out) {
+            outputToStrip(win);
+            if (tiledWorkspaceOf(win) == kNoWorkspace && world.windows.count(win) && !world.windows.at(win).minimized()) t.addWindow(win);  // didn't go
+        }
+        layoutOutput(id);
     }
     enforcing_ = false;
     scheduleCleanup();

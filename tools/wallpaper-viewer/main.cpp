@@ -18,6 +18,7 @@
 //                             exit; with --random, a new random scene first. The plugin runs
 //                             `--apply --random` on the first start, so the desktop opens on a
 //                             wallpaper of its own.
+#include "util/config.hpp"
 #include "wallpaper/coast.hpp"
 #include "wallpaper/settings.hpp"
 #include "util/json.hpp"
@@ -73,7 +74,7 @@ std::string configRoot() {
     if (const char *h = std::getenv("HOME"); h && *h) return std::string(h) + "/.config";
     return {};
 }
-std::string themePath() { return configRoot() + "/myshell/app_theme.json"; }
+std::string themePath() { return stillwater::iface::accountConfigPath("app_theme.json"); }
 std::string wallpaperDir() {
     std::string root;
     if (const char *x = std::getenv("XDG_DATA_HOME"); x && *x) root = x;
@@ -163,7 +164,7 @@ void usage() {
                  "  --apply renders the day and night pictures at --size, makes them the desktop's\n"
                  "  wallpapers and saves the settings; --random rolls a new scene first; --scale is\n"
                  "  the monitor's scale (the corner radius is in logical pixels).\n"
-                 "  The radius and day/night follow ~/.config/myshell/app_theme.json unless given;\n"
+                 "  The radius and day/night follow ~/.config/stillwater/app_theme.json unless given;\n"
                  "  the rest defaults from ~/.config/myshell/wallpaper.json.\n");
 }
 

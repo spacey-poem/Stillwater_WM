@@ -16,7 +16,7 @@
 #include <ctime>
 
 #ifdef MYSHELL_HAVE_SKIA
-#include "ui/critical_overlay.hpp"
+#include "shell_ui/prompts/critical_overlay.hpp"
 #endif
 
 namespace stillwater::iface {

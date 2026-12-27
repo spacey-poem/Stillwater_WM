@@ -1,0 +1,30 @@
+[Unit]
+Description=sw0, Stillwater's own network interface
+Documentation=file://@DATADIR@/doc/stillwater-core/network.md
+After=network.target NetworkManager.service firewalld.service ufw.service nftables.service docker.service
+Wants=stillwater-net-sw0-dialer.socket
+
+[Service]
+Type=notify
+NotifyAccess=all
+ExecStart=@LIBEXECDIR@/stillwater/stillwater-net-adapter run
+ExecStopPost=-@LIBEXECDIR@/stillwater/stillwater-net-adapter clean
+# Only the script is told to end; what it has running finishes.
+KillMode=mixed
+TimeoutStopSec=20
+Restart=on-failure
+RestartSec=10
+# Root, for the network only. (No ProtectSystem or PrivateTmp: with a mount namespace of its own, the network's name in /run/netns
+# wouldn't be seen outside it.)
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_SYS_ADMIN CAP_DAC_OVERRIDE CAP_CHOWN CAP_FOWNER CAP_SYS_PTRACE
+NoNewPrivileges=yes
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+SystemCallArchitectures=native
+LimitCORE=0
+MemoryMax=128M
+TasksMax=64
+
+[Install]
+WantedBy=multi-user.target

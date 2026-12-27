@@ -28,6 +28,11 @@ rm -rf "$run"
 mkdir -p "$run"
 seed="$(mktemp -d)"
 trap 'rm -rf "$seed"' EXIT
+# Where the English pack came with the system (./install.sh has been run here), an image can't take its name.
+en_answer="/Languages/English (US).swlang"
+for d in /usr/share /usr/local/share; do
+    [ ! -e "$d/stillwater/plugins/dev.stillwater.lang.en-us/manifest.json" ] || en_answer="came with the system"
+done
 
 cat >"$seed/drive.sh" <<EOS
 #!/bin/bash
@@ -57,7 +62,7 @@ check_has "initial-ime" "\$out" "ime=stillwater"
 # Install both .swlang archives into the isolated HOME (~/Languages) via stillwater-pkg.
 out="\$("$pkg_bin" install "$en_swlang" 2>&1)"
 log "\$ stillwater-pkg install EnglishUS.swlang -> \$out"
-check_has "install-en" "\$out" "/Languages/English (US).swlang"
+check_has "install-en" "\$out" "$en_answer"
 
 out="\$("$pkg_bin" install "$ime_swlang" 2>&1)"
 log "\$ stillwater-pkg install StarterPhoneticIME.swlang -> \$out"
@@ -140,6 +145,7 @@ out="\$("\$MSC_BIN" msg plugin lang ime external 2>&1)"
 log "\$ lang ime external -> \$out"
 check_has "ime-external" "\$out" "ime=external"
 
+sleep 1  # (the one that ran is being stopped: not the one started here)
 timeout 4 "$ac_bin" >"\$run/autocorrect-external.log" 2>&1
 ac_rc=\$?
 log "\$ myshell-autocorrect (external mode) rc=\$ac_rc"

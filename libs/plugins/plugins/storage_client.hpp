@@ -21,6 +21,11 @@ namespace stillwater::storage {
 // arguments and pid; this returns in the second run, or at once for a program that isn't the
 // installed one, or without the storage service: then it runs on, without storage.
 void becomeTrusted(const char *role, int argc, char **argv);
+// The second half of it, for the interface layer: its process (plugin/split/process.cpp) did the first. Before anything is
+// started from here. In the core, or without a pass: nothing.
+void takePass();
+// This process's pass ("" none), for the network broker (libs/net), which asks the daemon whether it holds.
+const std::string &passText();
 // Who signed the app this process runs (plugins/signature.hpp's key, "" nobody): sent with each openApp,
 // and kept by the daemon as the only one that may open that app's space from then on.
 void setPublisher(std::string key);
@@ -34,6 +39,10 @@ std::string request(const std::string &req, int *fd = nullptr, int timeoutMs = 1
 
 // App `appId`'s folder, O_RDONLY | O_DIRECTORY (the caller closes it); -1 and why not.
 int openApp(const std::string &appId, std::string &why);
+// Plugin `appId`'s 256-bit KV encryption key (domain-separated by class: confined vs connected).
+// Returns false with `why` when locked or unavailable.
+// `signer`: who signed that plugin, where one process runs several (null: setPublisher's).
+bool kvKey(const std::string &appId, bool confined, unsigned char out[32], std::string &why, const std::string *signer = nullptr, int timeoutMs = 15000);
 // The apps that have storage (made at least once), for the files app.
 std::vector<std::string> listApps(std::string &why);
 

@@ -1,0 +1,12 @@
+[package]
+name = "stillwater-corrector"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Spell check and autocorrect for language packs (world corrector)"
+
+[dependencies]
+serde_json = "1"
+spellbook = "0.4.2"
+
+[workspace]

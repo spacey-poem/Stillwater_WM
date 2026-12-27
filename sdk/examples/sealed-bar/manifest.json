@@ -1,15 +1,24 @@
 {
-  "id": "dev.example.tidebar",
-  "name": "Tidebar",
+  "id": "dev.example.tideline",
+  "name": "Tideline",
   "version": "0.1.0",
   "enabledByDefault": true,
   "sdk": "^1.0",
   "author": "Example",
   "description": "A tall bottom bar with a frosted tide line. Draws only the bar's look.",
+  "icon": "water",
+  "preview": [
+    { "box": [0, 0, 100, 100], "fill": ["surfaceContainer", "surfaceContainerHighest"] },
+    { "box": [0, 58, 100, 42], "fill": "surface", "round": 0 },
+    { "path": "M0 62Q12 54 25 62T50 62T75 62T100 62V100H0Z", "fill": "primary", "opacity": 0.3 },
+    { "box": [8, 71, 18, 18], "fill": "primary" },
+    { "box": [31, 71, 18, 18], "fill": "secondary" },
+    { "box": [74, 78, 18, 4], "fill": "onSurface", "round": "full" }
+  ],
   "parts": { "shell": "shell.wasm" },
   "contributes": {
     "barStyles": [
-      { "id": "tide", "title": "Tidebar", "description": "A 56 px bottom bar with a tide line",
+      { "id": "tide", "title": "Tideline", "description": "A 56 px bottom bar with a tide line",
         "edge": "bottom", "frame": "fused", "thickness": 56,
         "sealed": { "iconSize": 30, "spacing": 6, "radius": 12, "padding": 10, "indicator": "line",
           "statusIcons": {

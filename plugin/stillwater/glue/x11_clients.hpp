@@ -27,6 +27,15 @@ public:
     // `appId`, narrowed by its title when several are; 0 when there is none, they belong to
     // different processes, or the server didn't answer in time.
     uint32_t pidFor(const std::string &appId, const std::string &title);
+    // What a top-level asked of its window manager as it opened (EWMH and ICCCM; satellite passes
+    // little of it on). Found as pidFor finds it; false unless exactly one window matches.
+    struct Asks {
+        bool above = false, fullscreen = false, modal = false;
+        bool companion = true;    // its type: none, normal or utility (no dialog, splash, dock, menu, ...)
+        bool ofAWindow = false;   // transient for a window that is on screen
+        int w = 0, h = 0;         // the size it asked for (X px)
+    };
+    bool asksOf(const std::string &appId, const std::string &title, Asks &out);
     // What the last pidFor saw ("" if nothing to say): for `msg plugin launches`.
     const std::string &lastNote() const { return note_; }
 

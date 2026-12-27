@@ -1,5 +1,6 @@
-// The item page's terminal: docked at the bottom of a folder's page, and of a package's (where it installs
-// it: package_page.cpp) in the package's folder (app.hpp, term_).
+// The item page's terminal: docked at the bottom of every item's page, in the item's folder (app.hpp,
+// term_): where a package installs (package_page.cpp) and the permissions card's sudo runs
+// (page_perms.cpp). Each page opens with it folded; only a command it is given unfolds it.
 //
 //   ┌ >_ Terminal   ~/Downloads                              ⤢  ⌄ ┐   the bar: a click folds/unfolds
 //   │ akhil@host ~/Downloads $ _                                     │   kit::Terminal (libvterm)
@@ -39,7 +40,8 @@ std::string shellQuote(const std::string &s) {
 }  // namespace
 
 bool App::pageHasTerminal(const FileItem &f) const {
-    return (f.isDir || Packages::formatOf(f.path) != Packages::Format::None || pageDocKind(f) == doc::Kind::Windows) && !f.path.empty() && f.path[0] == '/' && !page_.selection &&
+    // Every item's page has one (folded until asked for): sudo for its permissions, a package's install
+    return !f.path.empty() && f.path[0] == '/' && !page_.selection &&
            !inTrashView() && !inArchive() && !pick_;
 }
 
@@ -100,6 +102,7 @@ void App::pageTermRun(const std::string &command) {
 }
 
 void App::pageTerminal(kit::Box dock, const FileItem &f) {
+    const kit::Ui::Group told(ui_, "pageTerminal", kit::Role::ToolBar, "Terminal");
     const auto &P = ui_.pal();
     const bool live = page_.open;
     fill(ui_, dock, 0, P.dark ? P.surfaceContainerLowest : P.surfaceContainerLow);
@@ -123,6 +126,7 @@ void App::pageTerminal(kit::Box dock, const FileItem &f) {
             if (f.isDir) requestProject(f.path, true);
             else if (pageDocKind(f) == doc::Kind::Windows) winTermIdle(f.path);
             else packageTermIdle(f.path);
+            details_.invalidate();  // a chmod / chown there: the permissions card reads it again
         }
         termWasBusy_ = busy;
     }

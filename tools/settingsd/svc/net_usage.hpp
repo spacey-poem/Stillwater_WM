@@ -9,6 +9,9 @@
 // last write is added to the file as it is then, so another writer's change
 // (the Settings app's "reset") is kept.
 //
+// What went through Stillwater's own network (docs/network.md) the counter knows only as the broker's: the broker says whose
+// it was (net::Watch), and the counter's rows of the broker are left out.
+//
 // State: { available, rxRate, txRate, now: [{key,name,appId,iconName,rxRate,txRate}] }
 // DO net usage <days>   [{key,name,appId,iconName,rx,tx}] busiest first
 // DO net daily <days>   [{day,rx,tx}] oldest first
@@ -17,6 +20,8 @@
 
 #include "daemon.hpp"
 #include "owners.hpp"
+
+#include "net/client.hpp"
 
 #include <map>
 #include <string>
@@ -62,6 +67,9 @@ private:
     using Days = std::map<std::string, std::map<std::string, Total>>;
 
     void connect();
+    void watchBroker();
+    void unwatchBroker();
+    void count(const Owner &o, double rx, double tx, std::map<std::string, std::pair<double, double>> &moved);
     void disconnect();
     void onReadable();
     void onLine(const std::string &line);
@@ -76,6 +84,10 @@ private:
     uint64_t retry_ = 0, saveTimer_ = 0;
     std::string in_;
     std::vector<Delta> pending_;
+    stillwater::net::Watch broker_;
+    int brokerWatch_ = -1;
+    std::vector<stillwater::net::Watch::Moved> brokered_;  // since the last sweep
+    std::map<std::string, std::pair<Owner, int64_t>> brokeredBy_;
     Days base_, unsaved_;
     std::map<std::string, Active> active_;
     std::unordered_map<int, PidInfo> pids_;

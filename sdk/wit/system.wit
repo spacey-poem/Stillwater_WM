@@ -1,0 +1,39 @@
+package stillwater:plugin@1.0.0;
+
+/// The system's own state, and what its panels do (docs/plugins.md "Bars that draw their popouts"): what a
+/// bar needs to draw its popouts and menus itself, and a lock screen all of its own. Shell and lock parts of
+/// confined packages only.
+interface system {
+    use draw.{image};
+
+    /// One thing in a part. `id` names it to `act`: opaque, and another one in the next session. Fields a
+    /// part doesn't have are left out; more may come. Numbers are decimal, switches `true` or `false`.
+    record item {
+        id: string,
+        fields: list<tuple<string, string>>,
+    }
+
+    /// What there is now of `part`; empty when there is none or its permission isn't given.
+    ///  system.read:   sound (ids `output`, `input`), outputs, inputs, streams, network (ids `wifi`, `wired`),
+    ///                 networks (listed while the control popout is open), bluetooth (id `adapter`), devices,
+    ///                 battery, brightness (ids `screen`, `keyboard`), tailscale
+    ///  media.read:    players, up-next
+    ///  calendar.read: events
+    ///  apps.read:     apps (every installed one, by name)
+    ///  apps.control:  menu (what the open menu holds: an app's, a window's or a tray icon's)
+    ///  notifications.read: notifications (newest first; id `settings`: do not disturb)
+    /// A lock screen has players, up-next and battery of these, and (sdk/docs/apps.md "Lock screens"):
+    ///  no permission: lock (one item: what the field and the check are at), accounts
+    ///  desktop.read:  open-apps (while locked only how many; by name once the password was right)
+    /// When one changes, `plugin.setting-changed` is called with `system:<part>` (the value is true).
+    read: func(part: string) -> list<item>;
+
+    /// A player's cover, square, decoded by the host (never a URL). None without one, or without media.read.
+    /// `note:<id>`: a notification's picture (notifications.read).
+    cover: func(player: string) -> option<image>;
+
+    /// Does one of a fixed list of things (sdk/docs/apps.md "System popouts"). Only as the answer to the
+    /// person's own input: within half a second of a press, a drag, a scroll or a key in this package's
+    /// popout (its lock screen), at most one for each. False: refused, or no such action. It is done after the call.
+    act: func(action: string, target: string, value: f64) -> bool;
+}

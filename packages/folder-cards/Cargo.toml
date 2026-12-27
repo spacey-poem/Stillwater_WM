@@ -1,0 +1,19 @@
+# Sandboxed folder cards plugin (folder-cards.wasm, world files-archive).
+# Zero extra crates beyond wit-bindgen: reads only through host-enforced dir-list/dir-read handles.
+[package]
+name = "stillwater-folder-cards"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+wit-bindgen = "0.64"
+
+[profile.release]
+opt-level = "s"
+panic = "abort"
+
+[workspace]

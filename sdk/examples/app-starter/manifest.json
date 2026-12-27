@@ -5,6 +5,16 @@
   "sdk": "1",
   "author": "Example Dev",
   "description": "A small app to start from: a counter, a sketch pad, a note and an inbox Files can add to, in a framed window.",
+  "icon": "rocket_launch",
+  "preview": [
+    { "box": [0, 0, 100, 100], "fill": ["primaryContainer", "surfaceContainerHigh"] },
+    { "box": [12, 18, 76, 64], "fill": "surface" },
+    { "box": [12, 18, 22, 64], "fill": "surfaceVariant" },
+    { "box": [17, 26, 12, 5], "fill": "primary", "round": "full" },
+    { "box": [17, 36, 12, 5], "fill": "outline", "round": "full" },
+    { "box": [17, 46, 12, 5], "fill": "outline", "round": "full" },
+    { "icon": "rocket_launch", "at": [61, 50, 32], "fill": "primary" }
+  ],
   "parts": { "app": "app.wasm" },
   "permissions": ["notify"],
   "contributes": {

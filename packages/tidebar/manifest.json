@@ -1,0 +1,45 @@
+{
+  "id": "dev.example.tidebar",
+  "name": "Tidebar",
+  "version": "0.9.0",
+  "sdk": "^1.0",
+  "author": "Example",
+  "description": "A bottom bar with a living tide, every part of it, its launcher, popouts, menus and the way windows go into it drawn by the plugin with egui, in your colours. It can't send anything out.",
+  "icon": "waves",
+  "preview": [
+    { "box": [0, 0, 100, 100], "fill": ["surfaceContainerHigh", "secondaryContainer"] },
+    { "box": [22, 12, 56, 34], "fill": "surface", "opacity": 0.9 },
+    { "box": [22, 12, 56, 8], "fill": "primary", "opacity": 0.5, "round": 0 },
+    { "box": [4, 56, 92, 38], "fill": "surface", "round": 1.4 },
+    { "path": "M4 80Q15 72 27 79T50 78T73 80T96 76V80Q96 94 82 94H18Q4 94 4 80Z", "fill": "primary", "opacity": 0.35 },
+    { "box": [10, 63, 46, 22], "fill": "surfaceVariant", "round": "full" },
+    { "circle": [21, 74, 7], "fill": "primary" },
+    { "circle": [37, 74, 7], "fill": "tertiary" },
+    { "box": [46, 72, 7, 4], "fill": "onSurfaceVariant", "round": "full" },
+    { "icon": "wifi", "at": [67, 74, 13], "fill": "onSurface" },
+    { "icon": "notifications", "at": [83, 74, 13], "fill": "onSurface" }
+  ],
+  "parts": { "shell": "shell.wasm", "settings": "settings.wasm" },
+  "permissions": ["desktop.read", "feeds.read", "system.read", "media.read", "calendar.read", "system.control",
+    "apps.read", "apps.control", "notifications.read", "windows.animate"],
+  "settings": [ { "key": "water", "type": "choice", "default": "gentle", "title": "Water",
+    "choices": [["calm", "Calm"], ["gentle", "Gentle"], ["lively", "Lively"]] } ],
+  "contributes": {
+    "barStyles": [
+      { "id": "tide", "title": "Tidebar", "description": "A 60 px bottom bar: a tide that stirs, app pills with their titles",
+        "edge": "bottom", "frame": "island", "thickness": 60, "settingsPage": "tide",
+        "sealed": { "layout": true, "drawsContent": true, "iconSize": 28, "radius": 14, "indicator": "none",
+          "popouts": { "control": { "width": 380, "height": 560 }, "calendar": { "width": 360, "height": 540 }, "media": { "width": 360, "height": 460 },
+            "launcher": { "width": 460, "height": 620 }, "notifications": { "width": 380, "height": 560 },
+            "menu": { "width": 320, "height": 520, "header": 84, "strip": 66, "row": 40 } },
+          "windowMotion": { "minimize": 460, "restore": 440 },
+          "popoutMotion": { "open": 400, "close": 340 },
+          "frames": ["launcher", "popout", "card"] } }
+    ],
+    "commands": [ { "id": "state", "title": "What does the bar show, and what did its frames cost? (tests)" },
+      { "id": "popout", "title": "What does the open popout show? (tests)" },
+      { "id": "flight", "title": "What did the last minimize and restore draw? (tests)" },
+      { "id": "unasked", "title": "An action with no click behind it: refused (tests)" }
+    ]
+  }
+}

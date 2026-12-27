@@ -89,6 +89,11 @@ void work(std::shared_ptr<Details::Shared> sh, uint64_t gen, std::vector<std::st
         const std::string grp = groupName(st.st_gid);
         if (grp != owner) owner += " (group " + grp + ")";
         info.owner = owner;
+        info.haveMode = true;
+        info.mode = uint32_t(st.st_mode & 07777);
+        info.uid = st.st_uid, info.gid = st.st_gid;
+        info.isDir = S_ISDIR(st.st_mode);
+        info.user = userName(st.st_uid), info.group = grp;
         info.accessed = FsModel::formatModified(st.st_atime);
         info.changed = FsModel::formatModified(st.st_ctime);
         info.created = FsModel::formatCreated(paths[0]);

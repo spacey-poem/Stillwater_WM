@@ -13,13 +13,14 @@
 
 #include "ext/ext_host.hpp"
 #include "plugins/package.hpp"
+#include "services/launcher.hpp"
 #include "styles/bar_style_registry.hpp"
 #include "ui/bar_theme.hpp"
 #include "util/icons.hpp"
 #include "util/shortcuts.hpp"
 #ifdef MYSHELL_HAVE_SKIA
-#include "ui/hero.hpp"
-#include "ui/topbar.hpp"
+#include "shell_ui/base/hero.hpp"
+#include "shell_ui/bar/topbar.hpp"
 #endif
 
 #include <algorithm>
@@ -92,6 +93,11 @@ public:
         i_.spawnUser(cmd);
         return {};
     }
+    ms_handle appServiceStart(const std::string &packageId) override {
+        const char *bin = std::getenv("STILLWATER_APP_BIN");
+        return i_.host.processSpawn(svc::launcher::programCommand(bin && *bin ? bin : "stillwater-app", {"--service", packageId}), "plugin-app " + packageId);
+    }
+    void appServiceSignal(ms_handle process, int sig) override { i_.host.processSignal(process, sig); }
     void precompileApps() override {
         if (::access("/run/stillwater-wasm.sock", F_OK) != 0) return;
         const char *bin = std::getenv("STILLWATER_APP_BIN");
@@ -135,6 +141,9 @@ public:
     }
     float windowRadius() const override { return i_.look_.windowRadius > 0 ? i_.look_.windowRadius : 18.f; }
     float scale() const override { return i_.world.output.scale > 0 ? float(i_.world.output.scale) : 1.f; }
+    std::vector<ext::SystemItem> systemRead(const std::string &part) override { return i_.extSystemRead(part); }
+    std::string systemCover(const std::string &player) override { return i_.extSystemCover(player); }
+    void systemAct(const std::string &action, const std::string &target, double value) override { i_.extSystemAct(action, target, value); }
     void contributionsChanged() override { i_.extContributionsChanged(); }
     void barChanged() override { i_.skiaBarSync(); }
     void popoutsChanged() override { i_.skiaBarSync(); }
@@ -156,6 +165,8 @@ void Interface::extStart() {
         return;
     }
     ext_->start(extStash_);
+    for (const auto &[process, package] : extProcesses_) ext_->processOpen(process, package);
+    extProcesses_.clear();
     extStash_.clear();
     scratchpadMigrate();
 }
@@ -185,8 +196,10 @@ void Interface::scratchpadMigrate() {
     std::filesystem::permissions(dir, std::filesystem::perms::owner_all, ec);
     auto put = [&](const std::string &key, const std::string &value) {
         const std::string path = keyPath(key);
-        std::ofstream(path + ".tmp", std::ios::binary | std::ios::trunc) << value;
-        std::filesystem::rename(path + ".tmp", path, ec);
+        const std::string tmp = path + ".tmp";
+        std::ofstream(tmp, std::ios::binary | std::ios::trunc) << value;
+        std::filesystem::permissions(tmp, std::filesystem::perms::owner_read | std::filesystem::perms::owner_write, ec);
+        std::filesystem::rename(tmp, path, ec);
     };
     std::string index = "v1\n";
     std::string current = old.currentId();
@@ -204,10 +217,8 @@ void Interface::extUnload(std::ostream &o) {
     if (!ext_) return;
     // A plugin's bar first: its stash is the plugin's to give (skiaBarUnload would be too late).
     if (skiaBar_ && ext::Host::ownsBar(skiaBar_)) {
-        o << "skiabar\t" << skiaBar_->stash() << '\n';
-        skiaBar_->release();  // the next version adopts its canvas
-        delete skiaBar_;
-        skiaBar_ = nullptr;
+        o << "skiabar\t" << skiaBarCarried(skiaBar_->stash()) << '\n';
+        skiaBar_.drop(!host.apart());  // in the core the next version adopts its canvas
     }
     std::istringstream in(ext_->unload());
     for (std::string line; std::getline(in, line);) o << "ext\t" << line << '\n';
@@ -224,6 +235,15 @@ bool Interface::extTimer(ms_handle t) {
         return true;
     }
     return ext_ && ext_->timer(t);
+}
+
+void Interface::extProcessOpen(ms_handle process, const std::string &package) {
+    if (ext_ && ext::Host::available()) ext_->processOpen(process, package);
+    else extProcesses_[process] = package;  // this version's plugins aren't up yet
+}
+
+bool Interface::extProcessExit(ms_handle process, int32_t status) {
+    return extProcesses_.erase(process) != 0 || (ext_ && ext_->processExit(process, status));
 }
 
 void Interface::extPoll() {
@@ -299,7 +319,11 @@ bool Interface::extTakeRuleWorkspace(uint64_t id, uint32_t &ws) {
 
 bool Interface::extKey(uint32_t sym, uint32_t mods) { return ext_ && ext_->key(sym, mods); }
 
-bool Interface::extPopoutKey(uint32_t sym, uint32_t mods) { return ext_ && ext_->popoutOpen() && ext_->popoutKey(sym, mods, host.keyChar()); }
+bool Interface::extPopoutKey(uint32_t sym, uint32_t mods) {
+    if (!ext_ || !ext_->popoutOpen()) return false;
+    if (ext_->popoutKey(sym, mods, host.keyChar())) return true;
+    return stripMenuBeside(sym);
+}
 
 uint32_t Interface::extWmAction(uint32_t action, uint64_t window, uint64_t arg) {
     auto it = world.windows.find(window);
@@ -424,15 +448,13 @@ void Interface::barStylesFromPlugins() {
     // The bar in force is that style's own (not a style that went, nor the built-in standing in).
     const bool drawn = pluginBar && ext::Host::barStyleOf(skiaBar_) == want && here;
     if (here) barStyleAdopt(want);  // its thickness and way (gone: 0, the family's)
-    else styleThickness_ = 0, styleRow_ = -1;
+    else styleThickness_ = styleStrip_ = 0, styleFloats_ = false, styleRow_ = -1;
     applyReservedArea();
     // A plugin bar not that style's (its plugin went): the built-in; the built-in standing in for
     // a style that is here again: the style.
     if (!skiaBar_ || (pluginBar ? drawn : !here)) return;
     host.info(here ? "bar style " + want + ": drawn by its plugin" : "bar style " + want + ": its plugin is away, the built-in meanwhile");
-    skiaBarStop();
-    skiaBarOn_ = true;
-    skiaBarStart();
+    skiaBarRemake();
 }
 
 std::vector<stillwater::desktop::DesktopWidgetPlugin *> Interface::extDesktopWidgets() {

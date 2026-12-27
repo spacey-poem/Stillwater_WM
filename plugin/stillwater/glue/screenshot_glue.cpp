@@ -1,5 +1,5 @@
-// The screenshot tool's place in the interface (ui/screenshot.hpp, the
-// editor; ui/screenshot_menu.hpp, the button's menu): the captures, the
+// The screenshot tool's place in the interface (shell_ui/capture/screenshot.hpp, the
+// editor; shell_ui/capture/screenshot_menu.hpp, the button's menu): the captures, the
 // files, the clipboard, text recognition, and the shell's asks.
 //
 //   capture   a window: host.surfaceCapture (its own content, no focused
@@ -8,8 +8,11 @@
 //   save      $XDG_PICTURES_DIR/Screenshots/<app id | Desktop>/<time>.png
 //   copy      the clipboard (the core's selection) and its history, source stillwater.screenshot
 //             clipboard: data-control, no keyboard focus needed
-//   ocr       tesseract <png> <out> --psm N, its exit read in
-//             onProcessExit (policy/supervisor.cpp)
+//   ocr       tesseract
+//
+// The last three are done by stillwater-capture, a program started for each (crates/capture/src/still.rs,
+// glue/capture_program.hpp): it is handed the core's own picture file, the part wanted and what was drawn on
+// it, and cuts, blends, encodes, saves or reads. Nothing here touches the picture but to show it.
 //
 // It exists while the Skia bar does (the scratchpad's lifetime), and is the
 // shell's screenshot tool while the shell gives the bar's input over:
@@ -18,49 +21,35 @@
 // the menu's Screencast is the plugin's recorder (ui/screencast_glue.cpp).
 //
 //   msg plugin shot [window|screen|menu|save|copy|close|ocr|crop x y w h|
-//                    rect x0 y0 x1 y1|text x y words]
+//                    rect x0 y0 x1 y1|text x y words|middle press|release]
 
 #include "interface.hpp"
+#include "glue/capture_program.hpp"
 #include "util/account.hpp"
 
 #include <cstdlib>
+#include <fcntl.h>
 #include <ctime>
 #include <filesystem>
 #include <fstream>
 #include <sstream>
-#include <sys/mman.h>
 #include <unistd.h>
 
 #ifdef MYSHELL_HAVE_SKIA
-#include "ui/hero.hpp"
-#include "ui/screencast.hpp"
-#include "ui/scroll_capture.hpp"
-#include "ui/screenshot.hpp"
-#include "ui/screenshot_menu.hpp"
-#include "ui/shot_render.hpp"
+#include "shell_ui/base/hero.hpp"
+#include "shell_ui/capture/screencast.hpp"
+#include "shell_ui/capture/scroll_capture.hpp"
+#include "shell_ui/capture/screenshot.hpp"
+#include "shell_ui/capture/screenshot_menu.hpp"
+#include "shell_ui/capture/shot_render.hpp"
 #include "ui/skia_gpu.hpp"
-#include "ui/topbar.hpp"
+#include "shell_ui/bar/topbar.hpp"
 
 #include "include/core/SkImage.h"
-#include "include/core/SkImageInfo.h"
 #include "include/core/SkPixmap.h"
 #endif
 
 namespace stillwater::iface {
-
-namespace {
-std::string runtimeBase() {
-    const char *rt = std::getenv("XDG_RUNTIME_DIR");
-    return std::string(rt && *rt ? rt : "/tmp") + "/myshell-shot-" + std::to_string(getpid());
-}
-
-std::string quoted(const std::string &s) {
-    std::string o = "'";
-    for (char c : s) o += c == '\'' ? std::string("'\\''") : std::string(1, c);
-    return o + "'";
-}
-
-}  // namespace
 
 // ~/Pictures, or what xdg-user-dirs says (XDG_PICTURES_DIR="$HOME/..."). Also scroll_capture_glue.cpp's.
 std::string picturesDir() {
@@ -77,61 +66,24 @@ std::string picturesDir() {
     return h + "/Pictures";
 }
 
-namespace {
-
-// ScreenshotManager::sanitizeFolderName: a client's app id is never trusted as a path component.
-// Letters, digits (any UTF-8 byte past ASCII counts), '.', '-', '_' and spaces stay; runs of
-// anything else become one '_'; '_', ' ' and '.' trimmed from both ends; at most 80 bytes.
-std::string sanitizeFolderName(const std::string &raw) {
-    std::string out;
-    bool gap = false;
-    for (unsigned char c : raw) {
-        const bool keep = std::isalnum(c) || c >= 0x80 || c == '.' || c == '-' || c == '_' || c == ' ';
-        if (keep) {
-            out += char(c);
-            gap = false;
-        } else if (!gap && !out.empty()) {
-            out += '_';
-            gap = true;
-        }
-    }
-    auto trim = [](char c) { return c == '_' || c == ' ' || c == '.'; };
-    while (!out.empty() && trim(out.back())) out.pop_back();
-    size_t from = 0;
-    while (from < out.size() && trim(out[from])) ++from;
-    out = out.substr(from);
-    if (out.size() > 80) out.resize(80);
-    return out;
+// Now, as captures' files are named. Also scroll_capture_glue.cpp's and screencast_glue.cpp's.
+std::string timeStamp() {
+    char stamp[32];
+    const std::time_t now = std::time(nullptr);
+    std::tm tm{};
+    localtime_r(&now, &tm);
+    std::strftime(stamp, sizeof stamp, "%Y-%m-%d_%H-%M-%S", &tm);
+    return stamp;
 }
 
-std::string readFile(const std::string &path) {
-    std::ifstream f(path, std::ios::binary);
-    return f ? std::string(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>()) : std::string();
+// A folder for the capture's program to put a file in, made if need be. Also scroll_capture_glue.cpp's.
+capture::Fd openFolder(const std::string &dir) {
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);
+    return capture::Fd(::open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
 }
-
-bool writeFile(const std::string &path, const std::string &data) {
-    std::ofstream out(path, std::ios::binary | std::ios::trunc);
-    if (!out) return false;
-    out.write(data.data(), std::streamsize(data.size()));
-    return bool(out);
-}
-}  // namespace
 
 #ifdef MYSHELL_HAVE_SKIA
-
-namespace {
-// A capture's memfd as an image (ABGR8888 in DRM terms: R first in memory, premultiplied).
-sk_sp<SkImage> imageOf(const ms_capture &cap) {
-    if (cap.fd < 0 || cap.width == 0 || cap.height == 0 || cap.stride < cap.width * 4) return nullptr;
-    const size_t len = size_t(cap.stride) * cap.height;
-    void *p = ::mmap(nullptr, len, PROT_READ, MAP_PRIVATE, cap.fd, 0);
-    if (p == MAP_FAILED) return nullptr;
-    const SkImageInfo info = SkImageInfo::Make(int(cap.width), int(cap.height), kRGBA_8888_SkColorType, kPremul_SkAlphaType);
-    sk_sp<SkImage> img = SkImages::RasterFromPixmapCopy(SkPixmap(info, p, cap.stride));
-    ::munmap(p, len);
-    return img;
-}
-}  // namespace
 
 void Interface::shotStart() {
     if (!gpu_) return;
@@ -247,15 +199,15 @@ void Interface::shotCaptureWindow(uint64_t id) {
         shotCaptureScreen();  // nothing to picture: the whole screen, as the shell's did
         return;
     }
-    sk_sp<SkImage> img = imageOf(cap);
-    ::close(cap.fd);
-    if (!img) {
+    auto picture = std::make_shared<capture::Picture>(capture::mapped(cap));
+    if (!*picture) {
         host.log(1, "screenshot: the window's capture could not be read");
         return;
     }
     if (shotMenu_) shotMenu_->close();
     shotAppId_ = w->appId;
-    shotEditor_->open(std::move(img), cap.scale > 0 ? cap.scale : 1.0);
+    shotSource_ = picture;
+    shotEditor_->open(capture::imageOf(*picture), cap.scale > 0 ? cap.scale : 1.0);
 }
 
 void Interface::shotCaptureScreen() {
@@ -273,87 +225,89 @@ void Interface::onOutputCaptured(ms_handle request, const ms_capture *cap) {
         return;
     }
     shotRequest_ = 0;
-    sk_sp<SkImage> img = imageOf(*cap);
-    ::close(cap->fd);
-    if (!img) return;
+    auto picture = std::make_shared<capture::Picture>(capture::mapped(*cap));
+    if (!*picture) return;
     shotAppId_.clear();
-    shotEditor_->open(std::move(img), cap->scale > 0 ? cap->scale : 1.0);
+    shotSource_ = picture;
+    shotEditor_->open(capture::imageOf(*picture), cap->scale > 0 ? cap->scale : 1.0);
 }
 
 void Interface::shotAction(const ui::ShotAction &a) {
-    const std::string base = runtimeBase();
-    if (a.verb == "save") {
-        const std::string png = ui::shot::encodePng(a.image);
-        std::string folder = shotAppId_.empty() ? "Desktop" : sanitizeFolderName(shotAppId_);
-        if (folder.empty()) folder = "Unknown";
-        const std::string dir = picturesDir() + "/Screenshots/" + folder;
-        std::error_code ec;
-        std::filesystem::create_directories(dir, ec);
-        char stamp[32];
-        const std::time_t now = std::time(nullptr);
-        std::tm tm{};
-        localtime_r(&now, &tm);
-        std::strftime(stamp, sizeof stamp, "%Y-%m-%d_%H-%M-%S", &tm);
-        std::string path = dir + "/" + stamp + ".png";
-        for (int i = 1; std::filesystem::exists(path, ec); ++i) path = dir + "/" + stamp + "-" + std::to_string(i) + ".png";
-        const bool ok = !png.empty() && writeFile(path, png);
-        if (!ok) host.log(1, "screenshot: could not write " + path);
-        if (ok) agentHandOver(path);  // another account's: into its own Pictures
-        lastShotPath_ = ok ? path : std::string();
-        const std::string home = stillwater::account::home();
-        std::string shown = path;
-        if (!home.empty() && shown.rfind(home, 0) == 0) shown = "~" + shown.substr(home.size());
-        if (shotEditor_) shotEditor_->toast(ok ? "Saved to " + shown : "Could not save screenshot");
-    } else if (a.verb == "copy") {
-        // On the clipboard and into its history as the screenshot's (glue/clipboard_glue.cpp).
-        const std::string png = ui::shot::encodePng(a.image);
-        const bool ok = !png.empty();
-        if (ok) clipboardCopy({{"image/png", png}}, "stillwater.screenshot");
-        if (shotEditor_) {
-            if (ok && a.close) shotEditor_->close();
-            else shotEditor_->toast(ok ? "Image copied" : "Could not copy image");
-        }
-    } else if (a.verb == "copytext") {
-        clipboardCopyText(a.text, "stillwater.screenshot");
-    } else if (a.verb == "ocr") {
-        if (shotOcr_) return;
-        const std::string png = ui::shot::encodePng(a.image);
-        if (png.empty() || !writeFile(base + "-ocr.png", png)) {
-            if (shotEditor_) shotEditor_->ocrDone({}, "Could not prepare the image.");
-            return;
-        }
-        shotOcr_ = host.processSpawn("exec tesseract " + quoted(base + "-ocr.png") + " " + quoted(base + "-ocr") + " --psm " + std::to_string(a.psm) +
-                                         " 2> " + quoted(base + "-ocr.err"),
-                                     "shot-ocr");
-        if (!shotOcr_ && shotEditor_) shotEditor_->ocrDone({}, "Could not start tesseract.");
-    } else if (a.verb == "stop") {
+    if (a.verb == "copytext") {
+        clipboard_.copyText(a.text, "stillwater.screenshot");
+        return;
+    }
+    if (a.verb == "stop") {
         scrollCapEditorAction("stop");
-    } else if (a.verb == "closed") {
+        return;
+    }
+    if (a.verb == "closed") {
         scrollCapEditorAction("closed");
         shotAppId_.clear();
+        shotSource_.reset();
+        return;
     }
-}
-
-bool Interface::shotProcessExit(ms_handle process, int32_t status) {
-    if (!process || process != shotOcr_) return false;
-    shotOcr_ = 0;
-    const std::string base = runtimeBase();
-    const std::string text = readFile(base + "-ocr.txt");
-    std::string err = readFile(base + "-ocr.err");
-    for (const char *f : {"-ocr.png", "-ocr.txt", "-ocr.err"}) std::remove((base + f).c_str());
-    if (!shotEditor_ || !shotEditor_->isOpen()) return true;
-    if (status == 127) err = "Tesseract is not installed (tesseract, tesseract-langpack-eng).";
-    else if (status != 0) {
-        // Its last line says why (a missing language pack, ...).
-        while (!err.empty() && (err.back() == '\n' || err.back() == ' ')) err.pop_back();
-        const size_t nl = err.rfind('\n');
-        err = nl == std::string::npos ? err : err.substr(nl + 1);
-        if (err.empty()) err = "Text recognition failed.";
-    } else {
-        err.clear();
+    if (!shotSource_) return;
+    // The picture, the part of it, and what was drawn over it (still.rs: PICTURE).
+    const std::shared_ptr<capture::Picture> source = shotSource_;
+    std::ostringstream picture;
+    const auto box = [&](const SkIRect &r) { picture << ' ' << r.x() << ' ' << r.y() << ' ' << r.width() << ' ' << r.height(); };
+    picture << ' ' << source->w << ' ' << source->h << ' ' << source->stride;
+    box(a.crop);
+    capture::Fd layer;
+    if (SkPixmap pm; a.layer && a.layer->peekPixels(&pm) && pm.rowBytes() == size_t(pm.width()) * 4) layer = capture::fileOf(pm.addr(), pm.computeByteSize());
+    if (a.layer && !layer) {
+        if (shotEditor_) shotEditor_->toast("Out of memory");  // never without what was drawn: it may cover something
+        return;
     }
-    shotEditor_->ocrDone(text, err);
-    return true;
+    box(layer ? a.layerAt : SkIRect::MakeEmpty());
+    const auto failed = [this](const std::string &what, const capture::Heard &h) { host.log(1, "screenshot: " + what + ": " + capture::plain(h.line)); };
+    if (a.verb == "save") {
+        const std::string dir = picturesDir() + "/Screenshots";
+        const capture::Fd folder = openFolder(dir);
+        const std::string line = "save " + timeStamp() + " 0" + picture.str() + " " + (shotAppId_.empty() ? "Desktop" : capture::plain(shotAppId_));
+        const auto done = [this, dir, failed](capture::Heard &h) {
+            const std::string path = capture::savedIn(dir, h);
+            const bool ok = !path.empty();
+            if (!ok) failed("not saved", h);
+            if (ok) agentHandOver(path);  // another account's: into its own Pictures
+            lastShotPath_ = path;
+            const std::string home = stillwater::account::home();
+            std::string shown = path;
+            if (!home.empty() && shown.rfind(home, 0) == 0) shown = "~" + shown.substr(home.size());
+            if (shotEditor_) shotEditor_->toast(ok ? "Saved to " + shown : "Could not save screenshot");
+        };
+        if (layer) captureJob(line, {source->file->fd, layer.fd, folder.fd}, done);
+        else captureJob(line, {source->file->fd, folder.fd}, done);
+    } else if (a.verb == "copy") {
+        // On the clipboard and into its history as the screenshot's (parts/clipboard_part.cpp).
+        const auto done = [this, source, close = a.close, failed](capture::Heard &h) {
+            const std::string png = h.what == capture::Heard::Line && h.line == "copied" ? capture::bytesOf(h.files[0], size_t(1) << 30) : std::string();
+            const bool ok = !png.empty();
+            if (ok) clipboard_.copy({{"image/png", png}}, "stillwater.screenshot");
+            else failed("not copied", h);
+            if (!shotEditor_ || shotSource_ != source) return;  // it shows another by now
+            if (ok && close) shotEditor_->close();
+            else shotEditor_->toast(ok ? "Image copied" : "Could not copy image");
+        };
+        if (layer) captureJob("copy" + picture.str(), {source->file->fd, layer.fd}, done);
+        else captureJob("copy" + picture.str(), {source->file->fd}, done);
+    } else if (a.verb == "ocr") {
+        if (shotOcr_) return;
+        shotOcr_ = true;
+        std::ostringstream line;
+        line.imbue(std::locale::classic());
+        line << "ocr " << a.scale << picture.str();
+        captureJob(line.str(), {source->file->fd}, [this, source](capture::Heard &h) {
+            shotOcr_ = false;
+            const bool ok = h.what == capture::Heard::Line && h.line == "text";
+            if (!shotEditor_ || !shotEditor_->isOpen()) return;
+            if (shotSource_ != source) return shotEditor_->ocrDone({}, "The picture changed.");
+            std::string why = ok ? std::string() : capture::plain(h.line);
+            if (why.rfind("failed ", 0) == 0) why = why.substr(7);
+            shotEditor_->ocrDone(ok ? capture::bytesOf(h.files[0], 4u << 20) : std::string(), why);
+        });
+    }
 }
 
 namespace {
@@ -383,7 +337,7 @@ void Interface::shotCommand(std::string_view args) {
     } else if (verb == "menu") {
         std::string key;
         in >> key;
-        if (key.empty()) key = !shotKey_.empty() ? shotKey_ : "square";
+        if (key.empty()) key = !shotKey_.empty() ? shotKey_ : overflowKey();
         if (shotMenu_) shotMenu_->toggle(shotLaunch(skiaBar_, key));
     }
 }
@@ -412,7 +366,9 @@ bool Interface::shotButton(uint32_t button, bool pressed) {
     return shotMenu_ && shotMenu_->button(button, pressed);
 }
 
-bool Interface::shotAxis(double dy, int32_t v120y, uint32_t source) { return shotEditor_ && shotEditor_->axis(dy, v120y, source); }
+bool Interface::shotAxis(double dx, double dy, int32_t v120x, int32_t v120y, uint32_t source) {
+    return shotEditor_ && shotEditor_->axis(dx, dy, v120x, v120y, source);
+}
 
 bool Interface::shotKey(uint32_t sym, uint32_t mods) {
     if (scrollCapUi_ && scrollCapUi_->key(sym)) return true;
@@ -433,6 +389,7 @@ bool Interface::shotTimer(ms_handle t) {
     return shotMenu_ && shotMenu_->timer(t);
 }
 
+bool Interface::shotMenuOpen() const { return shotMenu_ && shotMenu_->isOpen(); }
 bool Interface::shotSettled(ms_handle node) { return shotMenu_ && shotMenu_->settled(node); }
 
 bool Interface::shotPaint(ms_handle node, const ms_canvas_target &t) {
@@ -461,7 +418,7 @@ std::string Interface::shotMsg(std::string_view arg) {
     if (verb == "menu") {
         std::string key;
         in >> key;
-        if (key.empty()) key = !shotKey_.empty() ? shotKey_ : "square";
+        if (key.empty()) key = !shotKey_.empty() ? shotKey_ : overflowKey();
         shotMenu_->toggle(shotLaunch(skiaBar_, key));
         const ms_rect b = shotMenu_->box();
         return shotMenu_->isOpen() ? "menu open at " + std::to_string(b.x) + "," + std::to_string(b.y) + " " + std::to_string(b.w) + "x" + std::to_string(b.h) : "menu closed";
@@ -469,9 +426,10 @@ std::string Interface::shotMsg(std::string_view arg) {
     if (verb == "save") {
         lastShotPath_.clear();
         shotEditor_->save();
+        captureWait(5000);  // (tests only)
         return lastShotPath_.empty() ? "not saved" : "saved " + lastShotPath_;
     }
-    if (verb == "copy") return shotEditor_->copy(false), "copied";
+    if (verb == "copy") return shotEditor_->copy(false), captureWait(5000), "copied";
     if (verb == "close") return shotEditor_->close(), "closed";
     if (verb == "ocr") return shotEditor_->runOcr(), "recognizing";
     if (verb == "crop") {
@@ -486,6 +444,11 @@ std::string Interface::shotMsg(std::string_view arg) {
         a.width = 6;
         a.pts = {{x0, y0}, {x1, y1}};
         shotEditor_->addAnnotation(a);
+    } else if (verb == "middle") {
+        // The middle button where the pointer is (msg pointer has none).
+        std::string what;
+        in >> what;
+        shotEditor_->button(0x112, what != "release");
     } else if (verb == "text") {
         float x = 0, y = 0;
         in >> x >> y;
@@ -510,25 +473,19 @@ void Interface::shotCaptureScreen() {}
 void Interface::onOutputCaptured(ms_handle, const ms_capture *cap) {
     if (cap && cap->fd >= 0) ::close(cap->fd);
 }
-bool Interface::shotProcessExit(ms_handle, int32_t) { return false; }
 void Interface::shotCommand(std::string_view) {}
 bool Interface::shotPointer(double, double) { return false; }
 bool Interface::shotButton(uint32_t, bool pressed) {
     scrollCapButton(pressed);
     return false;
 }
-bool Interface::shotAxis(double, int32_t, uint32_t) { return false; }
+bool Interface::shotAxis(double, double, int32_t, int32_t, uint32_t) { return false; }
 bool Interface::shotKey(uint32_t, uint32_t) { return false; }
 void Interface::shotKeyUp(uint32_t) {}
 bool Interface::shotTimer(ms_handle) { return false; }
 bool Interface::shotSettled(ms_handle) { return false; }
 bool Interface::shotPaint(ms_handle, const ms_canvas_target &) { return false; }
 std::string Interface::shotMsg(std::string_view) {
-    (void)sanitizeFolderName;
-    (void)readFile;
-    (void)writeFile;
-    (void)runtimeBase;
-    (void)quoted;
     return "built without Skia";
 }
 

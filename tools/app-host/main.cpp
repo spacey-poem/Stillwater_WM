@@ -4,14 +4,17 @@
 //   stillwater-app <package id> <app id> --files PATH...   hands those files to the app (what Files'
 //   menu entries run, docs/plugins.md "Files menu"): each becomes an "opened:<n>" files id for it,
 //   readable, with new files allowed beside it (app.cpp's activate does the conversion).
+// stillwater-app --service <package id>: its background run (manifest "background"), started by the interface
+//   layer (plugin/stillwater/ext/ext_background.*): no window. Exits 75 when the package's app runs already
+//   (it has the run now), 76 to be started again; SIGUSR1: end once no window is open.
 // stillwater-app --precompile: has the compile service prepare the enabled apps (compiled.hpp).
 // stillwater-app --install IMAGE [--move]: the system's installer for a package image (installer.hpp).
 #include "app.hpp"
 #include "compiled.hpp"
 #include "installer.hpp"
+#include "outside.hpp"
 #include "ext/swr_dl.hpp"
-#include "plugins/image.hpp"
-#include "plugins/signature.hpp"
+#include "plugins/checked_code.hpp"
 #include "plugins/storage_client.hpp"
 
 #include <algorithm>
@@ -50,6 +53,12 @@ bool fillAddr(sockaddr_un &a, const std::string &path) {
     return true;
 }
 
+// An offer to a stack, or word of an item of one that is edited elsewhere: for a running app only, as
+// its stacks are gone with it. It is answered on stdout.
+bool forStack(const std::vector<std::string> &args) {
+    return std::find(args.begin(), args.end(), "--offer") != args.end() || (!args.empty() && args[0] == "--stack");
+}
+
 // Hands the start over to a running instance; true if one took it.
 bool handOver(const std::string &path, const std::string &appId, const std::vector<std::string> &args) {
     sockaddr_un a;
@@ -68,8 +77,8 @@ bool handOver(const std::string &path, const std::string &appId, const std::vect
         if (n <= 0) break;
         off += size_t(n);
     }
-    if (off == msg.size() && std::find(args.begin(), args.end(), "--offer") != args.end()) {
-        // An offer to a stack: the running instance answers on this connection (stacks.cpp);
+    if (off == msg.size() && forStack(args)) {
+        // The running instance answers on this connection (stacks.cpp);
         // pass its answers on to our stdout. It replies within 30 s; 35 s is the most we wait.
         ::shutdown(fd, SHUT_WR);
         char buf[4096];
@@ -102,58 +111,6 @@ int listenOn(const std::string &path) {
     return fd;
 }
 
-// The package's storage is its publisher's (storage::setPublisher), so what runs here must be what the
-// publisher signed. The folder the hosts read is a copy in the person's cache, where any program of
-// theirs can write: a signed package's manifest and code are read again and checked against its
-// signature, and the code runs from memory that can't change. `wasm`: its path ("" the package's own).
-// A system package is root's, file by file. "" or why not.
-std::string checkedCode(plugins::Package &pkg, std::string &wasm) {
-    namespace img = plugins::image;
-    namespace sig = plugins::signature;
-    constexpr size_t kMax = 512u << 20;
-    const std::string part = pkg.manifest.appPart;
-    if (pkg.system || (pkg.preinstalled && pkg.image.empty())) {
-        for (const std::string &f : {std::string("manifest.json"), part}) {
-            struct stat st{};
-            if (::stat((pkg.dir + "/" + f).c_str(), &st) != 0 || st.st_uid != 0 || (st.st_mode & 022)) return {};  // a test's: nobody's
-        }
-        // A preinstalled one's storage is its signer's, as its updates' will be (they are signed by the same).
-        stillwater::storage::setPublisher(pkg.system || pkg.publisher.empty() ? "system" : pkg.publisher);
-        return {};
-    }
-    std::string err, text, manifest, code;
-    img::Index idx;
-    const bool image = !pkg.image.empty();
-    if (image && !img::readIndex(pkg.image, idx, err)) return err;
-    auto read = [&](const std::string &name, std::string &out) {
-        return image ? img::readMember(pkg.image, idx, name, out, kMax, err) : plugins::readFile(pkg.dir + "/" + name, out, kMax);
-    };
-    if (image ? !idx.find(sig::kMember) : ::access((pkg.dir + "/" + sig::kMember).c_str(), F_OK) != 0) return {};  // not signed
-    sig::Signed s;
-    if (!read(sig::kMember, text)) return "can't read its signature";
-    if (!sig::parse(text, s, err)) return err;
-    auto signedAs = [&](const std::string &name, std::string &out) {
-        const sig::File *f = s.find(name);
-        return f && read(name, out) && out.size() == f->size && sig::sha256Hex(out.data(), out.size()) == f->sha256;
-    };
-    if (!signedAs("manifest.json", manifest)) return "its manifest isn't what was signed";
-    plugins::Manifest m;
-    if (!plugins::parseManifest(manifest, m, err)) return err;
-    if (m.id != pkg.manifest.id || m.appPart != part || !signedAs(part, code)) return "its code isn't what was signed";
-    const int fd = ::memfd_create("app.wasm", MFD_CLOEXEC | MFD_ALLOW_SEALING);
-    size_t off = 0;
-    while (fd >= 0 && off < code.size()) {
-        const ssize_t n = ::write(fd, code.data() + off, code.size() - off);
-        if (n <= 0) break;
-        off += size_t(n);
-    }
-    if (fd < 0 || off != code.size() || ::fcntl(fd, F_ADD_SEALS, F_SEAL_WRITE | F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL) != 0) return "no memory for its code";
-    wasm = "/proc/self/fd/" + std::to_string(fd);  // open as long as the process
-    pkg.manifest = std::move(m);
-    stillwater::storage::setPublisher(s.key);
-    return {};
-}
-
 int usage() {
     std::cerr << "usage: stillwater-app <package id> <app id> [args...]\n"
                  "       stillwater-app --install IMAGE [--move]\n";
@@ -176,8 +133,17 @@ int main(int argc, char **argv) {
     }
     if (argc == 2 && !std::strcmp(argv[1], "--precompile")) return swapp::precompileEnabled();
     if (argc < 3) return usage();
-    const std::string pkgId = argv[1], appId = argv[2];
+    const bool service = !std::strcmp(argv[1], "--service");
+    if (service && argc != 3) return usage();
+    const std::string pkgId = service ? argv[2] : argv[1];
+    std::string appId = service ? "" : argv[2];
     std::vector<std::string> args(argv + 3, argv + argc);
+    if (service) {
+        args = {"--background"};
+        struct sigaction sa{};  // no SA_RESTART: it wakes the loop's poll
+        sa.sa_handler = [](int) { swapp::App::leaveAsked = 1; };
+        ::sigaction(SIGUSR1, &sa, nullptr);
+    }
     // Paths after --files, made absolute here: a running instance may be in another folder.
     bool files = false;
     for (auto &a : args) {
@@ -188,12 +154,18 @@ int main(int argc, char **argv) {
                 std::free(real);
             }
     }
-    if (!plugins::validPackageId(pkgId) || !plugins::validLocalId(appId)) return usage();
+    if (!plugins::validPackageId(pkgId) || (!service && !plugins::validLocalId(appId))) return usage();
     std::signal(SIGCHLD, SIG_IGN);  // xdg-open, gtk-launch: nothing to reap
     std::signal(SIGPIPE, SIG_IGN);
 
     const std::string sock = socketPath(pkgId);
-    if (handOver(sock, appId, args)) return 0;
+    if (handOver(sock, appId, args)) return service ? 75 : 0;
+    if (forStack(args)) {
+        const auto files = std::find(args.begin(), args.end(), "--files");
+        for (long i = 0, n = files == args.end() ? 1 : args.end() - files - 1; i < n; ++i)
+            std::cout << (files == args.end() ? "0" : std::to_string(i) + "\t0") << "\tThe app has been closed\n";
+        return 0;
+    }
 
     plugins::Package pkg;
     bool found = false;
@@ -207,31 +179,45 @@ int main(int argc, char **argv) {
     if (!pkg.error.empty()) return fail(pkg.error);
     if (pkg.manifest.appPart.empty()) return fail("the package has no app part");
     std::string wasm;
-    if (const std::string why = checkedCode(pkg, wasm); !why.empty()) return fail(why);
-    if (!pkg.manifest.app(appId)) return fail("no app '" + appId + "' in the manifest");
+    {  // the package's storage is its publisher's, so what runs must be what the publisher signed
+        std::string publisher;
+        if (const std::string why = plugins::checkedCode(pkg, &plugins::Manifest::appPart, wasm, publisher); !why.empty()) return fail(why);
+        if (!publisher.empty()) stillwater::storage::setPublisher(publisher);
+    }
+    if (service && !pkg.manifest.background) return fail("its manifest has no \"background\"");
+    if (service && !pkg.manifest.apps.empty()) appId = pkg.manifest.apps.front().id;
+    if (!service && !pkg.manifest.app(appId)) return fail("no app '" + appId + "' in the manifest");
     plugins::EnabledList enabled;
     enabled.load();
     if (!enabled.enabled(pkgId)) return fail("not enabled (Settings > Plugins)");
+    if (enabled.classChanged(pkg)) {
+        const std::string was = enabled.pluginClass(pkgId);
+        const std::string now = plugins::packageClass(pkg.manifest, pkg.system);
+        return fail("plugin class changed (" + was + " -> " + now + "): open Settings > Plugins to wipe its storage and continue, or remove it and preserve its storage");
+    }
+    if (enabled.pluginClass(pkgId).empty()) {
+        const std::string cls = plugins::packageClass(pkg.manifest, pkg.system);
+        if (!cls.empty()) enabled.setPluginClass(pkgId, cls), enabled.save();
+    }
     const uint32_t perms = pkg.manifest.permissions & enabled.granted(pkgId);
     if (!stillwater::ext::runtimeLoaded()) return fail("no plugin runtime: " + stillwater::ext::runtimeError());
 
     swapp::useCompiled();
 
-    const int listenFd = listenOn(sock);
+    swapp::Outside outside(pkg.manifest, perms);
+    // The system's video player plays each app's stream the way that app says (its own proxy): this process stays outside.
+    // Nor does it listen: D-Bus starts it, and the name on the bus says that it is there.
+    const bool film = pkg.system && plugins::videoWindow(pkg.manifest.apps);
+    const std::string network = film ? "the system's (the video player)" : outside.confine();  // before the first thread
+
+    const int listenFd = film ? -1 : listenOn(sock);
     int code = 1;
     try {
         swapp::Display display;
-        swapp::App app(display, std::move(pkg), perms);
+        if (!service) display.gpu();  // now, as it will be needed: a failure says so before the app runs
+        swapp::App app(display, std::move(pkg), perms, outside);
+        app.log(1, "network: " + network);
         app.useWasm(std::move(wasm));
-        if (std::find(args.begin(), args.end(), "--offer") != args.end()) {
-            // The offer's answers go to stdout and nothing else does: whoever reads them waits for
-            // its end, and this process may run on long after (stacks.cpp).
-            app.offerReplyFd = ::fcntl(STDOUT_FILENO, F_DUPFD_CLOEXEC, 3);
-            if (const int null = ::open("/dev/null", O_WRONLY | O_CLOEXEC); null >= 0) {
-                ::dup2(null, STDOUT_FILENO);
-                ::close(null);
-            }
-        }
         app.currentApp = appId;  // known before init: what the app publishes there (stacks) names it
         if (const std::string why = app.load(); !why.empty()) {
             code = fail(why);

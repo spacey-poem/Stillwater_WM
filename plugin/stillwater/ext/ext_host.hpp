@@ -17,6 +17,9 @@
 
 #include "stillwater/plugin.h"
 
+#include "include/core/SkPicture.h"
+#include "include/core/SkRefCnt.h"
+
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -54,6 +57,56 @@ class DesktopWidgetPlugin;
 
 namespace stillwater::ext {
 
+// What a menu holds, for its height.
+struct MenuShape {
+    int rows = 0, separators = 0;
+    bool strip = false;
+};
+
+// A window on its way into the bar (or out of it), for a bar style that draws it (WIT window-motion).
+struct WindowFlight {
+    uint64_t window = 0;
+    ms_handle surface = 0;
+    std::string appId;  // whose icon it is
+    uint64_t iconOf = 0;  // the window whose icon on the bar it goes to (a dialog: its owner's)
+    bool minimizing = true;
+    ms_rect box{}, tile{};  // the window at rest and its slot on the bar (screen px)
+    float radius = 0, tileRadius = 0, iconPx = 0;
+    float body[4] = {0, 0, 0, 0};  // under a see-through window
+    bool translucent = false;
+    float opacity = 1;  // the window's own look
+    float z = 0, order = 0;
+    // A popout instead of a window (no surface, window or app id): what it shows now, box's size.
+    std::function<sk_sp<SkPicture>()> popout;
+    uint32_t glass = 0;  // ms_material: what is behind it on the way, in the outline the plugin gives (draw-glass)
+    // A window that is a popout (an app's opened from a bar button): its picture, told and timed as a popout's
+    // (no app id, popoutMotion). `snapshot`: closing, the core's SNAPSHOT node of it, used and never destroyed.
+    bool asPopout = false;
+    ms_handle snapshot = 0;
+};
+
+// Something the host draws itself coming out of its bar button and going back, drawn by the bar in force
+// (Host::pour): a card of the host's (the clipboard), or a window (an app's popout window).
+struct PourSource {
+    ms_rect origin{};                           // its button (screen px)
+    std::function<ms_rect()> box;               // where it is (screen px)
+    std::function<sk_sp<SkPicture>()> picture;  // a card's picture, box's size; none: a window's, below
+    ms_handle surface = 0;                      // a window opening: its live picture
+    ms_handle snapshot = 0;                     // a window closing: the core's SNAPSHOT node of it
+    uint32_t glass = 0;                         // ms_material
+    std::function<uint32_t()> glassOf;          // opening: as it is now (else `glass` throughout)
+    float radius = 0, z = 0, order = 0;         // order 0: just over z
+    std::function<bool()> there;                // opening: still open (else the flight just goes)
+    std::function<void()> landed;               // opening: shown where it is now (also if cut short)
+    std::function<void()> done;                 // closing: its picture may go
+};
+
+// One thing in a part of the system's state (sdk/wit/system.wit item).
+struct SystemItem {
+    std::string id;
+    std::vector<std::pair<std::string, std::string>> fields;
+};
+
 // What a plugin can do through the interface layer. Results are swr_wm_result values
 // (0 ok, 1 no such window, 2 no such workspace, 3 not allowed, 4 unsupported).
 class Env {
@@ -80,6 +133,10 @@ public:
     virtual std::string openUrl(const std::string &url) = 0;
     // Starts `stillwater-app <package id> <app id> [args]` (a running one takes it over): "" or why not.
     virtual std::string startApp(const std::string &packageId, const std::string &appId, const std::vector<std::string> &args) = 0;
+    // The app part with no window (`stillwater-app --service <package id>`), as a process the core keeps over
+    // a reload (tag "plugin-app <package id>"): Host::processExit tells its end. 0: not started.
+    virtual ms_handle appServiceStart(const std::string &packageId) = 0;
+    virtual void appServiceSignal(ms_handle process, int sig) = 0;
     // Has the compile service prepare the enabled apps (`stillwater-app --precompile`), if it's there.
     virtual void precompileApps() = 0;
     // Where a bar key's button is now (the popouts' hero launch), false if it isn't on the bar.
@@ -94,6 +151,12 @@ public:
     virtual const ui::Theme &theme() const = 0;
     virtual float windowRadius() const = 0;
     virtual float scale() const = 0;
+
+    // The system's state by part, and its panels' actions (sdk/wit/system.wit; glue/system_glue.cpp). Who may
+    // is ext_system.cpp's to say; ids are opaque, this session's.
+    virtual std::vector<SystemItem> systemRead(const std::string &part) = 0;
+    virtual std::string systemCover(const std::string &player) = 0;  // its picture's URL, "" none
+    virtual void systemAct(const std::string &action, const std::string &target, double value) = 0;
 
     // What plugins contribute changed (one loaded, unloaded, crashed): the desktop's widget list,
     // the bar's buttons and the palette's rows are rebuilt.
@@ -129,7 +192,7 @@ struct Command {
 // glyph name or the absolute path of a checked picture in the package (kit::glyph draws both).
 struct BarButton {
     std::string key, title, icon, label, badge;
-    // Its published snapshot (a widget that shares with bars): what an offline bar is told.
+    // Its published snapshot (a widget that shares with bars): what a confined bar is told.
     std::vector<std::pair<std::string, std::string>> published;
 };
 
@@ -155,6 +218,7 @@ struct PaletteGroup {
 struct AppPlace {
     std::string appId;  // the xdg app id, sw.<package>.<app>
     bool pip = false;   // the picture-in-picture layer
+    bool video = false; // the system's video player's (layer "video" of a system package): the PiP role's videos, no app's place
     ms_rect rect{};     // remembered (place "last"), else beside its opener, else centred
     int32_t minW = 0, minH = 0;
     bool resizable = true;
@@ -164,6 +228,7 @@ struct AppPlace {
     bool hasOrigin = false;
     ms_rect origin{};
     float originRadius = -1;
+    std::string motion = "bar";  // its opener's (BarWidgetDecl::motion)
 };
 
 class Popout;
@@ -188,6 +253,9 @@ public:
     bool timer(ms_handle t);
     // Once a second: settings files edited by someone else, the enabled list.
     void poll(bool wait = false);  // wait: compile what changed here, now, instead of ahead of time
+    // The app parts' background processes (ext_background.hpp): back after a reload, and ended (false: not one).
+    void processOpen(ms_handle process, const std::string &package);
+    bool processExit(ms_handle process, int32_t status);
     // Broadcasts a synthetic host setting change (such as "locale") to every running plugin.
     void notifySettingChanged(std::string_view key, std::string_view value);
 
@@ -206,6 +274,9 @@ public:
     std::string run(const std::string &qualified, const std::vector<std::string> &args, std::string *reply = nullptr);
     // A plugin command's default keys (after every built-in binding passed).
     bool key(uint32_t sym, uint32_t mods);
+    // Those keys, as {mods, keysym}, for Interface::keyRulesSync().
+    std::vector<std::pair<uint32_t, uint32_t>> boundKeys() const;
+    uint32_t keysGen() const;  // another number whenever they may have changed
 
     std::vector<desktop::DesktopWidgetPlugin *> desktopWidgets();
 
@@ -225,8 +296,37 @@ public:
     // one), or the plugin's widget is told (no popout declared). True if the key was a plugin's.
     bool barClick(const std::string &key, const ui::hero::Launch &from);
     void closePopout();
+    // The bar style draws windows folding away and coming back (manifest sealed.windowMotion, windows.animate):
+    // how long one takes, ms; 0: it doesn't (or its frames took too long: the host's own flights then).
+    uint32_t flightMs(const ui::BarView *bar, bool minimizing) const;
+    ms_handle flightOpen(ui::BarView *bar, const WindowFlight &f);  // its canvas, over everything the way crosses; 0: refused
+    // At `t` (0..1) now. False: it's gone or failed; land the window.
+    bool flightStep(ui::BarView *bar, ms_handle flight, float t);
+    void flightAim(ui::BarView *bar, ms_handle flight, const ms_rect &box, const ms_rect &tile);
+    void flightClose(ui::BarView *bar, ms_handle flight);
+    bool flightPaint(ui::BarView *bar, ms_handle node, const ms_canvas_target &t);
     // The popout's share of the bar's drawing and input (glue/topbar_glue.cpp), as the tray menu's.
     bool popoutHeld() const;  // open, or fading out
+    // The bar in force pours it out of its button (opening) or back in: false, its own way. `key`: what it is (a
+    // pour of the same key still opening turns round from where it got to).
+    bool pour(uint64_t key, const PourSource &src, bool opening);
+    uint32_t pourMs(bool closing) const;  // 0: no bar in force pours
+    // The system's popout `kind` ("control", "calendar", "media", "launcher", "notifications", "menu") drawn by the bar style in force (manifest
+    // sealed.popouts): only while the plugin draws the bar's content and has what that popout needs. The
+    // built-in one opens otherwise.
+    bool drawsPopout(const ui::BarView *bar, const std::string &kind) const;
+    // The bar shows the focused app's menu titles: 0 no, 1 it is to be told them, 2 and has them up.
+    int menuTitles(const ui::BarView *bar) const;
+    // An "app-menu" not `pressed` for takes the place of the one of the title beside it, at once.
+    void openPopout(const ui::BarView *bar, const std::string &kind, const std::string &tab, const ui::hero::Launch &from, bool pressed = true,
+                    const MenuShape &menu = {});
+    // The open menu's items are others now: as high as they need.
+    void menuShape(const ui::BarView *bar, const MenuShape &menu);
+    // `pressed`: from its button (a press outside that just closed it isn't undone by its click).
+    // Which is open: "control:<tab>", "calendar", "media", "" none.
+    std::string barPopout() const;
+    // Parts of the system changed: plugins that may read them are told (setting-changed "system:<part>").
+    void systemChanged(const std::vector<std::string> &parts);
     bool popoutOpen() const;
     // A click on this bar button would open a popout (not an app; not the one open now).
     bool opensPopout(const std::string &key) const;
@@ -237,6 +337,7 @@ public:
     void popoutGlass(uint32_t material);
     void popoutPointer(double x, double y);
     bool popoutButton(uint32_t button, bool pressed);
+    bool popoutAxis(double dy, int32_t v120y, uint32_t source);  // the wheel over it
     bool popoutKey(uint32_t sym, uint32_t mods, uint32_t keyChar);  // keyChar: what it types (host.keyChar())
     bool popoutSettled(ms_handle node);
     bool popoutPaint(ms_handle node, const ms_canvas_target &t);

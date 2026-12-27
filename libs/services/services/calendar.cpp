@@ -30,6 +30,7 @@
 
 #ifdef MYSHELL_HAVE_CURL
 #include <curl/curl.h>
+#include "net/client.hpp"
 #include "util/curl_compat.hpp"
 #endif
 
@@ -525,7 +526,9 @@ bool fetch(const std::string &url, const std::atomic<bool> &quit, std::string &o
     curl_easy_setopt(c, CURLOPT_NOPROGRESS, 0L);
     curl_easy_setopt(c, CURLOPT_XFERINFOFUNCTION, onProgress);
     curl_easy_setopt(c, CURLOPT_XFERINFODATA, &body);
+    const stillwater::net::Via via(c, "calendar.feeds");
     const CURLcode rc = curl_easy_perform(c);
+    via.done(rc);
     curl_easy_cleanup(c);
     if (rc != CURLE_OK) return false;
     out = std::move(body.data);

@@ -1,0 +1,13 @@
+{
+  "id": "dev.stillwater.win-inspector",
+  "name": "Windows Program Inspector",
+  "version": "0.1.0",
+  "sdk": "^1.0",
+  "author": "Stillwater",
+  "description": "Sandboxed pure-Rust inspector for Windows .exe and .msi files running lazily on a worker thread. Opens the built-in Windows page for Wine/Proton launch and winetricks.",
+  "icon": "window",
+  "enabledByDefault": true,
+  "parts": { "archive": "win-inspector.wasm" },
+  "memoryMiB": 64,
+  "callMs": 15000
+}

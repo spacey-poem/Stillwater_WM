@@ -19,7 +19,7 @@
 // A grant ends when the portal's captures stop (capture_monitor.cpp: 2 s without a frame), a
 // minute after it was given if it was never used, or with Stop sharing on the privacy card.
 #include "interface.hpp"
-#include "ui/critical_overlay.hpp"
+#include "shell_ui/prompts/critical_overlay.hpp"
 #include "util/config.hpp"
 #include "util/json.hpp"
 
@@ -39,11 +39,21 @@ std::string canonicalPath(const std::string &p) {
     return ec ? std::string() : c.string();
 }
 
+// A program installed beside the core. (/proc/self/exe is the core or, in a process of its own, the
+// interface's, in the same folder: after an update "/…/name (deleted)", which is no path.)
+std::string besideCore(const std::string &name) {
+    std::error_code ec;
+    const std::string self = std::filesystem::read_symlink("/proc/self/exe", ec).string();
+    const size_t slash = self.rfind('/');
+    return ec || slash == std::string::npos ? std::string() : canonicalPath(self.substr(0, slash + 1) + name);
+}
+
 // The exe link; for another account's process (unreadable) its argv[0], as the core does
 // (users::exe_of_pid): enough to find the portal, which still gets only what the person picks.
-std::string exeOfPid(uint32_t pid) {
+std::string exeOfPid(uint32_t pid, bool *verified = nullptr) {
     std::error_code ec;
     const auto p = std::filesystem::read_symlink("/proc/" + std::to_string(pid) + "/exe", ec);
+    if (verified) *verified = !ec;
     if (!ec) return p.string();
     std::ifstream f("/proc/" + std::to_string(pid) + "/cmdline", std::ios::binary);
     std::string a;
@@ -97,15 +107,34 @@ std::vector<std::string> readCaptureConf() {
 }
 }  // namespace
 
+// Whether a socket client may have a window's picture (CAPTURE_WINDOW): the programs that may
+// capture anything, as the core decides it for the capture globals (users::capture_mode).
+bool Interface::captureListed(ms_handle conn) const {
+    const auto c = clients_.find(conn);
+    if (c == clients_.end() || !c->second.exeVerified || c->second.exe.empty()) return false;
+    const std::string &exe = c->second.exe;
+    auto same = [&](const std::string &p) { return !p.empty() && (p == exe || canonicalPath(p) == exe); };
+    if (std::any_of(captureApps_.begin(), captureApps_.end(), same)) return true;
+    const char *rig = std::getenv("MYSHELL_CORE_CAPTURE_ALLOW");  // test rigs, as in the core
+    std::istringstream in(rig ? rig : "");
+    for (std::string p; std::getline(in, p, ':');)
+        if (same(p)) return true;
+    return false;
+}
+
+// The file is read once a session: after that the list changes only by the card (Allow) and by
+// Settings' remove, so a program that writes itself into the file gets nothing now.
 void Interface::castClientsPush() {
+    if (!captureAppsKnown_) captureApps_ = readCaptureConf(), captureAppsKnown_ = true;
     castPortalExe_ = findPortalExe();
     std::string list;
     if (!castPortalExe_.empty()) list += "?" + castPortalExe_ + "\n";
-    for (const std::string &exe : readCaptureConf()) {
+    for (const std::string &exe : captureApps_) {
         list += exe + "\n";
         if (std::string c = canonicalPath(exe); !c.empty() && c != exe) list += c + "\n";
     }
-    if (!host.captureClients(list)) host.debug("capture: this core lets every unsandboxed client capture (no capture_clients)");
+    host.captureClients(list);
+    if (!host.canCaptureClients()) host.debug("capture: this core lets every unsandboxed client capture (no capture_clients)");
 }
 
 void Interface::castPickRequest(ms_handle conn, const std::string &labelsJson) {
@@ -164,9 +193,10 @@ void Interface::castPickRequest(ms_handle conn, const std::string &labelsJson) {
             const std::string ident = label.substr(open + 2, label.size() - open - 3);
             uint64_t wid = 0;
             for (auto &[id, w] : world.windows)
-                if (w.mapped() && host.windowIdentifier(id) == ident) wid = id;
+                if (w.mapped() && w.identifier == ident) wid = id;
             if (!wid) continue;
             const Window &w = world.windows.at(wid);
+            if (w.captureHidden()) continue;  // it would only come out gray
             t.kind = MS_CAPTURE_SRC_WINDOW;
             t.id = wid;
             item.text = !w.title.empty() ? w.title : w.appId;
@@ -285,17 +315,39 @@ void Interface::castRevoke(uint32_t pid) {
     if (any) privacyRebuild();
 }
 
+// A window out of every screen capture, or back in, its dialogs with it. The core does the hiding
+// (window_capture_hide) and keeps it: MS_WIN_CAPTURE_HIDDEN is the state, nothing is stashed here.
+bool Interface::captureHideWindow(uint64_t id, bool on) {
+    if (!host.canCaptureHide() || !world.windows.count(id)) return false;
+    host.captureHide(id, on);
+    for (const auto &[d, info] : dialogs_)
+        if (info.owner == id && ridesOwner(d)) host.captureHide(d, on);
+    return true;
+}
+
 std::string Interface::captureAccessMsg(std::string_view args) {
-    if (args == "reload") {
+    if (const bool hide = args.rfind("hide ", 0) == 0; hide || args.rfind("show ", 0) == 0) {
+        const std::string which(args.substr(5));
+        uint64_t id = which == "focused" ? 0 : std::strtoull(which.c_str(), nullptr, 10);
+        if (which == "focused")
+            if (const Window *w = world.focused()) id = w->id;
+        if (!host.canCaptureHide()) return "this core can't hide windows from captures (rebuild it)";
+        return captureHideWindow(id, hide) ? "ok" : "no such window";
+    }
+    if (args == "reload") {  // capture.conf as edited by hand: a program could edit it too
+        if (!host.testInput()) return "test runs only: add programs in Settings > Screen capture (a hand edit counts from the next sign-in)";
+        captureApps_ = readCaptureConf();
         castClientsPush();
         return "capture list reloaded";
     }
     std::ostringstream o;
     o << "portal: " << (castPortalExe_.empty() ? "(xdg-desktop-portal-wlr not found)" : castPortalExe_) << " (grant-only)\n";
-    for (const std::string &exe : readCaptureConf()) o << "allowed: " << exe << '\n';
+    for (const std::string &exe : captureApps_) o << "allowed: " << exe << '\n';
     for (const CastGrant &g : castGrants_)
         o << "grant: pid " << g.pid << ' ' << (g.kind == MS_CAPTURE_SRC_WINDOW ? "window " : "output ") << g.id << " (" << g.what << ")"
           << (g.used ? " in use" : " unused") << '\n';
+    for (const auto &[id, w] : world.windows)
+        if (w.captureHidden()) o << "hidden: " << id << ' ' << w.appId << '\n';
     o << "pickers open: " << castPicks_.size();
     return o.str();
 }
@@ -317,7 +369,7 @@ void writeCaptureConf(const std::vector<std::string> &exes) {
 
 std::string Interface::captureStateJson() const {
     std::string j = "{\"portal\":" + json::quote(castPortalExe_) + ",\"apps\":[";
-    const auto apps = readCaptureConf();
+    const auto &apps = captureApps_;
     for (size_t i = 0; i < apps.size(); ++i) j += (i ? "," : "") + json::quote(apps[i]);
     j += "],\"shares\":[";
     for (size_t i = 0; i < castGrants_.size(); ++i)
@@ -352,7 +404,7 @@ void Interface::captureCommand(ms_handle conn, const std::string &cmd, std::istr
     std::getline(args >> std::ws, path);
     while (!path.empty() && (path.back() == ' ' || path.back() == '\r')) path.pop_back();
     if (path.empty() || path[0] != '/' || path.find('\n') != std::string::npos) return reply(conn, "CAPTURE_ERROR bad-path");
-    auto apps = readCaptureConf();
+    auto &apps = captureApps_;
     if (verb == "remove") {
         apps.erase(std::remove(apps.begin(), apps.end(), path), apps.end());
         writeCaptureConf(apps);
@@ -386,7 +438,7 @@ void Interface::captureConfirmAnswer(const std::string &action) {
     castRetired_.push_back(c.content);
     if (overlay_) overlay_->close(c.card);
     if (action == "allow") {
-        auto apps = readCaptureConf();
+        auto &apps = captureApps_;
         if (std::find(apps.begin(), apps.end(), c.path) == apps.end()) apps.push_back(c.path);
         writeCaptureConf(apps);
         castClientsPush();

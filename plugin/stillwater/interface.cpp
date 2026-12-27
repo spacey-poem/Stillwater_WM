@@ -2,8 +2,10 @@
 // world's events fanned out to the parts.
 
 #include "interface.hpp"
+#include "glue/picture_program.hpp"
+#include "util/tile_capacity.hpp"
 #include "util/qsettings_ini.hpp"
-#include "ui/dnd.hpp"
+#include "shell_ui/base/dnd.hpp"
 #include "util/icons.hpp"
 #include "util/pe_icon.hpp"
 #ifdef MYSHELL_HAVE_SKIA
@@ -11,7 +13,9 @@
 #endif
 
 #include <cstdio>
+#include "plugins/storage_client.hpp"
 #include <cstdlib>
+#include <iomanip>
 #include <unistd.h>
 #include <sstream>
 
@@ -28,6 +32,10 @@ constexpr uint32_t kWindowsEventMs = 16;
 }  // namespace
 
 Interface::Interface(const ms_host *h, std::string_view stash) : Plugin(h) {
+#ifdef MYSHELL_HAVE_SKIA
+    pictures::start([this](const std::string &what) { host.log(1, what); });
+#endif
+    stillwater::storage::takePass();  // before anything is started from here
     loadSettings();
     loadShortcuts();
     loadWorkspaceAssignments();
@@ -85,11 +93,12 @@ Interface::Interface(const ms_host *h, std::string_view stash) : Plugin(h) {
                      // it) and the desktop (it shows their widgets)
     langInit();      // language packs & input sources (policy/languages.cpp): apply active XKB keymap
     skiaBarStart();  // the Skia top bar, if on (skia_bar.conf, or carried over a reload)
-    videoBusStart();
     desktopStart();  // the desktop (ui/desktop_glue.cpp), whatever the bar
     startHeartbeat();  // hung windows (policy/heartbeat.cpp)
+    loginLookStart();  // the login screen's (glue/login_look_glue.cpp)
     powerInhibitStart();  // hold logind's handle-power-key inhibitor outside the [2s, 5s) window
     kbdHwWatchStart();    // watch kernel brightness_hw_changed for built-in kbd Fn sync
+    comebackStart();   // windows of a core before this one (glue/comeback_glue.cpp)
     greeterEnsure();   // the compositor's own account: straight to the greeter
     host.info("myshell interface up (load #" + std::to_string(loads_) + ")");
 }
@@ -101,6 +110,7 @@ Interface::Interface(const ms_host *h, std::string_view stash) : Plugin(h) {
 // the windows asking for blur, the load count. One record per line,
 // tab-separated.
 void Interface::onUnload() {
+    keyRulesOff_ = true;
     struct DndGone {
         ui::Dnd *&d;
         ~DndGone() { delete d; d = nullptr; }  // after the UI that used it
@@ -119,6 +129,10 @@ void Interface::onUnload() {
     decorationsUnload();
     splitUnload();
     scrollCapStop();
+    captureStop();
+#ifdef MYSHELL_HAVE_SKIA
+    pictures::stop();
+#endif
     brightnessStop();  // its thread goes with this version (before ab_: it reaches it)
     ab_.reset();  // its shrouds go; the backlight stays where it is
     if (drag_.phase != Drag::Idle) dragFinish();
@@ -127,19 +141,53 @@ void Interface::onUnload() {
     switcherCommit();  // the Alt release would reach a version that knows no switcher
     std::ostringstream o;
     overviewUnload(o);
-    videoUiStop();  // likewise
-    desktopStop();  // before the GPU state goes (skiaBarUnload)
+    desktopStop();  // likewise, before the GPU state goes (skiaBarUnload)
     extUnload(o);   // after the desktop (it held the plugins' cards); their stashes ride in ours
     skiaBarUnload(o);
     barDropSync();  // the bar is gone: so is its drop target
     castUnload(o);
-    videoUnload(o);
     paletteUnload(o);
+    stashState(o);
+    host.stash(o.str());
+}
+
+// In a process of its own there may be no unload: what the next one needs is with the core soon
+// after it changed (what is only on screen, cards and popouts, isn't in it).
+void Interface::stashSync() {
+    if (keyRulesOff_ || !host.apart()) return;
+    constexpr uint64_t kEvery = 250;
+    const uint64_t now = host.timeMs();
+    if (!stashNow_ && now - stashedAt_ < kEvery) {
+        if (!stashTimer_) stashTimer_ = host.timerStart(kEvery, false);
+        return;
+    }
+    stashNow_ = false;
+    stashedAt_ = now;
+    std::ostringstream o;
+    stashState(o);
+    if (std::string s = o.str(); s != stashed_) host.stash(stashed_ = std::move(s));
+}
+
+void Interface::stashState(std::ostream &o) const {
     o << "loads\t" << loads_ << '\n';
     o << "mru\t";
     for (uint64_t id : focusOrder_) o << id << ' ';
     o << '\n';
     o << "ui-dark\t" << settings_.uiDark << '\n';
+    // What the status icons show, so that the next version's first bar is the same as this one's
+    // last: the services take a moment to be read, and icons that come one by one move the rest.
+    {
+        const svc::Status &s = uiStatus_;
+        const svc::Battery &b = s.battery;
+        const svc::Network &n = s.network;
+        const svc::Audio &a = s.audio;
+        o << "status\t" << b.present << ' ' << b.percent << ' ' << b.charging << ' ' << b.plugged << ' ' << b.full << ' ' << std::quoted(b.profile)
+          << ' ' << n.present << ' ' << n.wifiEnabled << ' ' << n.wifiConnected << ' ' << n.strength << ' ' << n.portal << ' ' << n.connecting << ' '
+          << n.wired << ' ' << n.wiredPrimary << ' ' << n.internet
+          << ' ' << s.bluetooth.available << ' ' << s.bluetooth.powered << ' ' << s.bluetooth.connected
+          << ' ' << s.tailscale.available << ' ' << std::quoted(s.tailscale.state)
+          << ' ' << a.present << ' ' << a.outVolume << ' ' << a.outMuted << ' ' << a.outBluetooth << ' ' << std::quoted(a.outKind) << '\n';
+    }
     {
         const SplashPalette &p = splash_;
         o << "splash\t" << p.strength << ' ' << p.shade;
@@ -174,6 +222,7 @@ void Interface::onUnload() {
     if (lensSet_) o << "lens\t" << lens_.band << ' ' << lens_.bend << ' ' << lens_.curve << ' ' << lens_.rgb_split << '\n';
     saveTiles(o);
     saveOutTiles(o);
+    comebackSave(o);
     o << "ws-fixed\t" << fixedHeld_ << ' ' << fixedHeldSeen_;
     for (uint32_t n : fixedShown_) o << ' ' << n;
     o << '\n';
@@ -206,7 +255,16 @@ void Interface::onUnload() {
         for (const ms_rect &r : {h.origin, h.panel}) o << ' ' << r.x << ' ' << r.y << ' ' << r.w << ' ' << r.h;
         o << ' ' << h.originRadius << ' ' << h.panelRadius << '\n';
     }
-    host.stash(o.str());
+    for (uint64_t id : floatUser_) {
+        const ms_rect r = pipRects_.count(id) ? pipRects_.at(id) : ms_rect{};
+        o << "float-user\t" << id << ' ' << r.x << ' ' << r.y << ' ' << r.w << ' ' << r.h << '\n';
+    }
+    spatial_.stash(o);
+    for (const auto &[id, put] : onTopSeen_) o << "on-top\t" << id << ' ' << put << '\n';
+    if (captureAppsKnown_) {
+        o << "capture-apps\t1\n";
+        for (const std::string &exe : captureApps_) o << "capture-app\t" << exe << '\n';
+    }
 }
 
 void Interface::restore(std::string_view stash) {
@@ -216,22 +274,38 @@ void Interface::restore(std::string_view stash) {
         std::istringstream f(line);
         std::string kind;
         std::getline(f, kind, '\t');
-        if (kind == "loads") {
+        if (comebackLine(kind, f)) {
+        } else if (kind == "loads") {
             f >> loads_;
         } else if (kind == "ext") {
             std::string rest;
             std::getline(f, rest);
             extStash_ += rest + '\n';
+        } else if (kind == "capture-apps") {
+            captureAppsKnown_ = true;
+        } else if (kind == "capture-app") {
+            std::string exe;
+            std::getline(f, exe);
+            if (!exe.empty()) captureApps_.push_back(exe);
+        } else if (kind == "float-user") {
+            uint64_t id = 0;
+            ms_rect r{};
+            if (f >> id >> r.x >> r.y >> r.w >> r.h) {
+                floatUser_.insert(id);
+                if (r.w > 0 && r.h > 0) pipRects_[id] = r;
+            }
+        } else if (kind == "on-top") {
+            uint64_t id = 0;
+            bool put = false;
+            if (f >> id >> put) onTopSeen_[id] = put;
+        } else if (kind == "spatial") {
+            spatial_.restore(f);
         } else if (kind == "mru") {
             for (uint64_t id; f >> id;) focusOrder_.push_back(id);
         } else if (kind == "cast") {
             std::string rest;
             std::getline(f, rest);
             castRestore(rest);
-        } else if (kind == "video") {
-            std::string rest;
-            std::getline(f, rest);
-            videoRestore(rest);
         } else if (kind == "skiabar") {
             std::string rest;
             std::getline(f, rest);
@@ -251,6 +325,18 @@ void Interface::restore(std::string_view stash) {
             }
         } else if (kind == "ui-dark") {
             f >> settings_.uiDark;
+        } else if (kind == "status") {
+            svc::Status s;
+            svc::Battery &b = s.battery;
+            svc::Network &n = s.network;
+            svc::Audio &a = s.audio;
+            if (f >> b.present >> b.percent >> b.charging >> b.plugged >> b.full >> std::quoted(b.profile)
+                  >> n.present >> n.wifiEnabled >> n.wifiConnected >> n.strength >> n.portal >> n.connecting
+                  >> n.wired >> n.wiredPrimary >> n.internet
+                  >> s.bluetooth.available >> s.bluetooth.powered >> s.bluetooth.connected
+                  >> s.tailscale.available >> std::quoted(s.tailscale.state)
+                  >> a.present >> a.outVolume >> a.outMuted >> a.outBluetooth >> std::quoted(a.outKind))
+                uiStatus_ = std::move(s);
         } else if (kind == "kbd") {
             f >> settings_.kbdIdleSeconds >> settings_.mediaFocus >> kbdRolledDown_ >> mediaFocusConn_;
         } else if (kind == "hitbox-off") {
@@ -437,10 +523,11 @@ void Interface::ownIconFollow(uint64_t window, const std::string &appId) {
 
 void Interface::onWindow(uint32_t what, const Window &w) {
     xPidFix(what, w);  // first: an X11 window's pid is its own process's, not satellite's
+    comebackWindow(what, w);  // one that was open on a core before this one
     gameKeysCheck(what, w);  // a game focused: sticky modifiers stand aside (policy/game_keys.cpp)
     struct FocusAfter {  // a window went fullscreen, moved or closed: media focus follows (policy/kbd_idle.cpp)
         Interface *i;
-        ~FocusAfter() { i->mediaFocusSync(); }
+        ~FocusAfter() { i->mediaFocusSync(), i->spatial_.windowsChanged(); }
     } focusAfter{this};
     // Its own icon follows its app id (set before or after it); gone with it
     if (what == MS_REMOVED) {
@@ -460,11 +547,14 @@ void Interface::onWindow(uint32_t what, const Window &w) {
     usageSettle(what == MS_REMOVED ? w.id : 0);
     pipWindow(what, w);
     if (what == MS_ADDED) extWindowAdded(w);  // the plugins' rules, before the tiling places it
+    ownSize(what, w);  // before the tiling places it
     tilingWindow(what, w);
+    if (limitsDue_ && drag_.phase == Drag::Idle) enforceLimits();
     extWindow(what, w);
     motionWindow(what, w);
     heartbeatWindow(what, w);
     paletteNativeWindows();  // Running Apps
+    lockAppsSync();  // how many, for the lock
     outQuietMapped(what, w);  // before the order of use: the focus goes back to its front
     switcherWindow(what, w);
     minimizeEvents(what, w);
@@ -482,6 +572,7 @@ void Interface::onWindow(uint32_t what, const Window &w) {
         blurPendingBoxes_.erase(w.surface);
         if (ab_) ab_->windowGone(w.id);
         decorationDrop(w.id);  // its frame goes too
+        floatMaximized_.erase(w.id);
         if (auto e = edgeCovers_.find(w.id); e != edgeCovers_.end()) {  // its ring goes too
             host.nodeDestroy(e->second);
             edgeCovers_.erase(e);
@@ -515,8 +606,10 @@ void Interface::onWorkspaces(const ms_workspaces &ws) {
     skiaBarSync();
 }
 void Interface::onOutput(const ms_output &o) {
+    spatial_.viewMoved();
     enforceLimits();  // the usable area moved: what fits may have changed (roles/capacity.cpp)
     layoutAll();  // the usable area moved (the dock, a reserved edge)
+    pipOutput();
     overviewParams();  // the zoom pivots on the tiled area
     overviewChrome();
     displayFrame();
@@ -540,14 +633,23 @@ void Interface::onLayer(uint32_t what, const LayerSurface &l) {
 }
 
 void Interface::onTimer(ms_handle t) {
+    if (t == stashTimer_) {
+        stashTimer_ = 0;
+        stashNow_ = true;  // (onHookDone, right after)
+        return;
+    }
     if (extTimer(t)) return statTimer("extTimer");
+    if (spatial_.timer(t)) return statTimer("spatial");
     if (paletteShortcutTimer(t)) return statTimer("paletteShortcutTimer");
     if (usageTimer(t)) return statTimer("usageTimer");
     if (lockHoldTimer(t)) return statTimer("lockHoldTimer");
     if (shotTimer(t)) return statTimer("shotTimer");
     if (scrollCapTimer(t)) return statTimer("scrollCapTimer");
+    if (appMenuMacroTimer(t)) return statTimer("appMenuMacroTimer");
+    if (appMenuKeysTimer(t)) return statTimer("appMenuKeysTimer");
+    if (appMenuScanTimer(t)) return statTimer("appMenuScanTimer");
+    if (appMenuGenTimer(t)) return statTimer("appMenuGenTimer");
     if (notifyTimerFired(t)) return statTimer("notifyTimerFired");
-    if (videoTimer(t)) return statTimer("videoTimer");
     if (polkitTimer(t)) return statTimer("polkitTimer");
     if (overlayTimer(t)) return statTimer("overlayTimer");
     if (osdKeyTimer(t)) return statTimer("osdKeyTimer");
@@ -555,6 +657,7 @@ void Interface::onTimer(ms_handle t) {
     if (kbdHwWatchTimer(t)) return statTimer("kbdHwWatchTimer");
     if (reminderTimerFired(t)) return statTimer("reminderTimer");
     if (sessionTimer(t)) return statTimer("sessionTimer");
+    if (comebackTimer(t)) return statTimer("comebackTimer");
     if (skiaBarTimer(t)) return statTimer("skiaBarTimer");
     if (desktopTimer(t)) return statTimer("desktopTimer");
     if (heroTimer(t)) return statTimer("heroTimer");
@@ -572,27 +675,29 @@ void Interface::onTimer(ms_handle t) {
         // plugin); the first load just started it.
         if (loads_ > 1 && restartComponent("shell")) host.info("plugin reloaded: restarting the shell");
         if (loads_ > 1) restartComponent("media");
-        startShellWatch();
         scheduleCleanup();  // the core starts with a row of empty workspaces
         return;
     }
     if (supervisorTimer(t)) return statTimer("supervisorTimer");
     if (t == appearanceTimer_) {
+        if (!captureGone_.empty() || !captureJobs_.empty()) captureTick();
+#ifdef MYSHELL_HAVE_SKIA
+        pictures::tick();
+#endif
         appearanceApply(false);  // an edited TelemetryService.conf: the look follows
         extPoll();               // the plugins' enabled list and settings files
         themeWatch();            // and app_theme.json's palette keys stay the plugin's
         autocorrectWatch();      // input.conf: the autocorrect daemon follows it (protocols/autocorrect.cpp)
+        paletteNativeAppsPoll();  // a rescanned app list goes to the palette
         langWatch();             // languages.json / enabled packs: live keymap & IM mode sync (policy/languages.cpp)
         if (reminderSig_.empty()) reminderSync();  // a ring that found no overlay yet
         return statTimer("appearanceTimer");
     }
-    if (shellWatchTimer(t)) {
-        paletteNativeAppsPoll();  // each second: a rescanned app list goes to the palette
-        return statTimer("shellWatchTimer");
-    }
     if (heartbeatTimer(t)) return statTimer("heartbeatTimer");
     if (scrollTimer(t)) return statTimer("scrollTimer");
     if (kbdIdleTimer(t)) return statTimer("kbdIdleTimer");
+    if (deskBackTimer(t)) return statTimer("deskBackTimer");
+    if (loginLookTimer(t)) return statTimer("loginLookTimer");
     if (userSwitchTimer(t)) return statTimer("userSwitchTimer");
     if (lockPinTimer(t)) return statTimer("lockPinTimer");
     if (cleanupTimer(t)) return statTimer("cleanupTimer");
@@ -605,6 +710,7 @@ void Interface::onTimer(ms_handle t) {
     if (shareTimer(t)) return statTimer("shareTimer");
     if (remoteTimer(t)) return statTimer("remoteTimer");
     if (dragTimer(t)) return statTimer("dragTimer");
+    if (growthTimer(t)) return statTimer("growthTimer");
     if (barDropTimer(t)) return statTimer("barDropTimer");
     if (eventTimer(t)) return statTimer("eventTimer");
     if (t == pruneTimer_) {
@@ -656,10 +762,10 @@ void Interface::onButton(uint32_t button, bool pressed) {
     } else {
         barDropEnd();  // a drag ends with its button
     }
+    if (!pressed && barPressed_) return void(decorationButton(button, false));  // pressed on a titlebar's button
     if (overlayButton(button, pressed)) return;  // the critical overlay is modal
     if (shotButton(button, pressed)) return;  // the screenshot editor (modal) or its menu
     if (notifyButton(button, pressed)) return;  // a banner or the center
-    if (videoButton(button, pressed)) return;   // the video player's controls
     if (splitButton(button, pressed)) return;   // a divider between tiles
     skiaBarButton(button, pressed);
     if (overviewButton(button, pressed)) return;
@@ -676,14 +782,15 @@ void Interface::onPointer(double x, double y) {
     if (shotPointer(x, y)) return;  // the screenshot editor covers everything
     if (splitPointer()) return;  // a divider being dragged
     notifyPointer(x, y);
-    videoPointer(x, y);
     skiaBarPointer(x, y);
     barDropPointer();
     desktopPointer(x, y);
     if (drag_.phase != Drag::Idle) dragPointer();
+    decorationPointer();
     outPreviewPointer();  // a monitor's preview (or symbol) pointed at in the overview
     pipMovePointer();
     pipResizePointer();
+    if (pipMove_ || pipResize_) spatial_.viewMoved();  // its sound goes along
     hotCorner();
     edges();
 }
@@ -825,7 +932,7 @@ void Interface::onLuminance(const float *grid, uint32_t w, uint32_t h, uint32_t 
     for (ms_handle c : lumWatchers_) host.sendLine(c, line);
 }
 
-// ---- drag and drop (ui/dnd.hpp) -------------------------------------------
+// ---- drag and drop (shell_ui/base/dnd.hpp) -------------------------------------------
 ui::Dnd &Interface::dnd() {
     if (!dnd_) dnd_ = new ui::Dnd(host);
     return *dnd_;
@@ -838,6 +945,10 @@ void Interface::onDndLeave(ms_handle node) {
 }
 void Interface::onDndDrop(ms_handle node, double x, double y, std::string_view mime, std::string_view data, uint32_t action, bool own) {
     if (dnd_) dnd_->drop(node, x, y, mime, data, action, own);
+}
+void Interface::onDndChanged(bool active) {
+    dndOn_ = active;
+    if (barFloats()) skiaBarSync();  // it comes out, for what is dragged to be held over its icons
 }
 void Interface::onDndEnd(bool dropped, uint32_t action) {
     barDropEnd();
@@ -859,6 +970,12 @@ bool Interface::onKey(uint32_t sym, uint32_t mods) {
     if (autocorrectKey(sym, mods)) return true;
     if (shotKey(sym, mods)) return true;
     if (userShortcut(sym, mods)) return true;  // shortcuts.conf (policy/shortcuts.cpp)
+    // Super+L: lock (a shortcuts.conf binding above wins). The core had it as another Super+Right.
+    if ((sym == 'l' || sym == 'L') && (mods & MS_MOD_LOGO) && !(mods & (MS_MOD_CTRL | MS_MOD_ALT | MS_MOD_SHIFT))) {
+        superTap_ = false;
+        lockSession(0);
+        return true;
+    }
     // Print Screen: the default screenshot keys (a shortcuts.conf binding above wins).
     // Print: the whole screen; Alt+Print: the focused window; Shift+Print: the screenshot menu.
     if (sym == 0xff61 && !(mods & (MS_MOD_CTRL | MS_MOD_LOGO))) {
@@ -869,7 +986,6 @@ bool Interface::onKey(uint32_t sym, uint32_t mods) {
         return true;
     }
     if (notifyKey(sym)) return true;
-    if (videoKey(sym, mods)) return true;
     if (skiaCalendarKey(sym, mods)) return true;
     if (lockKey(sym)) return true;
     if (switcherKey(sym, mods)) return true;
@@ -965,9 +1081,46 @@ void Interface::onProtoRequest(ms_handle obj, uint32_t opcode, const Args &a) {
 }
 
 // ---- `myshell-core msg plugin ...` -------------------------------------------
+// The core's socket takes a command from any program of the account, and the tool that sends it,
+// `myshell-core msg`, is anyone's to run: who asks can't be told. So on a live session (no
+// MYSHELL_CORE_TEST_INPUT) only what gives no one more than the screen's owner allowed: states,
+// looks, windows moved about. Not a picture of a window, one shown to captures again, a recording,
+// a plugin turned on with all it asks for, or made-up typing and clicks. A command that isn't here
+// is a test's.
+namespace {
+bool liveCommand(std::string_view cmd) {
+    const size_t sp = cmd.find(' ');
+    const std::string_view what = cmd.substr(0, sp);
+    std::string_view arg = sp == std::string_view::npos ? std::string_view{} : cmd.substr(sp + 1);
+    arg = arg.substr(0, arg.find(' '));
+    auto in = [](std::string_view s, std::initializer_list<std::string_view> l) { return std::find(l.begin(), l.end(), s) != l.end(); };
+    if (in(what, {"windows", "pip", "modhint", "paints", "components", "luminance", "lens", "glass", "tiles", "splits", "icons", "clients", "layers",
+                  "settings", "overview", "dark", "fixed", "outputs", "containers", "barstyle", "brightness", "lang", "autocorrect", "timers", "notify",
+                  "remote", "spatial", "agents", "shellbus", "osd", "float", "heights", "grain", "rimbench", "launch"}))
+        return what != "agents" || arg.empty();
+    if (what == "polkit" || what == "overlay") return true;  // they look at testInput() themselves
+    if (what == "capture") return arg.empty() || arg == "hide" || arg == "reload";
+    if (what == "shot") return in(arg, {"", "menu", "window", "screen", "close"});  // the editor, for the person to save from
+    if (what == "scrollcap") return in(arg, {"", "status", "cancel", "ui"});        // ui: the person clicks
+    if (what == "pkg") return in(arg, {"", "list", "log", "popout", "disable", "reload"});
+    if (what == "skiabar") return in(arg, {"", "on", "off", "restart", "target", "water", "xp", "shortcuts"});
+    if (what == "palette") return in(arg, {"", "status", "open", "close"});
+    if (what == "desktop") return in(arg, {"", "status", "refresh"});
+    if (what == "uiservice") return arg == "dump";
+    if (what == "launches" || what == "session" || what == "cast" || what == "comeback" || what == "pictures") return arg.empty();
+    return false;
+}
+}  // namespace
+
 std::string Interface::onCommand(std::string_view cmd) {
+    if (!host.testInput() && !liveCommand(cmd))
+        return "test runs only: \"" + std::string(cmd.substr(0, cmd.find(' '))) + "\" asked this way is off on a live session (MYSHELL_CORE_TEST_INPUT=1 when it starts)";
     if (cmd == "windows") return windowsJson();
     if (cmd == "pip") return pipMsg();
+    if (cmd == "comeback") return comebackMsg();
+    if (cmd == "spatial" || cmd.rfind("spatial ", 0) == 0) return spatialCommand(cmd.substr(std::min<size_t>(cmd.size(), 8)));
+    if (cmd == "comeback open") return comebackAct(comebackNote_, "open-again") ? "ok" : "no card";  // as its button
+    if (cmd == "containers" || cmd.rfind("containers ", 0) == 0) return containersMsg(cmd.substr(10));
     if (cmd.rfind("shellopen ", 0) == 0) {
         // shellopen <what> [arg...]: as the Skia UI asking (ui/shell_actions.cpp); says who did it.
         const std::string rest(cmd.substr(10));
@@ -985,7 +1138,9 @@ std::string Interface::onCommand(std::string_view cmd) {
         return "sent to the shell";
     }
     if (cmd == "desktop" || cmd.rfind("desktop ", 0) == 0) return desktopMsg(cmd.size() > 8 ? cmd.substr(8) : std::string_view{});
-    if (cmd == "video" || cmd.rfind("video ", 0) == 0) return videoMsg(cmd.size() > 6 ? cmd.substr(6) : std::string_view{});
+#ifdef MYSHELL_HAVE_SKIA
+    if (cmd == "pictures") return pictures::describe();
+#endif
     if (cmd == "cast" || cmd.rfind("cast ", 0) == 0) return castMsg(cmd.size() > 5 ? cmd.substr(5) : std::string_view{});
     if (cmd == "session" || cmd.rfind("session ", 0) == 0) return sessionMsg(cmd.size() > 8 ? cmd.substr(8) : std::string_view{});
     if (cmd == "remote") return remoteMsg();
@@ -998,12 +1153,14 @@ std::string Interface::onCommand(std::string_view cmd) {
     if (cmd == "pkg" || cmd.rfind("pkg ", 0) == 0) return extMsg(cmd.size() > 4 ? cmd.substr(4) : std::string_view{});
     if (cmd == "barstyle" || cmd.rfind("barstyle ", 0) == 0) return barStyleMsg(cmd.size() > 9 ? cmd.substr(9) : std::string_view{});
     if (cmd == "skiabar" || cmd.rfind("skiabar ", 0) == 0) return skiaBarCommand(cmd.size() > 8 ? cmd.substr(8) : std::string_view{});
+    if (cmd == "appmenu" || cmd.rfind("appmenu ", 0) == 0) return appMenuMsg(cmd.size() > 8 ? cmd.substr(8) : std::string_view{});
     if (cmd == "palette" || cmd.rfind("palette ", 0) == 0) return paletteMsg(cmd.size() > 8 ? cmd.substr(8) : std::string_view{});
     if (cmd == "agents" || cmd.rfind("agents ", 0) == 0) return agentMsg(cmd.size() > 7 ? cmd.substr(7) : std::string_view{});
     if (cmd == "shellbus" || cmd.rfind("shellbus ", 0) == 0) return shellBusMsg(cmd.size() > 9 ? cmd.substr(9) : std::string_view{});
     if (cmd == "brightness" || cmd.rfind("brightness ", 0) == 0) return brightnessMsg(cmd.size() > 11 ? cmd.substr(11) : std::string_view{});
     if (cmd == "osd" || cmd.rfind("osd ", 0) == 0) return builtinOsdMsg(cmd.size() > 4 ? cmd.substr(4) : std::string_view{});
     if (cmd == "modhint") return modHintMsg();
+    if (cmd == "keys") return keysMsg();
     if (cmd == "uiservice" || cmd.rfind("uiservice ", 0) == 0) return uiServiceCommand(cmd.size() > 10 ? cmd.substr(10) : std::string_view{});
     if (cmd == "dark" || cmd.rfind("dark ", 0) == 0) {
         const std::string_view a = cmd.size() > 5 ? cmd.substr(5) : std::string_view{};
@@ -1172,31 +1329,32 @@ std::string Interface::onCommand(std::string_view cmd) {
     if (cmd == "tiles") {
         // The limit and grid first (roles/capacity.cpp), the extra monitors' trees after.
         std::ostringstream o;
-        const DwindleGrid g = gridIn(tileArea());
+        auto grid = [](ms_rect a) {
+            const auto c = tiles::capacity(a.w, a.h, 10);
+            return std::to_string(c.cols) + "x" + std::to_string(c.rows);
+        };
         const ms_rect a = tileArea();
-        o << "limit " << mainLimit() << " grid " << g.primary << 'x' << g.secondary << " area " << a.w << 'x' << a.h << '\n';
+        o << "limit " << mainLimit() << " grid " << grid(a) << " area " << a.w << 'x' << a.h << '\n';
         for (auto &out : world.outputs) {
             if (out.primary) continue;
-            const DwindleGrid og = gridIn(outTileArea(out));
-            o << "output " << out.name << " limit " << outLimit(out) << " grid " << og.primary << 'x' << og.secondary << ':';
-            if (auto t = outTiles_.find(out.id); t != outTiles_.end()) t->second.save(o);
+            o << "output " << out.name << " limit " << outLimit(out) << " grid " << grid(outTileArea(out)) << ": ";
+            if (auto t = outTiles_.find(out.id); t != outTiles_.end()) o << t->second.text();
             o << '\n';
         }
         for (auto &[ws, t] : tiles_) {
             if (t.empty()) continue;
-            o << "workspace " << ws << ':';
-            t.save(o);
-            o << '\n';
+            o << "workspace " << ws << ": " << t.text() << '\n';
         }
-        return o.str().empty() ? "no tiles" : o.str();
+        for (auto &[id, s] : ownSizes_) o << "needs " << id << ' ' << s.w << 'x' << s.h << '\n';
+        return o.str();
     }
     if (cmd == "splits") {
-        // The split resize handles shown (roles/split_handles.cpp): kind index hit-x y w h, and which is lit.
-        static const char *kinds[] = {"root", "segment", "child", "center", "node"};
+        // The split resize handles shown (roles/split_handles.cpp): kind lane.tile hit-x y w h, and which is lit.
+        static const char *kinds[] = {"line", "tile", "cross", "segment"};
         std::ostringstream o;
         o << "ws " << split_.ws << " dragging " << split_.dragging << " lit " << split_.shown << " cursor " << split_.cursor << '\n';
         for (auto &h : split_.list)
-            o << kinds[static_cast<int>(h.kind)] << ' ' << h.index << ' ' << h.hit.x << ' ' << h.hit.y << ' ' << h.hit.w << ' ' << h.hit.h << ' '
+            o << kinds[static_cast<int>(h.kind)] << ' ' << h.lane << '.' << h.tile << ' ' << h.hit.x << ' ' << h.hit.y << ' ' << h.hit.w << ' ' << h.hit.h << ' '
               << (h.movesX ? "x" : "y") << '\n';
         return o.str();
     }
@@ -1227,7 +1385,7 @@ std::string Interface::onCommand(std::string_view cmd) {
     if (cmd == "settings") {
         std::ostringstream o;
         o << "dock_width " << settings_.dockWidth << "\nshell_layout " << settings_.shellLayout << " compact " << settings_.shellCompact
-          << "\nmax_windows " << mainLimit() << " spawn_limit " << settings_.spawnLimit << "\nui_dark " << settings_.uiDark
+          << "\nmax_windows " << mainLimit() << "\nui_dark " << settings_.uiDark
           << "\n";
         o << "window_radius " << look_.windowRadius << " heights " << heights_.window << '/' << heights_.popout << (look_.heightsSet ? "" : " (core's)")
           << "\nblur radius " << look_.blur.radius << " passes " << look_.blur.passes << " windows " << look_.blurWindows << " popouts "

@@ -1,5 +1,6 @@
 // The shared drawing callbacks (draw.hpp): theme, surface, draw, images, controls on the kit.
 #include "plugins/draw.hpp"
+#include "ui/picture.hpp"
 
 #include "plugins/package.hpp"
 #include "ui/kit/icon.hpp"
@@ -24,15 +25,13 @@
 #include "include/core/SkFontStyle.h"
 #include "include/core/SkSurface.h"
 #include "include/core/SkTextBlob.h"
+#include "include/core/SkVertices.h"
 #include "include/effects/SkDashPathEffect.h"
 #include "include/effects/SkGradient.h"
 #include "include/effects/SkImageFilters.h"
 #include "include/encode/SkJpegEncoder.h"
 #include "include/encode/SkPngEncoder.h"
 #include "include/encode/SkWebpEncoder.h"
-#include "modules/svg/include/SkSVGDOM.h"
-#include "modules/svg/include/SkSVGRenderContext.h"
-#include "modules/svg/include/SkSVGSVG.h"
 
 #include <algorithm>
 #include <sys/eventfd.h>
@@ -164,32 +163,7 @@ std::string assetPath(const Owner &owner, const std::string &name) {
 
 sk_sp<SkImage> decodeImage(const uint8_t *bytes, size_t n) {
     if (!bytes || n == 0 || n > 32u << 20) return nullptr;
-    sk_sp<SkData> data = SkData::MakeWithCopy(bytes, n);
-    // SVG: the text starts with '<' (after a BOM or spaces).
-    size_t i = 0;
-    while (i < n && (bytes[i] == ' ' || bytes[i] == '\n' || bytes[i] == '\r' || bytes[i] == '\t' || bytes[i] == 0xEF || bytes[i] == 0xBB || bytes[i] == 0xBF)) ++i;
-    if (i < n && bytes[i] == '<') {
-        SkMemoryStream stream(data);
-        sk_sp<SkSVGDOM> dom = SkSVGDOM::Builder().make(stream);
-        if (!dom) return nullptr;
-        SkSize own = SkSize::Make(256, 256);
-        if (SkSVGSVG *root = dom->getRoot()) {
-            const SkSize s = root->intrinsicSize(SkSVGLengthContext(own));
-            if (!s.isEmpty()) own = s;
-        }
-        const float k = std::min(1.f, float(kMaxImageSide) / std::max(own.width(), own.height()));
-        const int w = std::max(1, int(std::ceil(own.width() * k))), h = std::max(1, int(std::ceil(own.height() * k)));
-        SkBitmap bm;
-        if (!bm.tryAllocPixels(SkImageInfo::MakeN32Premul(w, h))) return nullptr;
-        bm.eraseColor(SK_ColorTRANSPARENT);
-        SkCanvas c(bm);
-        c.scale(k, k);
-        dom->setContainerSize(own);
-        dom->render(&c);
-        bm.setImmutable();
-        return bm.asImage();
-    }
-    sk_sp<SkImage> img = SkImages::DeferredFromEncodedData(data);
+    sk_sp<SkImage> img = ui::picture::ofBytes(bytes, n, {.most = int(kMaxImageSide)});
     if (!img || img->width() <= 0 || img->height() <= 0 || uint32_t(img->width()) > kMaxImageSide || uint32_t(img->height()) > kMaxImageSide) return nullptr;
     return img->makeRasterImage(nullptr);  // decoded now, not at every draw
 }
@@ -446,7 +420,9 @@ swr_extent cbMeasureText(void *ctx, swr_str s, const swr_text_style *style) {
     const kit::Font f = fontOf(*style);
     ui::Gpu *gpu = inst.painting ? &inst.painting->ui->gpu() : inst.gpu();
     if (!gpu) return {f.size * 0.55f * float(s.len), f.size * 1.3f};
-    SkFont font(gpu->ui(f.weight), f.size);
+    // As kit::text draws it: whole-pixel advances here would be neither its width nor, the shaped text
+    // being kept, its spacing.
+    SkFont font = kit::skFont(*gpu, f, false);
     SkFontMetrics fm;
     font.getMetrics(&fm);
     const float lh = std::ceil(fm.fDescent - fm.fAscent);
@@ -1300,6 +1276,7 @@ bool penPaint(const swr_pen *pen, SkPaint &sp, const std::function<swr_color(swr
             sp.setShader(SkShaders::RadialGradient({pen->a.x, pen->a.y}, pen->radius, g));
         }
         sp.setColor(SK_ColorBLACK);
+        sp.setDither(true);  // no bands where it falls slowly
     }
     if (pen->stroke_width > 0) {
         if (!sane(pen->stroke_width)) return false;
@@ -1440,6 +1417,18 @@ int32_t cbDrawEx(void *ctx, const swr_draw_call *k, swr_out *out, swr_out *err) 
         p.setAntiAlias(false);
         p.setAlphaf(std::clamp(std::isfinite(k->a) ? k->a : 1.f, 0.f, 1.f));
         cv->c->drawImageRect(it->second, skr(k->r1), skr(k->r2), samplingOf(k->mode), &p, SkCanvas::kFast_SrcRectConstraint);
+        return 0;
+    }
+    case SWR_DRAW_MESH: {
+        Canvas *cv = C(ctx, k->canvas);
+        if (!cv || !k->vertices || !k->indices) return 0;
+        sk_sp<SkImage> img;
+        if (k->image) {
+            auto it = inst.images.find(k->image);
+            if (it == inst.images.end()) return 0;
+            img = it->second;
+        }
+        drawMesh(cv->c, k->vertices, k->n_vertices, k->indices, k->n_indices, img, k->a, k->mode, k->w, tn);
         return 0;
     }
     case SWR_DRAW_RUN: {
@@ -1597,7 +1586,8 @@ int32_t cbDrawEx(void *ctx, const swr_draw_call *k, swr_out *out, swr_out *err) 
         const float contentH = std::max(1.f, k->r2.h);
         const float sy = k->a;
         auto &cache = cv->surface->scrollBoxes[id];
-        const bool scrollingNow = cache.hasPrevScroll && std::abs(sy - cache.prevScroll) > 0.001f;
+        // Read by assistive technology, always live: a picture handed over tells no text.
+        const bool scrollingNow = cache.hasPrevScroll && std::abs(sy - cache.prevScroll) > 0.001f && !cv->ui->accessOn();
         cache.hasPrevScroll = true;
 
         Canvas::ActiveScrollBox active;
@@ -1774,6 +1764,37 @@ int32_t cbDrawEx(void *ctx, const swr_draw_call *k, swr_out *out, swr_out *err) 
 
 }  // namespace
 
+bool drawMesh(SkCanvas *c, const swr_vertex *vertices, size_t nVertices, const uint16_t *indices, size_t nIndices, const sk_sp<SkImage> &img,
+              float alpha, uint32_t blend, uint32_t sampling, const std::function<swr_color(swr_color)> &tn) {
+    if (nVertices == 0 || nVertices > 65535 || nIndices == 0 || nIndices > 393210 || nIndices % 3) return false;
+    const int nv = int(nVertices), ni = int(nIndices);
+    for (int i = 0; i < ni; ++i)
+        if (indices[i] >= nv) return false;
+    SkVertices::Builder b(SkVertices::kTriangles_VertexMode, nv, ni,
+                          SkVertices::kHasColors_BuilderFlag | (img ? SkVertices::kHasTexCoords_BuilderFlag : 0));
+    if (!b.isValid()) return false;
+    const float iw = img ? float(img->width()) : 0, ih = img ? float(img->height()) : 0;
+    auto toneOf = [&](swr_color col) { return tn ? tn(col) : col; };
+    swr_color last = 0, toned = toneOf(0);  // neighbours mostly share a colour: a blinded plugin's is looked up once
+    for (int i = 0; i < nv; ++i) {
+        const swr_vertex &v = vertices[i];
+        if (!sane(v.x) || !sane(v.y) || !sane(v.u) || !sane(v.v)) return false;
+        b.positions()[i] = {v.x, v.y};
+        if (img) b.texCoords()[i] = {v.u * iw, v.v * ih};
+        if (v.color != last) last = v.color, toned = toneOf(v.color);
+        b.colors()[i] = sk(toned);
+    }
+    std::memcpy(b.indices(), indices, size_t(ni) * sizeof(uint16_t));
+    SkPaint p;
+    p.setAlphaf(std::clamp(std::isfinite(alpha) ? alpha : 1.f, 0.f, 1.f));
+    p.setBlendMode(blendOf(blend));
+    if (img) p.setShader(img->makeShader(SkTileMode::kClamp, SkTileMode::kClamp, samplingOf(sampling)));
+    p.setDither(true);
+    // The vertices' colours are the destination here: alone without an image, times it with one.
+    c->drawVertices(b.detach(), img ? SkBlendMode::kModulate : SkBlendMode::kDst, p);
+    return true;
+}
+
 bool textState(const Surface &s, TextState &out) {
     if (s.focusedField.empty()) return false;
     const std::string &id = s.focusedField;
@@ -1878,6 +1899,13 @@ uint32_t unblind(const ui::Theme &theme, uint32_t c) {
             return a << 24 | (real[i] & 0xffffff);
         }
     return c;
+}
+
+swr_cookie giveImage(Owner &o, sk_sp<SkImage> img) {
+    if (!img || o.images.size() >= o.maxImages()) return 0;
+    const swr_cookie id = o.nextImage++;
+    o.images[id] = std::move(img);
+    return id;
 }
 
 void fillCallbacks(swr_host &h) {

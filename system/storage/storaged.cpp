@@ -24,11 +24,14 @@
 //   REKEY\n<old>\n<new>              the password changed (root: REKEY <uid>; the PAM module's chauthtok)
 //   LOCK                             closes every image of the asker's, forgets the key
 //   STATUS                           OK unset|locked|unlocked <images open>
-//   PASS app|files                   a pass for the asking process (below)
+//   PASS app|files|interface         a pass for the asking process (below)
+//   CHECK-PASS <uid> <pid>\n<pass>   root and the network broker (system/net): OK app|files|interface, if it is that process's
 //   OPEN <app id>\n<pass>\n<key>     the app's folder (made the first time), as a descriptor with "OK"
+//   KV-KEY <app id>\n<pass>\n<key>\n<confined|connected>   OK <64 hex chars> (256-bit KV key)
 //   CLOSE <app id>\n<pass>           unmounts it
 //   LIST\n<pass>                     OK <app id> ... (every image the asker has)
 //   FORGET-PUBLISHER <uid> <app id>  root: the next signed package of that id may have the space
+//   RESET-CLASS <uid> <app id>       root: wipes the app's image and clears its class pin so a new class may use the id
 //
 // OPEN, CLOSE and LIST are for the system's own two programs, stillwater-app and Files. A process is
 // one of them when it has a pass: PASS is answered only to a connection made with the
@@ -41,10 +44,12 @@
 // <key>: who signed the package that asks, as stillwater-app verified it ("" unsigned). The first key
 // an app's space is opened with stays its own (<state>/<uid>/<app id>.publisher): a package of the
 // same id signed by someone else, or by nobody, gets nothing. Files may open any.
+#include "../common/serve.hpp"
 #include "keystore.hpp"
 
 #include <algorithm>
 #include <cerrno>
+#include <climits>
 #include <csignal>
 #include <cstdarg>
 #include <cstdio>
@@ -430,7 +435,7 @@ struct Peer {
     pid_t pid = 0;
 };
 
-enum class Role { None, App, Files };
+enum class Role { None, App, Files, Interface };  // Interface: keys for saved values only
 
 // The process's start time (clock ticks since boot, /proc/<pid>/stat field 22): with its pid, the
 // process itself. "" if it is gone. An exec keeps both.
@@ -481,13 +486,13 @@ bool mayAskPass(const Peer &peer) {
 }
 
 Role roleOf(const Peer &peer, const std::string &pass) {
-    if (cfg.anyClient) return pass == "app" ? Role::App : Role::Files;  // tests: the role by name
-    for (const char *role : {"app", "files"}) {
+    if (cfg.anyClient) return pass == "app" ? Role::App : pass == "interface" ? Role::Interface : Role::Files;  // tests: the role by name
+    for (const char *role : {"app", "files", "interface"}) {
         const std::string want = passFor(peer, role);
         if (want.empty() || want.size() != pass.size()) continue;
         unsigned char diff = 0;
         for (size_t i = 0; i < want.size(); ++i) diff |= (unsigned char)(want[i] ^ pass[i]);
-        if (!diff) return *role == 'a' ? Role::App : Role::Files;
+        if (!diff) return *role == 'a' ? Role::App : *role == 'f' ? Role::Files : Role::Interface;
     }
     return Role::None;
 }
@@ -497,9 +502,22 @@ Role roleOf(const Peer &peer, const std::string &pass) {
 constexpr const char *kFilesId = "dev.stillwater.files";  // Files' own space: no package's
 
 std::string publisherPath(uint32_t uid, const std::string &id) { return userDir(uid) + "/" + id + ".publisher"; }
+std::string classPath(uint32_t uid, const std::string &id) { return userDir(uid) + "/" + id + ".class"; }
 
 bool validKey(const std::string &k) {
     return k == "system" || (k.size() == 64 && std::all_of(k.begin(), k.end(), [](char c) { return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'); }));
+}
+
+// "" when an app of class `cls` ("confined" or "connected") may access this space.
+std::string classRefuses(uint32_t uid, const std::string &id, const std::string &cls) {
+    if (id == kFilesId) return {};
+    if (cls != "confined" && cls != "connected") return "bad plugin class";
+    const std::string path = classPath(uid, id);
+    std::string have;
+    struct stat sb;
+    if (::stat(path.c_str(), &sb) != 0) return errno == ENOENT ? "" : "can't read " + path;
+    if (readAll(path, have) && have == cls) return {};
+    return "this app changed class (" + have + " -> " + cls + "): continuing wipes its storage (sudo stillwater-storage reset-class " + id + ")";
 }
 
 // "" when an app signed with `key` ("" unsigned) may have the space.
@@ -534,21 +552,15 @@ bool sendReply(int fd, const std::string &line, int passFd = -1) {
     return ::sendmsg(fd, &mh, MSG_NOSIGNAL) == ssize_t(msg.size());
 }
 
-void serve(int fd) {
+constexpr size_t kMaxRequest = 8192;
+
+void handleRequest(int fd, std::string &req) {
     Peer peer;
     ucred cred{};
     socklen_t len = sizeof cred;
     if (::getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &cred, &len) != 0) return;
     peer.uid = cred.uid, peer.gid = cred.gid, peer.pid = cred.pid;
-    timeval tv{5, 0};
-    ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
-    std::string req;
-    char buf[1024];
-    for (ssize_t n; (n = ::read(fd, buf, sizeof buf)) > 0;) {
-        req.append(buf, size_t(n));
-        if (req.size() > 8192) return sendReply(fd, "ERR too long"), void();
-    }
-    st::wipe(buf, sizeof buf);
+    if (req.size() > kMaxRequest) return sendReply(fd, "ERR too long"), void();
     std::vector<std::string> lines;
     for (size_t at = 0;;) {
         const size_t e = req.find('\n', at);
@@ -609,24 +621,47 @@ void serve(int fd) {
     }
     if (verb == "PASS") {
         if (!mayAskPass(peer)) return sendReply(fd, "ERR not allowed"), void();
-        if (arg != "app" && arg != "files") return sendReply(fd, "ERR bad role"), void();
+        if (arg != "app" && arg != "files" && arg != "interface") return sendReply(fd, "ERR bad role"), void();
         const std::string pass = passFor(peer, arg);
         return sendReply(fd, pass.empty() ? "ERR can't make a pass" : "OK " + pass), void();
     }
-    if (verb == "FORGET-PUBLISHER") {
+    if (verb == "CHECK-PASS") {
+        const struct passwd *broker = ::getpwnam("stillwater-net");
+        if (!root && !cfg.anyClient && !(broker && broker->pw_uid == peer.uid)) return sendReply(fd, "ERR not allowed"), void();
+        unsigned long who = 0, pid = 0;
+        if (std::sscanf(arg.c_str(), "%lu %lu", &who, &pid) != 2 || who >= UINT32_MAX || !pid || pid > INT_MAX) return sendReply(fd, "ERR bad request"), void();
+        Peer asked;
+        asked.uid = uint32_t(who), asked.pid = pid_t(pid);
+        const Role role = roleOf(asked, line(1));
+        return sendReply(fd, role == Role::App ? "OK app" : role == Role::Files ? "OK files" : role == Role::Interface ? "OK interface" : "ERR no"), void();
+    }
+    if (verb == "FORGET-PUBLISHER" || verb == "RESET-CLASS") {
         if (!root) return sendReply(fd, "ERR not allowed"), void();
         const size_t sp = arg.find(' ');
         const std::string id = sp == std::string::npos ? "" : arg.substr(sp + 1);
         char *end = nullptr;
         const unsigned long who = std::strtoul(arg.c_str(), &end, 10);
         if (!validAppId(id) || end != arg.c_str() + sp || who >= UINT32_MAX) return sendReply(fd, "ERR bad uid or app id"), void();
+        if (verb == "RESET-CLASS") {
+            Person &target = people[uint32_t(who)];
+            target.uid = uint32_t(who);
+            closeImage(target, id);
+            const bool imgGone = ::unlink(imagePath(uint32_t(who), id).c_str()) == 0 || errno == ENOENT;
+            const bool clsGone = ::unlink(classPath(uint32_t(who), id).c_str()) == 0 || errno == ENOENT;
+            if (!imgGone || !clsGone) return sendReply(fd, "ERR can't wipe storage or class pin"), void();
+            logf("uid %lu: %s: image wiped and class pin reset", who, id.c_str());
+            return sendReply(fd, "OK"), void();
+        }
         const bool gone = ::unlink(publisherPath(uint32_t(who), id).c_str()) == 0;
         if (gone) logf("uid %lu: %s: publisher forgotten", who, id.c_str());
         return sendReply(fd, gone ? "OK" : "ERR no publisher is kept for it"), void();
     }
-    if (verb == "OPEN" || verb == "LIST" || verb == "CLOSE") {
+    if (verb == "OPEN" || verb == "LIST" || verb == "CLOSE" || verb == "KV-KEY") {
         const Role role = roleOf(peer, line(1));
         if (role == Role::None) return sendReply(fd, "ERR only the system's own apps may open app storage (if this is one, start it again)"), void();
+        // The interface runs plugins' shell parts, which save values but have no files.
+        if (role == Role::Interface && verb != "KV-KEY") return sendReply(fd, "ERR the interface has no app's files"), void();
+        const bool plugin = role == Role::App || role == Role::Interface;  // asks for a package: whose it is counts
         if (verb == "LIST") {
             std::string out = "OK";
             for (const auto &id : imagesOf(uid)) out += " " + id;
@@ -634,18 +669,51 @@ void serve(int fd) {
         }
         if (!validAppId(arg)) return sendReply(fd, "ERR bad app id"), void();
         const std::string &key = line(2);
-        if (role == Role::App)
+        if (plugin)
             if (const std::string no = publisherRefuses(uid, arg, key); !no.empty()) return sendReply(fd, "ERR " + no), void();
+        if (verb == "KV-KEY") {
+            const std::string &cls = line(3);
+            if (cls != "confined" && cls != "connected") return sendReply(fd, "ERR bad plugin class"), void();
+            if (plugin)
+                if (const std::string no = classRefuses(uid, arg, cls); !no.empty()) return sendReply(fd, "ERR " + no), void();
+            if (!p.unlocked || !p.key) return sendReply(fd, "ERR locked: sign in with your password, or unlock"), void();
+            st::Master kv{};
+            if (!st::kvKey(*p.key, cls, arg, kv)) return sendReply(fd, "ERR can't derive KV key"), void();
+            // From the first key on, as from the first OPEN, the id is this publisher's and of this class.
+            if (plugin && !key.empty() && !writeAtomic(publisherPath(uid, arg), key)) {
+                st::wipe(kv.data(), kv.size());
+                return sendReply(fd, "ERR can't keep its publisher"), void();
+            }
+            if (plugin && ::access(classPath(uid, arg).c_str(), F_OK) != 0 && !writeAtomic(classPath(uid, arg), cls)) {
+                st::wipe(kv.data(), kv.size());
+                return sendReply(fd, "ERR can't keep its class"), void();
+            }
+            static const char *hex = "0123456789abcdef";
+            std::string out = "OK ";
+            out.reserve(3 + 64);
+            for (uint8_t b : kv) out.push_back(hex[b >> 4]), out.push_back(hex[b & 15]);
+            st::wipe(kv.data(), kv.size());
+            const bool sent = sendReply(fd, out);
+            st::wipe(out);
+            (void)sent;
+            return;
+        }
         if (verb == "CLOSE") {
             closeImage(p, arg);
             return sendReply(fd, "OK"), void();
         }
+        if (role == Role::App)
+            if (const std::string no = classRefuses(uid, arg, "connected"); !no.empty()) return sendReply(fd, "ERR " + no), void();
         std::string why;
         const int dir = openImage(p, arg, why);
         if (dir < 0) return sendReply(fd, "ERR " + why), void();
         if (role == Role::App && !key.empty() && !writeAtomic(publisherPath(uid, arg), key)) {
             ::close(dir);
             return sendReply(fd, "ERR can't keep its publisher"), void();
+        }
+        if (role == Role::App && ::access(classPath(uid, arg).c_str(), F_OK) != 0 && !writeAtomic(classPath(uid, arg), "connected")) {
+            ::close(dir);
+            return sendReply(fd, "ERR can't keep its class"), void();
         }
         sendReply(fd, "OK", dir);
         ::close(dir);
@@ -734,14 +802,10 @@ int main(int argc, char **argv) {
         return 1;
     }
     logf("ready");
-    while (!stopping) {
-        pollfd pf{lfd, POLLIN, 0};
-        if (::poll(&pf, 1, -1) <= 0) continue;
-        const int c = ::accept4(lfd, nullptr, nullptr, SOCK_CLOEXEC);
-        if (c < 0) continue;
-        serve(c);
-        ::close(c);
-    }
+    serve::Limits limits;
+    limits.maxBytes = kMaxRequest;
+    limits.untilEof = true;
+    serve::loop(lfd, stopping, limits, [](uid_t) { return true; }, handleRequest, [] {});
     for (auto &[uid, p] : people) lock(p);  // shutdown: everything trimmed, unmounted, closed
     logf("stopped");
     return 0;

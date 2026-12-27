@@ -1,12 +1,13 @@
-// stillwater-storage-pass: starts one of the two programs that may open app storage, with a pass
+// stillwater-storage-pass: starts one of the programs that may ask for app storage, with a pass
 // that proves it to stillwater-storaged (docs/storage.md "Who can reach a space").
 //
-//   stillwater-storage-pass app|files [arguments...]
+//   stillwater-storage-pass app|files|interface [arguments...]
 //
 // Installed root:stillwater-storage, mode 2755 (stillwater-system-setup activate storage). Nobody is
 // in that group, so a connection that carries it can only come from this program: that is how the
 // daemon knows who asks. stillwater-app and stillwater-files-neo run it first thing (becomeTrusted in
-// libs/plugins/plugins/storage_client.cpp); anyone else may too, and gets the same genuine program:
+// libs/plugins/plugins/storage_client.cpp); so does stillwater-interface (plugin/split/process.cpp), which gets plugins'
+// keys for saved values only; anyone else may too, and gets the same genuine program:
 //
 //   1. It asks the daemon for a pass, good for this process (pid and start time) and role only.
 //   2. It gives the group up for good.
@@ -37,7 +38,8 @@ namespace {
 std::string ask(const std::string &role) {
     const int fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
     if (fd < 0) return {};
-    timeval tv{10, 0};  // it answers one request at a time: an image being made takes a few seconds
+    // It answers one request at a time: an image being made takes a few seconds. The desktop doesn't wait for that.
+    timeval tv{role == "interface" ? 1 : 10, 0};
     ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
     ::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
     sockaddr_un a{};
@@ -86,9 +88,10 @@ void cleanEnvironment() {
 
 int main(int argc, char **argv) {
     const std::string role = argc > 1 ? argv[1] : "";
-    const char *program = role == "app" ? STILLWATER_BINDIR "/stillwater-app" : role == "files" ? STILLWATER_BINDIR "/stillwater-files-neo" : nullptr;
+    const char *program = role == "app" ? STILLWATER_BINDIR "/stillwater-app" : role == "files" ? STILLWATER_BINDIR "/stillwater-files-neo"
+                          : role == "interface" ? STILLWATER_BINDIR "/stillwater-interface" : nullptr;
     if (!program) {
-        std::fputs("usage: stillwater-storage-pass app|files [arguments...]\n", stderr);
+        std::fputs("usage: stillwater-storage-pass app|files|interface [arguments...]\n", stderr);
         return 2;
     }
     for (int fd; (fd = ::open("/dev/null", O_RDWR)) >= 0;)  // 0-2 open: nothing of ours lands there

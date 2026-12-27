@@ -6,7 +6,7 @@
 // app, the palette's settings and the old shell alike) and the wallpaper in effect (the dark one
 // in dark mode, when set). From them, util/material_palette.cpp (the shell's generator, shared
 // with the Settings app) makes both schemes, and:
-//   - ~/.config/myshell/app_theme.json gets `schemes`, the active `scheme`, `isDarkMode`,
+//   - ~/.config/stillwater/app_theme.json gets `schemes`, the active `scheme`, `isDarkMode`,
 //     `frameFocusedColor` (its primary) and `wallpaperSeedColor`; every other key is left as
 //     it is, and the file is written only when one of these changed. A file that isn't there
 //     yet is made. The plugin's Skia UI (ui/bar_theme.cpp), the SDK apps and settingsd read it.
@@ -16,6 +16,7 @@
 // Run with appearanceApply: at load, when the conf changes, on a light/dark flip. The shell is
 // told (EVENT:SHELL_FLAG skia_theme 1) so it leaves all of this alone.
 #include "interface.hpp"
+#include "ui/picture.hpp"
 #include "util/account.hpp"
 #include "util/config.hpp"
 #include "util/json.hpp"
@@ -23,10 +24,6 @@
 #include "util/qsettings_ini.hpp"
 
 #ifdef MYSHELL_HAVE_SKIA
-#include "include/codec/SkCodec.h"
-#include "include/codec/SkJpegDecoder.h"
-#include "include/codec/SkPngDecoder.h"
-#include "include/codec/SkWebpDecoder.h"
 #include "include/core/SkBitmap.h"
 #include "include/core/SkCanvas.h"
 #include "include/core/SkData.h"
@@ -117,31 +114,15 @@ std::string wallKey(const std::string &path) {
 // 128 px a side as the shell's seedFromImage does. Empty when it can't be read or is grey.
 std::string decodeSeed(const std::string &path) {
 #ifdef MYSHELL_HAVE_SKIA
-    sk_sp<SkData> data = SkData::MakeFromFileName(path.c_str());
-    if (!data || data->size() < 8) return {};
-    SkCodec::Result r;
-    std::unique_ptr<SkCodec> codec;
-    if (SkPngDecoder::IsPng(data->data(), data->size())) codec = SkPngDecoder::Decode(data, &r);
-    else if (SkJpegDecoder::IsJpeg(data->data(), data->size())) codec = SkJpegDecoder::Decode(data, &r);
-    else if (SkWebpDecoder::IsWebp(data->data(), data->size())) codec = SkWebpDecoder::Decode(data, &r);
-    if (!codec) return {};
-    const SkISize full = codec->dimensions();
-    if (full.isEmpty()) return {};
-    const float scale = std::min(1.f, 256.f / float(std::max(full.width(), full.height())));
-    const SkISize dims = codec->getScaledDimensions(scale);
-    SkBitmap src;
-    if (!src.tryAllocPixels(SkImageInfo::MakeN32(dims.width(), dims.height(), kUnpremul_SkAlphaType))) return {};
-    if (codec->getPixels(src.info(), src.getPixels(), src.rowBytes()) != SkCodec::kSuccess) {
-        // A truncated file still gives its decoded rows; anything else is no picture.
-        if (codec->getPixels(src.info(), src.getPixels(), src.rowBytes()) != SkCodec::kIncompleteInput) return {};
-    }
+    const sk_sp<SkImage> src = ui::picture::ofFile(path, {.most = 256, .needed = true});
+    if (!src) return {};
     constexpr int kSide = 128;
     SkBitmap small;
     if (!small.tryAllocN32Pixels(kSide, kSide)) return {};
     small.eraseColor(SK_ColorTRANSPARENT);
     {
         SkCanvas canvas(small);
-        canvas.drawImageRect(src.asImage(), SkRect::MakeWH(kSide, kSide), SkSamplingOptions(SkFilterMode::kNearest), nullptr);
+        canvas.drawImageRect(src, SkRect::MakeWH(kSide, kSide), SkSamplingOptions(SkFilterMode::kNearest), nullptr);
     }
     // N32 is BGRA in memory on little-endian: each pixel reads as 0xAARRGGBB.
     return pal::seedFromPixels(static_cast<const uint32_t *>(small.getPixels()), kSide, kSide, int(small.rowBytesAsPixels()));

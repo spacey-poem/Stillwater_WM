@@ -1,0 +1,13 @@
+{
+  "id": "dev.stillwater.doc-cards",
+  "name": "Document Cards",
+  "version": "0.1.0",
+  "sdk": "^1.0",
+  "author": "Stillwater",
+  "description": "Sandboxed pure-Rust metadata cards for PDF, Office/ODF, Markdown, and text/code documents running lazily on a worker thread. Preview, rendering, and editing stay in the native document page.",
+  "icon": "description",
+  "enabledByDefault": true,
+  "parts": { "archive": "doc-cards.wasm" },
+  "memoryMiB": 64,
+  "callMs": 15000
+}

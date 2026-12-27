@@ -18,18 +18,20 @@
 
 namespace stillwater::ui::kit {
 
-namespace {
-SkFont skFont(Ui &ui, Font f) {
-    SkFont font(ui.gpu().ui(f.weight), f.size);
+SkFont skFont(Gpu &gpu, Font f, bool smooth) {
+    SkFont font(gpu.ui(f.weight), f.size);
     font.setSubpixel(true);
     // Text over glass is grayscale (LCD coverage needs the final background,
     // which the compositor blends later). Slight hinting snaps stems to the
     // pixel rows only, so small sizes stay crisp where baselines are snapped.
-    font.setHinting(ui.smoothText() ? SkFontHinting::kNone : SkFontHinting::kSlight);
-    font.setLinearMetrics(ui.smoothText());
+    font.setHinting(smooth ? SkFontHinting::kNone : SkFontHinting::kSlight);
+    font.setLinearMetrics(smooth);
     font.setEdging(SkFont::Edging::kAntiAlias);
     return font;
 }
+
+namespace {
+SkFont skFont(Ui &ui, Font f) { return kit::skFont(ui.gpu(), f, ui.smoothText()); }
 }  // namespace
 
 SkMatrix deviceMatrix(Ui &ui) {
@@ -94,6 +96,7 @@ void text(Ui &ui, const std::string &s, float x, float baseline, Font f, Rgba co
         x -= align == Align::Center ? shaped.advance / 2.f : shaped.advance;
     }
     ui.canvas()->drawTextBlob(shaped.blob, x, snapY(ui, baseline), paintOf(color));
+    if (ui.access() && color.a > 0.05f) ui.noteText(s, x, baseline, shaped.advance, f.size);
 }
 
 float lineHeight(Ui &ui, Font f) {
@@ -118,7 +121,10 @@ void label(Ui &ui, const std::string &s, Box b, Font f, Rgba color, Align align)
 
 std::string elided(Ui &ui, const std::string &s, Font f, float maxW) {
     const SkFont font = skFont(ui, f);
-    return ui.gpu().elide(s, font, maxW);
+    if (!ui.access()) return ui.gpu().elide(s, font, maxW);
+    std::string cut = ui.gpu().elide(s, font, maxW);
+    ui.noteCut(cut, s);
+    return cut;
 }
 
 std::vector<std::string> wrap(Ui &ui, const std::string &s, Font f, float maxW, int maxLines) {
@@ -136,6 +142,7 @@ float lines(Ui &ui, const std::vector<std::string> &ls, float x, float firstBase
 
 void glyph(Ui &ui, const std::string &name, float cx, float cy, float size, Rgba color, float fill, int weight, float rotation, float scale) {
     if (name.empty() || color.a <= 0.002f || scale <= 0.001f) return;
+    if (ui.access()) ui.noteGlyph(name, cx, cy, size);
     if (name.front() == '/') {
         // A picture instead of a glyph (a plugin package's own icon, resolved to a file by its
         // host): drawn in its own colours, fitted to the glyph's box, only the alpha taken.

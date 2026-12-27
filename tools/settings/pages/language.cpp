@@ -125,6 +125,7 @@ void App::languagePage(float x, float &y, float w) {
                 if (uis) detail += " · " + i18n::trn("settings.language.uiCatalogs", "{n} UI catalog", "{n} UI catalogs", int64_t(uis));
                 if (inputs) detail += " · " + i18n::trn("settings.language.inputSources", "{n} input", "{n} inputs", int64_t(inputs));
                 if (!p->manifest.imePart.empty()) detail += " · WASM IME";
+                if (plugins::hasCorrector(p->manifest)) detail += " · " + i18n::tr("settings.language.ownCorrector", "Own autocorrect");
                 listRow(ui_, "lang/pkgRow/" + p->manifest.id, {x + 4, yy, w - 8, 60},
                         {.icon = on ? "translate" : "extension_off",
                          .text = p->manifest.name.empty() ? p->manifest.id : p->manifest.name,

@@ -42,6 +42,7 @@ check() { if [ "$2" = "$3" ]; then pass "$1"; else fail "$1: got '$2', want '$3'
 has() { if grep -qF -- "$3" "$2"; then pass "$1"; else fail "$1: no '$3' in $(basename "$2")"; fi; }
 at() { "$M" msg pointer "$1" "$2" $3 >/dev/null; sleep "${4:-0.15}"; }
 rect() { "$M" msg plugin skiabar target "$1"; }
+popy() { local y; at $(mid $K); at $(mid $K) press; at $(mid $K) release 0.8; y=$("$M" msg plugin pkg popout | grep -oE 'at -?[0-9.]+,-?[0-9]+' | cut -d, -f2); at $(mid $K) press; at $(mid $K) release 0.8; echo "$y"; }
 mid() { rect "$1" | awk '{print int($1+$3/2), int($2+$4/2)}'; }
 active() { "$M" msg plugin windows | python3 -c 'import json,sys; print(json.load(sys.stdin)["active"])'; }
 newest() { "$M" msg windows | python3 -c 'import re,sys; print(max(map(int,re.findall(r"\"id\":\s*(\d+)",sys.stdin.read()) or [0])))'; }
@@ -92,11 +93,12 @@ SHOT=clip-own drag $((PX - 240)) 175 $((PX - 190)) 400 0.4
 at $((PX - 24)) 30; at $((PX - 24)) 30 press; at $((PX - 24)) 30 release 0.8   # closed
 echo "--- the popout"
 K=status:ext:dev.stillwater.hello/hello
-SHOT=zone drag $FX $FY $(mid $K) 1.4 $((PX - 160)) 166 0.4
+PY=$(popy)                                 # its top: it opens beside its icon, wherever that is
+SHOT=zone drag $FX $FY $(mid $K) 1.4 $((PX - 160)) $((PY + 65)) 0.4
 has "dropped on its drop-text region" <(hello) 'note="carried words"'
 shot popout
-SHOT=greeting drag $((PX - 250)) 131 $FX $FY 0.4; check "its drag-text region into a window" "$(drops "Hello!")" 1
-SHOT=field drag $((PX - 250)) 131 $((PX - 160)) 241 0.4; hello
+SHOT=greeting drag $((PX - 250)) $((PY + 30)) $FX $FY 0.4; check "its drag-text region into a window" "$(drops "Hello!")" 1
+SHOT=field drag $((PX - 250)) $((PY + 30)) $((PX - 160)) $((PY + 140)) 0.4; hello
 has "dropped in its field" <(hello) 'Hello!'
 has "  beside what was there" <(hello) 'carried words'
 at $FX $FY; at $FX $FY press; at $FX $FY release 0.8
@@ -104,24 +106,29 @@ echo "--- the app"
 "$M" msg plugin skiabar shortcut ext:dev.stillwater.scratchpad/scratchpad >/dev/null; sleep 6
 read -r x y w h < <("$M" msg plugin pip | awk '/sw.dev.stillwater.scratchpad/ { print $5, $6, $7, $8 }'); echo "scratchpad at $x $y $w $h"; shot app
 AX=$((x + w / 2)) AY=$((y + h / 2))
-pages() { cat "$HOME"/.local/share/stillwater/plugin-data/dev.stillwater.scratchpad/storage/* "${XDG_DATA_HOME:-/nowhere}"/stillwater/plugin-data/dev.stillwater.scratchpad/storage/* 2>/dev/null; }
-SHOT=app-drop drag $FX $FY $AX $AY 0.4; sleep 1; pages >"$T/pages.txt"; has "dropped in its text area" "$T/pages.txt" "carried words"; shot app-after
+SHOT=app-drop drag $FX $FY $AX $AY 0.4; sleep 1; shot app-after
 n=$(drops "carried words")
-# What came in is selected: a press on it drags it out.
+# What came in is selected: a press on it drags it out, so what lands in the window is what the text area had.
 TX=$((x + 12)) TY=$((y + 62))              # its first line; "carried words" is some 85 px long
-SHOT=app-drag drag $((TX + 40)) $TY $FX $FY 0.6; check "its selection into a window" "$(drops "carried words")" $((n + 1))
+SHOT=app-drag drag $((TX + 40)) $TY $FX $FY 0.6; check "dropped in its text area, and its selection into a window" "$(drops "carried words")" $((n + 1))
 tk() { "$M" msg testkey "$1" >/dev/null; sleep 0.15; }
 at $((TX + 300)) $TY; at $((TX + 300)) $TY press; at $((TX + 300)) $TY release 0.6   # the caret at the end
 tk 57; tk 30; tk 48; tk 46                 # " abc"
 for a in press release press release; do "$M" msg pointer $((TX + 100)) $TY $a >/dev/null; sleep 0.05; done; sleep 0.8; shot app-word
-SHOT=app-move drag $((TX + 100)) $TY $((TX + 4)) $TY 0.5; sleep 1; pages >"$T/pages.txt"; has "a selection moved within its area" "$T/pages.txt" "abccarried words"
-shot app-moved
+SHOT=app-move drag $((TX + 100)) $TY $((TX + 4)) $TY 0.5; sleep 1; shot app-moved
+out() { "$M" msg testkey 29 press >/dev/null; tk 30; "$M" msg testkey 29 release >/dev/null; sleep 0.3; drag $((TX + 40)) $TY $FX $FY 0.6; drops "abccarried words"; }   # all of it, into the window
+check "a selection moved within its area" "$(out)" 1
+# Saved: the app gone and started again has it. (What is on the disk is encrypted: STILLWATER_STORAGE_DIR holds the key here.)
+"$M" msg plugin pkg disable dev.stillwater.scratchpad >/dev/null; sleep 1.5; "$M" msg plugin pip | grep -q sw.dev.stillwater.scratchpad && echo "FAIL the app is still there"
+"$M" msg plugin pkg enable dev.stillwater.scratchpad >/dev/null; sleep 1; "$M" msg plugin skiabar shortcut ext:dev.stillwater.scratchpad/scratchpad >/dev/null; sleep 5
+at $((TX + 300)) $TY; at $((TX + 300)) $TY press; at $((TX + 300)) $TY release 0.6; shot app-again
+check "and it is there when the app starts again" "$(out)" 2
 touch "$T/finished"
 EOS
 chmod +x "$tmp/drive.sh"
 export MW="${MW:-1280}" MH="${MH:-800}"
-STILLWATER_PREINSTALLED_PLUGINS="$tmp/preinstalled" STILLWATER_APP_BIN="$app" \
-    "$root/scripts/headless-shell.sh" -n dragdrop -t "${SECONDS_RUN:-120}" -s true -C "$tmp/seed" -p "$plugin" -- "$tmp/drive.sh >$tmp/out.txt 2>&1" >"$tmp/log" 2>&1 || true
+STILLWATER_STORAGE_DIR="$tmp/app-storage" STILLWATER_PREINSTALLED_PLUGINS="$tmp/preinstalled" STILLWATER_APP_BIN="$app" \
+    "$root/scripts/headless-shell.sh" -n dragdrop -t "${SECONDS_RUN:-140}" -s true -C "$tmp/seed" -p "$plugin" -- "$tmp/drive.sh >$tmp/out.txt 2>&1" >"$tmp/log" 2>&1 || true
 cp "$tmp"/*.txt "$tmp"/*.png /tmp/msc-dragdrop/ 2>/dev/null || true
 cat "$tmp/out.txt"
 [ -e "$tmp/finished" ] || echo "FAIL the script didn't finish (see /tmp/msc-dragdrop/core.log)"

@@ -370,7 +370,10 @@ bool DesktopApps::launch(const std::string &desktopPathOrId, const std::string &
 
 bool DesktopApps::launch(const std::string &desktopPathOrId, const std::vector<std::string> &filePaths) {
     if (desktopPathOrId.empty() || filePaths.empty()) return false;
+    return spawnDetached(launchCommand(desktopPathOrId, filePaths));
+}
 
+std::vector<std::string> DesktopApps::launchCommand(const std::string &desktopPathOrId, const std::vector<std::string> &filePaths) {
     // gio launch, else gtk-launch (by the desktop id); detached, so no child is left to reap
     std::vector<std::string> argv;
     if (!findExecutable("gio").empty()) {
@@ -382,7 +385,7 @@ bool DesktopApps::launch(const std::string &desktopPathOrId, const std::vector<s
         argv = {"gtk-launch", id};
     }
     argv.insert(argv.end(), filePaths.begin(), filePaths.end());
-    return spawnDetached(argv);
+    return argv;
 }
 
 }  // namespace files

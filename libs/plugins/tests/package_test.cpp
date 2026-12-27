@@ -1,7 +1,10 @@
 // libs/plugins: manifest parsing, discovery, the enabled list, settings files.
+#include "plugins/downloads.hpp"
+#include "plugins/fetch.hpp"
 #include "plugins/image.hpp"
 #include "plugins/signature.hpp"
 #include "plugins/lang_config.hpp"
+#include "plugins/feeds.hpp"
 #include "plugins/package.hpp"
 #include "util/i18n.hpp"
 
@@ -31,7 +34,7 @@ static const char *kManifest = R"({
   "version": "1.2.0",
   "sdk": "^1.0",
   "parts": { "shell": "shell.wasm" },
-  "permissions": ["wm.read", "wm.manage", "notify", "root"],
+  "permissions": ["wm.read", "wm.manage", "root"],
   "events": ["windows", "focus"],
   "contributes": {
     "barWidgets": [ { "id": "timer", "title": "Focus timer", "icon": "assets/timer.svg",
@@ -50,12 +53,51 @@ static const char *kManifest = R"({
   ]
 })";
 
+// A package's icon and square picture: shapes the host draws, so nothing but what it can draw gets through.
+static void testPreview() {
+    Manifest m;
+    std::string err;
+    const auto parse = [&](const std::string &rest) {
+        return parseManifest(R"({"id":"dev.example.x","parts":{"shell":"shell.wasm"},)" + rest + "}", m, err);
+    };
+    CHECK(parse(R"("icon":"waves","preview":[
+        {"box":[0,0,100,100],"fill":["primaryContainer","tertiaryContainer"]},
+        {"box":[10,70,80,20],"fill":"surface","opacity":0.5,"round":"full"},
+        {"box":[10,70,80,20],"fill":"onPrimary","round":9},
+        {"circle":[50,40,10],"fill":"primary","stroke":2},
+        {"path":"M0 50 Q25 40 50 50T100 50V100H0Z","fill":"tertiary"},
+        {"icon":"wifi","at":[50,50,20]}])"));
+    CHECK(m.warnings.empty());
+    CHECK(m.icon == "waves");
+    CHECK(m.preview.size() == 6);
+    if (m.preview.size() == 6) {
+        CHECK(m.preview[0].fillTo == "tertiaryContainer" && m.preview[0].round == 1);
+        CHECK(m.preview[1].round < 0 && m.preview[1].opacity == 0.5f);
+        CHECK(m.preview[2].round == 3);
+        CHECK(m.preview[3].at[0] == 40 && m.preview[3].at[2] == 20 && m.preview[3].round < 0 && m.preview[3].stroke == 2);
+        CHECK(m.preview[4].kind == PreviewShape::Path);
+        CHECK(m.preview[5].kind == PreviewShape::Icon && m.preview[5].text == "wifi" && m.preview[5].fill == "onSurface");
+    }
+    // Each of these is left out, and said to be; the package still loads.
+    CHECK(parse(R"j("icon":"../x","preview":[
+        {"box":[0,0,100],"fill":"primary"}, {"box":[0,0,0,10]}, {"box":[0,0,1e9,10]}, {"circle":[1,2,-3]},
+        {"path":"M0 0 url(x)"}, {"path":""}, {"icon":"/etc/passwd","at":[1,1,1]}, {"icon":"wifi"},
+        {"box":[0,0,9,9],"fill":"#ff0000"}, {"box":[0,0,9,9],"fill":["primary","red"]}, {"fill":"primary"}, 7])j"));
+    CHECK(m.icon.empty());
+    CHECK(m.preview.empty());
+    CHECK(m.warnings.size() == 13);
+    std::string many = "\"preview\":[";
+    for (int i = 0; i < 60; ++i) many += std::string(i ? "," : "") + R"({"box":[0,0,9,9]})";
+    CHECK(parse(many + "]"));
+    CHECK(m.preview.size() == 48 && m.warnings.size() == 1);
+}
+
 static void testManifest() {
     Manifest m;
     std::string err;
     CHECK(parseManifest(kManifest, m, err));
     CHECK(m.id == "dev.example.focus-timer");
-    CHECK(m.permissions == (PermWmRead | PermWmManage | PermNotify));
+    CHECK(m.permissions == (PermWmRead | PermWmManage));
     CHECK(m.events == (EventWindows | EventFocus));
     CHECK(m.barWidgets.size() == 1 && m.barWidgets[0].icon == "assets/timer.svg");
     CHECK(m.desktopWidgets.size() == 1 && m.desktopWidgets[0].cellsW == 3);
@@ -78,8 +120,208 @@ static void testManifest() {
     CHECK(!validPackageId("A.b"));
 }
 
+// Connected and confined packages (docs/plugins.md): the desktop or a way out, never both.
+static void testClasses() {
+    auto pkg = [](const std::string &rest) {
+        Package p;
+        CHECK(parseManifest(R"({"id": "dev.example.class", )" + rest + "}", p.manifest, p.error));
+        return p;
+    };
+    const std::string shell = R"("parts": {"shell": "shell.wasm"}, )";
+    CHECK(permFromName("wm.read") == PermWmRead && permFromName("desktop.read") == PermWmRead);
+    CHECK(permNames(PermWmRead) == std::vector<std::string>{"desktop.read"});
+    // Confined, any shell contribution; window management goes with it.
+    Package c = pkg(shell + R"("permissions": ["desktop.read", "wm.manage", "wm.rules"])");
+    CHECK(classConflict(c.manifest).empty() && confined(c));
+    c.system = true;
+    CHECK(!confined(c));  // the system's are neither
+    // Asking for neither side, or for ways out only: not confined, no conflict.
+    for (const char *perms : {"[]", R"(["wm.rules"])", R"(["net", "notify", "launch", "files", "media", "mounts"])"}) {
+        const Package p = pkg(shell + "\"permissions\": " + perms);
+        CHECK(classConflict(p.manifest).empty() && !confined(p));
+    }
+    // Every way out beside an observing scope, by either name.
+    for (const char *exit : {"notify", "launch", "files", "net", "media", "mounts"})
+        for (const char *sees : {"desktop.read", "wm.read"}) {
+            const Package p = pkg(shell + "\"permissions\": [\"" + sees + "\", \"" + exit + "\"]");
+            const std::string why = classConflict(p.manifest);
+            CHECK(why.find("desktop.read") != std::string::npos && why.find(exit) != std::string::npos && !confined(p));
+        }
+    // A settings part is kept in by Settings (no open-url, no notifications there): no way out.
+    CHECK(confined(pkg(R"("parts": {"shell": "shell.wasm", "settings": "s.wasm"}, "permissions": ["desktop.read"])")));
+    for (const char *part : {"app", "files", "ime"})
+        CHECK(!classConflict(pkg("\"parts\": {\"shell\": \"shell.wasm\", \"" + std::string(part) + "\": \"x.wasm\"}, \"permissions\": [\"desktop.read\"]").manifest).empty());
+    CHECK(!classConflict(pkg(shell + R"("permissions": ["desktop.read"], "contributes": {"barWidgets": [{"id": "w", "shareWithBars": true}]})").manifest).empty());
+    CHECK(classConflict(pkg(shell + R"("contributes": {"barWidgets": [{"id": "w", "shareWithBars": true}]})").manifest).empty());
+    // No install path takes one.
+    std::string why;
+    CHECK(image::claim(pkg(shell + R"("permissions": ["desktop.read", "net"])").manifest, "", why) == image::Claim::Refused && !why.empty());
+    // Class pinning and transition detection (confined <-> connected).
+    const Package pConf = pkg(shell + R"("permissions": ["desktop.read"])");
+    const Package pConn = pkg(shell + R"("permissions": ["net"])");
+    CHECK(packageClass(pConf.manifest, false) == "confined");
+    CHECK(packageClass(pConn.manifest, false) == "connected");
+    CHECK(packageClass(pConf.manifest, true).empty());
+    EnabledList el;
+    el.setPluginClass(pConf.manifest.id, "confined");
+    CHECK(el.pluginClass(pConf.manifest.id) == "confined");
+    CHECK(!el.classChanged(pConf));
+    CHECK(el.classChanged(pConn));
+    el.disable(pConf.manifest.id);
+    CHECK(el.pluginClass(pConf.manifest.id) == "confined");  // preserved across disable
+    CHECK(el.classChanged(pConn));
+    CHECK(el.forgetPluginClass(pConf.manifest.id));
+    CHECK(!el.classChanged(pConn));
+}
+
+// Lock screens (docs/plugins.md): always confined, whatever they ask, and nothing else in the package.
+static void testLockScreens() {
+    auto pkg = [](const std::string &rest) {
+        Package p;
+        CHECK(parseManifest(R"({"id": "dev.example.lock", "contributes": {"lockScreens": [{"id": "clock", "title": "Clock"}, {"id": "clock"}]}, )" + rest + "}", p.manifest, p.error));
+        return p;
+    };
+    Package p = pkg(R"("parts": {"lock": "lock.wasm"})");
+    CHECK(p.manifest.lockScreens.size() == 1 && p.manifest.warnings.size() == 1 && confined(p));
+    p = pkg(R"("parts": {"lock": "lock.wasm"}, "permissions": ["desktop.read", "media.read", "system.read", "system.control", "apps.read", "apps.control"])");
+    CHECK(confined(p));
+    for (const char *exit : {"notify", "launch", "files", "net", "media", "mounts"}) {
+        p = pkg("\"parts\": {\"lock\": \"lock.wasm\"}, \"permissions\": [\"" + std::string(exit) + "\"]");
+        CHECK(classConflict(p.manifest).find(exit) != std::string::npos && !confined(p));
+    }
+    for (const char *part : {"app", "files", "ime", "settings", "shell"}) {
+        p = pkg("\"parts\": {\"lock\": \"lock.wasm\", \"" + std::string(part) + "\": \"x.wasm\"}");
+        CHECK(!classConflict(p.manifest).empty() && !confined(p));
+    }
+    // WASM IME packages are likewise confined and cannot hold exits or other code parts.
+    {
+        auto imePkg = [](const std::string &rest) {
+            Package ip;
+            CHECK(parseManifest(R"({"id": "dev.example.ime", "parts": {"ime": "ime.wasm"}, "contributes": {"languages": [{"locale": "ja_JP", "inputs": [{"id": "ja", "ime": {"kind": "wasm", "part": "ime.wasm"}}]}]})" + (rest.empty() ? "" : ", " + rest) + "}", ip.manifest, ip.error));
+            return ip;
+        };
+        Package ip = imePkg("");
+        CHECK(hasImePart(ip.manifest) && classConflict(ip.manifest).empty() && confined(ip));
+        CHECK(packageClass(ip.manifest, false) == "confined");
+        for (const char *exit : {"notify", "launch", "files", "net", "media", "mounts"}) {
+            ip = imePkg("\"permissions\": [\"" + std::string(exit) + "\"]");
+            CHECK(classConflict(ip.manifest).find(exit) != std::string::npos && !confined(ip));
+        }
+        ip = imePkg(R"("permissions": ["desktop.read"])");
+        CHECK(classConflict(ip.manifest).find("desktop.read") != std::string::npos && !confined(ip));
+        ip = imePkg(R"("publishes": ["weather"])");
+        CHECK(classConflict(ip.manifest).find("published feed") != std::string::npos && !confined(ip));
+    }
+    {
+        Package ip;
+        CHECK(parseManifest(R"({"id": "dev.example.ime2", "parts": {"ime": "ime.wasm", "app": "app.wasm"}})", ip.manifest, ip.error));
+        CHECK(!classConflict(ip.manifest).empty() && !confined(ip));
+        CHECK(parseManifest(R"({"id": "dev.example.ime3", "parts": {"ime": "ime.wasm", "shell": "shell.wasm"}})", ip.manifest, ip.error));
+        CHECK(!classConflict(ip.manifest).empty() && !confined(ip));
+        CHECK(parseManifest(R"({"id": "dev.example.ime4", "parts": {"ime": "ime.wasm", "settings": "s.wasm"}})", ip.manifest, ip.error));
+        CHECK(!classConflict(ip.manifest).empty() && !confined(ip));
+        CHECK(parseManifest(R"({"id": "dev.example.ime5", "parts": {"ime": "ime.wasm", "files": "f.wasm"}})", ip.manifest, ip.error));
+        CHECK(!classConflict(ip.manifest).empty() && !confined(ip));
+    }
+    // Non-WASM language packs stay normal (not confined).
+    {
+        Package lp;
+        CHECK(parseManifest(R"({"id": "dev.example.lang", "contributes": {"languages": [{"locale": "fr_FR", "inputs": [{"id": "fr", "ime": {"kind": "none"}}]}]}})", lp.manifest, lp.error));
+        CHECK(!hasImePart(lp.manifest) && classConflict(lp.manifest).empty() && !confined(lp));
+    }
+    Manifest m;
+    std::string err;
+    CHECK(!parseManifest(R"({"id": "dev.example.lock", "parts": {"lock": "lock.wasm"}})", m, err));
+    CHECK(!parseManifest(R"({"id": "dev.example.lock", "contributes": {"lockScreens": [{"id": "clock"}]}})", m, err));
+    // What it may ask of the system, and with what.
+    CHECK(lockActionAllowed(0, "submit") && lockActionAllowed(0, "reveal") && !lockActionAllowed(0, "suspend"));
+    CHECK(lockActionAllowed(PermSystemControl, "restart") && lockActionAllowed(PermSystemControl, "switch-user") && !lockActionAllowed(0, "switch-user") && !lockActionAllowed(PermSystemControl, "next") && lockActionAllowed(PermSystemControl | PermMediaRead, "next"));
+    CHECK(lockActionAllowed(PermWmRead | PermAppsControl, "close-all") && !lockActionAllowed(PermWmRead, "close-app") && lockActionAllowed(PermWmRead, "unlock"));
+    for (const char *no : {"", "launch", "wifi", "volume", "settings", "open-url", "UNLOCK"}) CHECK(!lockActionAllowed(~0u, no));
+    // The choice.
+    CHECK(lockChoice() == LockChoice{});
+    CHECK(setLockChoice({"dev.example.lock", "clock"}) && (lockChoice() == LockChoice{"dev.example.lock", "clock"}));
+    CHECK(!setLockChoice({"../x", "clock"}) && lockChoice().screen == "clock");
+    CHECK(setLockChoice({}) && lockChoice() == LockChoice{} && setLockChoice({}));
+}
+
+// Feeds: the kinds a manifest may list, and what a weather snapshot must hold.
+static void testFeeds() {
+    Manifest m;
+    std::string err, why, note;
+    CHECK(parseManifest(R"({"id": "dev.example.sky", "parts": {"shell": "shell.wasm"}, "permissions": ["net"],
+        "publishes": ["weather", "weather", "tides", "system", "Bad Kind", 3]})", m, err));
+    CHECK((m.publishes == std::vector<std::string>{"weather", "tides"}) && m.warnings.size() == 3);
+    CHECK(classConflict(m).empty());
+    m.permissions = PermFeedsRead;  // a reader can't publish
+    CHECK(classConflict(m).find("a published feed") != std::string::npos);
+    m.publishes.clear();
+    CHECK(classConflict(m).empty());
+    m.permissions |= PermNet;
+    CHECK(classConflict(m).find("feeds.read") != std::string::npos);
+
+    const FeedData ok = {{"condition", "rain"}, {"temperature", "-3.5"}, {"humidity", "80"}, {"place", "Zürich"}};
+    FeedData out;
+    CHECK(checkFeed("weather", ok, out, why, note) && out == ok && note.empty());
+    CHECK(checkFeed("weather", {{"condition", "rain"}, {"temperature", "1"}, {"humidity", "101"}, {"x", "y"}, {"night", "yes"}, {"place", "a\nb"}, {"temperature", "2"}},
+                    out, why, note));
+    CHECK(out.size() == 2 && out[1].second == "1" && note == "humidity, x, night, place, temperature");
+    for (const char *t : {"", "warm", "1e400", "nan", "inf", "71", "3C", " 3"})
+        CHECK(!checkFeed("weather", {{"condition", "rain"}, {"temperature", t}}, out, why, note) && out.empty() && why.find("temperature") != std::string::npos);
+    CHECK(!checkFeed("weather", {{"temperature", "3"}, {"condition", "sideways"}}, out, why, note));
+    CHECK(checkFeed("tides", {{"level", "high"}}, out, why, note) && out.size() == 1);  // no schema: as it is
+}
+
+// "background" (docs/plugins.md "Background apps"), and the file an app part publishes feeds into.
+static void testBackground() {
+    auto parse = [](const std::string &rest, Manifest &m) {
+        std::string err;
+        m = {};
+        return parseManifest(R"({"id": "dev.example.sky", "parts": {"app": "app.wasm"}, "permissions": ["net", "background"], "publishes": ["weather", "tides"], )" + rest + "}", m, err);
+    };
+    Manifest m;
+    CHECK(parse(R"("background": {"run": "always"})", m) && m.background && m.background->always && m.warnings.empty() && classConflict(m).empty());
+    CHECK(parse(R"("background": {"run": "interval"})", m) && m.background && !m.background->always && m.background->everyMinutes == 30);
+    CHECK(backgroundLine(m.background) == "Every 30 minutes, for 2 minutes at most, with no window open");
+    CHECK(parse(R"("background": {"run": "interval", "everyMinutes": 1})", m) && m.background->everyMinutes == 5);
+    CHECK(parse(R"("background": {"run": "interval", "everyMinutes": 1e9})", m) && m.background->everyMinutes == 1440);
+    CHECK(backgroundLine(m.background).rfind("Every 24 hours", 0) == 0 && backgroundLine(std::nullopt).empty());
+    CHECK(parse(R"("background": {"run": "sometimes"})", m) && !m.background && m.warnings.size() == 1);
+    std::string err;
+    m = {};
+    CHECK(parseManifest(R"({"id": "dev.example.sky", "parts": {"shell": "shell.wasm"}, "background": {"run": "always"}})", m, err) && !m.background && m.warnings.size() == 1);
+    m = {};
+    CHECK(parseManifest(R"({"id": "dev.example.sky", "parts": {"app": "app.wasm"}, "background": {"run": "always"}})", m, err) && m.background && m.warnings.size() == 1);
+
+    const FeedData sun = {{"condition", "clear"}, {"temperature", "21"}, {"place", "a \"b\" ü"}};
+    const std::vector<std::string> both = {"weather", "tides"};
+    FeedMap f;
+    f["weather"] = {1700000000, sun};
+    f["tides"] = {5, {{"level", "high"}}};
+    CHECK(readAppFeeds("dev.example.sky", both).empty());
+    CHECK(writeAppFeeds("dev.example.sky", f) && !writeAppFeeds("../up", f) && appFeedsPath("../up").empty());
+    FeedMap r = readAppFeeds("dev.example.sky", both);
+    CHECK(r.size() == 2 && r["weather"].data == sun && r["weather"].published == 1700000000);
+    CHECK(readAppFeeds("dev.example.sky", {"tides"}).size() == 1);  // only what the manifest lists
+    f["weather"].data[0].second = "sideways";  // another program's file: checked again when read
+    CHECK(writeAppFeeds("dev.example.sky", f) && readAppFeeds("dev.example.sky", both).size() == 1);
+    CHECK(writeFileAtomic(appFeedsPath("dev.example.sky"), "{\"feeds\": [1, {\"kind\": 3, \"data\": [[1]]}, ") && readAppFeeds("dev.example.sky", both).empty());
+    CHECK(writeAppFeeds("dev.example.sky", {}) && !fs::exists(appFeedsPath("dev.example.sky")));
+}
+
 // Apps: a package whose bar button opens an app needs no shell.wasm.
 static void testApps() {
+    {
+        std::string err;
+        Manifest m;
+        auto parse = [&](const char *layer) {
+            m = {};
+            return parseManifest(std::string(R"({"id": "dev.example.film", "parts": {"app": "app.wasm"}, "contributes": {"apps": [{"id": "film", "windows": [{"id": "main", "layer": ")") + layer + R"("}]}]}})", m, err);
+        };
+        CHECK(parse("video") && videoWindow(m.apps) && videoWindow(m.apps)->id == "main" && m.warnings.empty());
+        CHECK(parse("pip") && !videoWindow(m.apps) && m.warnings.empty());
+        CHECK(parse("top") && !videoWindow(m.apps) && m.warnings.size() == 1);
+    }
     Manifest m;
     std::string err;
     CHECK(parseManifest(R"({"id": "dev.example.pad", "parts": {"app": "app.wasm"},
@@ -121,6 +363,66 @@ static void testSealedBar(const fs::path &root) {
     const auto &h = m.barStyles[0].hints;
     CHECK(m.barStyles[0].sealed && h.iconSize == 48 && h.spacing == 6 && h.radius == 0 && h.padding < 0 && h.indicator == "dot");
     CHECK(!m.barStyles[1].sealed && m.barStyles[2].sealed && m.barStyles[2].hints.iconSize < 0);
+    Manifest draws;  // drawing the content needs the layout
+    CHECK(parseManifest(R"({"id": "dev.example.draws", "parts": {"shell": "shell.wasm"}, "permissions": ["desktop.read"],
+        "contributes": {"barStyles": [{"id": "a", "sealed": {"layout": true, "drawsContent": true, "mediaButtons": true}},
+                                      {"id": "b", "sealed": {"drawsContent": true, "mediaButtons": true}}]}})", draws, err));
+    CHECK(draws.barStyles[0].hints.drawsContent && !draws.barStyles[1].hints.drawsContent);
+    CHECK(draws.barStyles[0].hints.mediaButtons && !draws.barStyles[1].hints.mediaButtons);
+    // Room for icons to grow into only beside a strip; settings only if they are switches or numbers with a range.
+    Manifest grows;
+    CHECK(parseManifest(R"({"id": "dev.example.grows", "name": "G", "version": "1.0.0", "sdk": "^1.0", "parts": {"shell": "shell.wasm"},
+        "settings": [{"key": "size", "type": "integer", "min": 0, "max": 100}, {"key": "free", "type": "integer"}, {"key": "on", "type": "boolean"}],
+        "contributes": {"barStyles": [
+            {"id": "a", "edge": "bottom", "sealed": {"layout": true, "strip": 30, "headroom": 400, "settings": ["size", "free", "gone", "on"]}},
+            {"id": "b", "edge": "bottom", "sealed": {"layout": true, "headroom": 40}}]}})", grows, err));
+    CHECK(grows.barStyles[0].hints.headroom == 96 && grows.barStyles[1].hints.headroom == 0);
+    CHECK((grows.barStyles[0].hints.settings == std::vector<std::string>{"size", "on"}));
+    // A page the plugin draws about its bar: only with a part that draws it.
+    for (const bool part : {true, false}) {
+        Manifest own;
+        std::string why;
+        CHECK(parseManifest(std::string(R"({"id": "dev.example.own", "parts": {"shell": "shell.wasm")") + (part ? R"(, "settings": "settings.wasm")" : "") +
+                                R"(}, "contributes": {"barStyles": [{"id": "a", "settingsPage": "look"}, {"id": "b", "settingsPage": "../x"}]}})", own, why));
+        CHECK(own.barStyles.size() == 2 && own.barStyles[0].settingsPage == (part ? "look" : "") && own.barStyles[1].settingsPage.empty());
+        CHECK(own.warnings.size() == (part ? 1u : 2u));
+    }
+    // Popouts of its own: only from a bar that draws, with what each needs; the size is kept in bounds.
+    Manifest pops;
+    CHECK(parseManifest(R"({"id": "dev.example.pops", "parts": {"shell": "shell.wasm"},
+        "permissions": ["desktop.read", "system.read", "system.control", "calendar.read"],
+        "contributes": {"barStyles": [
+            {"id": "a", "sealed": {"layout": true, "drawsContent": true, "popouts": {
+                "control": {"width": 5000, "height": 10}, "calendar": {}, "media": {}, "lock": {}}}},
+            {"id": "b", "sealed": {"layout": true, "popouts": {"calendar": {}}}}]}})", pops, err));
+    const auto &own = pops.barStyles[0].hints.popouts;
+    CHECK(own.count("control") && own.at("control").first == 720 && own.at("control").second == 120);
+    CHECK(own.count("calendar") && !own.count("lock"));
+    CHECK(pops.barStyles[1].hints.popouts.empty() && !pops.warnings.empty());
+    CHECK(popoutNeeds("media") == (PermMediaRead | PermSystemControl) && !own.count("media"));
+    // The apps', the menus' and the notifications': each by its own permission; a menu's parts, for its height.
+    Manifest desk;
+    CHECK(parseManifest(R"({"id": "dev.example.desk", "parts": {"shell": "shell.wasm"},
+        "permissions": ["desktop.read", "system.control", "apps.read", "apps.control"],
+        "contributes": {"barStyles": [{"id": "a", "sealed": {"layout": true, "drawsContent": true, "popouts": {
+            "launcher": {}, "notifications": {}, "menu": {"width": 300, "height": 500, "header": 74, "strip": 900, "row": 2}}}}]}})", desk, err));
+    const auto &deskHints = desk.barStyles[0].hints;
+    CHECK(deskHints.popouts.count("launcher") && deskHints.popouts.count("menu") && !deskHints.popouts.count("notifications"));
+    CHECK(deskHints.menuHeader == 74 && deskHints.menuStrip == 200 && deskHints.menuRow == 24);
+    CHECK(systemPartNeeds("apps") == PermAppsRead && systemPartNeeds("menu") == PermAppsControl && systemPartNeeds("notifications") == PermNotesRead);
+    // Windows' flights: with the content drawn and the permission, kept to a sensible time; it confines too.
+    Manifest fly;
+    CHECK(parseManifest(R"({"id": "dev.example.fly", "parts": {"shell": "shell.wasm"}, "permissions": ["desktop.read", "windows.animate"],
+        "contributes": {"barStyles": [
+            {"id": "a", "sealed": {"layout": true, "drawsContent": true, "windowMotion": {"minimize": 9000}, "popoutMotion": {"open": 10, "close": 300}}},
+            {"id": "b", "sealed": {"layout": true, "windowMotion": {"minimize": 400}}}]}})", fly, err));
+    CHECK(fly.barStyles[0].hints.minimizeMs == 900 && fly.barStyles[0].hints.restoreMs == 0 && fly.barStyles[1].hints.minimizeMs == 0);
+    CHECK(fly.barStyles[0].hints.popoutOpenMs == 120 && fly.barStyles[0].hints.popoutCloseMs == 300 && fly.barStyles[1].hints.popoutOpenMs == 0);
+    CHECK(fly.warnings.size() == 1 && (fly.permissions & PermWindowsAnimate) && (kPermObserve & PermWindowsAnimate));
+    // The app's menus drawn by the bar: a permission of its own, and it confines.
+    CHECK(permFromName("menus.control") == PermMenusControl && (kPermObserve & PermMenusControl) && !(kPermExits & PermMenusControl));
+    CHECK(popoutNeeds("app-menu") == (PermMenusRead | PermMenusControl) && systemPartNeeds("app-menu") == PermMenusControl);
+    CHECK(permFromName("menus.read") == PermMenusRead && (kPermObserve & PermMenusRead) && !(kPermExits & PermMenusRead));
     // The icon pack: glyph names only; one picture or a light/dark pair.
     Manifest pack;
     CHECK(parseManifest(R"({"id": "dev.example.pack", "parts": {"shell": "shell.wasm"},
@@ -154,13 +456,17 @@ static void testFiles(const fs::path &root) {
     writeFileAtomic((pk / "dev.example.focus-timer/manifest.json").string(), kManifest);
     writeFileAtomic((pk / "dev.example.wrong/manifest.json").string(), kManifest);
     writeFileAtomic((pk / "dev.example.broken/manifest.json").string(), "{");
+    // One that asks for both sides is found, but can't run.
+    fs::create_directories(pk / "dev.example.both");
+    writeFileAtomic((pk / "dev.example.both/manifest.json").string(),
+                    R"({"id": "dev.example.both", "parts": {"shell": "shell.wasm"}, "permissions": ["desktop.read", "net"]})");
     const auto found = discover();
     int ok = 0, bad = 0;
     for (const auto &p : found) {
         if (p.dir.find(root.string()) != 0) continue;  // a system package on this machine
         p.error.empty() ? ++ok : ++bad;
     }
-    CHECK(ok == 1 && bad == 2);
+    CHECK(ok == 1 && bad == 3);
 
     EnabledList en;
     en.load();
@@ -281,6 +587,49 @@ static void testNet(const fs::path &root) {
     CHECK(en2.hosts(m).size() == 2);
     en2.enable(m.id, 0, m.net);  // net taken back: no hosts
     CHECK(en2.hosts(m).empty());
+
+    // Endpoints (sockets): addresses, rules, approval.
+    std::string at;
+    const auto address = [&](const char *t, uint16_t port) { return parseAddress(t, port, at, why) ? at : std::string("no"); };
+    CHECK(address(" NAS.local ", 1883) == "nas.local:1883" && address("192.168.1.5:1884", 1883) == "192.168.1.5:1884");
+    CHECK(address("fd00::1", 99) == "[fd00::1]:99" && address("[fd00::1]:7", 99) == "[fd00::1]:7" && address("broker.example.com", 0) == "no");
+    for (const char *t : {"", "mqtt://nas.local", "nas.local/x", "*.example.com", "a b", "nas.local:0", "nas.local:99999", "nas.local:x", "x\r\ny:1"})
+        CHECK(address(t, 1883) == "no");
+    NetRule tcp, lanTcp;
+    CHECK(parseNetRule("tcp://broker.example.com:1883", tcp, why) && tcp.tcp && !tcp.https && !tcp.local);
+    CHECK(parseNetRule("lan:tcp://broker.example.com:1883", lanTcp, why) && lanTcp.lan);
+    CHECK(!parseNetRule("tcp://broker.example.com", pub, why) && !parseNetRule("tcp://*.example.com:1", pub, why));
+    CHECK(may(tcp, AddressKind::Public) && !may(tcp, AddressKind::Network) && !may(tcp, AddressKind::Machine));
+    CHECK(may(lanTcp, AddressKind::Public) && may(lanTcp, AddressKind::Network) && !may(lanTcp, AddressKind::Machine));
+    CHECK(netAllowed({tcp}, "tcp", "broker.example.com", 1883) && !netAllowed({tcp}, "tcp", "broker.example.com", 1884));
+    CHECK(!netAllowed({tcp}, "http", "broker.example.com", 1883) && !netAllowed({tcp}, "https", "broker.example.com", 1883));
+    Manifest s;
+    CHECK(parseManifest(R"({"id": "dev.example.mqtt", "name": "M", "version": "1", "sdk": "1", "parts": {"app": "app.wasm"},
+        "permissions": ["sockets"], "net": ["tcp://a.example.com:1"], "endpoints": [
+        {"id": "cloud", "address": "MQTT.example.com:8883", "tls": true}, {"id": "office", "address": "lan:broker.example.com", "port": 1883},
+        {"id": "own", "title": "MQTT broker", "ask": true, "port": 1883}, {"id": "own", "ask": true}, {"id": "none"},
+        {"id": "both", "ask": true, "address": "a:1"}, {"id": "bad", "address": "*.example.com:1"}]})", s, err));
+    CHECK(s.endpoints.size() == 3 && s.net.empty() && (s.permissions & kPermExits));
+    CHECK(s.endpoint("cloud")->address == "mqtt.example.com:8883" && s.endpoint("office")->address == "lan:broker.example.com:1883");
+    EnabledList e1;
+    e1.load();
+    CHECK(e1.endpoint(s, "cloud").empty());  // not on
+    e1.enable(s, s.permissions);
+    CHECK(e1.endpoint(s, "cloud") == "mqtt.example.com:8883" && e1.endpoint(s, "own").empty() && !e1.endpointRule(s, "own"));
+    e1.setEndpoint(s, "own", "broker.example.org:1883");
+    e1.setEndpoint(s, "cloud", "elsewhere.example.org:1");  // a known one isn't the person's to change
+    e1.enable(s, s.permissions);                            // again: their address stays
+    CHECK(e1.save());
+    EnabledList e2;
+    e2.load();
+    CHECK(e2.endpoint(s, "cloud") == "mqtt.example.com:8883" && e2.endpointRule(s, "cloud")->text == "tcp://mqtt.example.com:8883");
+    CHECK(e2.endpointRule(s, "own")->text == "lan:tcp://broker.example.org:1883" && e2.endpointRule(s, "office")->lan);
+    Manifest moved = s;  // an update that goes elsewhere, or stops encrypting: approved anew only
+    moved.endpoints[0].address = "evil.example.com:8883";
+    moved.endpoints[2].tls = true;
+    CHECK(e2.endpoint(moved, "cloud").empty() && e2.endpoint(moved, "own").empty() && !e2.endpoint(moved, "office").empty());
+    e2.enable(s, 0);
+    CHECK(e2.endpoint(s, "cloud").empty() && e2.endpoint(s, "own").empty());
     (void)root;
 }
 
@@ -438,6 +787,74 @@ static void testFileActions(const fs::path &root) {
     (void)root;
 }
 
+// What a language package lists for the person to fetch: read, kept, told apart, removed.
+static void testDownloads(const fs::path &root) {
+    const std::string sum(64, 'a');
+    auto pack = [&](const std::string &downloads, bool corrector = true) {
+        return R"({"id": "dev.example.dl", "contributes": {"languages": [{"locale": "de_DE", "inputs": [{"id": "de", "autocorrect": )" +
+               std::string(corrector ? R"({"kind": "wasm"})" : R"({"freq": "a.freq"})") + "}]}]}" + (corrector ? R"(, "parts": {"corrector": "corrector.wasm"})" : "") +
+               R"(, "downloads": [)" + downloads + "]}";
+    };
+    auto one = [&](const std::string &url, const std::string &as = "words.dic", const std::string &size = "7", const std::string &more = "") {
+        return R"({"id": "dictionary", "title": "Dictionary", "license": {"name": "GPL"}, "files": [{"url": ")" + url + R"(", "sha256": ")" + sum + R"(", "size": )" + size +
+               R"(, "as": ")" + as + "\"}]" + more + "}";
+    };
+    Manifest m;
+    std::string err;
+    const std::string good = "https://example.com/de/words.dic";
+    CHECK(parseManifest(pack(one(good, "words.dic", "7", R"(, "source": "https://example.org/")")), m, err) && m.warnings.empty());
+    CHECK(m.downloads.size() == 1 && m.downloads[0].files.size() == 1 && m.downloads[0].source == "https://example.org/" && downloadHost(m.downloads[0]) == "example.com");
+    CHECK(classConflict(m).empty());  // the package itself still reaches nothing
+    for (const std::string &bad : {one("http://example.com/x"), one("https://192.168.1.1/x"), one("https://localhost/x"), one("https://user@example.com/x"), one("https://example.com/a b"),
+                                   one("file:///etc/passwd"), one("https://*.example.com/x"), one("https://nas.local/x"), one("https://"), one(good, "../x"), one(good, ".source"), one(good, "a/b"), one(good, "x", "0"), one(good, "x", "1e12"),
+                                   one(good, "x", "7", R"x(, "source": "javascript:alert(1)")x"), one(good) + "," + one(good)}) {
+        CHECK(parseManifest(pack(bad), m, err));
+        CHECK(m.warnings.size() == 1 && m.downloads.size() == (bad.find("},{") != std::string::npos ? 1u : 0u));
+    }
+    CHECK(parseManifest(pack(one(good), false), m, err) && m.downloads.empty() && m.warnings.size() == 1);
+
+    CHECK(parseManifest(pack(one(good)), m, err));
+    DownloadDecl d = m.downloads[0];
+    const std::string id = "dev.example.dl", dir = downloadDir(id, d.id);
+    CHECK(dir == (root / "data/stillwater/plugin-downloads/dev.example.dl/dictionary").string());
+    CHECK(downloadDir("../x", "y").empty() && downloadDir(id, "..").empty());
+    CHECK(downloadState(id, d) == DownloadState::Missing && downloadsStamp(id).empty());
+    CHECK(downloadInstall(id, d, {"eins"}, err) && downloadState(id, d) == DownloadState::Installed);
+    const std::string was = downloadsStamp(id);
+    std::string text;
+    CHECK(!was.empty() && readFile(dir + "/words.dic", text, 100) && text == "eins");
+    // The package's next version wants another: the one here stays until it's fetched.
+    DownloadDecl next = d;
+    next.files[0].sha256[0] = 'b';
+    CHECK(downloadState(id, next) == DownloadState::Outdated);
+    CHECK(downloadInstall(id, next, {"zwei"}, err) && downloadState(id, next) == DownloadState::Installed && downloadsStamp(id) != was);
+    CHECK(readFile(dir + "/words.dic", text, 100) && text == "zwei");
+    CHECK(!downloadInstall(id, next, {}, err) && downloadState(id, next) == DownloadState::Installed);
+    fs::remove(dir + "/words.dic");
+    CHECK(downloadState(id, next) == DownloadState::Outdated);
+    CHECK(downloadRemove(id, d.id) && downloadState(id, next) == DownloadState::Missing && downloadsStamp(id).empty());
+
+    static const char kZip[] =
+        "504b0304140000000000000021006578d15a0f0000000f0000000b000000612f706c61696e2e74787473746f726564206173206974206973504b030414000000"
+        "0800000021004a18937c0a000000c80000000b000000612f776f7264732e646963f3482c2de6f218fa0400504b01021403140000000000000021006578d15a0f"
+        "0000000f0000000b0000000000000000000000800100000000612f706c61696e2e747874504b01021403140000000800000021004a18937c0a000000c8000000"
+        "0b0000000000000000000000800138000000612f776f7264732e646963504b05060000000002000200720000006b0000000000";
+    std::string zip, out;
+    for (size_t i = 0; i + 1 < sizeof kZip; i += 2) zip += char(std::strtol(std::string(kZip + i, 2).c_str(), nullptr, 16));
+    std::string words;
+    for (int i = 0; i < 40; ++i) words += "Haus\n";
+    CHECK(zipMember(zip, "a/words.dic", 1000, out) && out == words);
+    CHECK(zipMember(zip, "a/plain.txt", 1000, out) && out == "stored as it is");
+    CHECK(!zipMember(zip, "words.dic", 1000, out) && !zipMember(zip, "a/words.dic", 199, out) && !zipMember("no zip", "a", 10, out));
+    // Damaged anywhere: never read past its end, never other bytes than were packed.
+    for (size_t i = 0; i < zip.size(); ++i) {
+        std::string bad = zip;
+        bad[i] = char(bad[i] ^ 0xff);
+        if (zipMember(bad, "a/words.dic", 1000, out)) CHECK(out == words);
+        zipMember(zip.substr(0, i), "a/words.dic", 1000, out);
+    }
+}
+
 static void testLanguages(const fs::path &root) {
     namespace img = stillwater::plugins::image;
     Manifest m;
@@ -479,6 +896,35 @@ static void testLanguages(const fs::path &root) {
     CHECK(ld->inputs[0].autocorrect.dic == "ac/fr.dic" && ld->inputs[0].autocorrect.aff == "ac/fr.aff");
     CHECK(m.inputSource("fr-azerty").second == &ld->inputs[0]);
     CHECK(m.warnings.size() == 1);  // "../bad.ttf"
+
+    // A corrector: its part, told the sentence only if it asks, confined, and nothing beside it.
+    {
+        auto pack = [](const std::string &ac, const std::string &rest) {
+            return R"({"id": "dev.example.de", "contributes": {"languages": [{"locale": "de_DE", "inputs": [{"id": "de", "autocorrect": )" + ac + "}]}]}" + rest + "}";
+        };
+        Package c;
+        const std::string part = R"(, "parts": {"corrector": "corrector.wasm"})";
+        CHECK(parseManifest(pack(R"({"kind": "wasm", "context": true, "freq": "ac/de.freq", "rules": "ac/rules.json"})", part), c.manifest, c.error));
+        const auto &ac = c.manifest.languages[0].inputs[0].autocorrect;
+        CHECK(ac.corrector == "corrector.wasm" && ac.context && ac.rules == "ac/rules.json");
+        bool sentence = false;
+        CHECK(hasCorrector(c.manifest, &sentence) && sentence && !hasImePart(c.manifest));
+        CHECK(classConflict(c.manifest).empty() && confined(c) && packageClass(c.manifest) == "confined");
+        CHECK(parseManifest(pack(R"({"kind": "wasm"})", part), c.manifest, c.error));
+        CHECK(hasCorrector(c.manifest, &sentence) && !sentence);
+        CHECK(parseManifest(pack(R"({"freq": "ac/de.freq"})", ""), c.manifest, c.error));
+        CHECK(!hasCorrector(c.manifest) && !confined(c));
+        CHECK(!parseManifest(pack(R"({"kind": "wasm"})", ""), c.manifest, c.error));
+        CHECK(!parseManifest(pack(R"({"kind": "wasm", "part": "../x.wasm"})", ""), c.manifest, c.error));
+        for (const char *more : {R"("app": "app.wasm")", R"("shell": "shell.wasm")", R"("files": "f.wasm")", R"("settings": "s.wasm")"}) {
+            CHECK(parseManifest(pack(R"({"kind": "wasm"})", std::string(R"(, "parts": {"corrector": "corrector.wasm", )") + more + "}"), c.manifest, c.error));
+            CHECK(!classConflict(c.manifest).empty());
+        }
+        for (const char *perm : {"net", "notify", "desktop.read"}) {
+            CHECK(parseManifest(pack(R"({"kind": "wasm"})", part + R"(, "permissions": [")" + perm + "\"]"), c.manifest, c.error));
+            CHECK(!classConflict(c.manifest).empty());
+        }
+    }
 
     // Missing parts.ime fails when ime.kind == "wasm".
     Manifest badIme;
@@ -760,8 +1206,7 @@ static void testPreinstalled(const fs::path &root) {
 #endif
 
 int main() {
-    testManifest();
-    testApps();
+    // Before any test: the paths are cached at their first use, and must never be the real home.
     char tmpl[] = "/tmp/sw-plugins-test-XXXXXX";
     if (!mkdtemp(tmpl)) return 2;
     const fs::path root = tmpl;
@@ -769,12 +1214,21 @@ int main() {
     setenv("XDG_DATA_HOME", (root / "data").c_str(), 1);
     setenv("XDG_CONFIG_HOME", (root / "config").c_str(), 1);
     setenv("XDG_CACHE_HOME", (root / "cache").c_str(), 1);
+    setenv("XDG_RUNTIME_DIR", tmpl, 1);
+    testManifest();
+    testPreview();
+    testClasses();
+    testLockScreens();
+    testFeeds();
+    testApps();
+    testBackground();
     testFiles(root);
     testSealedBar(root);
     testNet(root);
     testImages(root);
     testFileActions(root);
     testLanguages(root);
+    testDownloads(root);
     testSigned(root);
 #ifdef MYSHELL_DEV_OVERRIDES
     testPreinstalled(root);

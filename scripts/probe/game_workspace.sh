@@ -84,9 +84,9 @@ super 16   # Super+Q: the game's
 sleep 0.5
 layout | tee \$run/c1.txt
 check c-superq-to-game 'awk "f; /^-- c/ {f=1}" \$run/gameA.log | grep -q "key 16 down" && ongame \$run/c1.txt | grep -qx gameA'
-super 41   # Super+\`: home
+super 41   # Super+\`: out of the game, to the last used app's (showHome)
 layout | tee \$run/c2.txt
-check c-home '[ "\$(active \$run/c2.txt)" = 0 ]'
+check c-home '[ "\$(active \$run/c2.txt)" = 1 ]'
 super 12   # Super+-: the game again
 layout | tee \$run/c3.txt
 check c-game-again '[ "\$(active \$run/c3.txt)" = "\$(gameidx \$run/c3.txt)" ]'

@@ -18,6 +18,7 @@
 
 #ifdef MYSHELL_HAVE_CURL
 #include <curl/curl.h>
+#include "net/client.hpp"
 #endif
 
 namespace stillwater::svc {
@@ -258,6 +259,7 @@ void geolocationRequest(BusState &st, std::vector<std::pair<std::string, int>> a
     const bool hasKey = (apiKey && std::strlen(apiKey) > 0);
     const std::string url = hasKey ? ("https://www.googleapis.com/geolocation/v1/geolocate?key=" + std::string(apiKey))
                                    : "https://api.beacondb.net/v1/geolocate";
+    const std::string at = stillwater::net::urlFor("location.lookup", url);
 
     std::string response;
 #ifdef MYSHELL_HAVE_CURL
@@ -265,7 +267,7 @@ void geolocationRequest(BusState &st, std::vector<std::pair<std::string, int>> a
     if (curl) {
         struct curl_slist *headers = nullptr;
         headers = curl_slist_append(headers, "Content-Type: application/json");
-        curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
+        curl_easy_setopt(curl, CURLOPT_URL, at.c_str());
         curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
         curl_easy_setopt(curl, CURLOPT_POSTFIELDS, jsonBody.c_str());
         curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, writeCallback);
@@ -275,7 +277,8 @@ void geolocationRequest(BusState &st, std::vector<std::pair<std::string, int>> a
         curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L);
         curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION, geoProgress);
         curl_easy_setopt(curl, CURLOPT_XFERINFODATA, &st.geoQuit);
-        curl_easy_perform(curl);
+        const stillwater::net::Via via(curl, "location.lookup");
+        via.done(curl_easy_perform(curl));
         curl_slist_free_all(headers);
         curl_easy_cleanup(curl);
     }

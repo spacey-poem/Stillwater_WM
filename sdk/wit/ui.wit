@@ -182,6 +182,10 @@ interface draw {
     /// nearest: hard pixels (zoomed-in editing); linear; smooth: mipmapped, for scaling down.
     enum sampling { nearest, linear, smooth }
 
+    /// A corner of a mesh's triangle: where it is, the point of the image there (0..1 across and down it)
+    /// and its colour, blended across the triangle.
+    record vertex { x: f32, y: f32, u: f32, v: f32, color: color }
+
     resource path {
         constructor();
         move-to: func(p: point);
@@ -249,6 +253,12 @@ interface draw {
         /// Sampling may read up to a pixel past `src`: a tile carries a pixel of its neighbours
         /// round it (an apron) to blend across the join.
         draw-image: func(img: borrow<image>, src: rect, dst: rect, alpha: f32, sampling: sampling);
+        /// Triangles, three `indices` into `vertices` each, all facing any way: what UI libraries that draw
+        /// with a GPU put out (egui, Dear ImGui, ...), and a picture bent into any shape. Colours are
+        /// multiplied by the image's, if there is one. At most 65535 vertices and 393210 indices; a mesh
+        /// over that, or with an index out of range, isn't drawn. Edges aren't antialiased: fade them
+        /// out with a rim of transparent vertices, as those libraries do.
+        draw-mesh: func(img: option<borrow<image>>, vertices: list<vertex>, indices: list<u16>, alpha: f32, mode: blend, sampling: sampling);
         /// One line of text, shaped (kerning, ligatures, fallback for missing glyphs), its baseline
         /// starting at `at`. A pen with a stroke width draws the glyphs' outline.
         draw-run: func(s: string, at: point, f: font, p: pen);

@@ -71,6 +71,7 @@ def main():
         copy(ROOT / f, a.out / f)
     shutil.copytree(ROOT / "LICENSES", a.out / "LICENSES")
     copy(ROOT / "vendor/smithay/LICENSE.txt", a.out / "vendor/smithay/LICENSE.txt")
+    copy(ROOT / "vendor/wayland-backend/LICENSE.txt", a.out / "vendor/wayland-backend/LICENSE.txt")
     copy(ROOT / "vendor/libvterm/LICENSE", a.out / "vendor/libvterm/LICENSE")
     copy(ROOT / "data/fonts/MaterialSymbols-LICENSE", a.out / "fonts/MaterialSymbols-LICENSE")
     copy(ROOT / "scripts/dist/ffmpeg-build.sh", a.out / "ffmpeg/ffmpeg-build.sh")

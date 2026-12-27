@@ -31,7 +31,7 @@ inline std::string machineDir() {
 
 // The settings that move there (the session script's list too: data/myshell-core-session).
 inline bool isMachineSetting(const std::string &file) {
-    return file == "dock_width.conf" || file == "workspace_limits.conf" || file == "input.conf" ||
+    return file == "dock_width.conf" || file == "input.conf" ||
            file == "adaptive_brightness.conf";
 }
 

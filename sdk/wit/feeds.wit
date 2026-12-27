@@ -1,0 +1,26 @@
+package stillwater:plugin@1.0.0;
+
+/// Feeds (docs/plugins.md "Feeds"): snapshots that go one way, from a connected package (one with the
+/// network, say) to confined ones (bars, lock screens), which can't send anything out.
+interface feeds {
+    record feed {
+        /// Who publishes it: the package's id and its name for people.
+        source: string,
+        name: string,
+        kind: string,
+        /// When it was last published, in seconds since the epoch.
+        published: s64,
+        data: list<tuple<string, string>>,
+    }
+
+    /// Replaces this package's last snapshot of `kind`, which the manifest must list (`"publishes":
+    /// ["weather"]`). At most 32 pairs, keys 1-32 bytes, values up to 256. A kind the system knows has its
+    /// fields checked (sdk/docs/apps.md "Feeds"); one that doesn't pass is dropped, with a line in the
+    /// plugin's log, and the last good one stays. An empty list withdraws it. Nothing is returned: a
+    /// publisher is never told whether, when or by whom it is read.
+    publish: func(kind: string, data: list<tuple<string, string>>);
+
+    /// Every enabled package's feeds (shell parts; an app part gets none). Needs `feeds.read`; empty without it. When one changes, comes or
+    /// goes, `plugin.setting-changed` is called with `feed:<kind>` (the value is true).
+    read: func() -> list<feed>;
+}

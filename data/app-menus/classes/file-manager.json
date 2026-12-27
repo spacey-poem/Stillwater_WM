@@ -1,0 +1,66 @@
+{
+  "version": 1,
+  "class": "file-manager",
+  "search": { "include_native_menus": true, "include_unlisted": true },
+  "menus": [
+    {
+      "title": "File",
+      "items": [
+        { "label": "New Folder", "match": { "keys": "Ctrl+Shift+N", "alt": ["New Folder", "Create Folder"] } },
+        { "label": "New Tab", "match": { "keys": "Ctrl+T", "alt": ["New Tab"] } },
+        { "label": "New Window", "match": { "keys": "Ctrl+N", "alt": ["New Window"] } },
+        { "type": "separator" },
+        { "label": "Open", "match": { "alt": ["Open"] } },
+        { "label": "Rename", "match": { "keys": "F2", "alt": ["Rename"] } },
+        { "label": "Move to Trash", "match": { "alt": ["Move to Trash", "Delete"] } },
+        { "type": "separator" },
+        { "label": "Properties", "match": { "keys": "Alt+Return", "alt": ["Properties"] } }
+      ]
+    },
+    {
+      "title": "Edit",
+      "items": [
+        { "label": "Undo", "match": { "keys": "Ctrl+Z", "alt": ["Undo"] } },
+        { "type": "separator" },
+        { "label": "Cut", "match": { "keys": "Ctrl+X", "alt": ["Cut"] } },
+        { "label": "Copy", "match": { "keys": "Ctrl+C", "alt": ["Copy"] } },
+        { "label": "Paste", "match": { "keys": "Ctrl+V", "alt": ["Paste"] } },
+        { "label": "Select All", "match": { "keys": "Ctrl+A", "alt": ["Select All"] } },
+        { "type": "separator" },
+        { "label": "Search", "match": { "keys": "Ctrl+F", "alt": ["Search", "Find", "Filter"] } },
+        { "label": "Preferences", "match": { "keys": "Ctrl+,", "alt": ["Preferences", "Settings"] } }
+      ]
+    },
+    {
+      "title": "View",
+      "items": [
+        { "label": "View Options", "match": { "alt": ["View Options", "Sort"] } },
+        { "label": "List View", "match": { "alt": ["List View", "List"] } },
+        { "label": "Grid View", "match": { "alt": ["Grid View", "Icons", "Grid"] } },
+        { "type": "separator" },
+        { "label": "Show Hidden Files", "match": { "keys": "Ctrl+H", "alt": ["Show Hidden Files", "Hidden Files"] } },
+        { "label": "Zoom In", "match": { "keys": "Ctrl++", "alt": ["Zoom In"] } },
+        { "label": "Zoom Out", "match": { "keys": "Ctrl+-", "alt": ["Zoom Out"] } },
+        { "label": "Reset Zoom", "match": { "keys": "Ctrl+0", "alt": ["Reset Zoom", "Normal Size"] } }
+      ]
+    },
+    {
+      "title": "Go",
+      "items": [
+        { "label": "Back", "match": { "keys": "Alt+Left", "alt": ["Back", "Previous"] } },
+        { "label": "Forward", "match": { "keys": "Alt+Right", "alt": ["Forward", "Next"] } },
+        { "label": "Up", "match": { "keys": "Alt+Up", "alt": ["Up", "Parent Folder"] } },
+        { "label": "Home", "match": { "keys": "Alt+Home", "alt": ["Home"] } },
+        { "label": "Reload", "match": { "keys": "Ctrl+R", "alt": ["Reload", "Refresh"] } }
+      ]
+    },
+    {
+      "title": "Help",
+      "items": [
+        { "label": "Main Menu", "kind": "macro", "safety": "navigate", "steps": [ { "op": "open", "match": { "role": "button", "alt": ["Main Menu", "Open Menu", "Menu"] } } ] },
+        { "label": "Keyboard Shortcuts", "match": { "alt": ["Keyboard Shortcuts"] } },
+        { "label": "About", "match": { "alt": ["About Files", "About Nautilus", "About Dolphin", "About"] } }
+      ]
+    }
+  ]
+}

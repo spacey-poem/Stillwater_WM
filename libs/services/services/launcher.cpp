@@ -67,33 +67,40 @@ bool userManager() {
     return has;
 }
 
-// The scope's name: after the program (past an `env NAME=value ...` in front, without quotes).
-std::string unitName(const std::string &commandLine) {
-    std::string line = commandLine;
-    size_t at = line.find_first_not_of(" \t");
-    line = at == std::string::npos ? "" : line.substr(at);
-    if (line.rfind("env ", 0) == 0) {
-        std::istringstream in(line.substr(4));
-        std::string w, rest;
-        while (in >> w) {
-            if (w.find('=') != std::string::npos && w[0] != '=' && w[0] != '"' && w[0] != '\'') continue;
-            std::getline(in, rest);
-            line = w + rest;
-            break;
+// The scope's name: after the program (past an `env NAME=value ...` and the go-between in front, without quotes), then a number.
+std::string unitPrefix(const std::string &commandLine) {
+    std::string line = commandLine, first;
+    for (int skipped = 0; skipped < 4; ++skipped) {
+        const size_t at = line.find_first_not_of(" \t");
+        line = at == std::string::npos ? "" : line.substr(at);
+        if (line.rfind("env ", 0) == 0) {
+            std::istringstream in(line.substr(4));
+            std::string w, rest;
+            while (in >> w) {
+                if (w.find('=') != std::string::npos && w[0] != '=' && w[0] != '"' && w[0] != '\'') continue;
+                std::getline(in, rest);
+                line = w + rest;
+                break;
+            }
         }
+        const bool quoted = !line.empty() && (line[0] == '"' || line[0] == '\'');
+        const size_t end = quoted ? line.find(line[0], 1) : line.find(' ');
+        first = quoted ? line.substr(1, end == std::string::npos ? end : end - 1) : line.substr(0, end);
+        first = first.substr(first.rfind('/') == std::string::npos ? 0 : first.rfind('/') + 1);
+        if (first != "stillwater-between" || end == std::string::npos) break;
+        line = line.substr(end + 1);
     }
-    std::string first;
-    if (!line.empty() && line[0] == '"') first = line.substr(1, line.find('"', 1) == std::string::npos ? std::string::npos : line.find('"', 1) - 1);
-    else first = line.substr(0, line.find(' '));
-    first = first.substr(first.rfind('/') == std::string::npos ? 0 : first.rfind('/') + 1);
     std::string name;
     for (char c : first) name += (std::isalnum(static_cast<unsigned char>(c)) || c == '_' || c == '.') ? c : '_';
     if (name.empty()) name = "app";
     if (name.size() > 64) name.resize(64);
+    return "app-myshell-" + name + "-";
+}
+std::string unitName(const std::string &commandLine) {
     static std::mt19937 rng{std::random_device{}()};
     std::ostringstream hex;
     hex << std::hex << rng();
-    return "app-myshell-" + name + "-" + hex.str() + ".scope";
+    return unitPrefix(commandLine) + hex.str() + ".scope";
 }
 
 // AppManager::startScoped: `/bin/sh -c <commandLine>`, scoped when there's a user manager.
@@ -217,21 +224,21 @@ std::string findExecutable(const std::string &name) {
     return "";
 }
 
-std::string appCommand(const std::string &command, bool terminal, std::string *scope, const std::string &token) {
-    std::string line = command;
-    if (terminal) {
-        for (const char *term : {"ptyxis", "kitty", "foot", "alacritty", "gnome-terminal", "xterm"}) {
-            const std::string t = findExecutable(term);
-            if (t.empty()) continue;
-            const std::string name = term;
-            if (name == "ptyxis") line = t + " --standalone -- " + command;
-            else if (name == "gnome-terminal") line = t + " -- " + command;
-            else line = t + " -e " + command;
-            break;
-        }
+std::string inTerminal(const std::string &command) {
+    for (const char *term : {"ptyxis", "kitty", "foot", "alacritty", "gnome-terminal", "xterm"}) {
+        const std::string t = findExecutable(term);
+        if (t.empty()) continue;
+        const std::string name = term;
+        if (name == "ptyxis") return t + " --standalone -- " + command;
+        if (name == "gnome-terminal") return t + " -- " + command;
+        return t + " -e " + command;
     }
-    return scoped(line, scope, token);
+    return command;
 }
+
+std::string appCommand(const std::string &command, std::string *scope, const std::string &token) { return scoped(command, scope, token); }
+
+bool isScopeOf(const std::string &scope, const std::string &exec) { return scope.rfind(unitPrefix(exec), 0) == 0; }
 
 std::string programCommand(const std::string &program, const std::vector<std::string> &args, std::string *scope) {
     std::string line = shellQuote(program);
@@ -296,10 +303,10 @@ bool addQuickPin(const std::string &desktopId) {
     if (desktopId.empty()) return false;
     auto pins = readList("Launcher", "quickPins");
     if (std::find(pins.begin(), pins.end(), desktopId) != pins.end()) return false;
-    while (int(pins.size()) < kQuickSlots) pins.emplace_back();
-    auto slot = std::find(pins.begin(), pins.end(), std::string());
-    if (slot == pins.end()) return false;
-    *slot = desktopId;
+    std::erase(pins, std::string());  // after the others: a gap an unpinned one left isn't its place
+    if (int(pins.size()) >= kQuickSlots) return false;
+    pins.push_back(desktopId);
+    pins.resize(size_t(kQuickSlots));
     return qs::setRaw(confPath(), "Launcher", "quickPins", qs::escapeList(pins));
 }
 
@@ -370,6 +377,31 @@ bool setBarAction(const std::string &action, bool pinned) {
     if (pinned) pins.push_back(action);
     else pins.erase(std::remove_if(pins.begin(), pins.end(), [&](const std::string &p) { return sameAction(p, action); }), pins.end());
     return writeBarActions(pins);
+}
+
+const std::vector<StatusItem> &statusItems() {
+    static const std::vector<StatusItem> all{
+        {"audio", "Sound", "volume_up", "Muted, or playing through something other than the built-in speakers", "always"},
+        {"wifi", "Network", "wifi", "Connecting, or something is wrong", "always"},
+        {"bluetooth", "Bluetooth", "bluetooth", "A device is connected", "needed"},
+        {"battery", "Battery", "battery_full", "Plugged in, or below 20%", "always"},
+        {"tailscale", "Tailscale", "tailscale", "It is on", "needed"},
+        {"display", "Display", "brightness_medium", "Warm light is on", "hidden"},
+    };
+    return all;
+}
+
+std::string statusIconMode(const std::string &id) {
+    const auto raw = qs::rawValue(confPath(), "TopBar", "statusIcon_" + id);
+    if (raw && (*raw == "always" || *raw == "needed" || *raw == "hidden")) return *raw;
+    for (const StatusItem &i : statusItems())
+        if (id == i.id) return i.shipped;
+    return "always";
+}
+
+bool setStatusIconMode(const std::string &id, const std::string &mode) {
+    if (mode != "always" && mode != "needed" && mode != "hidden") return false;
+    return qs::setRaw(confPath(), "TopBar", "statusIcon_" + id, mode);
 }
 
 const std::vector<BarShortcut> &builtinShortcuts() {

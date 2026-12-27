@@ -22,7 +22,7 @@ use smithay::utils::{Logical, Point, Rectangle, SERIAL_COUNTER};
 use smithay::wayland::foreign_toplevel_list::{ForeignToplevelHandle, ForeignToplevelListHandler, ForeignToplevelListState};
 use smithay::wayland::idle_inhibit::{IdleInhibitHandler, IdleInhibitManagerState};
 use smithay::wayland::idle_notify::{IdleNotifierHandler, IdleNotifierState};
-use smithay::wayland::input_method::{InputMethodHandler, InputMethodManagerState, PopupSurface};
+use smithay::wayland::input_method::{InputMethodHandler, InputMethodManagerState, InputMethodSeat, ParkedInputMethod, PopupSurface};
 use smithay::wayland::keyboard_shortcuts_inhibit::{
     KeyboardShortcutsInhibitHandler, KeyboardShortcutsInhibitState, KeyboardShortcutsInhibitor,
 };
@@ -34,7 +34,7 @@ use smithay::wayland::selection::ext_data_control::{
 use smithay::wayland::selection::primary_selection::PrimarySelectionState;
 use smithay::wayland::selection::wlr_data_control::{DataControlHandler, DataControlState};
 use smithay::wayland::session_lock::{LockSurface, SessionLockHandler, SessionLockManagerState, SessionLocker};
-use smithay::wayland::text_input::TextInputManagerState;
+use smithay::wayland::text_input::{TextInputManagerState, TextInputSeat};
 use smithay::wayland::virtual_keyboard::VirtualKeyboardManagerState;
 use smithay::wayland::xdg_foreign::{XdgForeignHandler, XdgForeignState};
 use smithay::reexports::calloop::LoopHandle;
@@ -56,23 +56,31 @@ use smithay::wayland::virtual_keyboard::VirtualKeyboardUserData;
 
 use crate::state::State;
 
+/// A desk's lock (each has its own: desks.rs), and whether its interface keeps the screen on.
+#[derive(Default)]
+pub struct LockHeld {
+    /// A lock request waiting for the first frame that shows nothing but
+    /// the lock (ext-session-lock: `locked` only once the screen is safe).
+    pub pending: Option<SessionLocker>,
+    /// The lock object of the client that holds the lock (alive until it
+    /// unlocks or dies): a second lock while it lives is refused.
+    pub owner: Option<smithay::reexports::wayland_protocols::ext::session_lock::v1::server::ext_session_lock_v1::ExtSessionLockV1>,
+    /// When the lock was asked for: the lock client's reveal (its hole over
+    /// the desktop) has LOCK_COVER_LIMIT to make every surface opaque.
+    pub requested: Option<std::time::Instant>,
+    /// An unlock's surfaces stay drawn until they go or this time passes.
+    pub leaving_until: Option<std::time::Instant>,
+    /// The plugin's inhibit (host idle_inhibit): survives reloads.
+    pub idle_inhibit: bool,
+}
+
 #[allow(dead_code)] // held for their globals
 pub struct Protocols {
     pub session_lock: SessionLockManagerState,
-    /// A lock request waiting for the first frame that shows nothing but
-    /// the lock (ext-session-lock: `locked` only once the screen is safe).
-    pub pending_lock: Option<SessionLocker>,
-    /// The lock object of the client that holds the lock (alive until it
-    /// unlocks or dies): a second lock while it lives is refused.
-    pub lock_owner: Option<smithay::reexports::wayland_protocols::ext::session_lock::v1::server::ext_session_lock_v1::ExtSessionLockV1>,
-    /// When the lock was asked for: the lock client's reveal (its hole over
-    /// the desktop) has LOCK_COVER_LIMIT to make every surface opaque.
-    pub lock_requested: Option<std::time::Instant>,
-    /// An unlock's surfaces stay drawn until they go or this time passes.
-    pub lock_leaving_until: Option<std::time::Instant>,
+    pub held: LockHeld,
     pub input_method: InputMethodManagerState,
-    /// An input method holds the seat's slot (see the gate below).
-    pub input_method_held: bool,
+    /// The input methods of those who aren't on screen, by account (see the slot below).
+    pub input_methods_away: HashMap<u32, ParkedInputMethod>,
     pub text_input: TextInputManagerState,
     pub virtual_keyboard: VirtualKeyboardManagerState,
     pub shortcuts_inhibit: KeyboardShortcutsInhibitState,
@@ -83,8 +91,6 @@ pub struct Protocols {
     pub idle_inhibit: IdleInhibitManagerState,
     /// Surfaces holding an idle inhibitor.
     pub idle_inhibitors: Vec<WlSurface>,
-    /// The plugin's inhibit (host idle_inhibit): survives reloads.
-    pub plugin_idle_inhibit: bool,
     pub wlr_data_control: DataControlState,
     pub ext_data_control: ExtDataControlState,
     pub foreign_toplevels: ForeignToplevelListState,
@@ -96,14 +102,11 @@ impl Protocols {
     pub fn new(dh: &DisplayHandle, loop_handle: &LoopHandle<'static, State>, primary: &PrimarySelectionState) -> Protocols {
         Protocols {
             session_lock: SessionLockManagerState::new::<State, _>(dh, crate::users::trusted),
-            pending_lock: None,
-            lock_owner: None,
-            lock_requested: None,
-            lock_leaving_until: None,
-            input_method: InputMethodManagerState::new::<State, _>(dh, crate::users::trusted),
-            input_method_held: false,
+            held: LockHeld::default(),
+            input_method: InputMethodManagerState::new::<State, _>(dh, crate::users::input_tool),
+            input_methods_away: HashMap::new(),
             text_input: TextInputManagerState::new::<State>(dh),
-            virtual_keyboard: VirtualKeyboardManagerState::new::<State, _>(dh, crate::users::trusted),
+            virtual_keyboard: VirtualKeyboardManagerState::new::<State, _>(dh, crate::users::input_tool),
             shortcuts_inhibit: KeyboardShortcutsInhibitState::new::<State>(dh),
             pointer_constraints: PointerConstraintsState::new::<State>(dh),
             relative_pointer: RelativePointerManagerState::new::<State>(dh),
@@ -111,7 +114,6 @@ impl Protocols {
             idle_notifier: IdleNotifierState::new(dh, loop_handle.clone()),
             idle_inhibit: IdleInhibitManagerState::new::<State>(dh),
             idle_inhibitors: Vec::new(),
-            plugin_idle_inhibit: false,
             wlr_data_control: DataControlState::new::<State, _>(dh, Some(primary), crate::users::trusted),
             ext_data_control: ExtDataControlState::new::<State, _>(dh, Some(primary), crate::users::trusted),
             foreign_toplevels: ForeignToplevelListState::new_with_filter::<State>(dh, crate::users::unsandboxed),
@@ -127,7 +129,7 @@ impl Protocols {
 const LOCK_COVER_LIMIT: std::time::Duration = std::time::Duration::from_millis(1500);
 /// How long an unlocked lock's surfaces may stay over the desktop (the
 /// client's closing reveal) if it doesn't destroy them.
-const LOCK_LEAVE_LIMIT: std::time::Duration = std::time::Duration::from_millis(2000);
+pub const LOCK_LEAVE_LIMIT: std::time::Duration = std::time::Duration::from_millis(2000);
 
 impl SessionLockHandler for State {
     fn lock_state(&mut self) -> &mut SessionLockManagerState {
@@ -135,6 +137,26 @@ impl SessionLockHandler for State {
     }
 
     fn lock(&mut self, confirmation: SessionLocker) {
+        let uid = confirmation.ext_session_lock().client().map_or(self.wm.owner, |c| crate::users::client_uid(&c));
+        self.on_desk(uid, |s| s.lock_desk(confirmation));
+    }
+
+    fn unlock(&mut self) {
+        self.unlock_desk();
+    }
+
+    fn unlock_by(&mut self, client: &Client) {
+        self.on_desk(crate::users::client_uid(client), |s| s.unlock_desk());
+    }
+
+    fn new_surface(&mut self, surface: LockSurface, output: WlOutput) {
+        let uid = self.surface_uid(surface.wl_surface());
+        self.on_desk(uid, |s| s.lock_surface(surface, output));
+    }
+}
+
+impl State {
+    fn lock_desk(&mut self, confirmation: SessionLocker) {
         let pid = self.lock_client_pid(confirmation.ext_session_lock().client());
         // ext-session-lock: a lock while locked is refused (`finished`, by
         // dropping the confirmation), else the newcomer would take the screen
@@ -142,7 +164,7 @@ impl SessionLockHandler for State {
         // one per suspend). A lock whose client died is taken over: without
         // that a crashed locker leaves the screen locked for good.
         if self.wm.locked {
-            if let Some(owner) = self.protocols.lock_owner.as_ref().filter(|o| o.is_alive()) {
+            if let Some(owner) = self.protocols.held.owner.as_ref().filter(|o| o.is_alive()) {
                 let held = self.lock_client_pid(owner.client());
                 tracing::warn!("lock request (pid {pid:?}) refused: already locked by pid {held:?}");
                 return;
@@ -151,38 +173,51 @@ impl SessionLockHandler for State {
         } else {
             tracing::info!("session locked (pid {pid:?})");
         }
-        self.protocols.lock_owner = Some(confirmation.ext_session_lock().clone());
+        self.protocols.held.owner = Some(confirmation.ext_session_lock().clone());
         self.wm.locked = true;
-        self.remote_release_all();
         self.wm.lock_covered = false;
         self.wm.lock_surfaces.clear();
         self.wm.lock_leaving.clear();
-        self.protocols.pending_lock = Some(confirmation);
-        self.protocols.lock_requested = Some(std::time::Instant::now());
+        self.protocols.held.pending = Some(confirmation);
+        self.protocols.held.requested = Some(std::time::Instant::now());
+        self.needs_redraw = true;
+        if self.desk_away {
+            // Nothing of this desk is on screen: covered as it is.
+            self.wm.lock_covered = true;
+            if let Some(locker) = self.protocols.held.pending.take() {
+                locker.lock();
+            }
+            return;
+        }
+        self.remote_release_all();
         // Nothing may keep the keyboard or pointer behind the lock.
+        // An input method's grab (or a popup's) would go on getting every key,
+        // the password too: it goes first. The input method grabs again when a
+        // text field is entered after the unlock.
         if let Some(kb) = self.seat.get_keyboard() {
+            kb.unset_grab(self);
             kb.set_focus(self, None, SERIAL_COUNTER.next_serial());
         }
         self.needs_redraw = true;
     }
 
-    fn unlock(&mut self) {
+    fn unlock_desk(&mut self) {
         tracing::info!("session unlocked");
         self.wm.locked = false;
-        self.protocols.lock_owner = None;
+        self.protocols.held.owner = None;
         self.wm.lock_covered = false;
         // Its surfaces stay over the desktop while the client opens its
         // reveal; they go when it destroys them (or LOCK_LEAVE_LIMIT).
         self.wm.lock_leaving = std::mem::take(&mut self.wm.lock_surfaces);
-        self.protocols.lock_leaving_until = Some(std::time::Instant::now() + LOCK_LEAVE_LIMIT);
-        self.protocols.pending_lock = None;
+        self.protocols.held.leaving_until = Some(std::time::Instant::now() + LOCK_LEAVE_LIMIT);
+        self.protocols.held.pending = None;
         self.focus_changed_by_wm();
         self.needs_redraw = true;
     }
 
-    fn new_surface(&mut self, surface: LockSurface, output: WlOutput) {
+    fn lock_surface(&mut self, surface: LockSurface, output: WlOutput) {
         // Only the lock holder's surfaces (a refused locker may still ask).
-        let owner = self.protocols.lock_owner.as_ref().and_then(|o| o.client()).map(|c| c.id());
+        let owner = self.protocols.held.owner.as_ref().and_then(|o| o.client()).map(|c| c.id());
         if !self.wm.locked || owner.is_none() || surface.wl_surface().client().map(|c| c.id()) != owner {
             tracing::warn!("lock surface from a client not holding the lock: ignored");
             return;
@@ -194,7 +229,7 @@ impl SessionLockHandler for State {
         let wl = surface.wl_surface().clone();
         let first = self.wm.lock_surfaces.is_empty();
         self.wm.lock_surfaces.push((surface, out));
-        if first {
+        if first && !self.desk_away {
             if let Some(kb) = self.seat.get_keyboard() {
                 kb.set_focus(self, Some(wl), SERIAL_COUNTER.next_serial());
             }
@@ -213,7 +248,7 @@ impl State {
     /// screen, the screen shows only the lock, so the locker may be told.
     pub fn lock_frame_done(&mut self) {
         if self.wm.lock_hides_desktop() {
-            if let Some(locker) = self.protocols.pending_lock.take() {
+            if let Some(locker) = self.protocols.held.pending.take() {
                 locker.lock();
             }
         }
@@ -251,7 +286,7 @@ impl State {
     pub fn lock_tick(&mut self, now: std::time::Instant) -> bool {
         let mut busy = false;
         if self.wm.locked && !self.wm.lock_covered {
-            let late = self.protocols.lock_requested.is_none_or(|t| now.duration_since(t) >= LOCK_COVER_LIMIT);
+            let late = self.protocols.held.requested.is_none_or(|t| now.duration_since(t) >= LOCK_COVER_LIMIT);
             let opaque = self.lock_surfaces_opaque();
             if late || opaque {
                 tracing::info!("lock covers the screen ({})", if opaque { "its surfaces are opaque" } else { "timed out" });
@@ -263,7 +298,7 @@ impl State {
         }
         if !self.wm.lock_leaving.is_empty() {
             let before = self.wm.lock_leaving.len();
-            if self.protocols.lock_leaving_until.is_none_or(|t| now >= t) {
+            if self.protocols.held.leaving_until.is_none_or(|t| now >= t) {
                 self.wm.lock_leaving.clear();
             } else {
                 self.wm.lock_leaving.retain(|(l, _)| l.alive());
@@ -479,10 +514,18 @@ impl IdleInhibitHandler for State {
 }
 
 impl State {
+    /// By a program of the one on screen, or their interface.
+    pub fn idle_inhibited(&self) -> bool {
+        self.protocols.held.idle_inhibit || self.protocols.idle_inhibitors.iter().any(|s| !crate::users::display() || self.surface_uid(s) == self.desk_uid())
+    }
+
     /// Idle is inhibited while any client inhibitor lives or the plugin
     /// holds one (`idle_inhibit`).
     pub fn update_idle_inhibit(&mut self) {
-        let any = !self.protocols.idle_inhibitors.is_empty() || self.protocols.plugin_idle_inhibit;
+        if self.desk_away {
+            return;  // (worked out again as it comes on screen)
+        }
+        let any = self.idle_inhibited();
         self.protocols.idle_notifier.set_is_inhibited(any);
     }
 }
@@ -506,6 +549,10 @@ impl ExtDataControlHandler for State {
 impl ForeignToplevelListHandler for State {
     fn foreign_toplevel_list_state(&mut self) -> &mut ForeignToplevelListState {
         &mut self.protocols.foreign_toplevels
+    }
+
+    fn toplevels_visible(client: &Client) -> bool {
+        crate::users::sees_screen(client)
     }
 }
 
@@ -550,7 +597,17 @@ impl State {
 smithay::delegate_session_lock!(State);
 smithay::delegate_text_input_manager!(State);
 
-// ── The input-method slot gate ──────────────────────────────────────────
+// ── The input-method slot, one for each person ──────────────────────────
+//
+// An input method reads what is typed and writes into it, so it serves its
+// own person only. With several signed in (desks.rs) each has a slot; the
+// seat's is the one of whoever is on screen, the others wait in
+// `input_methods_away`. In C terms: a struct in the seat, traded with one in
+// a table when another desk comes on screen. A request of one that is away
+// runs with its own slot in the seat and no text field in reach
+// (`on_input_method`), so that it starts up, makes its popup and ends as
+// ever but touches nothing on screen. Without a display manager there is
+// one slot.
 //
 // smithay 0.7 got a second get_input_method wrong: it sent `unavailable`
 // to the input method already holding the slot (not the new one) and kept
@@ -567,6 +624,43 @@ smithay::delegate_text_input_manager!(State);
 /// The user data of an input method turned away (and its grabs/popups).
 pub struct RejectedInputMethod;
 
+impl State {
+    /// Whether this account's input method isn't the one on screen.
+    fn input_method_away(&self, uid: u32) -> bool {
+        crate::users::display() && uid != self.wm.owner
+    }
+
+    /// Runs `f` with `uid`'s input method in the seat; away, with no text field in reach.
+    fn on_input_method(&mut self, uid: u32, f: impl FnOnce(&mut State)) {
+        if !self.input_method_away(uid) {
+            return f(self);
+        }
+        let (slot, fields) = (self.seat.input_method().clone(), self.seat.text_input().clone());
+        let mut theirs = self.protocols.input_methods_away.remove(&uid).unwrap_or_default();
+        slot.trade(&mut theirs);
+        let aside = fields.set_aside();
+        f(self);
+        fields.put_back(aside);
+        slot.trade(&mut theirs);
+        if !theirs.is_empty() {
+            self.protocols.input_methods_away.insert(uid, theirs);
+        }
+    }
+
+    /// `uid` comes on screen, `leaving` goes: the keyboard leaves the field it was in, so that the one's
+    /// input method hears of its end, and the other's takes the seat before a field is entered again.
+    pub fn input_methods_trade(&mut self, leaving: u32, uid: u32) {
+        if let Some(kb) = self.seat.get_keyboard() {
+            kb.set_focus(self, None, SERIAL_COUNTER.next_serial());
+        }
+        let mut slot = self.protocols.input_methods_away.remove(&uid).unwrap_or_default();
+        self.seat.input_method().trade(&mut slot);
+        if !slot.is_empty() {
+            self.protocols.input_methods_away.insert(leaving, slot);
+        }
+    }
+}
+
 impl Dispatch<ZwpInputMethodManagerV2, ()> for State {
     fn request(
         state: &mut State,
@@ -578,21 +672,22 @@ impl Dispatch<ZwpInputMethodManagerV2, ()> for State {
         data_init: &mut DataInit<'_, State>,
     ) {
         if let zwp_input_method_manager_v2::Request::GetInputMethod { seat, input_method } = request {
-            if state.protocols.input_method_held {
-                tracing::info!("input method refused: another one holds the seat");
-                data_init.init(input_method, RejectedInputMethod).unavailable();
-                return;
-            }
-            state.protocols.input_method_held = true;
-            <InputMethodManagerState as Dispatch<ZwpInputMethodManagerV2, (), State>>::request(
-                state,
-                client,
-                manager,
-                zwp_input_method_manager_v2::Request::GetInputMethod { seat, input_method },
-                data,
-                dh,
-                data_init,
-            );
+            state.on_input_method(crate::users::client_uid(client), |state| {
+                if state.seat.input_method().has_instance() {
+                    tracing::info!("input method refused: another one holds the seat");
+                    data_init.init(input_method, RejectedInputMethod).unavailable();
+                    return;
+                }
+                <InputMethodManagerState as Dispatch<ZwpInputMethodManagerV2, (), State>>::request(
+                    state,
+                    client,
+                    manager,
+                    zwp_input_method_manager_v2::Request::GetInputMethod { seat, input_method },
+                    data,
+                    dh,
+                    data_init,
+                );
+            });
             return;
         }
         <InputMethodManagerState as Dispatch<ZwpInputMethodManagerV2, (), State>>::request(state, client, manager, request, data, dh, data_init);
@@ -609,16 +704,32 @@ impl Dispatch<ZwpInputMethodV2, InputMethodUserData<State>> for State {
         dh: &DisplayHandle,
         data_init: &mut DataInit<'_, State>,
     ) {
-        <InputMethodManagerState as Dispatch<ZwpInputMethodV2, InputMethodUserData<State>, State>>::request(
-            state, client, resource, request, data, dh, data_init,
-        );
+        // No keyboard grab over the lock: it would read the password. Nor for somebody who is away: it
+        // would read another's typing. An inert one instead.
+        let uid = crate::users::client_uid(client);
+        let request = match request {
+            zwp_input_method_v2::Request::GrabKeyboard { keyboard } if state.wm.locked || state.input_method_away(uid) => {
+                tracing::info!("input method: keyboard grab refused while locked or away");
+                data_init.init(keyboard, RejectedInputMethod);
+                return;
+            }
+            r => r,
+        };
+        state.on_input_method(uid, |state| {
+            <InputMethodManagerState as Dispatch<ZwpInputMethodV2, InputMethodUserData<State>, State>>::request(
+                state, client, resource, request, data, dh, data_init,
+            )
+        });
     }
 
     fn destroyed(state: &mut State, client: ClientId, resource: &ZwpInputMethodV2, data: &InputMethodUserData<State>) {
-        state.protocols.input_method_held = false;
-        <InputMethodManagerState as Dispatch<ZwpInputMethodV2, InputMethodUserData<State>, State>>::destroyed(
-            state, client, resource, data,
-        );
+        // (Its client may be gone, so whose it was is asked of the slots.)
+        let away = state.protocols.input_methods_away.iter().find(|(_, p)| p.holds(resource)).map(|(uid, _)| *uid);
+        state.on_input_method(away.unwrap_or(state.wm.owner), |state| {
+            <InputMethodManagerState as Dispatch<ZwpInputMethodV2, InputMethodUserData<State>, State>>::destroyed(
+                state, client, resource, data,
+            )
+        });
     }
 }
 
@@ -682,6 +793,12 @@ impl Dispatch<ZwpVirtualKeyboardV1, VirtualKeyboardUserData<State>> for State {
         dh: &DisplayHandle,
         data_init: &mut DataInit<'_, State>,
     ) {
+        // Who is away types into nothing on screen.
+        if matches!(request, zwp_virtual_keyboard_v1::Request::Key { .. } | zwp_virtual_keyboard_v1::Request::Modifiers { .. })
+            && !crate::users::sees_screen(client)
+        {
+            return;
+        }
         static TEST: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if *TEST.get_or_init(|| std::env::var_os("MYSHELL_TEST_VIRTUAL_KEYBOARD").is_some()) {
             match request {

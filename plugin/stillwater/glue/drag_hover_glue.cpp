@@ -4,17 +4,17 @@
 //   the clipboard's button   the widgets popout's Clipboard tab, to drop on the history
 //   the widgets button       the widgets popout, on the tab it was left on
 //   a plugin's popout button its popout (a press outside closes it, so it can't be open already)
-// The bar's canvas is a drop target that takes nothing: the core then asks it about every motion of
+// The bar's canvas (both, of a bar in two parts) is a drop target that takes nothing: the core then asks it about every motion of
 // a drag over it (Dnd, core dnd.rs), which is how a client's drag is heard of at all. What is under
 // the pointer is looked up in onPointer, which comes right after and knows where the icons are.
 #include "interface.hpp"
 
 #ifdef MYSHELL_HAVE_SKIA
 #include "ext/ext_host.hpp"
-#include "ui/dnd.hpp"
-#include "ui/hero.hpp"
-#include "ui/topbar.hpp"
-#include "ui/widgets_popout.hpp"
+#include "shell_ui/base/dnd.hpp"
+#include "shell_ui/base/hero.hpp"
+#include "shell_ui/bar/topbar.hpp"
+#include "shell_ui/popouts/widgets_popout.hpp"
 #endif
 
 #include <string>
@@ -43,10 +43,12 @@ private:
 
 void Interface::barDropSync() {
     const ms_handle node = skiaBar_ ? skiaBar_->canvas() : 0;
-    if (node == barDropNode_) return;
+    const ms_handle strip = skiaBar_ ? skiaBar_->stripCanvas() : 0;
+    if (node == barDropNode_ && strip == barDropStrip_) return;
     barDropEnd();
-    if (barDropNode_) dnd().target(barDropNode_, nullptr);
-    barDropNode_ = node;
+    for (const ms_handle old : {barDropNode_, barDropStrip_})
+        if (old) dnd().target(old, nullptr);
+    barDropNode_ = node, barDropStrip_ = strip;
     if (!node) {
         delete barDrop_;
         barDrop_ = nullptr;
@@ -54,6 +56,7 @@ void Interface::barDropSync() {
     }
     if (!barDrop_) barDrop_ = new BarDrop(*this);
     dnd().target(node, barDrop_);
+    if (strip) dnd().target(strip, barDrop_);
 }
 
 void Interface::barDropEnd() {

@@ -12,7 +12,8 @@ interface app {
     /// The app was started, or started again while it runs (the same process gets the call).
     /// `app-id` is the manifest's apps[].id; `args` what the starter passed (none from a bar
     /// button). Open windows here with `app-host.open-window`; an app with no window open after
-    /// `activate` returns is ended.
+    /// `activate` returns is ended. A background run (manifest `background`) comes with the args
+    /// `--background` and `always` or `interval`, and can't open windows.
     activate: func(app-id: string, args: list<string>);
 
     /// One per open window (`app-host.open-window`); dropped when it closes.
@@ -33,6 +34,7 @@ interface app {
 interface app-host {
     /// Opens one of the manifest's windows (apps[].windows[].id), or raises it if it is open.
     open-window: func(window-id: string) -> result<_, string>;
-    /// Ends the app once this call returns: its windows close without `close-requested`.
+    /// Ends the app once this call returns: its windows close without `close-requested`. An interval
+    /// background run says so that it is done; if a window is open then, only the run ends.
     quit: func();
 }

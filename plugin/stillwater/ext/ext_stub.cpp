@@ -22,6 +22,8 @@ void Host::windowGone(uint64_t) {}
 std::vector<Command> Host::commands() const { return {}; }
 std::string Host::run(const std::string &, const std::vector<std::string> &, std::string *) { return "plugins are off"; }
 bool Host::key(uint32_t, uint32_t) { return false; }
+std::vector<std::pair<uint32_t, uint32_t>> Host::boundKeys() const { return {}; }
+uint32_t Host::keysGen() const { return 0; }
 std::vector<desktop::DesktopWidgetPlugin *> Host::desktopWidgets() { return {}; }
 std::vector<BarButton> Host::barButtons() const { return {}; }
 std::vector<BarButton> Host::shortcuts() const { return {}; }
@@ -31,6 +33,14 @@ bool Host::ownsBar(const ui::BarView *) { return false; }
 std::string Host::barStyleOf(const ui::BarView *) { return {}; }
 bool Host::barClick(const std::string &, const ui::hero::Launch &) { return false; }
 bool Host::popoutHeld() const { return false; }
+bool Host::pour(uint64_t, const PourSource &, bool) { return false; }
+uint32_t Host::pourMs(bool) const { return 0; }
+bool Host::drawsPopout(const ui::BarView *, const std::string &) const { return false; }
+int Host::menuTitles(const ui::BarView *) const { return 0; }
+void Host::openPopout(const ui::BarView *, const std::string &, const std::string &, const ui::hero::Launch &, bool, const MenuShape &) {}
+void Host::menuShape(const ui::BarView *, const MenuShape &) {}
+std::string Host::barPopout() const { return {}; }
+void Host::systemChanged(const std::vector<std::string> &) {}
 bool Host::popoutOpen() const { return false; }
 bool Host::opensPopout(const std::string &) const { return false; }
 void Host::dragOpen(const std::string &, const ui::hero::Launch &) {}
@@ -39,10 +49,17 @@ void Host::popoutFrame(const ui::PopoutFrame &) {}
 void Host::popoutGlass(uint32_t) {}
 void Host::popoutPointer(double, double) {}
 bool Host::popoutButton(uint32_t, bool) { return false; }
+bool Host::popoutAxis(double, int32_t, uint32_t) { return false; }
 bool Host::popoutKey(uint32_t, uint32_t, uint32_t) { return false; }
 bool Host::popoutSettled(ms_handle) { return false; }
 bool Host::popoutPaint(ms_handle, const ms_canvas_target &) { return false; }
 void Host::closePopout() {}
+uint32_t Host::flightMs(const ui::BarView *, bool) const { return 0; }
+ms_handle Host::flightOpen(ui::BarView *, const WindowFlight &) { return 0; }
+bool Host::flightStep(ui::BarView *, ms_handle, float) { return false; }
+void Host::flightAim(ui::BarView *, ms_handle, const ms_rect &, const ms_rect &) {}
+void Host::flightClose(ui::BarView *, ms_handle) {}
+bool Host::flightPaint(ui::BarView *, ms_handle, const ms_canvas_target &) { return false; }
 std::vector<PaletteGroup> Host::paletteGroups(const std::vector<std::string> &, const std::vector<std::string> &) { return {}; }
 std::string Host::paletteActivate(const std::string &, const std::string &, const std::string &) { return "plugins are off"; }
 std::string Host::startApp(const std::string &, const std::string &, const std::vector<std::string> &) { return "plugins are off"; }

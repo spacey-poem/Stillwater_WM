@@ -1,4 +1,5 @@
 #include "app.hpp"
+#include "plugins/preview.hpp"
 #include "pointer_prefs.hpp"
 #include "services/launcher.hpp"
 #include "util/json.hpp"
@@ -242,6 +243,7 @@ void App::loadDesktopConfig() {
     desktopWidgetOpacity_ = std::clamp(std::strtof(get("DesktopDisplay", "widgetOpacity", "1").c_str(), nullptr), 0.f, 1.f);
     appMenuCorner_ = parseBoolStr(get("TopBar", "appMenuCorner", "true"), true);
     barPins_ = stillwater::svc::launcher::barActions();
+    osdAlignToKeys_ = parseBoolStr(get("Osd", "alignToKeys", "false"), false);
     osdKey_ = std::clamp(std::atoi(get("Osd", "keySizePx", std::to_string(osdKey_)).c_str()), 24, 160);
     osdLeft_ = std::max(-1, std::atoi(get("Osd", "leftOffsetPx", std::to_string(osdLeft_)).c_str()));
     for (int i = 0; i < 3; ++i) {
@@ -266,10 +268,10 @@ void App::desktop(float x, float &y, float w) {
     loadDesktopConfig();
     desktopDock(x, y, w);
     barShortcuts(x, y, w);
+    statusIcons(x, y, w);
     trayPage(x, y, w);
     y += 8.f;
     desktopIcons(x, y, w);
-    desktopWorkspaces(x, y, w);
     desktopOsd(x, y, w);
 }
 
@@ -350,7 +352,7 @@ void App::refreshDesktopWm() {
     const int fd = connectWm();
     if (fd < 0) return;
     std::string got;
-    if (sendLine(fd, "GET_MAX_WINDOWS_PER_WORKSPACE\nGET_DOCK_WIDTH\nGET_SHELL_LAYOUT\nGET_SIDEBAR_STYLE\nGET_BAR_STYLES\nGET_OSD\n")) {
+    if (sendLine(fd, "GET_DOCK_WIDTH\nGET_ISLAND_ICON\nGET_SIDE_ICON\nGET_SHELL_LAYOUT\nGET_SIDEBAR_STYLE\nGET_BAR_STYLES\nGET_OSD\n")) {
         char buf[2048];
         for (int i = 0; i < 24; ++i) {
             const ssize_t n = ::recv(fd, buf, sizeof buf, 0);
@@ -366,9 +368,9 @@ void App::refreshDesktopWm() {
         std::istringstream ls(line);
         std::string ev;
         ls >> ev;
-        if (ev == "EVENT:MAX_WINDOWS_PER_WORKSPACE") ls >> wsMax_;
-        else if (ev == "EVENT:SPAWN_LIMIT") ls >> wsSpawn_;
-        else if (ev == "EVENT:DOCK_WIDTH") ls >> dockWidth_;
+        if (ev == "EVENT:DOCK_WIDTH") ls >> dockWidth_;
+        else if (ev == "EVENT:ISLAND_ICON") ls >> islandIcon_;
+        else if (ev == "EVENT:SIDE_ICON") ls >> sideIcon_;
         else if (ev == "EVENT:SHELL_LAYOUT") ls >> shellLayout_;
         else if (ev == "EVENT:SIDEBAR_STYLE") ls >> sideStyle_ >> barEdge_;
         else if (ev == "EVENT:BAR_STYLE") ls >> barStyle_;
@@ -386,14 +388,18 @@ void App::refreshDesktopWm() {
                 c.thickness = int(e.num("thickness", 0));
                 c.min = int(e.num("min", 16));
                 c.max = int(e.num("max", 160));
+                const stillwater::json::Value *floats = e.get("floats");
+                c.floats = floats && floats->b;
+                const stillwater::json::Value *flights = e.get("flights");
+                c.flights = flights && flights->b;
                 barStylesInstalled_.push_back(std::move(c));
             }
         }
         else if (ev == "EVENT:BAR_STYLE_HEIGHT") ls >> barStyleHeight_;
+        else if (ev == "EVENT:BAR_STYLE_FLOAT") ls >> barStyleFloat_;
+        else if (ev == "EVENT:BAR_STYLE_SHRINK") ls >> barStyleShrink_;
         else if (ev == "EVENT:OSD") ls >> osdKey_ >> osdLeft_ >> screenW_;
     }
-    wsMax_ = std::clamp(wsMax_, 1, 8);
-    wsSpawn_ = std::clamp(wsSpawn_, 1, wsMax_);
     if (dockWidth_ <= 0) dockWidth_ = 42;
     if (screenW_ <= 0) screenW_ = 1920;
     dirty_ = true;
@@ -401,8 +407,8 @@ void App::refreshDesktopWm() {
 
 void App::desktopPageShown(bool shown) {
     if (shown) { refreshDesktopWm(); loadDesktopConfig(); }
-    // OsdPage: both popups stay up while the page shows (unless turned off).
-    const bool want = shown && osdPreviewWanted_;
+    // The alignment preview, when asked for: both popups stay up while the page shows.
+    const bool want = shown && osdAlignToKeys_ && osdPreviewWanted_;
     if (want != osdPreviewOn_) {
         wmSend(std::string("SHELL_OSD preview ") + (want ? "1" : "0"));
         osdPreviewOn_ = want;
@@ -422,9 +428,11 @@ void App::desktopSendOsdPlace() {
 
 namespace {
 // Each slider: its range, keyed by the id's tail.
-SliderRange desktopRange(const std::string &t, int maxOffset, bool bottomBar) {
+SliderRange desktopRange(const std::string &t, int maxOffset) {
     if (t == "opacity") return {0, 100, 5, 0};
-    if (t == "breadth") return {bottomBar ? 32.f : 54.f, bottomBar ? 42.f : 76.f, 2, 0};
+    if (t == "breadth") return {32, 42, 2, 0};
+    if (t == "islandicon") return {20, 44, 2, 0};
+    if (t == "sideicon") return {28, 64, 2, 0};
     if (t == "osdkey") return {24, 160, 1, 0};
     if (t == "osdleft") return {0, float(std::max(1, maxOffset)), 1, 0};
     return {0, 1, 1, 0};
@@ -435,8 +443,7 @@ void App::desktopSlider(const std::string &tail, const Event &e) {
     if (readOnly_) return;
     std::string key = tail;
     int v;
-    const bool bottomBar = shellLayout_ == "bottombar";
-    SliderRange r = desktopRange(key, desktopOsdMaxOffset(), bottomBar);
+    SliderRange r = desktopRange(key, desktopOsdMaxOffset());
     if (key.rfind("stylepx", 0) == 0) {
         r = {16, 160, 1, 0};
         for (const auto &s : barStylesInstalled_)
@@ -444,7 +451,7 @@ void App::desktopSlider(const std::string &tail, const Event &e) {
     }
     if (const size_t tk = tail.find("/tick/"); tk != std::string::npos) {
         key = tail.substr(0, tk);
-        if (key != "stylepx") r = desktopRange(key, desktopOsdMaxOffset(), bottomBar);
+        if (key != "stylepx") r = desktopRange(key, desktopOsdMaxOffset());
         v = int(std::lround(std::strtof(tail.c_str() + tk + 6, nullptr)));
     } else {
         desktopDragKey_ = key;
@@ -468,6 +475,14 @@ void App::desktopSlider(const std::string &tail, const Event &e) {
         if (v == dockWidth_) return;
         dockWidth_ = v;
         wmSend("SET_DOCK_WIDTH " + std::to_string(v));
+    } else if (key == "sideicon") {
+        if (v == sideIcon_) return;
+        sideIcon_ = v;
+        wmSend("SET_SIDE_ICON " + std::to_string(v));
+    } else if (key == "islandicon") {
+        if (v == islandIcon_) return;
+        islandIcon_ = v;
+        wmSend("SET_ISLAND_ICON " + std::to_string(v));
     } else if (key == "osdkey") {
         if (v == osdKey_) return;
         osdKey_ = v;
@@ -494,33 +509,37 @@ bool App::desktopClick(const Event &e) {
     std::string rest;
     if (t == "showIcons") { desktopShowIcons_ = !desktopShowIcons_; saveDesktopConfig(); }
     else if (t == "showWidgets") { desktopShowWidgets_ = !desktopShowWidgets_; saveDesktopConfig(); }
-    else if (t == "appMenuCorner") { appMenuCorner_ = !appMenuCorner_; saveDesktopConfig(); }
     else if (e.under("desktop/qa/", &rest)) {
         if (rest.size() > 3 && rest.compare(rest.size() - 3, 3, "/sw") == 0) rest.resize(rest.size() - 3);
         setBarPin(rest, !stillwater::svc::launcher::barActionPinned(rest));
     }
+    else if (e.under("desktop/status/", &rest)) {
+        const auto slash = rest.find('/');
+        if (slash != std::string::npos) stillwater::svc::launcher::setStatusIconMode(rest.substr(0, slash), rest.substr(slash + 1));
+    }
     else if (t.rfind("slider/", 0) == 0) desktopSlider(t.substr(7), e);
-    else if (e.under("desktop/ws/max/", &rest)) {
-        wsMax_ = std::clamp(std::atoi(rest.c_str()), 1, 4);
-        wsSpawn_ = std::min(wsSpawn_, wsMax_);
-        wmSend("SET_MAX_WINDOWS_PER_WORKSPACE " + std::to_string(wsMax_));
-    } else if (e.under("desktop/ws/spawn/", &rest)) {
-        if (wsMax_ <= 1) return true;
-        wsSpawn_ = std::clamp(std::atoi(rest.c_str()), 1, wsMax_);
-        wmSend("SET_SPAWN_LIMIT " + std::to_string(wsSpawn_));
-    } else if (pluginBarInUse() && (e.under("desktop/dock/layout/", &rest) || e.under("desktop/dock/style/", &rest) ||
+    else if (pluginBarInUse() && (e.under("desktop/dock/layout/", &rest) || e.under("desktop/dock/style/", &rest) ||
                                     e.under("desktop/dock/edge/", &rest))) {
         return true;  // the built-in bar's settings stand aside while a plugin's bar is in use
     } else if (e.under("desktop/plugbar/use/", &rest)) {
         barStyle_ = rest;
         barStyleHeight_ = 0;
+        barStyleFloat_ = false;
         wmSend("SET_BAR_STYLE " + rest + " " + barEdge_);
         refreshDesktopWm();
+    } else if (t == "plugbar/float" || t == "plugbar/float/sw") {
+        barStyleFloat_ = !barStyleFloat_;
+        wmSend(std::string("SET_BAR_STYLE_FLOAT ") + (barStyleFloat_ ? "1" : "0"));
+        dirty_ = true;
+    } else if (t == "plugbar/shrink" || t == "plugbar/shrink/sw") {
+        barStyleShrink_ = !barStyleShrink_;
+        wmSend(std::string("SET_BAR_STYLE_SHRINK ") + (barStyleShrink_ ? "1" : "0"));
+        dirty_ = true;
     } else if (t == "plugbar/builtin") {
         barStyle_ = shellLayout_;
-        wmSend(shellLayout_ == "sidebar" ? "SET_SIDEBAR_STYLE " + sideStyle_ + " " + barEdge_ : "SET_SHELL_LAYOUT " + shellLayout_);
+        wmSend("SET_BAR_STYLE builtin");  // as it was before the plugin's
         refreshDesktopWm();
-    } else if (e.under("desktop/plugbar/row/", &rest)) {
+    } else if (e.under("desktop/plugbar/row/", &rest) || e.under("desktop/plugbar/why/", &rest)) {
         navigate("plugins/" + rest);  // the plugin's own page: what it is, what it may do
     } else if (e.under("desktop/plugbar/on/", &rest)) {
         // A turned-off plugin's style: turned on as the Plugins page does (its permissions asked first).
@@ -556,6 +575,12 @@ bool App::desktopClick(const Event &e) {
         if (rest != "right" && rest != "left") return true;
         barEdge_ = rest;
         wmSend("SET_SIDEBAR_STYLE " + sideStyle_ + " " + barEdge_);
+    } else if (t == "osd/align") {
+        osdAlignToKeys_ = !osdAlignToKeys_;
+        wmSend(std::string("SHELL_OSD align ") + (osdAlignToKeys_ ? "1" : "0"));
+        writeConf("Osd", "alignToKeys", osdAlignToKeys_ ? "true" : "false");
+        if (!osdAlignToKeys_) osdPreviewWanted_ = false;
+        desktopPageShown(true);
     } else if (t == "osd/preview") {
         osdPreviewWanted_ = !osdPreviewWanted_;
         desktopPageShown(true);
@@ -688,45 +713,106 @@ struct Draw {
 
 }  // namespace
 
-void App::desktopWorkspaces(float x, float &y, float w) {
-    const Draw d{ui_, x, w, ui_.pal()};
-    section("workspaces", "Workspaces", x, y, w);
-    label(ui_, "How many windows each workspace tiles.", {x + 4, y - 6, w - 8, 22}, type::bodyMedium, ui_.pal().colorOnSurfaceVariant);
-    y += 24;
-
-    std::vector<Segment> maxOpts, spawnOpts;
-    for (int i = 1; i <= 4; ++i) maxOpts.push_back({std::to_string(i), std::to_string(i)});
-    for (int i = 1; i <= std::max(1, std::min(wsMax_, 4)); ++i) spawnOpts.push_back({std::to_string(i), std::to_string(i)});
-    const float mw = segmentedWidth(ui_, maxOpts), sw = segmentedWidth(ui_, spawnOpts);
-    const std::string d1 = "Past two, dragging a window onto a workspace in the overview splits one of its halves again, up to a 2×2 grid.";
-    const std::string d2 = "How many new windows fill a workspace before the next app gets a new one. Can't exceed the limit above.";
-    const float h1 = d.rowH(d1, mw), h2 = d.rowH(d2, sw);
-    card({x, y, w, h1 + h2 + 1});
-    float cy;
-    float cx = d.row(y, "view_quilt", "Windows per workspace", d1, mw, cy);
-    segmented(ui_, "desktop/ws/max", cx, cy - 18, maxOpts, std::to_string(wsMax_), true);
-    y += h1;
-    d.divider(y);
-    cx = d.row(y, "open_in_new", "Windows per workspace on launch", d2, sw, cy, wsMax_ > 1);
-    segmented(ui_, "desktop/ws/spawn", cx, cy - 18, spawnOpts, std::to_string(wsSpawn_), true);
-    if (wsMax_ <= 1) rect(ui_, {cx, cy - 18, sw, 36}, 18, fade(ui_.pal().surfaceContainerLow, 0.55f));
-    y += h2 + 24;
-}
-
+// Desktop > Bar: every bar in one list, the built-in first, and under it the settings of the one in use. Those are the
+// built-in's own rows, or a page the plugin draws (a bar style's "settingsPage": plugin_ui.hpp), or rows made from its
+// manifest when it draws none or its page fails. Choosing a bar, permissions and turning a plugin on stay here, so there is
+// always a way to another bar.
 void App::desktopDock(float x, float &y, float w) {
     const auto &P = ui_.pal();
     const Draw d{ui_, x, w, P};
+    struct Row {
+        std::string id, title, about, note, package;  // package "": the built-in
+        bool on = true, inUse = false;
+        bool asks = false;  // on, with permissions not given yet
+        bool away = false;  // on, but not running: its page says why
+    };
+    const auto styleId = [](const std::string &package, const std::string &style) {
+        std::string sid = "ext-" + package + "-" + style;
+        std::replace(sid.begin(), sid.begin() + std::ptrdiff_t(4 + package.size()), '.', '-');
+        return sid;
+    };
+    pkgRefresh(false);
+    const bool plugged = pluginBarInUse();
+    std::vector<Row> rows{{"", "Built-in", "A sidebar, or a bar along the top or the bottom", "", "", true, !plugged}};
+    const BarStyleChoice *now = nullptr;
+    for (const auto &s : barStylesInstalled_) {
+        Row r{s.id, s.title, s.description, "From " + (s.packageName.empty() ? s.package : s.packageName), s.package, true, s.id == barStyle_};
+        const auto *p = pkgFind(s.package);
+        r.asks = p && (p->manifest.permissions & ~pkgEnabled_.granted(s.package)) != 0;
+        if (p && stillwater::plugins::confined(*p)) r.note += " \u00b7 Private: it sees your apps and windows, and can't send anything out";
+        else if (s.sealed) r.note += " \u00b7 Sealed: it never sees your apps or theme";
+        if (r.inUse) now = &s;
+        rows.push_back(std::move(r));
+    }
+    // The other plugins' styles, from their manifests: a turned-off one's offered with Turn on, and one that is on but
+    // gave no style (it didn't start, or still starts) said to be so, never left out.
+    for (const auto &p : pkgs_) {
+        if (!p.error.empty()) continue;
+        const bool on = pkgEnabled_.enabled(p.manifest.id);
+        for (const auto &b : p.manifest.barStyles) {
+            const std::string sid = styleId(p.manifest.id, b.id);
+            if (on && std::any_of(barStylesInstalled_.begin(), barStylesInstalled_.end(), [&](const auto &s) { return s.id == sid; })) continue;
+            Row r{sid, b.title.empty() ? b.id : b.title, b.description, "", p.manifest.id, on, false};
+            const auto st = pkgStatus_.find(p.manifest.id);
+            r.asks = on && (p.manifest.permissions & ~pkgEnabled_.granted(p.manifest.id)) != 0;
+            r.away = on && !r.asks;
+            r.note = "From " + (p.manifest.name.empty() ? p.manifest.id : p.manifest.name) + " \u00b7 " +
+                     (!on ? "the plugin is turned off" : r.asks ? "it waits for your permission"
+                      : st != pkgStatus_.end() && !st->second.error.empty() ? "it didn't start" : "it is starting");
+            rows.push_back(std::move(r));
+        }
+    }
+
+    section("dock", "Bar", x, y, w);
+    sectionY_["pluginbars"] = sectionY_["dock"];  // what the plugins' part was called: links to it still land here
+    if (rows.size() > 1) {
+        label(ui_, "Choose a bar. Its settings are below the list.", {x + 4, y - 6, w - 8, 22}, type::bodyMedium, P.colorOnSurfaceVariant);
+        y += 24;
+        namespace preview = stillwater::plugins::preview;
+        const auto rowH = [](const Row &r) { return r.note.empty() ? 72.f : 88.f; };
+        float total = float(rows.size() - 1);
+        for (const Row &r : rows) total += rowH(r);
+        card({x, y, w, total});
+        for (size_t i = 0; i < rows.size(); ++i) {
+            const Row &r = rows[i];
+            const float h = rowH(r);
+            if (i) d.divider(y);
+            const bool details = r.away && !r.inUse;
+            const PillSpec pill{.text = r.inUse ? "In use" : r.asks ? "Allow..." : details ? "Details" : r.on ? "Use" : "Turn on",
+                                .variant = r.inUse || details ? PillVariant::Tonal : PillVariant::Filled, .compact = true, .enabled = !r.inUse && !readOnly_};
+            const float pw = pillWidth(ui_, pill);
+            const Box in{x + 4, y + 4, w - 8, h - 8};
+            const Box slot = listRow(ui_, r.package.empty() ? "desktop/plugbar/builtin" : "desktop/plugbar/row/" + r.package, in,
+                                     {.leftPadding = preview::kRowLead, .trailingWidth = pw, .flags = r.package.empty() && r.inUse ? 0u : uint32_t(kClick)});
+            const Box square = preview::rowSquare(in);
+            const float seen = r.away || !r.on ? 0.5f : 1.f;
+            const auto *p = r.package.empty() ? nullptr : pkgFind(r.package);
+            if (p) preview::tile(ui_, square, p->manifest, p->dir, seen);
+            else preview::tile(ui_, square, r.package.empty() ? "dashboard" : "toolbar", seen);
+            const float tx = in.x + preview::kRowLead, tw = std::max(60.f, slot.right() - pw - 12 - tx);
+            const float ty = in.cy() - (r.note.empty() ? 21.f : 30.f);
+            label(ui_, r.title, {tx, ty, tw, 22}, type::titleSmall, fade(P.colorOnSurface, seen));
+            label(ui_, r.about, {tx, ty + 22, tw, 20}, type::bodySmall, fade(P.colorOnSurfaceVariant, seen));
+            if (!r.note.empty()) label(ui_, r.note, {tx, ty + 41, tw, 18}, type::labelSmall, fade(P.colorOnSurfaceVariant, 0.8f));
+            pillButton(ui_, r.inUse ? "desktop/plugbar/inuse" : r.package.empty() ? "desktop/plugbar/builtin" : details ? "desktop/plugbar/why/" + r.package
+                            : r.on && !r.asks ? "desktop/plugbar/use/" + r.id : "desktop/plugbar/on/" + r.package,
+                       slot.right() - pw, slot.cy() - pillHeight(pill) / 2, pill);
+            y += h;
+        }
+        y += 16;
+        d.group(y, now ? now->title : plugged ? "The bar in use" : "Built-in");
+    }
+    if (now) desktopPluginBar(*now, x, y, w);
+    else if (!plugged) desktopBuiltinBar(x, y, w);
+    y += 24;
+}
+
+// The built-in bar's settings: its layout, and for the sidebar its look and edge.
+void App::desktopBuiltinBar(float x, float &y, float w) {
+    const Draw d{ui_, x, w, ui_.pal()};
     const bool topBar = shellLayout_ == "topbar", bottomBar = shellLayout_ == "bottombar";
     const bool sideBar = !topBar && !bottomBar && sideStyle_ == "bar";
     const std::string edgeWord = barEdge_ == "left" ? "left" : "right";
-    section("dock", "Bar & dock", x, y, w);
-    const bool plugged = pluginBarInUse();  // a plugin's bar: the built-in's settings stand aside
-    label(ui_, plugged   ? "A plugin's bar is in use (below). The built-in bar's settings come back when you go back to it."
-             : topBar    ? "The bar along the top edge. Tiled windows resize around it automatically."
-             : bottomBar ? "The bar along the bottom edge. Tiled windows resize around it automatically."
-                         : "The strip on the " + edgeWord + " edge. Tiled windows resize around it automatically.",
-          {x + 4, y - 6, w - 8, 22}, type::bodyMedium, P.colorOnSurfaceVariant);
-    y += 24;
 
     const std::vector<Segment> layouts = {{"sidebar", "Sidebar"}, {"topbar", "Top bar"}, {"bottombar", "Bottom bar"}};
     const float lw = segmentedWidth(ui_, layouts);
@@ -748,123 +834,91 @@ void App::desktopDock(float x, float &y, float w) {
     const float eh = (topBar || bottomBar) ? 0.f : d.rowH(ed, ew) + 1;
     const float rest = topBar ? 0.f : 1.f + sh + eh + Draw::sliderH("");
     card({x, y, w, lh + rest});
-    // A segmented control the plugin's bar has stood aside: veiled (its clicks are ignored).
-    const auto veil = [&](float sx, float cy, float sw) {
-        if (plugged) rect(ui_, {sx, cy - 18, sw, 36}, 18, fade(P.surfaceContainerLow, 0.6f));
-    };
     float cy;
-    const float cx = d.row(y, "dashboard", "Layout", ld, lw, cy, !plugged);
+    const float cx = d.row(y, "dashboard", "Layout", ld, lw, cy);
     segmented(ui_, "desktop/dock/layout", cx, cy - 18, layouts, topBar ? "topbar" : bottomBar ? "bottombar" : "sidebar", true);
-    veil(cx, cy, lw);
     y += lh;
-    if (!topBar) d.divider(y);
-    if (!topBar && !bottomBar) {
-        const float sx = d.row(y, "view_column", "Style", sd, stw, cy, !plugged);
+    if (topBar) return;
+    d.divider(y);
+    if (!bottomBar) {
+        const float sx = d.row(y, "view_column", "Style", sd, stw, cy);
         segmented(ui_, "desktop/dock/style", sx, cy - 18, styles, sideBar ? "bar" : "islands", true);
-        veil(sx, cy, stw);
         y += sh - 1;
         d.divider(y);
-        const float ex = d.row(y, "border_outer", "Edge", ed, ew, cy, !plugged);
+        const float ex = d.row(y, "border_outer", "Edge", ed, ew, cy);
         segmented(ui_, "desktop/dock/edge", ex, cy - 18, edges, edgeWord, true);
-        veil(ex, cy, ew);
         y += eh - 1;
         d.divider(y);
     }
-    if (!topBar) {
-        const int bw = bottomBar ? std::clamp(dockWidth_, 32, 42) : std::clamp(dockWidth_, 54, 76);
-        d.slider(y, "desktop/slider/breadth", "width", "Breadth", "", std::to_string(bw) + " px",
-                 {bottomBar ? 32.f : 54.f, bottomBar ? 42.f : 76.f, 2, float(bw)}, bottomBar ? "32" : "54", bottomBar ? "42" : "76",
-                 !plugged);
+    if (!bottomBar) {
+        const int now = sideBar ? sideIcon_ : islandIcon_, px = now > 0 ? now : sideBar ? 42 : 32;
+        const SliderRange r = sideBar ? SliderRange{28, 64, 2, float(px)} : SliderRange{20, 44, 2, float(px)};
+        d.slider(y, sideBar ? "desktop/slider/sideicon" : "desktop/slider/islandicon", "apps", "App icon size", "", std::to_string(px) + " px", r, sideBar ? "28" : "20",
+                 sideBar ? "64" : "44", now > 0);
+        return;
     }
-    y += 12;
-    desktopPluginBars(x, y, w);
-
-    // The app menu's hot corner.
-    {
-        const ListRowSpec spec{.icon = "menu", .text = "App menu in the top-left corner",
-                               .supportingText = "Rest the pointer in the corner to drop the app's menus. They are also in the command palette.",
-                               .zoomHover = true, .trailingWidth = kSwitchW, .flags = kClick};
-        const float rh = listRowHeight(spec) + 8;
-        card({x, y, w, rh});
-        const Box slot = listRow(ui_, "desktop/appMenuCorner", {x + 4, y + 4, w - 8, rh - 8}, spec);
-        toggleSwitch(ui_, "desktop/appMenuCorner/sw", slot.x, slot.cy() - kSwitchH / 2, appMenuCorner_, true, false);
-        y += rh + 24;
-    }
+    const int bw = std::clamp(dockWidth_, 32, 42);
+    d.slider(y, "desktop/slider/breadth", "width", "Breadth", "", std::to_string(bw) + " px", {32, 42, 2, float(bw)}, "32", "42");
 }
 
-// Bar styles from plugins: a card under Layout while any plugin has one (running or turned off).
-// Each row: its name and what it is, "From <plugin>", whether it is sealed; Use, In use or Turn on.
-// The one in use has its height and Back to built-in under it. A row's body opens the plugin's page.
-void App::desktopPluginBars(float x, float &y, float w) {
+// A plugin's bar's settings: its own page, else rows for its height, up to four of its settings, and what the host does for it.
+void App::desktopPluginBar(const BarStyleChoice &s, float x, float &y, float w) {
+    namespace pl = stillwater::plugins;
     const auto &P = ui_.pal();
     const Draw d{ui_, x, w, P};
-    struct Row {
-        std::string id, title, sub, package;
-        bool on = true, inUse = false;
-        const BarStyleChoice *style = nullptr;
-    };
-    std::vector<Row> rows;
-    for (const auto &s : barStylesInstalled_) {
-        Row r{s.id, s.title, "", s.package, true, s.id == barStyle_, &s};
-        r.sub = "From " + (s.packageName.empty() ? s.package : s.packageName);
-        if (s.sealed) r.sub += " \u00b7 Sealed: it never sees your apps or theme";
-        rows.push_back(std::move(r));
-    }
-    // Turned-off plugins' styles (from their manifests): offered with Turn on.
-    pkgRefresh(false);
-    for (const auto &p : pkgs_) {
-        if (!p.error.empty() || pkgEnabled_.enabled(p.manifest.id)) continue;
-        for (const auto &b : p.manifest.barStyles) {
-            std::string sid = "ext-";
-            for (char c : p.manifest.id) sid += c == '.' ? '-' : c;
-            sid += "-" + b.id;
-            Row r{sid, b.title.empty() ? b.id : b.title, "", p.manifest.id, false, false, nullptr};
-            r.sub = "From " + (p.manifest.name.empty() ? p.manifest.id : p.manifest.name) + " \u00b7 the plugin is turned off";
-            rows.push_back(std::move(r));
+    const auto *p = pkgFind(s.package);
+    std::vector<const pl::SettingDecl *> settings;
+    if (p)
+        for (const auto &b : p->manifest.barStyles) {
+            std::string sid = "ext-" + p->manifest.id;
+            std::replace(sid.begin(), sid.end(), '.', '-');
+            if (sid + "-" + b.id != s.id) continue;
+            if (!b.settingsPage.empty()) {
+                if (plugUi(*p, b.settingsPage, x, y, w)) return;
+                label(ui_, "The page this bar draws here didn't load. These are its standard settings.", {x + 4, y - 4, w - 8, 22}, type::bodySmall, P.colorOnSurfaceVariant);
+                y += 24;
+            }
+            for (const std::string &k : b.hints.settings)
+                if (const auto *decl = p->manifest.setting(k)) settings.push_back(decl);
         }
-    }
-    if (rows.empty()) return;
-    section("pluginbars", "Bar styles from plugins", x, y, w);
-    label(ui_, "A plugin's bar takes the built-in's place. A sealed one never sees your apps or theme.",
-          {x + 4, y - 6, w - 8, 22}, type::bodyMedium, P.colorOnSurfaceVariant);
-    y += 24;
-    constexpr float kRowH = 72;
-    float total = 0;
-    for (const Row &r : rows) total += kRowH + (r.inUse ? Draw::sliderH("") + 1 + 64 : 0.f);
+    const auto settingH = [](const pl::SettingDecl &k) { return k.type == pl::Value::Boolean ? 64.f : Draw::sliderH("") + 1; };
+    float total = Draw::sliderH("") + (s.floats ? 64 : 0) + (s.flights ? 64 : 0);
+    for (const auto *k : settings) total += settingH(*k);
     card({x, y, w, total});
-    bool first = true;
-    for (const Row &r : rows) {
-        if (!first) d.divider(y);
-        first = false;
-        const PillSpec pill{.text = r.inUse ? "In use" : r.on ? "Use" : "Turn on", .variant = r.inUse ? PillVariant::Tonal : PillVariant::Filled,
-                            .compact = true, .enabled = !r.inUse && !readOnly_};
-        const float pw = pillWidth(ui_, pill);
-        const Box slot = listRow(ui_, "desktop/plugbar/row/" + r.package, {x + 4, y + 4, w - 8, kRowH - 8}, {
-            .icon = r.on ? "toolbar" : "extension_off",
-            .text = r.title,
-            .supportingText = r.sub,
-            .trailingWidth = pw,
-            .flags = kClick,
-        });
-        pillButton(ui_, r.inUse ? "desktop/plugbar/inuse" : r.on ? "desktop/plugbar/use/" + r.id : "desktop/plugbar/on/" + r.package,
-                   slot.right() - pw, slot.cy() - pillHeight(pill) / 2, pill);
-        y += kRowH;
-        if (!r.inUse || !r.style) continue;
-        // Its height, within what the style allows (a sealed bar: 43-64 px), and the way back.
+    const int h = std::clamp(barStyleHeight_ > 0 ? barStyleHeight_ : s.thickness, s.min, s.max);
+    d.slider(y, "desktop/slider/stylepx", "height", "Height", "", std::to_string(h) + " px", {float(s.min), float(s.max), 1, float(h)},
+             std::to_string(s.min), std::to_string(s.max), !readOnly_);
+    for (const auto *k : settings) {
         d.divider(y);
-        const BarStyleChoice &s = *r.style;
-        const int h = std::clamp(barStyleHeight_ > 0 ? barStyleHeight_ : s.thickness, s.min, s.max);
-        d.slider(y, "desktop/slider/stylepx", "height", "Height", "", std::to_string(h) + " px", {float(s.min), float(s.max), 1, float(h)},
-                 std::to_string(s.min), std::to_string(s.max), !readOnly_);
-        d.divider(y);
-        const PillSpec back{.text = "Back to built-in", .icon = "undo", .variant = PillVariant::Outlined, .compact = true, .enabled = !readOnly_};
-        float cy;
-        const float bw = pillWidth(ui_, back);
-        const float bx = d.row(y, "dashboard", "Built-in bar", "The layout above, with its own settings.", bw, cy);
-        pillButton(ui_, "desktop/plugbar/builtin", bx, cy - pillHeight(back) / 2, back);
-        y += 63;
+        const auto v = pkgValue(s.package, *k);
+        const std::string at = "pkgset/" + s.package + "/" + k->key;
+        const float top = y;
+        if (v && k->type == pl::Value::Boolean) {
+            float ky;
+            const float kx = d.row(y, "tune", k->title, "", kSwitchW, ky);
+            toggleSwitch(ui_, at + "/sw", kx, ky - kSwitchH / 2.f, v->b, !readOnly_);
+        } else if (v) {
+            const bool whole = k->type == pl::Value::Integer;
+            const auto text = [&](double n) {
+                char b[32];
+                std::snprintf(b, sizeof b, whole ? "%.0f" : "%.2f", n);
+                return b + (k->unit.empty() ? "" : k->unit == "%" ? k->unit : " " + k->unit);
+            };
+            const double at0 = whole ? double(v->i) : v->n;
+            d.slider(y, at + "/slider", "tune", k->title, "", text(at0), {float(*k->min), float(*k->max), whole ? 1.f : float((*k->max - *k->min) / 100.0), float(at0)},
+                     text(*k->min), text(*k->max), !readOnly_);
+        }
+        y = top + settingH(*k) - 1;
     }
-    y += 24;
+    const auto hostSwitch = [&](const char *id, const char *icon, const char *title, const char *desc, bool on) {
+        d.divider(y);
+        float cy;
+        const float sx = d.row(y, icon, title, desc, kSwitchW, cy);
+        toggleSwitch(ui_, std::string("desktop/plugbar/") + id + "/sw", sx, cy - kSwitchH / 2.f, on, !readOnly_);
+        y += 63;
+    };
+    if (s.floats) hostSwitch("float", "vertical_align_bottom", "Hide until needed", "Windows use its room. It comes out at the screen's edge, and while you switch or drag.", barStyleFloat_);
+    if (s.flights) hostSwitch("shrink", "close_fullscreen", "Shrink windows to their icon", "They minimize straight into it, and not the way this bar animates them.", barStyleShrink_);
 }
 
 void App::desktopStepCard(int k, float x, float &y, float w) {
@@ -928,42 +982,54 @@ void App::desktopOsd(float x, float &y, float w) {
     const auto &P = ui_.pal();
     const Draw d{ui_, x, w, P};
     section("osd", "On-screen display", x, y, w);
-    d.para(y, "Volume and brightness popups rise from the bottom edge, right above their keys. Line them up with the keyboard: both are shown while this page is open.");
+    d.para(y, "What the volume and brightness keys show: a popup at the bottom centre of the main monitor.");
     y += 6;
 
-    {
-        const ListRowSpec spec{.icon = "visibility", .text = "Show alignment preview",
-                               .supportingText = "Keeps both popups on screen while you adjust them.",
-                               .zoomHover = true, .trailingWidth = kSwitchW, .flags = kClick};
-        const float rh = listRowHeight(spec) + 8;
-        card({x, y, w, rh});
-        const Box slot = listRow(ui_, "desktop/osd/preview", {x + 4, y + 4, w - 8, rh - 8}, spec);
-        toggleSwitch(ui_, "desktop/osd/preview/sw", slot.x, slot.cy() - kSwitchH / 2, osdPreviewWanted_, true, false);
-        y += rh + 24;
+    // The switches: above the keys, and with that on, the preview to line them up by.
+    std::vector<ListRowSpec> rows{{.icon = "keyboard", .text = "Line up with Chromebook keys",
+                                   .supportingText = "Shows each popup right above its keys, on the built-in display. For a Chromebook's top row.",
+                                   .zoomHover = true, .trailingWidth = kSwitchW, .flags = kClick}};
+    if (osdAlignToKeys_)
+        rows.push_back({.icon = "visibility", .text = "Show alignment preview",
+                        .supportingText = "Keeps both popups on screen while you adjust them.",
+                        .zoomHover = true, .trailingWidth = kSwitchW, .flags = kClick});
+    float rowsH = float(rows.size()) - 1;
+    for (const ListRowSpec &r : rows) rowsH += listRowHeight(r) + 8;
+    card({x, y, w, rowsH});
+    for (size_t i = 0; i < rows.size(); ++i) {
+        if (i) d.divider(y);
+        const std::string id = i ? "desktop/osd/preview" : "desktop/osd/align";
+        const float rh = listRowHeight(rows[i]) + 8;
+        const Box slot = listRow(ui_, id, {x + 4, y + 4, w - 8, rh - 8}, rows[i]);
+        toggleSwitch(ui_, id + "/sw", slot.x, slot.cy() - kSwitchH / 2, i ? osdPreviewWanted_ : osdAlignToKeys_, true, false);
+        y += rh;
     }
+    y += 24;
 
-    d.group(y, "Placement");
-    const int maxOff = desktopOsdMaxOffset(), off = desktopOsdOffset();
-    const std::string kd = "Width of one media key, gap included. Brightness spans 2 keys, volume 3.";
-    const std::string ld = "From the screen's left edge to the brightness-down key.";
-    const PillSpec center{.text = "Center", .variant = PillVariant::Tonal, .zoomHover = true, .enabled = osdLeft_ >= 0};
-    const float stW = Draw::stepperW(72), cw = pillWidth(ui_, center);
-    card({x, y, w, Draw::sliderH(kd) + 1 + 56 + 1 + Draw::sliderH(ld) + 1 + 56});
-    d.slider(y, "desktop/slider/osdkey", "keyboard", "Key size", kd, std::to_string(osdKey_) + " px",
-             {24, 160, 1, float(osdKey_)}, "24", "160");
-    d.divider(y);
-    float cy;
-    float cx = d.row(y, "", "Fine-tune key size", "", stW, cy);
-    d.stepper("desktop/osd/key", cx, cy, 72, std::to_string(osdKey_) + " px", osdKey_ > 24, osdKey_ < 160);
-    y += 56;
-    d.divider(y);
-    d.slider(y, "desktop/slider/osdleft", "format_indent_increase", "Distance from left edge", ld, std::to_string(off) + " px",
-             {0, float(std::max(1, maxOff)), 1, float(off)}, "0", std::to_string(maxOff), maxOff > 0);
-    d.divider(y);
-    cx = d.row(y, "", "Fine-tune position", "", stW + 8 + cw, cy);
-    d.stepper("desktop/osd/left", cx, cy, 72, std::to_string(off) + " px", off > 0, off < maxOff);
-    pillButton(ui_, "desktop/osd/center", cx + stW + 8, cy - 16, center);
-    y += 56 + 24;
+    if (osdAlignToKeys_) {
+        d.group(y, "Placement");
+        const int maxOff = desktopOsdMaxOffset(), off = desktopOsdOffset();
+        const std::string kd = "Width of one media key, gap included. Brightness spans 2 keys, volume 3.";
+        const std::string ld = "From the screen's left edge to the brightness-down key.";
+        const PillSpec center{.text = "Center", .variant = PillVariant::Tonal, .zoomHover = true, .enabled = osdLeft_ >= 0};
+        const float stW = Draw::stepperW(72), cw = pillWidth(ui_, center);
+        card({x, y, w, Draw::sliderH(kd) + 1 + 56 + 1 + Draw::sliderH(ld) + 1 + 56});
+        d.slider(y, "desktop/slider/osdkey", "keyboard", "Key size", kd, std::to_string(osdKey_) + " px",
+                 {24, 160, 1, float(osdKey_)}, "24", "160");
+        d.divider(y);
+        float cy;
+        float cx = d.row(y, "", "Fine-tune key size", "", stW, cy);
+        d.stepper("desktop/osd/key", cx, cy, 72, std::to_string(osdKey_) + " px", osdKey_ > 24, osdKey_ < 160);
+        y += 56;
+        d.divider(y);
+        d.slider(y, "desktop/slider/osdleft", "format_indent_increase", "Distance from left edge", ld, std::to_string(off) + " px",
+                 {0, float(std::max(1, maxOff)), 1, float(off)}, "0", std::to_string(maxOff), maxOff > 0);
+        d.divider(y);
+        cx = d.row(y, "", "Fine-tune position", "", stW + 8 + cw, cy);
+        d.stepper("desktop/osd/left", cx, cy, 72, std::to_string(off) + " px", off > 0, off < maxOff);
+        pillButton(ui_, "desktop/osd/center", cx + stW + 8, cy - 16, center);
+        y += 56 + 24;
+    }
 
     d.group(y, "Key steps");
     d.para(y, "How far one press moves each setting. Split 0–100% into ranges with their own step, e.g. fine 1% steps near the bottom and bigger ones above. A step never jumps past the end of its range.");

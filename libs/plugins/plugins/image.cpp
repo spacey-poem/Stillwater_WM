@@ -455,7 +455,8 @@ bool pack(const std::string &dir, const std::string &out, std::string &err, cons
     if (!parseManifest(text, m, err)) return false;
     if (kind == Kind::App && m.appPart.empty()) return err = "an application package (.swapp) needs an app part", false;
     if (kind == Kind::Lang && m.languages.empty()) return err = "a language package (.swlang) needs contributes.languages", false;
-    for (const std::string *part : {&m.shellPart, &m.settingsPart, &m.appPart, &m.imePart, &m.filesPart})
+    if (err = classConflict(m); !err.empty()) return false;  // it would be refused everywhere
+    for (const std::string *part : {&m.shellPart, &m.settingsPart, &m.appPart, &m.imePart, &m.filesPart, &m.lockPart, &m.correctorPart, &m.archivePart})
         if (!part->empty() && !fs::is_regular_file(dir + "/" + *part)) return err = "the manifest's part " + *part + " isn't in " + dir, false;
 
     std::vector<std::string> files;
@@ -535,7 +536,8 @@ std::string fileNameFor(const Manifest &m, Kind k) {
 }  // namespace
 
 Claim claim(const Manifest &m, const std::string &key, std::string &why) {
-    why.clear();
+    why = classConflict(m);
+    if (!why.empty()) return why[0] = 'I', Claim::Refused;  // "It asks to see ..."
     std::error_code ec;
     for (const std::string &r : systemRoots())
         if (fs::exists(r + "/" + m.id + "/manifest.json", ec))
@@ -580,7 +582,7 @@ std::string install(const std::string &src, bool move, std::string &err, std::st
     if (!parseManifest(text, m, err)) return {};
     if (kind == Kind::App && m.appPart.empty()) return err = "an application package (.swapp) needs an app part", std::string();
     if (kind == Kind::Lang && m.languages.empty()) return err = "a language package (.swlang) needs contributes.languages", std::string();
-    for (const std::string *part : {&m.shellPart, &m.settingsPart, &m.appPart, &m.imePart, &m.filesPart})
+    for (const std::string *part : {&m.shellPart, &m.settingsPart, &m.appPart, &m.imePart, &m.filesPart, &m.lockPart, &m.correctorPart, &m.archivePart})
         if (!part->empty() && !idx.find(*part)) return err = "the manifest's part " + *part + " isn't in it", std::string();
     std::string key;
     if (!signer(src, idx, key, err)) return {};

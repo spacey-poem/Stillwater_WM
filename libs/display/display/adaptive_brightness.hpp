@@ -84,6 +84,8 @@ public:
     void setDarkUi(bool dark);
     void setTesting(bool on);
     void onGrid(const float *grid, uint32_t gw, uint32_t gh, uint32_t outW, uint32_t outH);
+    // Somebody else has the screen (true), or it is ours again: what the panel shows is the level then.
+    void away(bool on);
     // A timer of its own: true if it was.
     bool timer(ms_handle t);
     // A window the core told of (before its first frame): under the shroud
@@ -109,6 +111,7 @@ public:
     // EVENT:LUMINANCE <output> <mean> <centre> <p90> of the last grid ("" before one).
     std::string luminanceLine() const;
     // Shrouds off, the backlight back at base (unload, disabled).
+    void start();
     void stop();
 
 private:

@@ -2,21 +2,22 @@
 #include "corrector.h"
 #include "dict.h"
 #include "fixes.h"
+#include "rules.h"
+#include "utf8.h"
 
 #include <ctype.h>
 #include <string.h>
 #include <stdio.h>
 
-static bool isWordChar(unsigned char c) {
-    if (dictIsUtf8Mode() && c >= 0x80) return true;
-    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '\'';
-}
+static bool isApostrophe(uint32_t cp) { return cp == '\'' || cp == UTF8_APOSTROPHE; }
+static bool isWordChar(uint32_t cp) { return isApostrophe(cp) || utf8IsLetter(cp); }
 
-static bool isBoundaryChar(unsigned char c) {
+static bool isBoundaryChar(uint32_t c) {
     if (c == ' ' || c == '\t' || c == '\n' || c == '\r') return true;
-    if (c == '\'') return false; // apostrophes are word-internal, never a boundary
-    if (c == '_') return false;  // underscores are identifier-internal, never an English boundary
-    return ispunct(c) != 0;
+    if (isApostrophe(c)) return false; // apostrophes are word-internal, never a boundary
+    if (c == '_') return false;  // underscores are identifier-internal, never a word boundary
+    if (c >= 0x80) return c != 0xfffd && !utf8IsLetter(c); // "…", "»", a no-break space
+    return ispunct((int)c) != 0;
 }
 
 bool contentIsEligible(uint32_t hint, uint32_t purpose) {
@@ -28,25 +29,22 @@ bool contentIsEligible(uint32_t hint, uint32_t purpose) {
     return true;
 }
 
+bool contentIsProse(uint32_t hint, uint32_t purpose) {
+    return contentIsEligible(hint, purpose) &&
+           (purpose == TI3_CONTENT_PURPOSE_NORMAL || purpose == TI3_CONTENT_PURPOSE_ALPHA);
+}
+
 // Capitalizing the word after a period is narrower than correction: only
-// prose-like fields, and not ones that asked for a case of their own (the
+// prose fields, and not ones that asked for a case of their own (the
 // app already applies uppercase/titlecase itself, and lowercase means
 // "don't"). Not gated on the AUTO_CAPITALIZATION hint being set — Chromium
 // sets it on plain textareas, but GTK/Qt fields generally don't.
 static bool autoCapIsEligible(uint32_t hint, uint32_t purpose) {
-    if (purpose != TI3_CONTENT_PURPOSE_NORMAL && purpose != TI3_CONTENT_PURPOSE_ALPHA &&
-        purpose != TI3_CONTENT_PURPOSE_NAME) return false;
+    if (!contentIsProse(hint, purpose)) return false;
     if (hint & (TI3_CONTENT_HINT_LOWERCASE | TI3_CONTENT_HINT_UPPERCASE |
                 TI3_CONTENT_HINT_TITLECASE)) return false;
     return true;
 }
-
-// Abbreviations whose trailing '.' doesn't end a sentence ("e.g. this" must
-// leave "this" alone). Compared lowercase, without the final '.'.
-static const char *const kAbbreviations[] = {
-    "e.g", "i.e", "etc", "vs", "mr", "mrs", "ms", "dr", "st", "jr", "sr",
-    "approx", "incl", "cf", "fig",
-};
 
 // Whether the word starting at `wordStart` directly follows a sentence-
 // ending '.' plus whitespace (so "example.com" and "3.14" don't count).
@@ -60,22 +58,20 @@ static bool followsPeriod(const char *text, size_t wordStart) {
     if (i == 0 || text[i - 1] != '.') return false;
     if (i >= 2 && text[i - 2] == '.') return false; // an ellipsis trails off, not a sentence end
 
-    // Pull out the token before the '.' and check it against the
-    // abbreviation list.
+    // The token before the '.' may be an abbreviation.
     size_t end = i - 1, start = end;
-    while (start > 0 && (isalpha((unsigned char)text[start - 1]) || text[start - 1] == '.')) start--;
-    size_t len = end - start;
-    if (len == 0 || len > 8) return true;
+    size_t letters = 0, n;
+    for (uint32_t cp; start > 0 && (utf8IsLetter(cp = utf8Before(text, start, &n)) || cp == '.'); start -= n) letters++;
+    if (letters == 0 || end - start > 24) return true;
     // A single letter is an initial ("H. pylori", "J. Smith"), not the end
     // of a sentence.
-    if (len == 1) return false;
-    char tok[9];
-    for (size_t k = 0; k < len; ++k) tok[k] = (char)tolower((unsigned char)text[start + k]);
-    tok[len] = '\0';
-    for (size_t k = 0; k < sizeof(kAbbreviations) / sizeof(kAbbreviations[0]); ++k) {
-        if (strcmp(tok, kAbbreviations[k]) == 0) return false;
-    }
-    return true;
+    if (letters == 1) return false;
+    // "e.g. this" must leave "this" alone.
+    char tok[32];
+    size_t at = 0;
+    for (size_t k = start; k < end; k += n) at += utf8Put(utf8Lower(utf8At(text + k, &n)), tok + at);
+    tok[at] = '\0';
+    return !rulesHas(RULE_ABBREVIATIONS, tok);
 }
 
 // Whether the word at `wordStart` opens a sentence: after a sentence-ending
@@ -127,7 +123,8 @@ static bool isCodeContext(const char *text, size_t wordStart, size_t wordEnd, si
 
     // 3. Short tokens before '.' (e.g. obj., fn., ctx., buf., len.):
     // An unknown 2-3 letter token directly followed by '.' is code or abbreviation.
-    if (boundary == '.' && wordLen <= 3) {
+    // (Without a lexicon here, the pack that knows the words is asked.)
+    if (boundary == '.' && wordLen <= 3 && dictHasLexicon()) {
         char temp[4];
         memcpy(temp, text + wordStart, wordLen);
         temp[wordLen] = '\0';
@@ -186,18 +183,17 @@ static bool isCodeContext(const char *text, size_t wordStart, size_t wordEnd, si
 
 bool findCompletedWord(const char *text, size_t cursor, CompletedWord *out) {
     if (cursor == 0) return false;
-    unsigned char boundary = (unsigned char)text[cursor - 1];
+    size_t boundaryLen, n;
+    uint32_t boundary = utf8Before(text, cursor, &boundaryLen);
     if (!isBoundaryChar(boundary)) return false; // still mid-word — don't correct early
 
-    // Boundary char is 1 byte for every character isBoundaryChar() accepts
-    // (space/tab/newline/CR, and ispunct()'s ASCII punctuation set) — walk
-    // back from just before it to find the word it follows, leaving quote
-    // apostrophes on either side out of it.
-    size_t wordEnd = cursor - 1; // exclusive end
-    while (wordEnd > 0 && text[wordEnd - 1] == '\'') wordEnd--;
-    size_t wordStart = wordEnd;
-    while (wordStart > 0 && isWordChar((unsigned char)text[wordStart - 1])) wordStart--;
-    while (wordStart < wordEnd && text[wordStart] == '\'') wordStart++;
+    // Walk back from just before the boundary to find the word it follows,
+    // leaving quote apostrophes on either side out of it.
+    size_t wordEnd = cursor - boundaryLen; // exclusive end
+    while (wordEnd > 0 && isApostrophe(utf8Before(text, wordEnd, &n))) wordEnd -= n;
+    size_t wordStart = wordEnd, letters = 0;
+    while (wordStart > 0 && isWordChar(utf8Before(text, wordStart, &n))) wordStart -= n, letters++;
+    while (wordStart < wordEnd && isApostrophe(utf8At(text + wordStart, &n))) wordStart += n, letters--;
     size_t wordLen = wordEnd - wordStart;
     size_t tailLen = cursor - wordEnd;
     if (wordLen < 1 || wordLen >= DECIDE_MAX_WORD || tailLen >= sizeof(out->tail)) return false;
@@ -205,9 +201,9 @@ bool findCompletedWord(const char *text, size_t cursor, CompletedWord *out) {
     // A lone letter before '.' or ')' is an initial, abbreviation or list
     // marker ("i.e.", "J. Smith", "(i)"), not the pronoun the fixes table
     // would capitalize.
-    if (wordLen == 1 && (boundary == '.' || boundary == ')')) return false;
+    if (letters == 1 && (boundary == '.' || boundary == ')')) return false;
 
-    if (isCodeContext(text, wordStart, wordEnd, cursor, boundary)) return false;
+    if (isCodeContext(text, wordStart, wordEnd, cursor, (unsigned char)text[cursor - boundaryLen])) return false;
 
     out->start = wordStart;
     out->len = wordLen;
@@ -218,53 +214,122 @@ bool findCompletedWord(const char *text, size_t cursor, CompletedWord *out) {
     return true;
 }
 
+// The dictionaries write "don't"; many apps and phones type "don’t".
+// Copies `in` with every `from` as `to`; whether there was any.
+static bool swapApostrophes(const char *in, const char *from, const char *to, char *out, size_t size) {
+    size_t at = 0, fl = strlen(from), tl = strlen(to);
+    bool any = false;
+    while (*in && at + tl + 1 < size) {
+        if (strncmp(in, from, fl) == 0) {
+            memcpy(out + at, to, tl);
+            at += tl;
+            in += fl;
+            any = true;
+        } else {
+            out[at++] = *in++;
+        }
+    }
+    out[at] = '\0';
+    return any;
+}
+
+static CheckFn g_check = NULL;
+
+void decideSetCheck(CheckFn check) { g_check = check; }
+
+size_t sentenceBefore(const char *text, size_t wordStart, char *out, size_t size) {
+    size_t from = wordStart, n;
+    for (size_t p = wordStart; wordStart - p < size; p -= n) {
+        if (p == 0 || text[p - 1] == ' ' || text[p - 1] == '\t' || text[p - 1] == '\n' || text[p - 1] == '\r') {
+            from = p;
+            if (opensSentence(text, p)) break;
+        }
+        if (p == 0) break;
+        utf8Before(text, p, &n);
+    }
+    memcpy(out, text + from, wordStart - from);
+    out[wordStart - from] = '\0';
+    return wordStart - from;
+}
+
+// The verdict on `typed`, by the pack's own code where it has some.
+static void ask(const char *text, const CompletedWord *w, const char *typed, Verdict *v) {
+    char before[CHECK_MAX_BEFORE + 1] = "";
+    CheckRequest req = {.before = before, .word = typed, .after = w->tail, .sentenceStart = opensSentence(text, w->start)};
+    // A word the person added is one, whatever the pack or its fixes know.
+    v->known = true;
+    v->count = 0;
+    if (dictIsPersonal(typed)) return;
+    if (!g_check) {
+        correctorCheck(&req, v);
+        return;
+    }
+    // A capital past the first letter was typed on purpose ("iPhone",
+    // "NASA").
+    size_t n;
+    utf8At(typed, &n);
+    for (size_t i = n; typed[i]; i += n) {
+        if (utf8IsUpper(utf8At(typed + i, &n))) return;
+    }
+    sentenceBefore(text, w->start, before, sizeof(before));
+    g_check(&req, v);
+}
+
 void decideWord(const char *text, const CompletedWord *w, uint32_t hint, uint32_t purpose, Decision *d) {
     memset(d, 0, sizeof(*d));
+    char typed[DECIDE_MAX_WORD];
+    const bool curly = swapApostrophes(w->word, "’", "'", typed, sizeof(typed));
     // Spelling first, keeping the case the user typed (see
-    // correctTypedWord()); then capitalize it if it opens a new sentence.
-    Suggestions sug;
-    bool analyzed = analyzeTypedWord(w->word, opensSentence(text, w->start), &sug);
-    d->spellingFixed = analyzed && sug.changed;
+    // analyzeTypedWord()); then capitalize it if it opens a new sentence.
+    Verdict v;
+    ask(text, w, typed, &v);
+    size_t firstLen;
+    const bool capital = utf8IsUpper(utf8At(typed, &firstLen));
+    const bool guessed = !v.known && v.count > 0;
+    d->spellingFixed = guessed && correctorConfident(v.suggestions[0].confidence, capital);
+    for (int i = 0; guessed && i < v.count; ++i) {
+        char *sug = v.suggestions[i].text, plain[SUGGESTION_MAX_WORD];
+        if (strchr(sug, ' ')) d->runOn = true;
+        if (!curly) continue;
+        memcpy(plain, sug, sizeof(plain));
+        swapApostrophes(plain, "'", "’", sug, SUGGESTION_MAX_WORD);
+    }
 
     char corrected[DECIDE_MAX_WORD];
-    if (d->spellingFixed) {
-        snprintf(corrected, sizeof(corrected), "%s", sug.words[0]);
-    } else {
-        memcpy(corrected, w->word, w->len + 1);
-    }
-    size_t correctedLen = strlen(corrected);
+    snprintf(corrected, sizeof(corrected), "%s", d->spellingFixed ? v.suggestions[0].text : w->word);
 
     // Only capitalize an all-lowercase word — anything with a capital in it
     // already ("iPhone", "eBay", "NASA") was typed that way on purpose.
     bool allLower = true;
-    for (size_t i = 0; i < correctedLen; ++i) {
-        if (isupper((unsigned char)corrected[i])) { allLower = false; break; }
+    for (size_t i = 0, n; corrected[i]; i += n) {
+        if (utf8IsUpper(utf8At(corrected + i, &n))) { allLower = false; break; }
     }
     bool capitalize = allLower && autoCapIsEligible(hint, purpose) && followsPeriod(text, w->start);
-    if (capitalize) corrected[0] = (char)toupper((unsigned char)corrected[0]);
+    if (capitalize) utf8CaseFirst(corrected, true, corrected, sizeof(corrected));
+    size_t correctedLen = strlen(corrected);
     memcpy(d->shown, corrected, correctedLen + 1);
 
     // Offers, each capitalized the same way as what's shown.
-    if (analyzed) {
+    if (guessed) {
         d->guessing = !d->spellingFixed;
-        for (int i = d->spellingFixed ? 1 : 0; i < sug.count && d->offerCount < DECIDE_MAX_OFFERS; ++i) {
+        for (int i = d->spellingFixed ? 1 : 0; i < v.count && d->offerCount < DECIDE_MAX_OFFERS; ++i) {
             if (d->spellingFixed && d->offerCount == DECIDE_MAX_OFFERS - 1) break; // room for the undo
-            snprintf(d->offers[d->offerCount], DECIDE_MAX_WORD, "%s", sug.words[i]);
-            if (capitalize) d->offers[d->offerCount][0] = (char)toupper((unsigned char)d->offers[d->offerCount][0]);
-            d->offerCount++;
+            char *offer = d->offers[d->offerCount++];
+            snprintf(offer, DECIDE_MAX_WORD, "%s", v.suggestions[i].text);
+            if (capitalize) utf8CaseFirst(offer, true, offer, DECIDE_MAX_WORD);
         }
         if (d->spellingFixed) {
             memcpy(d->offers[d->offerCount++], w->word, w->len + 1); // undo: back to what was typed
         }
-        d->runOn = sug.runOn;
-        d->offerAdd = !sug.runOn;
-    } else if (w->len >= 3 && !dictIsWord(w->word)) {
+        d->offerAdd = !d->runOn;
+    } else if (w->len >= 3 && !v.known) {
         // Unknown, no guess: offer to add it — but only plain lowercase
         // words (a Capitalized one is likelier a name, never prompted for).
+        // Where words are a-z only, "über" is another language's.
         bool plain = true;
-        for (size_t i = 0; i < w->len; ++i) {
-            char c = w->word[i];
-            if (!((c >= 'a' && c <= 'z') || (c == '\'' && i > 0 && i + 1 < w->len))) plain = false;
+        for (size_t i = 0, n; typed[i]; i += n) {
+            uint32_t cp = utf8At(typed + i, &n);
+            if (cp == '\'' ? i == 0 || !typed[i + 1] : utf8IsUpper(cp) || (cp >= 0x80 && rulesPlainLetters())) plain = false;
         }
         d->offerAdd = plain;
     }

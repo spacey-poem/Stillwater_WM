@@ -13,6 +13,12 @@
 // moves sideways with it (a table's), the footer stays. PROBE_DUMP then holds the header's rows above
 // the content: what a perfect 2D capture of the area gives.
 // PROBE_START=X,Y: the scroll position to start at.
+// PROBE_INNER=1: areas in the content that scroll by themselves, as a shop's page has them: carousels
+// (sideways) at 80 and 1000 px down, a list (down) at 700, as wide as half the content, a list as wide as all
+// of it at 1500, and at 2200 a "map" that keeps every scroll to itself (it changes, it doesn't move). As browsers do, a gesture
+// goes to the innermost that can move that way and stays with it until the pointer leaves. Prints
+// "inner K N" when one moves. The dump has them unscrolled.
+// PROBE_BANNER=MS: a banner at 640..780 px down that turns every MS (its picture all new).
 // App id "scrollprobe".
 #define _GNU_SOURCE
 #include <poll.h>
@@ -52,12 +58,48 @@ static uint32_t hash(uint32_t x) {
 
 // The content's pixel at (x, y): lines of words, 22 px apart, on a plain page.
 static int contentW(void) { return wide ? wide : cw - SIDE; }
+static uint32_t text(int x, int y);
+
+// The areas that scroll by themselves (content px; w < 0: the content's width less that).
+struct inner {
+    int x, y, w, h, side, size;  // side: sideways; size: its content's px that way (0: a map)
+    double at;
+};
+static struct inner inners[] = {{20, 80, -20, 130, 1, 3000, 0}, {20, 1000, -20, 130, 1, 3000, 0}, {60, 700, 0, 240, 0, 900, 0},
+                                {10, 1500, -10, 200, 0, 1100, 0}, {40, 2200, -40, 260, 0, 0, 0}};
+#define INNERS 5
+static int inner, banner, bannerN, latch = -2;  // latch: the gesture's area (-1: the page, -2: none yet)
+static int innerW(const struct inner *n) { return n->w > 0 ? n->w : n->w < 0 ? contentW() - n->x + n->w : contentW() / 2 - n->x; }
+static int innerAt(int x, int y) {
+    for (int i = 0; inner && i < INNERS; ++i)
+        if (x >= inners[i].x && x < inners[i].x + innerW(&inners[i]) && y >= inners[i].y && y < inners[i].y + inners[i].h) return i;
+    return -1;
+}
+static uint32_t innerPixel(const struct inner *n, int x, int y) {  // x, y: from its corner
+    if (n->side) {
+        // Cards, 150 px and a gap of 12.
+        const int cx = x + (int)n->at, k = cx / 162, in = cx % 162;
+        if (in >= 150) return dark ? 0xff1c1c20 : 0xfff4f4f0;
+        const uint32_t n2 = hash((uint32_t)(k * 7919 + n->y));
+        if (y > 90 && y < 110 && in > 10 && in < 120) return hash((uint32_t)(k * 131 + in / 3 * 17 + y / 3)) & 1 ? 0xffffffff : 0xff202020;
+        return 0xff000000u | (n2 & 0x7f7f7f) | 0x303030;
+    }
+    if (!n->size) return 0xff406040u + (hash((uint32_t)(x / 9 * 733 + y / 9 * 37 + (int)n->at)) & 0x3f3f3f);
+    if (x < 2 || y < 2 || x >= innerW(n) - 2 || y >= n->h - 2) return 0xff888888;
+    return text(x + 4000, y + (int)n->at + 100000 / 22 * 22 + n->y / 22 * 22) & 0xffffd0ff;
+}
 static uint32_t content(int x, int y) {
+    const int i = innerAt(x, y);
+    if (i >= 0) return innerPixel(&inners[i], x - inners[i].x, y - inners[i].y);
+    if (banner && y >= 640 && y < 780) return 0xff303060u + (hash((uint32_t)(x / 7 * 9973 + y / 5 * 31 + bannerN * 77)) & 0x7f7f7f);
+    return text(x, y);
+}
+static uint32_t text(int x, int y) {
     const uint32_t bg = dark ? 0xff1c1c20 : 0xfff4f4f0;
     const int line = y / 22, in = y % 22;
-    if (in < 5 || in >= 17 || x < 14 || x >= contentW() - 14) return bg;
+    if (in < 5 || in >= 17 || x < 14 || (x < 4000 && x >= contentW() - 14)) return bg;
     // Words: runs of ink and gaps along the line, from the line's own seed.
-    int pos = 14, w = 0;
+    int pos = x < 4000 ? 14 : 4014, w = 0;
     for (int k = 0; pos <= x; ++k) {
         w = 12 + (int)(hash(line * 977 + k) % 50);
         if (x < pos + w) {
@@ -126,6 +168,7 @@ static void dump(const char *path) {
 
 static void p_enter(void *d, struct wl_pointer *p, uint32_t s, struct wl_surface *sf, wl_fixed_t x, wl_fixed_t y) {
     over = sf == surf;
+    latch = -2;
     px = wl_fixed_to_double(x);
     py = wl_fixed_to_double(y);
 }
@@ -137,6 +180,29 @@ static void p_motion(void *d, struct wl_pointer *p, uint32_t t, wl_fixed_t x, wl
 static void p_button(void *d, struct wl_pointer *p, uint32_t s, uint32_t t, uint32_t b, uint32_t st) {}
 static void p_axis(void *d, struct wl_pointer *p, uint32_t t, uint32_t axis, wl_fixed_t v) {
     if (!over || px < SIDE || py < TITLE) return;
+    if (inner) {
+        const int side = axis == WL_POINTER_AXIS_HORIZONTAL_SCROLL;
+        const double by = gain * wl_fixed_to_double(v);
+        if (latch == -2 && by != 0) {
+            const int i = innerAt((int)(px - SIDE + offsetX), (int)(py - TITLE - HEADER + offset));
+            const struct inner *n = i >= 0 ? &inners[i] : NULL;
+            latch = -1;
+            if (n && !n->size) latch = i;
+            else if (n && n->side == side && (by > 0 ? n->at < n->size - (side ? innerW(n) : n->h) : n->at > 0)) latch = i;
+        }
+        if (latch >= 0) {
+            struct inner *n = &inners[latch];
+            const double max = n->size ? n->size - (n->side ? innerW(n) : n->h) : 1e9;
+            if (n->size && n->side != side) return;
+            n->at += by;
+            if (n->size && n->at < 0) n->at = 0;
+            if (n->at > max) n->at = max;
+            printf("inner %d %d\n", latch, (int)n->at);
+            fflush(stdout);
+            draw(SIDE, TITLE + HEADER, cw - SIDE, bodyH());
+            return;
+        }
+    }
     if (axis == WL_POINTER_AXIS_HORIZONTAL_SCROLL) {
         if (!wide) return;
         const double maxX = wide - (cw - SIDE);
@@ -213,6 +279,8 @@ int main(int argc, char **argv) {
     dark = getenv("PROBE_DARK") && strcmp(getenv("PROBE_DARK"), "0");
     if (getenv("PROBE_GAIN")) gain = atof(getenv("PROBE_GAIN"));
     blink = getenv("PROBE_BLINK") && strcmp(getenv("PROBE_BLINK"), "0");
+    inner = getenv("PROBE_INNER") && strcmp(getenv("PROBE_INNER"), "0");
+    if (getenv("PROBE_BANNER")) banner = atoi(getenv("PROBE_BANNER"));
     if (getenv("PROBE_WIDE")) wide = atoi(getenv("PROBE_WIDE"));
     if (getenv("PROBE_START")) {
         int sx = 0, sy = 0;
@@ -235,7 +303,7 @@ int main(int argc, char **argv) {
     wl_surface_commit(surf);
     int dumped = 0;
     const double end = now_s() + secs;
-    double nextBlink = now_s() + 0.5;
+    double nextBlink = now_s() + 0.5, nextBanner = now_s() + banner / 1000.0;
     while (now_s() < end) {
         wl_display_flush(dpy);
         struct pollfd pfd = {wl_display_get_fd(dpy), POLLIN, 0};
@@ -252,6 +320,11 @@ int main(int argc, char **argv) {
                 printf("size %d %d\n", cw, ch);
                 fflush(stdout);
             }
+        }
+        if (banner && configured && now_s() >= nextBanner) {
+            ++bannerN;
+            nextBanner += banner / 1000.0;
+            draw(SIDE, TITLE + HEADER, cw - SIDE, bodyH());
         }
         if (blink && configured && now_s() >= nextBlink) {
             caretOn = !caretOn;

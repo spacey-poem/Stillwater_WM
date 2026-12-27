@@ -13,7 +13,7 @@
 //
 // The popout's content is the shell's own kit (libs/ui: ListRow, ToggleSwitch, PillButton,
 // IconButton through a kit::Ui frame, the live theme), drawn the way the real popouts are
-// (ui/hero.hpp): painted once at its final size into a surface of its own (the canvas's FBO),
+// (shell_ui/base/hero.hpp): painted once at its final size into a surface of its own (the canvas's FBO),
 // uncovered in place by the shape, never repainted while the shape flies. Only what the kit
 // animates (a hover ripple, a press, a selection, a switch) repaints it, and only the tiles that
 // changed (kit::FrameDamage), which are the scene's damage too. G compares: in place (the hero),

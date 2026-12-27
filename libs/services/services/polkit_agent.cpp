@@ -93,7 +93,7 @@ struct AgentBus {
     sd_bus *bus = nullptr;
     sd_bus_slot *slot = nullptr;
     std::deque<PolkitAgent::Request> queue;
-    bool active = false;
+    bool active = false, held = false;
     PolkitAgent::Request cur;
     PolkitView view;
     // The helper.
@@ -251,7 +251,7 @@ struct AgentBus {
     }
 
     void startNext() {
-        if (active || queue.empty()) return;
+        if (active || held || queue.empty()) return;
         cur = std::move(queue.front());
         queue.pop_front();
         active = true;
@@ -263,6 +263,17 @@ struct AgentBus {
         view.identities = cur.identities;
         view.identityIndex = defaultIdentity(cur.identities);
         if (!startHelper()) finish(false, false, "Could not start the authentication helper");
+        publish();
+    }
+
+    void hold(bool on) {
+        held = on;
+        if (!on || !active) return;
+        stopHelper();
+        queue.push_front(std::move(cur));
+        cur = PolkitAgent::Request{};
+        active = false;
+        view = PolkitView{};
         publish();
     }
 
@@ -356,6 +367,7 @@ struct AgentBus {
     }
 
     void command(const PolkitAgent::Cmd &c) {
+        if (c.kind == PolkitAgent::Cmd::Hold) return hold(c.index != 0);
         if (!active) return;
         if (c.kind == PolkitAgent::Cmd::Submit) {
             if (view.busy || in < 0) return;
@@ -474,6 +486,7 @@ void PolkitAgent::post(Cmd c) {
 void PolkitAgent::submit(const std::string &response) { post({Cmd::Submit, response, 0}); }
 void PolkitAgent::cancel() { post({Cmd::Cancel, {}, 0}); }
 void PolkitAgent::selectIdentity(int index) { post({Cmd::Select, {}, index}); }
+void PolkitAgent::hold(bool on) { post({Cmd::Hold, {}, on}); }
 void PolkitAgent::retryNow() { post({Cmd::Retry, {}, 0}); }
 
 void PolkitAgent::run() {

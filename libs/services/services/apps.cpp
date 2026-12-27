@@ -110,7 +110,7 @@ bool parseDesktop(const std::string &path, AppEntry &out) {
     std::ifstream in(path);
     if (!in) return false;
     const std::string prefix = "[Desktop Action ";
-    bool inEntry = false, isApp = false, noDisplay = false, hidden = false, terminal = false, game = false, gameStore = false;
+    bool inEntry = false, isApp = false, noDisplay = false, hidden = false, terminal = false, game = false, gameStore = false, shells = false;
     std::string action, name, generic, comment, exec, icon, onlyShowIn, notShowIn;
     std::vector<std::string> order;
     std::map<std::string, AppAction> actions;
@@ -149,6 +149,7 @@ bool parseDesktop(const std::string &path, AppEntry &out) {
         else if (key == "Categories") {
             game = (";" + value + ";").find(";Game;") != std::string::npos;
             gameStore = (";" + value + ";").find(";PackageManager;") != std::string::npos;
+            shells = (";" + value + ";").find(";TerminalEmulator;") != std::string::npos || (";" + value + ";").find(";IDE;") != std::string::npos;
         }
         else if (key == "OnlyShowIn") onlyShowIn = value;
         else if (key == "NotShowIn") notShowIn = value;
@@ -170,6 +171,7 @@ bool parseDesktop(const std::string &path, AppEntry &out) {
     out.terminal = terminal;
     out.game = game;
     out.gameStore = gameStore;
+    out.shells = shells || terminal;
     for (const std::string &a : order) {
         auto it = actions.find(a);
         if (it != actions.end() && !it->second.name.empty() && !actionExec[a].empty()) {
@@ -480,15 +482,24 @@ void Apps::scan() {
         else if (group == "Launcher" && key == "quickPins") cat->quick = idList(val, true);
     }
     cat->quick.resize(9);
-    {
+    auto publish = [&](std::shared_ptr<const AppCatalog> c) {
         std::lock_guard lock(mu_);
-        base_ = cat;
+        base_ = std::move(c);
         sessionVersion_ = iface::sessionAppsVersion();
         catalog_ = withSessionApps(base_, running_ids_);
+        ++version_;
+    };
+    bool first = false;
+    {
+        std::lock_guard lock(mu_);
+        first = !base_;
     }
-    ++version_;
-    // An entry's Icon= or an icon file may have changed: the icon caches look again.
+    if (first) publish(std::make_shared<const AppCatalog>(*cat));  // the bar's pins needn't wait for the icons
+    // An entry's Icon= or an icon file may have changed: the icon caches look again. Here, not in a launcher's
+    // first frame: a lookup is a few ms of files, times every app.
     iface::iconsChanged();
+    for (AppEntry &a : cat->apps) a.hasIcon = !iface::iconPathFor(a.key()).empty();
+    publish(cat);
 }
 
 }  // namespace stillwater::svc

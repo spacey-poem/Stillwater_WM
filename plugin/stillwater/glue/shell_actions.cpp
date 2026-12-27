@@ -24,14 +24,17 @@
 #include "interface.hpp"
 
 #include "services/launcher.hpp"
+#include "util/config.hpp"
 #include "util/qsettings_ini.hpp"
 
+#include "parts/keep_apps.hpp"
 #include <algorithm>
+#include <fstream>
 #include <sstream>
 
 #ifdef MYSHELL_HAVE_SKIA
 #include "services/apps.hpp"
-#include "ui/critical_overlay.hpp"
+#include "shell_ui/prompts/critical_overlay.hpp"
 
 #include <ctime>
 #endif
@@ -103,6 +106,10 @@ bool Interface::shellOpenHere(const std::string &what, const std::string &arg) {
             host.setMaximized(win, it == world.windows.end() || !it->second.maximized());
         } else if (key == "close") closeWindow(win);
         else if (key == "forcequit") forceQuitWindow(win);
+        else if (key == "float") {  // roles/float_containers.cpp: into a floating container, or back out
+            if (!containerOut(win)) containerIn(win);
+        }
+        else if (key == "capturehide") captureHideWindow(win, at(2) == "on");
         else if (key == "new") launchApp(id, "", true);
         else if (key == "launchpin") launchApp(id, launcher::pinPlacement(id));
         else if (key == "pinned") {
@@ -120,7 +127,7 @@ bool Interface::shellOpenHere(const std::string &what, const std::string &arg) {
             if (launcher::toggleBarAction(storedPin(at(1)))) launcherSettingsChanged();
             return true;
         }
-        return (key == "run" || key == "hold") && runQuickAction(at(1), key == "hold", "square");
+        return (key == "run" || key == "hold") && runQuickAction(at(1), key == "hold", shortcutKey(at(1)));
     }
     if (what == "click" || what == "hold") {
         // The bar's keys the glue didn't take itself (ui/topbar_glue.cpp skiaBarButton).
@@ -135,14 +142,11 @@ bool Interface::shellOpenHere(const std::string &what, const std::string &arg) {
             const uint64_t n = toId(key.substr(6));
             if (key.size() > 6 && n < pins.size()) action = pins[n];
             if (action.empty()) return true;  // a stale index: nothing to do
-            if (right) {
-                if (launcher::toggleBarAction(storedPin(action))) launcherSettingsChanged();
-                return true;
-            }
         } else if (key.rfind("sc:", 0) == 0) {
             action = key.substr(3);
         }
-        if (!action.empty()) return (left || held) && runQuickAction(action, held, key);
+        // A right click does what a long press does.
+        if (!action.empty()) return (left || held || right) && runQuickAction(action, held || right, key);
         if (key == "status:overlay") {  // the critical overlay's hidden cards: back on the screen
             if (left) overlayReveal();
             return true;
@@ -160,6 +164,10 @@ bool Interface::shellOpenHere(const std::string &what, const std::string &arg) {
         }
         if (key.rfind("win:", 0) == 0 || key.rfind("min:", 0) == 0) {
             host.activate(toId(key.substr(4)));
+            return true;
+        }
+        if (key.rfind("flt:", 0) == 0) {  // a floating container: shown, focused or hidden
+            containerToggle(toId(key.substr(4)));
             return true;
         }
         return false;
@@ -183,7 +191,7 @@ bool Interface::statusKey(const std::string &key, bool left, bool held, bool rig
     }
     if (shellPresent()) return false;  // its status strip (a hold), its menus
     // No shell: a hold or right click opens the sheet on the icon's tab, as a click does.
-    if ((held || right) && (s == "audio" || s == "wifi" || s == "bluetooth" || s == "battery" || s == "tailscale")) skiaControlOpen(key);
+    if ((held || right) && (s == "audio" || s == "wifi" || s == "bluetooth" || s == "battery" || s == "tailscale" || s == "display")) skiaControlOpen(key);
     return true;
 }
 
@@ -276,7 +284,7 @@ void Interface::privacyPick(std::string action) {
 // it came from, where the popout grows out of.
 bool Interface::runQuickAction(const std::string &action, bool held, const std::string &key) {
     if (action == "settings") {
-        if (held) return false;  // a hold opens the old (QML) Settings: the shell's
+        if (held && shellPresent()) return false;  // a hold opens the old (QML) Settings: the shell's
         openSettingsApp("");
         return true;
     }
@@ -335,6 +343,7 @@ std::vector<std::string> Interface::shownBarActions(const std::vector<std::strin
     std::vector<std::string> out;
     for (std::string id : stored) {
         id = launcher::currentAction(id);  // a built-in's old pin, now a plugin's
+        if (id == "notifications" && builtinBar()) continue;  // the bell is always there
         if (quickIcon(id).empty() || std::find(out.begin(), out.end(), id) != out.end()) continue;
         out.push_back(std::move(id));
     }
@@ -372,10 +381,22 @@ uint64_t Interface::openWindowOf(const svc::AppEntry &app) const {
     return 0;
 }
 
+std::string besideCore(const std::string &name);  // cast_pick_glue.cpp
+
+// The command line, behind the go-between if this program's windows are to stay over a new core.
+std::string Interface::keptCommand(const std::string &desktopId, const std::string &exec) const {
+    if (!std::getenv("STILLWATER_PERSON")) return exec;  // the session ends with its core
+    std::stringstream conf;
+    if (std::ifstream in(configPath("keep_apps.conf")); in) conf << in.rdbuf();
+    if (!keepsOver(conf.str(), desktopId, exec)) return exec;
+    const std::string between = besideCore("stillwater-between");
+    return between.empty() ? exec : launcher::shellQuote(between) + " " + exec;
+}
+
 // AppManager::launchApp (+ the placement TopBar.qml's launchPin set first). An app that's open
 // already is brought up instead: a second copy of most apps fights the first over its settings
 // (Moonlight wrote its unpaired host list over the paired one's).
-void Interface::launchApp(const std::string &id, const std::string &placement, bool newInstance) {
+void Interface::launchApp(const std::string &id, const std::string &placement, bool newInstance, const std::string &more) {
     auto cat = apps_ ? apps_->get() : nullptr;
     const svc::AppEntry *app = cat ? cat->findLoose(id) : nullptr;
     if (!app || app->exec.empty()) {
@@ -388,6 +409,7 @@ void Interface::launchApp(const std::string &id, const std::string &placement, b
             host.activate(win);
             return;
         }
+    if (comebackClears(*app, placement, more)) return;  // (called again once that is done)
     host.info("launch: " + app->id);
     launcher::recordLaunch(app->id);
     // A plugin app (protocols/session_apps.cpp): started as its bar button does, out of the button.
@@ -398,7 +420,7 @@ void Interface::launchApp(const std::string &id, const std::string &placement, b
         // Its windows are found by the scope it runs in (roles/launches.cpp).
         std::string scope;
         const std::string token = host.activationToken(app->key());
-        const std::string cmd = launcher::appCommand(app->exec, app->terminal, &scope, token);
+        const std::string cmd = launcher::appCommand(keptCommand(app->id, app->terminal ? launcher::inTerminal(app->exec + more) : app->exec + more), &scope, token);
         addLaunch(scope, {app->id}, placement, token);
         spawnUser(cmd);
     }
@@ -416,7 +438,7 @@ void Interface::launchAppAction(const std::string &id, const std::string &action
                 launcher::recordLaunch(app->id);
                 std::string scope;
                 const std::string token = host.activationToken(app->key());
-                const std::string cmd = launcher::appCommand(act.exec, app->terminal, &scope, token);
+                const std::string cmd = launcher::appCommand(keptCommand(app->id, app->terminal ? launcher::inTerminal(act.exec) : act.exec), &scope, token);
                 addLaunch(scope, {app->id}, "", token);
                 spawnUser(cmd);
                 launcherSettingsChanged();
@@ -446,11 +468,11 @@ void Interface::openSettingsApp(const std::string &page) {
                 host.activate(id);
                 return;
             }
-        spawnUser(launcher::appCommand("stillwater-settings", false));
+        spawnUser(launcher::appCommand(keptCommand("", "stillwater-settings")));
         return;
     }
     const std::string q = launcher::shellQuote(page);
-    spawnUser(launcher::appCommand("stillwater-settings --page " + q + "; [ $? -eq 2 ] && exec stillwater-settings", false));
+    spawnUser(launcher::appCommand(keptCommand("", "stillwater-settings --page ") + q + "; [ $? -eq 2 ] && exec stillwater-settings"));
 }
 
 // A launcher setting changed on disk: the bar and the panels follow now, and again once the app

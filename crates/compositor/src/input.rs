@@ -16,6 +16,8 @@ use smithay::wayland::shell::wlr_layer::KeyboardInteractivity;
 use smithay::wayland::text_input::TextInputSeat;
 
 use crate::grabs::Edges;
+use crate::asks::AxisIn;
+use crate::key_rules::KeyVerdict;
 use crate::state::{Backend, State};
 
 const BTN_LEFT: u32 = 0x110;
@@ -83,6 +85,8 @@ enum KeyOutcome {
     Action(Action),
     /// The plugin holds the press back (key_hold).
     Hold,
+    /// The interface layer was asked and hasn't answered (key_rules.rs): it settles the key.
+    Later,
     /// The held press's release: deliver both.
     HeldRelease,
 }
@@ -203,7 +207,7 @@ impl State {
         }
     }
 
-    fn binding(&self, mods: &ModifiersState, sym: Keysym) -> Option<Action> {
+    pub(crate) fn binding(&self, mods: &ModifiersState, sym: Keysym) -> Option<Action> {
         let raw = sym.raw();
         if mods.ctrl && mods.alt && (keysyms::KEY_F1..=keysyms::KEY_F12).contains(&raw) {
             return Some(Action::Vt((raw - keysyms::KEY_F1 + 1) as i32));
@@ -439,6 +443,9 @@ impl State {
     }
 
     pub fn process_input_event<B: InputBackend>(&mut self, event: InputEvent<B>) {
+        if self.secure_refuses(&event) {
+            return;
+        }
         self.note_activity();
         if !matches!(event, InputEvent::DeviceAdded { .. } | InputEvent::DeviceRemoved { .. } | InputEvent::Special(_)) {
             self.wake_outputs_on_input();
@@ -753,27 +760,30 @@ impl State {
 
     /// One key through the bindings and the plugin, then to the client.
     pub(crate) fn key_deliver(&mut self, code: Keycode, key_state: KeyState, time: u32) {
+        if self.key_waits(code, key_state, time) {
+            return;
+        }
         let serial = SERIAL_COUNTER.next_serial();
         let Some(kb) = self.seat.get_keyboard() else { return };
         self.in_key_hook = true;
-        let mut gesture_info: Option<(Option<SentenceGestureKind>, bool)> = None;
+        let mut pressed: Option<(u32, ModifiersState)> = None;
         let (outcome, mods_changed) = kb.input_intercept::<KeyOutcome, _>(self, code, key_state, |state, mods, handle| {
             let sym = handle.raw_syms().first().copied().unwrap_or_else(|| handle.modified_sym());
             let raw = sym.raw();
-            let plain = !mods.ctrl && !mods.alt && !mods.logo && !mods.shift;
-            let gesture_kind = if plain {
-                match raw {
-                    keysyms::KEY_BackSpace => Some(SentenceGestureKind::DeleteBack),
-                    keysyms::KEY_Left => Some(SentenceGestureKind::MoveLeft),
-                    keysyms::KEY_Right => Some(SentenceGestureKind::MoveRight),
-                    _ => None,
-                }
-            } else {
-                None
-            };
-            let is_mod = matches!(raw, keysyms::KEY_Shift_L..=keysyms::KEY_Hyper_R);
-            gesture_info = Some((gesture_kind, is_mod));
+            pressed = Some((raw, *mods));
             if key_state == KeyState::Pressed {
+                // A card of the overlay has the keyboard (secure_input.rs): the plugin's,
+                // and whatever it says of it, no client's. VT switching stays.
+                if state.secure.keys() && !state.wm.locked {
+                    state.suppressed_keys.push(code.raw());
+                    if let Some(a @ Action::Vt(_)) = state.binding(mods, sym) {
+                        return KeyOutcome::Action(a);
+                    }
+                    state.hook_char = handle.modified_sym().key_char().filter(|c| !c.is_control()).map_or(0, |c| c as u32);
+                    state.plugin_key(sym.raw(), mods);
+                    state.hold_requested = false;
+                    return KeyOutcome::Action(Action::None);
+                }
                 // Locked, or the focused client inhibits shortcuts: every key
                 // goes to it; only VT switching stays (it must, to get out).
                 // Game mode: the plugin decides (it takes only its workspace keys), anything
@@ -784,14 +794,15 @@ impl State {
                         return KeyOutcome::Action(a);
                     }
                     state.hook_char = handle.modified_sym().key_char().filter(|c| !c.is_control()).map_or(0, |c| c as u32);
-                    if state.plugin_key(sym.raw(), mods) {
-                        if std::mem::take(&mut state.hold_requested) {
-                            return KeyOutcome::Hold;
+                    return match state.key_verdict(code, time, sym, mods, false) {
+                        KeyVerdict::Hold => KeyOutcome::Hold,
+                        KeyVerdict::Later => KeyOutcome::Later,
+                        KeyVerdict::Passed => KeyOutcome::Forward,
+                        KeyVerdict::Taken => {
+                            state.suppressed_keys.push(code.raw());
+                            KeyOutcome::Action(Action::None)
                         }
-                        state.suppressed_keys.push(code.raw());
-                        return KeyOutcome::Action(Action::None);
-                    }
-                    return KeyOutcome::Forward;
+                    };
                 }
                 if state.wm.locked || state.shortcuts_inhibited() {
                     if let Some(a @ Action::Vt(_)) = state.binding(mods, sym) {
@@ -825,9 +836,16 @@ impl State {
                                 | keysyms::KEY_XF86AudioMicMute
                                 | keysyms::KEY_XF86PowerOff
                         ));
-                    if control && state.plugin_key(raw, mods) {
-                        state.suppressed_keys.push(code.raw());
-                        return KeyOutcome::Action(Action::None);
+                    if control {
+                        state.hook_char = 0;
+                        match state.key_verdict(code, time, sym, mods, false) {
+                            KeyVerdict::Later => return KeyOutcome::Later,
+                            KeyVerdict::Passed => {}
+                            _ => {
+                                state.suppressed_keys.push(code.raw());
+                                return KeyOutcome::Action(Action::None);
+                            }
+                        }
                     }
                     return KeyOutcome::Forward;
                 }
@@ -838,12 +856,14 @@ impl State {
                 // The interface layer first: its bindings win. It gets the key without
                 // its modifiers (for bindings) and, apart, what it types (key_char).
                 state.hook_char = handle.modified_sym().key_char().filter(|c| !c.is_control()).map_or(0, |c| c as u32);
-                if state.plugin_key(sym.raw(), mods) {
-                    if std::mem::take(&mut state.hold_requested) {
-                        return KeyOutcome::Hold;
+                match state.key_verdict(code, time, sym, mods, true) {
+                    KeyVerdict::Hold => return KeyOutcome::Hold,
+                    KeyVerdict::Later => return KeyOutcome::Later,
+                    KeyVerdict::Passed => {}
+                    KeyVerdict::Taken => {
+                        state.suppressed_keys.push(code.raw());
+                        return KeyOutcome::Action(Action::None);
                     }
-                    state.suppressed_keys.push(code.raw());
-                    return KeyOutcome::Action(Action::None);
                 }
                 if let Some(a) = state.binding(mods, sym) {
                     state.suppressed_keys.push(code.raw());
@@ -879,19 +899,11 @@ impl State {
         match outcome {
             KeyOutcome::Forward => {
                 kb.input_forward(self, code, key_state, serial, time, mods_changed);
-                let (gesture_kind, is_mod) = gesture_info.unwrap_or((None, false));
-                if !self.wm.locked && !self.shortcuts_inhibited() && !self.game_keys {
-                    if key_state == KeyState::Pressed {
-                        if let Some(kind) = gesture_kind {
-                            self.on_gesture_key_press(code, kind);
-                        } else if !is_mod {
-                            self.cancel_sentence_gesture(true);
-                        }
-                    } else {
-                        self.on_gesture_key_release(code);
-                    }
+                if let Some((raw, mods)) = pressed {
+                    self.key_went(code, key_state, raw, &mods);
                 }
             }
+            KeyOutcome::Later => {}
             KeyOutcome::Action(a) => {
                 if key_state == KeyState::Pressed {
                     self.cancel_sentence_gesture(true);
@@ -900,15 +912,46 @@ impl State {
                 }
                 self.do_action(a);
             }
-            KeyOutcome::Hold => {
-                self.settle_held_key(true); // one at a time
-                self.held_key = Some(HeldKey { code, time });
-            }
+            KeyOutcome::Hold => self.key_held(code, time),
             KeyOutcome::HeldRelease => {
                 self.settle_held_key(true);
                 kb.input_forward(self, code, key_state, serial, time, true);
             }
         }
+    }
+
+    /// A key went to the client: the sentence gestures (Backspace, Left, Right) follow it.
+    pub(crate) fn key_went(&mut self, code: Keycode, key_state: KeyState, raw: u32, mods: &ModifiersState) {
+        if self.wm.locked || self.shortcuts_inhibited() || self.game_keys {
+            return;
+        }
+        if key_state == KeyState::Released {
+            return self.on_gesture_key_release(code);
+        }
+        let plain = !mods.ctrl && !mods.alt && !mods.logo && !mods.shift;
+        let kind = match raw {
+            keysyms::KEY_BackSpace if plain => Some(SentenceGestureKind::DeleteBack),
+            keysyms::KEY_Left if plain => Some(SentenceGestureKind::MoveLeft),
+            keysyms::KEY_Right if plain => Some(SentenceGestureKind::MoveRight),
+            _ => None,
+        };
+        if let Some(kind) = kind {
+            self.on_gesture_key_press(code, kind);
+        } else if !matches!(raw, keysyms::KEY_Shift_L..=keysyms::KEY_Hyper_R) {
+            self.cancel_sentence_gesture(true);
+        }
+    }
+
+    /// A press the plugin holds back (key_hold).
+    pub(crate) fn key_held(&mut self, code: Keycode, time: u32) {
+        self.settle_held_key(true); // one at a time
+        self.held_key = Some(HeldKey { code, time });
+    }
+
+    /// A press no client gets: nor its release.
+    pub(crate) fn key_swallowed(&mut self, code: Keycode) {
+        self.suppressed_keys.push(code.raw());
+        self.cancel_sentence_gesture(true);
     }
 
     /// key_hold_end(): inside the key hook it waits for the hook to return.
@@ -939,6 +982,9 @@ impl State {
     /// the client's idea of the keyboard is unchanged after. In C terms: a
     /// few wl_keyboard_send_modifiers()/wl_keyboard_send_key() calls.
     pub fn plugin_key_tap(&mut self, keysym: u32, count: u32) -> bool {
+        if self.desk_away {
+            return false; // (the keyboard is another desk's)
+        }
         use smithay::reexports::wayland_server::protocol::wl_keyboard::KeyState as WlKeyState;
         use smithay::reexports::wayland_server::Resource;
         let Some(kb) = self.seat.get_keyboard() else { return false };
@@ -1187,8 +1233,9 @@ impl State {
         self.needs_redraw = true;
     }
 
-    pub fn test_pointer(&mut self, x: f64, y: f64, button: Option<bool>) {
+    pub fn test_pointer(&mut self, x: f64, y: f64, button: Option<bool>, right: bool) {
         self.input_activity();
+        let which = if right { BTN_RIGHT } else { BTN_LEFT };
         let og = self.primary_output().map(|o| self.output_geometry(o)).unwrap_or_default();
         let pos = Point::<f64, Logical>::from((og.loc.x as f64 + x, og.loc.y as f64 + y));
         let pointer = self.pointer.clone();
@@ -1213,10 +1260,22 @@ impl State {
             if pressed {
                 self.sticky_button(true);
             }
-            self.plugin_button(BTN_LEFT, pressed);
+            // Behind the lock only the lock surface gets it, as with a real button.
+            let secure = self.secure_button(which, pressed);
+            if !self.wm.locked {
+                self.plugin_button(which, pressed);
+            }
+            if secure {
+                if !pressed {
+                    self.sticky_button(false);
+                }
+                self.needs_redraw = true;
+                return;
+            }
             // Click to focus, as a real press (on_pointer_button) does.
-            if pressed && !pointer.is_grabbed() && self.wm.overview_progress() <= 0.01 {
+            if pressed && !self.wm.locked && !pointer.is_grabbed() && self.wm.overview_progress() <= 0.01 {
                 match self.window_at(pos) {
+                    Some(id) if self.wm.keyless(id) => {}
                     Some(id) => {
                         self.wm.focus_window(Some(id));
                         self.focus_changed_by_wm();
@@ -1225,7 +1284,7 @@ impl State {
                 }
             }
             let state = if pressed { ButtonState::Pressed } else { ButtonState::Released };
-            pointer.button(self, &ButtonEvent { serial: SERIAL_COUNTER.next_serial(), time, button: BTN_LEFT, state });
+            pointer.button(self, &ButtonEvent { serial: SERIAL_COUNTER.next_serial(), time, button: which, state });
             pointer.frame(self);
             if !pressed {
                 self.sticky_button(false);
@@ -1244,6 +1303,21 @@ impl State {
         self.plugin_pointer(pos.x - og.loc.x as f64, pos.y - og.loc.y as f64);
     }
 
+    /// Whether a button is kept from clients: pressed while a modal card has
+    /// the pointer, or the release of such a press (the card may be gone by
+    /// then). Asked before the plugin gets it: its answer may close the card.
+    fn secure_button(&mut self, button: u32, pressed: bool) -> bool {
+        if pressed {
+            let secure = self.secure.pointer() && !self.wm.locked;
+            if secure && !self.secure.buttons.contains(&button) {
+                self.secure.buttons.push(button);
+            }
+            return secure;
+        }
+        let at = self.secure.buttons.iter().position(|b| *b == button);
+        at.map(|i| self.secure.buttons.remove(i)).is_some()
+    }
+
     pub(crate) fn on_pointer_button<B: InputBackend>(&mut self, event: B::PointerButtonEvent) {
         let serial = SERIAL_COUNTER.next_serial();
         let button = event.button_code();
@@ -1253,8 +1327,13 @@ impl State {
         }
         let pos = self.pointer.current_location();
         let pointer = self.pointer.clone();
+        let secure = self.secure_button(button, state == ButtonState::Pressed);
         if !self.wm.locked {
             self.plugin_button(button, state == ButtonState::Pressed);
+        }
+        if secure {
+            self.needs_redraw = true;
+            return;
         }
 
         if state == ButtonState::Pressed && !pointer.is_grabbed() {
@@ -1281,13 +1360,15 @@ impl State {
                 if self.wm.get(id).is_some_and(|w| w.minimized) {
                     return;
                 }
-                self.wm.focus_window(Some(id));
-                self.focus_changed_by_wm();
+                if !self.wm.keyless(id) {
+                    self.wm.focus_window(Some(id));
+                    self.focus_changed_by_wm();
+                }
                 if self.main_mod(&mods) && (button == BTN_LEFT || button == BTN_RIGHT) {
                     let start = GrabStartData { focus: None, button, location: pos };
                     if button == BTN_LEFT {
-                        if self.plugin_move_request(id) {
-                            self.begin_plugin_grab(start, serial);
+                        if self.ask_move(id, start.clone(), serial) != Some(false) {
+                            // The plugin's, or its answer is awaited.
                         } else if !self.plugin.is_loaded() && self.drag_eligible(id) {
                             // As move_request: the core's tile drag is the
                             // no-plugin fallback only (the plugin's tiles
@@ -1367,7 +1448,8 @@ impl State {
                 return;
             }
         }
-        let mods = self.seat.get_keyboard().map(|k| k.modifier_state()).unwrap_or_default();
+        let lifted = |a| source == AxisSource::Finger && event.amount(a) == Some(0.0);
+        let axis = AxisIn { source, time, h, v, v120_h, v120_v, stop_h: lifted(Axis::Horizontal), stop_v: lifted(Axis::Vertical) };
         // The plugin's first (its overview steps or scrolls the strip).
         if !self.wm.locked {
             let k = if source == AxisSource::Finger { self.input_cfg.touchpad_scroll } else { self.input_cfg.mouse_scroll } as f64;
@@ -1378,9 +1460,19 @@ impl State {
                 _ => 0,
             };
             let notches = |d: Option<f64>| d.map(|n| (n * k).round() as i32).unwrap_or(0);
-            if self.plugin_axis(h * k, v * k, notches(v120_h), notches(v120_v), src) {
+            if self.ask_axis(axis, h * k, v * k, notches(v120_h), notches(v120_v), src) {
                 return;
             }
+        }
+        self.axis_pass(axis);
+    }
+
+    /// A scroll the plugin didn't take: the core's bindings, then the client.
+    pub(crate) fn axis_pass(&mut self, a: AxisIn) {
+        let AxisIn { source, time, h, v, v120_h, v120_v, stop_h, stop_v } = a;
+        let mods = self.seat.get_keyboard().map(|k| k.modifier_state()).unwrap_or_default();
+        if self.secure.pointer() && !self.wm.locked {
+            return;
         }
         if (self.wm.overview_on && !self.plugin_overview()) || self.main_mod(&mods) {
             if let Some(steps) = v120_v.filter(|s| *s != 0.0) {
@@ -1406,13 +1498,11 @@ impl State {
                 frame = frame.v120(Axis::Vertical, (d * k).round() as i32);
             }
         }
-        if source == AxisSource::Finger {
-            if event.amount(Axis::Horizontal) == Some(0.0) {
-                frame = frame.stop(Axis::Horizontal);
-            }
-            if event.amount(Axis::Vertical) == Some(0.0) {
-                frame = frame.stop(Axis::Vertical);
-            }
+        if stop_h {
+            frame = frame.stop(Axis::Horizontal);
+        }
+        if stop_v {
+            frame = frame.stop(Axis::Vertical);
         }
         let pointer = self.pointer.clone();
         pointer.axis(self, frame);

@@ -57,6 +57,13 @@ pub trait ForeignToplevelListHandler:
 {
     /// [ForeignToplevelListState] getter
     fn foreign_toplevel_list_state(&mut self) -> &mut ForeignToplevelListState;
+
+    /// Whether a client may be told of the toplevels there are now (Stillwater: not one whose account isn't on
+    /// screen). The compositor removes and adds them again when that changes.
+    #[allow(unused_variables)]
+    fn toplevels_visible(client: &Client) -> bool {
+        true
+    }
 }
 
 #[derive(Debug)]
@@ -338,6 +345,9 @@ impl ForeignToplevelListState {
             let Ok(client) = self.dh.get_client(instance.id()) else {
                 continue;
             };
+            if !D::toplevels_visible(&client) {
+                continue;
+            }
 
             let Ok(toplevel) = client.create_resource::<ExtForeignToplevelHandleV1, _, D>(
                 &self.dh,
@@ -422,6 +432,10 @@ impl<D: ForeignToplevelListHandler> GlobalDispatch<ExtForeignToplevelListV1, For
             if handle.is_closed() {
                 // Cleanup closed handles
                 return false;
+            }
+
+            if !D::toplevels_visible(client) {
+                return true;
             }
 
             if let Ok(toplevel) = client.create_resource::<ExtForeignToplevelHandleV1, _, D>(

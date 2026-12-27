@@ -105,7 +105,7 @@ impl Dispatch<ZwlrOutputPowerManagerV1, ()> for State {
 impl Dispatch<ZwlrOutputPowerV1, Option<Output>> for State {
     fn request(
         state: &mut State,
-        _: &Client,
+        client: &Client,
         power: &ZwlrOutputPowerV1,
         request: zwlr_output_power_v1::Request,
         output: &Option<Output>,
@@ -118,6 +118,10 @@ impl Dispatch<ZwlrOutputPowerV1, Option<Output>> for State {
                     power.failed();
                     return;
                 };
+                // Somebody's idle timer goes on while they are away: not over who is on screen.
+                if !crate::users::sees_screen(client) {
+                    return;
+                }
                 let on = !matches!(mode.into_result(), Ok(Mode::Off));
                 state.set_output_power(output, on);
             }

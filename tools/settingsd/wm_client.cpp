@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <cstdio>
 #include <functional>
 #include <cstring>
 
@@ -32,7 +33,7 @@ void WmClient::start() {
     connect();
     retry_ = loop_.timer(kRetryMs, [this] { if (fd_ < 0) connect(); }, kRetryMs);
     poll_ = loop_.timer(kWindowsPollMs, [this] {
-        if (fd_ >= 0 && monoMs() - askedMs_ < kWindowsIdleMs) send("GET_WINDOWS");
+        if (fd_ >= 0 && monoMs() - askedMs_ < kWindowsIdleMs) send("GET_WINDOWS\nGET_CORE_GPU");
     }, kWindowsPollMs);
 }
 
@@ -54,7 +55,7 @@ void WmClient::connect() {
     if (pendingDark_ >= 0) send("SET_DARK " + std::to_string(pendingDark_));
     pendingDark_ = -1;
     send("GET_DARK");
-    if (monoMs() - askedMs_ < kWindowsIdleMs) send("GET_WINDOWS");
+    if (monoMs() - askedMs_ < kWindowsIdleMs) send("GET_WINDOWS\nGET_CORE_GPU");
 }
 
 void WmClient::disconnect() {
@@ -64,6 +65,7 @@ void WmClient::disconnect() {
     fd_ = -1;
     in_.clear();
     haveWindows_ = false;
+    coreGpu_ = {};
     dark_ = -1;  // asked again on the next connect
 }
 
@@ -105,6 +107,14 @@ void WmClient::onLine(const std::string &line) {
             dark_ = v;
             for (auto &fn : darkListeners_) fn();
         }
+    } else if (line.rfind("EVENT:CORE_GPU ", 0) == 0) {
+        int pid = 0;
+        long long ms = 0, ns = 0;
+        if (std::sscanf(line.c_str() + 15, "%d %lld %lld", &pid, &ms, &ns) != 3) return;
+        const bool next = pid == coreGpu_.pid && ms > coreGpuMs_ && ns >= coreGpuNs_ && ms - coreGpuMs_ < kWindowsIdleMs;
+        coreGpu_ = {pid, next ? double(ns - coreGpuNs_) / (double(ms - coreGpuMs_) * 1e6) : 0};
+        coreGpuMs_ = ms;
+        coreGpuNs_ = ns;
     } else if (!line.empty() && (line[0] == '[' || line[0] == '{')) {
         parseWindows(line);
     }
@@ -140,7 +150,7 @@ void WmClient::parseWindows(const std::string &text) {
 const std::map<int, std::vector<std::string>> &WmClient::windowApps() {
     const bool idle = monoMs() - askedMs_ >= kWindowsIdleMs;
     askedMs_ = monoMs();
-    if (idle) send("GET_WINDOWS");  // the next caller gets it
+    if (idle) send("GET_WINDOWS\nGET_CORE_GPU");  // the next caller gets it
     return apps_;
 }
 

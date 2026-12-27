@@ -629,12 +629,7 @@ bool AdaptiveBrightness::setPref(const std::string &key, const std::string &valu
     save();
     if (maxRaw_ <= 0 && prefs_.enabled) openDevice();
     if (active() && !was) {
-        adoptHardware();
-        paused_ = boostWanted_ = false;
-        if (!pollTimer_) pollTimer_ = env_.host->timerStart(kPollMs, true);
-        if (!watchTimer_ && watchFd_ >= 0) watchTimer_ = env_.host->timerStart(kWatchMs, true);
-        openWatch();
-        scheduleTick();
+        start();
     } else if (!active() && was) {
         stop();
     } else if (active() && (key == "points" || key == "model" || key == "shroud_alpha")) {
@@ -649,6 +644,22 @@ bool AdaptiveBrightness::setPref(const std::string &key, const std::string &valu
     }
     publishState();
     return true;
+}
+
+void AdaptiveBrightness::away(bool on) {
+    if (!active()) return;
+    if (on) return stop();
+    if (const int cur = readRaw(); cur > 0) writeStateLevel(cur);
+    start();
+}
+
+void AdaptiveBrightness::start() {
+    adoptHardware();
+    paused_ = boostWanted_ = false;
+    if (!pollTimer_) pollTimer_ = env_.host->timerStart(kPollMs, true);
+    if (!watchTimer_ && watchFd_ >= 0) watchTimer_ = env_.host->timerStart(kWatchMs, true);
+    openWatch();
+    scheduleTick();
 }
 
 // Back to exactly the user's level, shrouds off in the same breath.
@@ -699,7 +710,8 @@ void AdaptiveBrightness::windowSeen(const Window &w) {
         it->second.cover = 0.0;
     }
     const float cover = static_cast<float>(it->second.cover);
-    if (env_.host->itemShroud(w.surface, cover)) sentCover_[w.id] = cover;
+    env_.host->itemShroud(w.surface, cover);
+    sentCover_[w.id] = cover;
     scheduleTick();
 }
 
@@ -719,7 +731,8 @@ void AdaptiveBrightness::syncShrouds() {
         const float cover = static_cast<float>(coverOf(w));
         auto it = sentCover_.find(id);
         if (it != sentCover_.end() && std::fabs(it->second - cover) < 1e-3f) continue;
-        if (host.itemShroud(w.surface, cover)) sentCover_[id] = cover;
+        host.itemShroud(w.surface, cover);
+        sentCover_[id] = cover;
     }
 }
 

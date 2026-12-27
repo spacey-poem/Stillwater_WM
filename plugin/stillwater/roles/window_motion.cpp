@@ -16,6 +16,8 @@
 //    frame rides the same springs. A player's controls window has none.
 //  - Close: the window's last picture (the core's SNAPSHOT node) shrinks
 //    to 85 % at its centre while it fades out (Server::DespawnAnimation).
+//  - Minimize and restore with a plugin's bar that draws them (WIT window-motion): the bar's own
+//    canvas, flightStart. Else:
 //  - Minimize: one box that changes shape — the window's own item, through
 //    item_reveal: its shadow, glass and rim go round the box — its content
 //    covered in place by the box's edge. The box flies into the window's tile in the dock's tray
@@ -42,8 +44,8 @@
 #include "ui/kit/palette.hpp"
 
 #ifdef MYSHELL_HAVE_SKIA
-#include "ui/carry_icon.hpp"
-#include "ui/water.hpp"
+#include "shell_ui/base/carry_icon.hpp"
+#include "shell_ui/bar/water.hpp"
 #endif
 
 #include <algorithm>
@@ -73,6 +75,7 @@ constexpr uint32_t kLowerAfterMs = 150;   // a restore settles to its resting he
 
 ms_rect centred(const ms_rect &r, int w, int h) { return {r.x + (r.w - w) / 2, r.y + (r.h - h) / 2, w, h}; }
 int px(float v) { return static_cast<int>(std::lround(v)); }
+constexpr uint32_t kFlightTickMs = 8;  // a plugin bar's flight (drawn once a frame however often it ticks)
 constexpr uint32_t kCarryMs = 500, kCarryTickMs = 16;  // the Skia minimize's flight (ui/carry_icon's progress)
 double nowMs() {
     using namespace std::chrono;
@@ -153,11 +156,14 @@ void Interface::revealWindow(const Window &w, const ms_rect &box, float radius, 
     r.radius = radius;
     r.content = content;
     r.content_radius = contentRadius;
-    // A framed window: its frame rides the box, the slab its body (no fill
-    // of its own), the window inside the frame's edge.
-    if (decorationRide(w, box, radius, curve, r.box, r.radius)) {
-        std::fill(r.fill, r.fill + 4, 0.f);
-        r.content_radius = std::min(contentRadius, r.radius);  // the frame's inner corners
+    // A window with a titlebar of ours: the whole of it is the two, the bar cut as its content is.
+    if (decorated(w)) {
+        const ms_rect b = windowBox(w);
+        auto both = [&](ms_rect &q) {
+            if (q.x == 0 && q.y == 0 && q.w == b.w && q.h == b.h) q = decorationOuter(q);
+        };
+        both(r.box), both(r.content);
+        decorationRide(w, r.content, r.content_radius, curve);
     }
     r.curve = curve;
     r.flags = MS_REVEAL_CONTENT;
@@ -166,6 +172,7 @@ void Interface::revealWindow(const Window &w, const ms_rect &box, float radius, 
 
 // ---- events ---------------------------------------------------------------
 void Interface::motionWindow(uint32_t what, const Window &w) {
+    if (what == MS_REMOVED || w.minimized()) growthStop(w.id);
     if (what == MS_REMOVED) {
 #ifdef MYSHELL_HAVE_SKIA
         if (water_) water_->stop(w.surface);  // (a run going under plays out from its picture)
@@ -173,6 +180,7 @@ void Interface::motionWindow(uint32_t what, const Window &w) {
         if (auto it = motions_.find(w.id); it != motions_.end()) {
             if (it->second.sheet) it->second.sheet->reset();
             if (it->second.snap) host.nodeDestroy(it->second.snap);
+            barFlightClose(it->second.flight);
             dragIconDestroy(it->second.icon);
             if (it->second.timer) host.timerCancel(it->second.timer);
             if (it->second.fxTimer) host.timerCancel(it->second.fxTimer);
@@ -227,7 +235,10 @@ void Interface::motionWindow(uint32_t what, const Window &w) {
         // Its launch card grows into it.
         if (splashMap(w)) return;
         host.item(w.surface, Item().reset(MS_ITEM_OPACITY));
-        if (!pipVideoFor(w) && host.windowOpen(w.id)) applyDecoration(w, MS_CURVE_WINDOW_OPEN);
+        if (!pipVideoFor(w)) {
+            host.windowOpen(w.id);
+            applyDecoration(w, MS_CURVE_WINDOW_OPEN);
+        }
         return;
     }
 
@@ -241,17 +252,21 @@ void Interface::motionWindow(uint32_t what, const Window &w) {
         // In screen space (the original's overlay HeroBox): the camera can
         // leave the workspace under it (it goes, emptied) mid-flight.
         ms_rect box = onScreen(w.workspace, windowBox(w));
+        ms_rect whole = onScreen(w.workspace, decorated(w) ? decorationOuter(windowBox(w)) : windowBox(w));  // with its titlebar
         // Off an extra monitor: from there, in over the main one's edge.
         if (const OutputInfo *o = w.output ? world.extraOutput(w.output) : nullptr) {
             box = windowBox(w);
             box.x += o->rect.x, box.y += o->rect.y;
+            whole = decorated(w) ? decorationOuter(box) : box;
         }
+        barSummon(700);  // a floating bar shows where it lands
         const MinTile t = predictTile(w);
         host.debug("minimize: window " + std::to_string(w.id) + " (" + w.appId + ") flies to " + std::to_string(t.rect.x) + "," +
                    std::to_string(t.rect.y) + " " + std::to_string(t.rect.w) + "x" + std::to_string(t.rect.h));
+        if (flightStart(w, box, t, true)) return;
         if (minimizeWater(w, box, t)) return;
         if (minimizeBreak(w, box, t)) return;
-        if (minimizeCarry(w, box, t)) return;
+        if (minimizeCarry(w, whole, t)) return;
         ms_rect zoomed, to;
         tileZoom(box, t.rect, zoomed, to);
         const ms_rect dot = centred(to, 0, 0);
@@ -293,6 +308,7 @@ void Interface::motionWindow(uint32_t what, const Window &w) {
         // its workspace (it may be going there now).
         const ms_rect box = windowBox(w);
         const MinTile t = predictTile(w);
+        if (flightStart(w, box, t, false)) return;
         if (restoreWater(w, box, t)) return;
         if (restoreBreak(w, box, t)) return;
         ms_rect zoomed, from;
@@ -315,7 +331,59 @@ void Interface::motionWindow(uint32_t what, const Window &w) {
         host.nodeSet(m.icon, Node().rect(icon.x, icon.y, icon.w, icon.h).opacity(1.f).z(carriedZ() + 0.01f).icon(rideRoot(w).appId).shadow(false).screen().instant());
         host.nodeSet(m.icon, Node().rect(to.x, to.y, to.w, to.h).opacity(0.f).curve(MS_CURVE_MINIMIZE, true));
         motions_[w.id].fxTimer = host.timerStart(kLowerAfterMs, false);
+        growthStart(w, MS_SPACE_SCREEN, t.rect, float(t.radius), zoomed, box, true, MS_CURVE_MINIMIZE);
+        host.glassView(motions_[w.id].icon, MS_GLASS_UNSEEN);
     }
+}
+
+// Drawn by the bar in force, a plugin's that asked for it (WIT window-motion): its canvas shows the window's
+// picture on its way, the window itself hidden where it belongs until it lands. False: the flights here.
+bool Interface::flightStart(const Window &w, const ms_rect &box, const MinTile &t, bool minimizing) {
+#ifdef MYSHELL_HAVE_SKIA
+    const ms_handle flight = barFlight(w, box, t, minimizing);
+    if (!flight) return false;
+    WinMotion m;
+    m.kind = minimizing ? WinMotion::Minimize : WinMotion::Restore;
+    m.phase = WinMotion::Run;
+    m.flight = flight;
+    m.flightMs = barFlightMs(minimizing);
+    m.screenBox = box;
+    m.target = t.rect;
+    m.start = nowMs();
+    m.tick = host.timerStart(kFlightTickMs, true);
+    m.timer = host.timerStart(m.flightMs + 150, false);  // lands by then whatever the ticks did
+    motions_[w.id] = m;
+    if (!minimizing) {
+        applyWindowLook(w);  // its look again (minimized, it had the unframed one)
+        host.item(w.surface, Item().screen().rect(box.x, box.y, box.w, box.h).configure(box.w, box.h).instant());
+    }
+    host.item(w.surface, Item().opacity(0.f).passthrough(true).instant());
+    const ms_rect dot{box.w / 2, box.h / 2, 0, 0};
+    revealWindow(w, dot, 0.f, dot, 0.f, MS_CURVE_INSTANT);
+    host.info(std::string(minimizing ? "minimize: " : "restore: ") + w.appId + " drawn by the bar");
+    return true;
+#else
+    (void)w, (void)box, (void)t, (void)minimizing;
+    return false;
+#endif
+}
+
+void Interface::flightTick(uint64_t id) {
+    auto it = motions_.find(id);
+    if (it == motions_.end()) return;
+    WinMotion &m = it->second;
+    m.t = std::min(1.f, static_cast<float>((nowMs() - m.start) / std::max(1u, m.flightMs)));
+#ifdef MYSHELL_HAVE_SKIA
+    // Its plugin gone, failed or too slow: the window is where it was going at once.
+    if (!barFlightStep(m.flight, m.t)) {
+        host.info("window motion: the bar's flight ended early");
+        m.t = 1.f;
+    }
+#endif
+    if (m.t < 1.f) return;
+    host.timerCancel(m.tick);
+    m.tick = 0;
+    if (m.phase == WinMotion::Run) motionArrive(id);
 }
 
 // Minimized with Skia, the tile drag's pickup aimed at the tray: one canvas the window's size
@@ -375,6 +443,7 @@ void Interface::minimizeCarryTick(uint64_t id) {
     auto it = motions_.find(id);
     auto w = world.windows.find(id);
     if (it == motions_.end() || w == world.windows.end()) return;
+    if (it->second.flight) return flightTick(id);
     WinMotion &m = it->second;
     m.t = std::min(1.f, static_cast<float>((nowMs() - m.start) / kCarryMs));
 #ifdef MYSHELL_HAVE_SKIA
@@ -398,12 +467,9 @@ bool Interface::minimizeBreak(const Window &w, const ms_rect &box, const MinTile
     s.inPlace = true;  // the picture zooms to 85 % about the tile where it is, the drop taking it in
     s.straightIn = true;  // square to the bar in front of its tile, slowing; its icon on into the tile's
     s.shadowZ = carriedZ();
+    if (!w.mapped()) return false;
     const ms_handle node = host.nodeCreate(MS_NODE_SNAPSHOT);
-    if (!node) return false;
-    if (!host.nodeSnapshot(node, w.surface)) {
-        host.nodeDestroy(node);
-        return false;
-    }
+    host.nodeSnapshot(node, w.surface);
     host.nodeSet(node, Node().rect(box.x, box.y, box.w, box.h).radius(windowRadius()).material(barDropGlass()).rim(true).shadow(true)
                            .color(0.f, 0.f, 0.f, 0.f).z(carriedZ()).screen().catchPointer(false).instant());
     const ms_handle icon = host.nodeCreate(MS_NODE_ICON);
@@ -482,6 +548,13 @@ bool Interface::restoreFollow(uint64_t id, const ms_rect &box) {
     if (it == motions_.end() || wit == world.windows.end()) return false;
     WinMotion &m = it->second;
 #ifdef MYSHELL_HAVE_SKIA
+    if (m.flight && m.kind == WinMotion::Restore && m.phase == WinMotion::Run) {
+        if (box.w <= 0 || box.h <= 0 || (box.x == m.screenBox.x && box.y == m.screenBox.y && box.w == m.screenBox.w && box.h == m.screenBox.h)) return true;
+        m.screenBox = box;
+        host.item(wit->second.surface, Item().rect(box.x, box.y, box.w, box.h).configure(box.w, box.h).instant());
+        barFlightAim(m.flight, box, m.target);
+        return true;
+    }
     if (m.water && m.kind == WinMotion::Restore && m.phase == WinMotion::Run) {
         if (box.w <= 0 || box.h <= 0) return true;
         m.screenBox = box;
@@ -567,10 +640,17 @@ void Interface::minimizeTileKnown(uint64_t id, int depth) {
             if (info.owner == id && d != id && ridesOwner(d)) minimizeTileKnown(d, depth + 1);
     auto m = motions_.find(id);
     auto wit = world.windows.find(id);
-    if (m == motions_.end() || wit == world.windows.end() || m->second.kind != WinMotion::Minimize) return;
+    if (m == motions_.end() || wit == world.windows.end() || (m->second.kind != WinMotion::Minimize && !m->second.flight)) return;
     if (!minTiles_.count(id) && !ridesOwner(id)) return;
     const Window &w = wit->second;
     const MinTile t = predictTile(w);
+    if (m->second.flight) {
+        m->second.target = t.rect;
+#ifdef MYSHELL_HAVE_SKIA
+        barFlightAim(m->second.flight, m->second.screenBox, t.rect);
+#endif
+        return;
+    }
     if (m->second.sheet) {
         // A drop on its way to the bar: it eases over to the tile, its icon to the tile's icon.
         m->second.target = t.rect;
@@ -621,6 +701,7 @@ void Interface::motionLand(uint64_t id) {
     motions_.erase(it);
     if (m.sheet) m.sheet->reset();  // (the bar its own shape again)
     if (m.snap) host.nodeDestroy(m.snap);
+    barFlightClose(m.flight);
     dragIconDestroy(m.icon);
     if (m.timer) host.timerCancel(m.timer);
     if (m.fxTimer) host.timerCancel(m.fxTimer);
@@ -642,7 +723,7 @@ void Interface::motionLand(uint64_t id) {
         // Out of the bar it flew in screen space to where its box is with the camera on its
         // workspace; a camera still on its way keeps it there on the screen until it arrives.
         const bool cameraThere = !cameraMoving_ && std::fabs(cameraPos_ - float(w.workspace)) < 1e-3f;
-        const bool hold = m.sheet && !cameraThere && w.output == 0;
+        const bool hold = (m.sheet || m.flight) && !cameraThere && w.output == 0;
         if (hold) restoreHeld_.insert(w.id);
         Item back = Item().reset(hold ? MS_ITEM_OPACITY | MS_ITEM_INPUT : MS_ITEM_SPACE | MS_ITEM_OPACITY | MS_ITEM_INPUT)
                         .rect(b.x, b.y, b.w, b.h).configure(b.w, b.h).instant();
@@ -655,6 +736,11 @@ void Interface::motionLand(uint64_t id) {
     }
     applyWindowLook(w);
     decorationLand(w);
+    // The picture that flew had no glass or rim: they come in now, not all at once.
+    if (m.flight && m.kind == WinMotion::Restore) {
+        host.itemFxOpacity(w.surface, 0.f, MS_CURVE_INSTANT);
+        host.itemFxOpacity(w.surface, 1.f, MS_CURVE_WINDOW_FADE);
+    }
 }
 
 bool Interface::motionSettled(ms_handle item) {
@@ -670,7 +756,7 @@ bool Interface::motionSettled(ms_handle item) {
     for (auto &[id, m] : motions_) {
         auto w = world.windows.find(id);
         if (w == world.windows.end() || w->second.surface != item || m.phase != WinMotion::Run) continue;
-        if (m.carry) return true;  // the hidden window's own settle: the canvas's ticks say when it lands
+        if (m.carry || m.flight) return true;  // the hidden window's own settle: the canvas's ticks say when it lands
         motionArrive(id);
         return true;
     }
@@ -695,7 +781,6 @@ bool Interface::motionTimer(ms_handle t) {
             if (w == world.windows.end()) return true;
             if (m.kind == WinMotion::Minimize) {
                 host.itemFxOpacity(w->second.surface, 0.f);
-                decorationFxFade(id);
             } else {
                 m.lowered = true;
                 host.item(w->second.surface, Item().z(restZ(w->second)).curve(MS_CURVE_MINIMIZE, true));
@@ -737,6 +822,7 @@ bool Interface::onClosing(uint64_t window, ms_handle node) {
             host.itemEdgeOutline(w.surface, nullptr, 0, nullptr, ms_frect{}, 0.f, 0);
         }
         if (m->second.snap) host.nodeDestroy(m->second.snap);
+        barFlightClose(m->second.flight);
         dragIconDestroy(m->second.icon);
         if (m->second.timer) host.timerCancel(m->second.timer);
         if (m->second.fxTimer) host.timerCancel(m->second.fxTimer);
@@ -754,23 +840,40 @@ bool Interface::onClosing(uint64_t window, ms_handle node) {
     // A server-side frame: the picture is the content inside it; the
     // frame's nodes go the same way.
     c.frame = takeDecoration(window);
-    const bool framed = c.frame != 0;
+    const bool framed = c.frame.bar != 0;
     const ms_rect box = place(pip ? pipRects_[window] : framed ? w.rect : windowBox(w));
     // Over the window's own glass (none: the picture alone), as it was.
-    const float r = w.maximized() || w.fullscreen() ? 0.f : framed ? decorationContentRadius() : windowRadius();
+    const float r = w.maximized() || w.fullscreen() ? 0.f : windowRadius();
     Node at = Node().rect(box.x, box.y, box.w, box.h).radius(r).material(framed ? uint32_t{MS_MATERIAL_NONE} : windowGlass(w)).rim(!framed)
                   .shadow(!framed).instant();
     if (screen) at.screen();
+    // Its frame and it over the windows that grow into its place, as one.
+    const float over = look_.heightsSet ? restZ(w) : 1.f;
+    if (framed) at.z(over + 0.003f);
     host.nodeSet(node, at);
+    if (framed) {  // square where its titlebar carries on
+        host.nodeRevealSize(node, float(box.w), float(box.h));
+        ms_freveal rv{};
+        rv.box = {0.f, 0.f, float(box.w), float(box.h)};
+        rv.radius = r;
+        rv.curve = MS_CURVE_INSTANT;
+        ms_foutline o{};
+        o.corners[2] = o.corners[3] = r;
+        host.itemRevealF(node, &rv, &o);
+    }
     const float cx = box.x + box.w / 2.f, cy = box.y + box.h / 2.f;
     const ms_rect to = scaled(box, cx, cy, kCloseTo);
     host.nodeSet(node, Node().rect(to.x, to.y, to.w, to.h).opacity(0.f).curve(MS_CURVE_WINDOW_OPEN, true));
     if (framed) {
-        const ms_rect from = place(decorationOuter(w.rect)), f = scaled(from, cx, cy, kCloseTo);
-        Node n = Node().rect(from.x, from.y, from.w, from.h).catchPointer(false).instant();
-        if (screen) n.screen();
-        host.nodeSet(c.frame, n);
-        host.nodeSet(c.frame, Node().rect(f.x, f.y, f.w, f.h).opacity(0.f).curve(MS_CURVE_WINDOW_OPEN, true));
+        const ms_rect outer = place(decorationOuter(w.rect));
+        const std::pair<ms_handle, ms_rect> parts[] = {{c.frame.slab, outer}, {c.frame.bar, {outer.x, outer.y, outer.w, outer.h - box.h}}};
+        for (auto &[part, from] : parts) {
+            const ms_rect f = scaled(from, cx, cy, kCloseTo);
+            Node n = Node().rect(from.x, from.y, from.w, from.h).z(over + (part == c.frame.bar ? 0.004f : 0.002f)).catchPointer(false).instant();
+            if (screen) n.screen();
+            host.nodeSet(part, n);
+            host.nodeSet(part, Node().rect(f.x, f.y, f.w, f.h).opacity(0.f).curve(MS_CURVE_WINDOW_OPEN, true));
+        }
     }
     c.timer = host.timerStart(kLandMs, false);
     closings_[node] = c;
@@ -784,7 +887,7 @@ void Interface::closingDone(ms_handle node) {
     if (it->second.timer) host.timerCancel(it->second.timer);
     appMorphShut_.erase(node);  // (its bar its own shape again)
     host.nodeDestroy(node);
-    decorationDestroyNode(it->second.frame);
+    decorationDestroy(it->second.frame);
     closings_.erase(it);
 }
 
@@ -857,6 +960,7 @@ void Interface::appMorphNote(const Window &w, const ext::AppPlace &a) {
     m.origin = a.origin;
     m.radius = a.originRadius;
     m.box = a.rect;
+    m.motion = a.motion;
     appMorphs_[w.id] = std::move(m);
 }
 
@@ -872,6 +976,16 @@ bool Interface::appMorphOpen(const Window &w) {
     if (box.w <= 0 || box.h <= 0) return false;
     const ms_rect from{m.origin.x - box.x, m.origin.y - box.y, m.origin.w, m.origin.h}, full{0, 0, box.w, box.h};
     const float r0 = m.radius >= 0 ? m.radius : windowRadius();
+    // Its opener's own way: there at once (it animates what it shows).
+    if (m.motion == "none") {
+        host.item(w.surface, Item().reset(MS_ITEM_OPACITY));
+        return true;
+    }
+    // Poured out of its button by the bar in force, as the bar's popouts are.
+    if (appPour(w, m, box, 0)) {
+        host.info("app morph: " + w.appId + " poured out by the bar");
+        return true;
+    }
     host.item(w.surface, Item().reset(MS_ITEM_OPACITY));
 #ifdef MYSHELL_HAVE_SKIA
     // Islands mode: up out of water where it opens, away from its button.
@@ -905,6 +1019,42 @@ bool Interface::appMorphOpen(const Window &w) {
     m.timer = host.timerStart(kAppMorphLandMs, false);
     host.info("app morph: " + w.appId + " opens out of its button");
     return true;
+}
+
+bool Interface::appPour(const Window &w, const AppMorph &m, const ms_rect &box, ms_handle closing) {
+    if (!ext_ || m.motion != "bar" || decorated(w) || !ext_->pourMs(closing != 0)) return false;
+    ext::PourSource s;
+    s.origin = m.origin;
+    s.box = [box] { return box; };
+    s.radius = windowRadius();
+    s.glass = windowGlass(w) != MS_MATERIAL_NONE ? uint32_t{MS_MATERIAL_LIVE} : uint32_t{MS_MATERIAL_NONE};
+    s.z = carriedZ(), s.order = heights_.zFor(2.f) + 0.01f;
+    const uint64_t key = uint64_t(1) << 62 | w.id, id = w.id;
+    if (closing) {
+        s.snapshot = closing;
+        s.done = [this, closing] { closingDone(closing); };
+        if (!ext_->pour(key, s, false)) return false;
+        host.nodeSet(closing, Node().opacity(0.f).catchPointer(false).instant());  // (the bar draws its picture)
+        WinClosing c;
+        c.timer = host.timerStart(ext_->pourMs(true) + 600, false);  // gone by then whatever the bar did
+        closings_[closing] = c;
+        return true;
+    }
+    s.surface = w.surface;
+    s.there = [this, id] {
+        auto it = world.windows.find(id);
+        return it != world.windows.end() && it->second.mapped();
+    };
+    s.landed = [this, id] {
+        auto it = world.windows.find(id);
+        if (it == world.windows.end()) return;
+        host.item(it->second.surface, Item().reset(MS_ITEM_OPACITY | MS_ITEM_INPUT));
+        host.itemReveal(it->second.surface, nullptr);
+    };
+    host.item(w.surface, Item().opacity(0.f).passthrough(true).instant());  // hidden where it is until it lands
+    if (ext_->pour(key, s, true)) return true;
+    host.item(w.surface, Item().reset(MS_ITEM_OPACITY | MS_ITEM_INPUT));
+    return false;
 }
 
 bool Interface::appMorphSettled(ms_handle item) {
@@ -945,7 +1095,10 @@ void Interface::appMorphLand(ms_handle surface, AppMorph &m) {
         host.itemEdgeOutline(surface, nullptr, 0, nullptr, ms_frect{}, 0.f, 0);
         m.sheet.reset();  // (the bar its own shape again)
         for (const auto &[id, w] : world.windows)
-            if (w.surface == surface) applyWindowLook(w);  // its own glass again
+            if (w.surface == surface) {
+                applyWindowLook(w);  // its own glass again
+                if (pips_.count(id)) applyPip(w);  // where it belongs now (roles/pip.cpp left that to the sheet)
+            }
     }
     host.itemReveal(surface, nullptr);
 }
@@ -965,6 +1118,16 @@ bool Interface::appMorphClose(const Window &w, ms_handle node) {
     const ms_rect box = pip ? pipRects_[w.id] : onScreen(w.workspace, windowBox(w));
     const ms_rect to = it->second.origin;
     const float r0 = it->second.radius >= 0 ? it->second.radius : windowRadius();
+    if (it->second.motion == "none") {
+        host.nodeDestroy(node);
+        appMorphDrop(w.id);
+        return true;
+    }
+    if (appPour(w, it->second, box, node)) {
+        host.info("app morph: " + w.appId + " poured back by the bar");
+        appMorphDrop(w.id);
+        return true;
+    }
     uint32_t material;
     float fill[4];
     motionBody(w, material, fill, true);
@@ -1002,7 +1165,8 @@ bool Interface::appMorphClose(const Window &w, ms_handle node) {
             }
         }
     }
-    if (!host.nodePicture(node, &box, &box, windowRadius(), MS_CURVE_INSTANT)) return false;
+    if (!host.canNodePicture()) return false;
+    host.nodePicture(node, &box, &box, windowRadius(), MS_CURVE_INSTANT);
     host.nodeSet(node, Node().rect(box.x, box.y, box.w, box.h).radius(windowRadius()).material(windowGlass(w)).rim(true).shadow(true)
                            .color(fill[0], fill[1], fill[2], fill[3]).screen().instant());
     host.nodePicture(node, &box, &to, r0, MS_CURVE_HERO);
@@ -1030,6 +1194,7 @@ static double omegaOf(uint32_t curve, uint32_t style) {
     const uint32_t st = style < 3 ? style : 0;
     switch (curve) {
     case MS_CURVE_OVERVIEW: return (const double[]){14.142136, 20.0, 15.0}[st];
+    case MS_CURVE_MINIMIZE: return (const double[]){14.142136, 19.0, 14.0}[st];  // (the last one bounces a little)
     case MS_CURVE_HERO:
     default: return (const double[]){14.142136, 17.3, 14.142136}[st];
     }
@@ -1054,9 +1219,10 @@ double Interface::springTimeTo(uint32_t curve, double fraction) const {
 // zoomed to 0.92 about the tile's centre (configured at the tile's size: the client isn't
 // resized) springing to the tile, its box (the card's body round the content, shown only inside
 // it) from the card to the whole window, both on the hero curve.
-void Interface::heroFromCard(const Window &w, const ms_rect &to, const ms_rect &card, float cardRadius) {
-    const float z = kHeroZoomFrom;
-    const float cx = to.x + to.w / 2.f, cy = to.y + to.h / 2.f;
+void Interface::heroFromCard(const Window &w, const ms_rect &to, const ms_rect &card, float cardRadius, const ms_rect *picture) {
+    const float z = picture ? float(picture->w) / float(std::max(1, to.w)) : kHeroZoomFrom;
+    const ms_rect &about = picture ? *picture : to;
+    const float cx = about.x + about.w / 2.f, cy = about.y + about.h / 2.f;
     const ms_rect from{px(cx - to.w * z / 2), px(cy - to.h * z / 2), std::max(1, px(to.w * z)), std::max(1, px(to.h * z))};
     // The reveal is item-local: the card in the zoomed item's own px.
     const ms_rect local{px((card.x - from.x) / z), px((card.y - from.y) / z), std::max(1, px(card.w / z)), std::max(1, px(card.h / z))};
@@ -1077,7 +1243,7 @@ bool Interface::heroIconTick(CardHero &h) {
     const float bx = lerp(h.from.x, h.to.x), by = lerp(h.from.y, h.to.y), bw = lerp(h.from.w, h.to.w), bh = lerp(h.from.h, h.to.h);
     const float k = std::min(bw, bh) / std::max(1.f, static_cast<float>(std::min(h.from.w, h.from.h)));
     const int ip = std::max(1, px(h.iconPx * k));
-    const float alpha = 1.f - ramp(s, 0.f, kIconOutT);
+    const float alpha = 1.f - ramp(h.had + (1.f - h.had) * s, 0.f, kIconOutT);
     host.nodeSet(h.icon, Node().rect(px(bx + bw / 2) - ip / 2, px(by + bh / 2) - ip / 2, ip, ip).opacity(alpha).instant());
     return alpha > 0.f;
 }
@@ -1291,7 +1457,7 @@ void Interface::splashUnload() {
     for (uint64_t id : ids) splashLand(id);
 }
 
-// ---- islands mode: under water and up out of it (ui/water.hpp) -----------------------------------
+// ---- islands mode: under water and up out of it (shell_ui/bar/water.hpp) -----------------------------------
 // As the popouts beside the islands: the window goes under where it is, its front sweeping away
 // toward where it goes (its tile on the islands, its button), or comes up out of water in place.
 // The stage draws it (its picture, the core's glass, shadow, lens and rim) in an overlay while the

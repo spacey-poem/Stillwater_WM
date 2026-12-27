@@ -45,7 +45,6 @@ std::string Prefs::serialize() const {
     s += std::string("sortDescending=") + (sortDescending ? "true" : "false") + "\n";
     s += "groupBy=" + groupBy + "\n";
     s += std::string("detailsPane=") + (detailsPane ? "true" : "false") + "\n";
-    s += "paneTab=" + paneTab + "\n";
     s += std::string("paneWidth=") + w + "\n";
     s += std::string("sidebar=") + (sidebar ? "true" : "false") + "\n";
     s += std::string("toggleSelect=") + (toggleSelect ? "true" : "false") + "\n";
@@ -73,7 +72,6 @@ Prefs Prefs::parse(const std::string &text) {
         else if (k == "sortDescending") p.sortDescending = parseBool(v, p.sortDescending);
         else if (k == "groupBy") p.groupBy = oneOf(v, {"none", "modified", "size", "type"}, p.groupBy);
         else if (k == "detailsPane") p.detailsPane = parseBool(v, p.detailsPane);
-        else if (k == "paneTab") p.paneTab = oneOf(v, {"details", "tree"}, p.paneTab);
         else if (k == "paneWidth") p.paneWidth = parseFloat(v, p.paneWidth, 200.f, 480.f);
         else if (k == "sidebar") p.sidebar = parseBool(v, p.sidebar);
         else if (k == "toggleSelect") p.toggleSelect = parseBool(v, p.toggleSelect);

@@ -23,6 +23,7 @@ const std::vector<Action> &actions() {
         {"kbd_backlight_up", "Keyboard backlight up", "keyboard", "Media", 0x1008ff05},
         {"kbd_backlight_down", "Keyboard backlight down", "keyboard", "Media", 0x1008ff06},
         {"lock", "Lock the screen", "lock", "System", 0},
+        {"lock_awake", "Lock and stay awake", "coffee", "System", 0},
         {"power_menu", "Power menu", "power_settings_new", "System", 0x1008ff2a},
         {"suspend", "Suspend", "bedtime", "System", 0},
         {"screenshot", "Take a screenshot", "screenshot_monitor", "System", 0},

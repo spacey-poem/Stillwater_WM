@@ -1,10 +1,10 @@
 // The split resize handles (the original's Server::splitHandleAt /
 // dragSplitHandle / updateSplitHandles and Seat's SplitResize mode): the
 // dividers between the active workspace's tiles are dragged by hand.
-//  - Which dividers, and how a drag moves them, is the tree's
-//    (Dwindle::handles(), dragHandle()): the root's and the one inside each
-//    half, so up to 4 windows; a 2x2's root line splits in two past the snap
-//    distance, and where its lines meet at one point the cross moves both ways.
+//  - Which dividers, and how a drag moves them, is the tiles' (Lanes::handles(), drag(),
+//    roles/lanes.hpp): between columns, between the tiles of one, in a full grid where the lines
+//    cross (both ways) and beside each tile (pulled away, that row gets a divider of its own). A
+//    divider stops at its neighbours' smallest sizes.
 //  - Each handle is two nodes on the workspace: a clear one over the gap
 //    that catches the pointer (no client, nor the desktop, gets it there),
 //    above the tiled windows and under floating ones, and the pill drawn in
@@ -31,12 +31,12 @@ bool inside(const ms_rect &r, double x, double y) { return x >= r.x && y >= r.y 
 
 bool sameRect(const ms_rect &a, const ms_rect &b) { return a.x == b.x && a.y == b.y && a.w == b.w && a.h == b.h; }
 
-bool sameHandle(const SplitHandle &a, const SplitHandle &b) {
-    return a.kind == b.kind && a.index == b.index && a.movesX == b.movesX && sameRect(a.hit, b.hit) && sameRect(a.pill, b.pill);
+bool sameHandle(const tiling::Handle &a, const tiling::Handle &b) {
+    return a.same(b) && a.movesX == b.movesX && sameRect(a.hit, b.hit) && sameRect(a.pill, b.pill);
 }
 
-const char *cursorFor(const SplitHandle &h) {
-    if (h.kind == SplitHandle::Kind::Center) return "all-scroll";
+const char *cursorFor(const tiling::Handle &h) {
+    if (h.kind == tiling::Handle::Cross) return "all-scroll";
     return h.movesX ? "col-resize" : "row-resize";
 }
 }  // namespace
@@ -66,7 +66,7 @@ void Interface::splitCursor(const char *name) {
 
 // The handles' nodes as the tree stands now (nothing sent when nothing changed).
 void Interface::splitHandlesSync() {
-    std::vector<SplitHandle> want;
+    std::vector<tiling::Handle> want;
     // Mid-drag they stay, whatever else happens (the grab holds them).
     const uint32_t on = split_.dragging ? split_.ws : world.workspaces.active;
     if (split_.dragging || splitHandlesAvailable()) want = tileHandles(on);
@@ -75,10 +75,9 @@ void Interface::splitHandlesSync() {
     // child line), else the hovered one.
     int lit = -1;
     if (split_.dragging || split_.hover) {
-        const SplitHandle::Kind k = split_.dragging ? split_.grabbed.kind : split_.hoverKind;
-        const int idx = split_.dragging ? split_.grabbed.index : split_.hoverIndex;
+        const tiling::Handle &on = split_.dragging ? split_.grabbed : split_.at;
         for (size_t i = 0; i < want.size() && lit < 0; ++i)
-            if (want[i].same(k, idx)) lit = static_cast<int>(i);
+            if (want[i].same(on)) lit = static_cast<int>(i);
     }
     if (lit < 0) split_.hover = false;  // the hovered one has gone
     bool same = ws == split_.ws && lit == split_.shown && want.size() == split_.list.size();
@@ -97,9 +96,8 @@ void Interface::splitHandlesSync() {
     }
     const float zWin = look_.heightsSet ? heights_.window : 1.f;
     for (size_t i = 0; i < want.size(); ++i) {
-        const SplitHandle &h = want[i];
-        // Lit with its partners: the whole root line, or the one segment.
-        const bool bright = lit >= 0 && h.same(want[lit].kind, want[lit].index);
+        const tiling::Handle &h = want[i];
+        const bool bright = static_cast<int>(i) == lit;
         // Above the tiled windows (their surfaces stop at their geometry,
         // but the desktop under the gap catches too), under floating ones.
         host.nodeSet(split_.hits[i], Node().rect(h.hit.x, h.hit.y, h.hit.w, h.hit.h).space(ws).z(zWin + 0.02f).color(0, 0, 0, 0).opacity(1.f)
@@ -121,7 +119,7 @@ void Interface::splitHandlesSync() {
 // The pointer moved: a drag follows it; otherwise which handle (if any) it's on.
 bool Interface::splitPointer() {
     if (split_.dragging) {
-        split_.grabbed.kind = tileDragHandle(split_.ws, split_.grabbed, pointerX_, pointerY_);
+        split_.grabbed = tileTree(split_.ws).drag(split_.grabbed, pointerX_, pointerY_);
         // At once: the tiles track the pointer; a curve would lag behind it
         // and fight the next motion.
         layoutInstant_ = true;
@@ -139,8 +137,7 @@ bool Interface::splitPointer() {
         for (size_t i = 0; i < split_.list.size(); ++i)
             if (node == split_.hits[i] && inside(split_.list[i].hit, pointerX_, pointerY_)) {
                 split_.hover = true;
-                split_.hoverKind = split_.list[i].kind;
-                split_.hoverIndex = split_.list[i].index;
+                split_.at = split_.list[i];
                 break;
             }
     }
@@ -155,7 +152,7 @@ bool Interface::splitButton(uint32_t button, bool pressed) {
     if (button != kBtnLeft || !pressed) return false;
     splitPointer();  // where the pointer is now
     if (!split_.hover || split_.shown < 0) return false;
-    if (!host.pointerGrabBegin()) return false;
+    host.pointerGrabBegin();
     split_.dragging = true;
     split_.grabbed = split_.list[split_.shown];
     return true;
@@ -167,14 +164,13 @@ bool Interface::splitGrabEnd() {
     split_.dragging = false;
     // Still on it: it stays lit (by its rect: pointer_node() can't be asked
     // from grab_end, the core holds the pointer); the next motion asks properly.
-    const SplitHandle g = split_.grabbed;
+    const tiling::Handle g = split_.grabbed;
     split_.hover = false;
     layoutWorkspace(split_.ws);
-    for (const SplitHandle &h : split_.list)
-        if (h.same(g.kind, g.index) && inside(h.hit, pointerX_, pointerY_)) {
+    for (const tiling::Handle &h : split_.list)
+        if (h.same(g) && inside(h.hit, pointerX_, pointerY_)) {
             split_.hover = true;
-            split_.hoverKind = h.kind;
-            split_.hoverIndex = h.index;
+            split_.at = h;
         }
     splitHandlesSync();
     splitCursor(split_.hover && split_.shown >= 0 ? cursorFor(split_.list[split_.shown]) : "");

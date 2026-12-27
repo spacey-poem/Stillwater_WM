@@ -1,0 +1,20 @@
+[package]
+name = "stillwater-pictures"
+description = "Decodes the pictures the shell shows: icons, covers, thumbnails, what is on the clipboard"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+# A program only: nothing here is meant to be loaded or linked by anything else.
+[[bin]]
+name = "stillwater-pictures"
+path = "src/main.rs"
+
+[dependencies]
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp", "ico"] }
+# Colour profiles.
+moxcms = "0.8"
+# No text and no pictures in an SVG: an icon has neither, and there is nothing to look for in files.
+resvg = { version = "0.45", default-features = false }
+rustix = { version = "1.1", features = ["event", "fs", "net", "process"] }

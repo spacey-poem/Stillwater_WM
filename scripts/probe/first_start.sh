@@ -29,6 +29,8 @@ envs=(HOME="$run/home" USER="$(id -un)" LOGNAME="$(id -un)" LANG="${LANG:-C.UTF-
     MYSHELL_NO_IDLE=1 RUST_LOG=info,smithay=warn)
 msg() { env -i "${envs[@]}" WAYLAND_DISPLAY="$sock" timeout 5 "$prefix/bin/stillwater-core" msg "$@" 2>&1; }
 
+# (One by one: Files' own /proc is closed, its parent's isn't.)
+mine() { local p; for p in $(pgrep -f "$1"); do grep -qzs "^XDG_RUNTIME_DIR=$run/r\$" "/proc/$p/environ" && echo "$p"; done; }
 session() { # NAME SECONDS: a login that lasts that long after the plugin is up; its screenshot
     env -i "${envs[@]}" setsid timeout 150 "$prefix/bin/stillwater-session" </dev/null >/dev/null 2>&1 &
     local pid=$! status="" core=""
@@ -46,7 +48,7 @@ session() { # NAME SECONDS: a login that lasts that long after the plugin is up;
     msg plugin layers >"$run/$1.layers.txt"
     # This run's processes by its own runtime folder, never by name alone.
     for c in stillwater-settingsd stillwater-files-neo; do
-        check "$1-$c" "grep -lzs '^XDG_RUNTIME_DIR=$run/r\$' \$(pgrep -f '$c' | sed 's|.*|/proc/&/environ|') /dev/null | grep -q ."
+        check "$1-$c" '[ -n "$(mine "$c")" ]'
     done
     touch "$run/shots/shot"
     sleep 3

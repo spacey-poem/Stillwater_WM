@@ -13,7 +13,8 @@ public:
     stillwater::ui::Gpu &gpu() { return *gpu_; }
     SkSurface *begin();
     int bufferAge() const;
-    void swap(SkSurface *, const std::vector<EGLint> &damageRects = {});
+    // False: the frame after a resize went into a buffer of the old size (ui/kit/egl_back.hpp): draw it again, whole.
+    bool swap(SkSurface *, const std::vector<EGLint> &damageRects = {});
 private:
     Display &wl_;
     EGLDisplay display_ = EGL_NO_DISPLAY;
@@ -24,5 +25,6 @@ private:
     PFNEGLSWAPBUFFERSWITHDAMAGEKHRPROC damage_ = nullptr;
     bool hasBufferAge_ = false;
     int w_ = 0, h_ = 0;
+    bool resized_ = false;  // the frame begun is the first at this size
 };
 }  // namespace files::wl

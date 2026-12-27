@@ -1,0 +1,89 @@
+package stillwater:plugin@1.0.0;
+
+/// The system's own video player (packages/player): what is playing, and what its window may ask for. Only the
+/// system package whose window has the layer "video" gets answers; for every other plugin all of this is refused.
+/// An app that wants something played uses `video`.
+///
+/// The host (stillwater-app) serves org.myshell.Player, holds mpv, the links, the cookies and the seek bar's sheets.
+/// The package draws, and is told what is needed for that: no link and no cookie ever comes here.
+///
+/// What happens arrives as `setting-changed`:
+///   "player:open"    boolean: a stream is there (open the window), or none is (close it)
+///   "player:film"    `film` says something else now
+///   "player:status"  so does `status` (the position is not told: ask for it in each paint)
+/// A new frame, a cover or a preview that arrived repaints the window by itself.
+interface player {
+    use draw.{image};
+
+    record track { title: string, subtitle: string }
+    /// A button of the app whose stream it is.
+    record action { id: string, icon: string, label: string, checked: bool }
+    record subtitle { id: string, name: string }
+    record chapter { start: f64, title: string }
+    record details { description: string, channel: string, published: string, views: u64 }
+    record film-info {
+        /// Another number for each stream.
+        serial: u32,
+        title: string,
+        subtitle: string,
+        previous: option<track>,
+        next: option<track>,
+        actions: list<action>,
+        subtitles: list<subtitle>,
+        /// The id of the one shown, "no" for none.
+        subtitle-shown: string,
+        chapters: list<chapter>,
+        details: option<details>,
+    }
+    record play-status {
+        position: f64,
+        /// 0 while it isn't known.
+        duration: f64,
+        /// 0..100
+        volume: f32,
+        speed: f32,
+        paused: bool,
+        loading: bool,
+        /// False: sound only.
+        has-video: bool,
+        fullscreen: bool,
+        /// Full screen, cropped to fill it.
+        fill: bool,
+    }
+    /// None: nothing is open.
+    status: func() -> option<play-status>;
+    film: func() -> option<film-info>;
+
+    /// The picture now, already as large as the window shows it (its shape fitted into the window, or the whole
+    /// window). Ask in each paint. None before the first frame.
+    frame: func() -> option<image>;
+    enum cover { current, previous, next }
+    /// None: there is none, or it isn't here yet (the window is painted again when it is).
+    art: func(which: cover) -> option<image>;
+    /// The picture at this second of the film, for the seek bar. None: only the time can be shown (so far).
+    preview: func(seconds: f64) -> option<image>;
+
+    variant command {
+        paused(bool),
+        /// To this second.
+        seek(f64),
+        /// This many seconds on, or back.
+        step(f64),
+        volume(f32),
+        speed(f32),
+        fullscreen(bool),
+        fill(bool),
+        /// The app's queue answers with another stream.
+        previous,
+        next,
+        /// One of the film's `actions`.
+        act(string),
+        /// One of the film's `subtitles`, or "no".
+        subtitle(string),
+        close,
+    }
+    send: func(what: command);
+
+    /// The pointer over the window: shown or not (it goes with the controls).
+    show-pointer: func(yes: bool);
+}

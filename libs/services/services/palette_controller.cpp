@@ -160,7 +160,11 @@ std::string PaletteController::spaceVerdict(const std::string &prev) const {
 }
 
 bool PaletteController::descendRow(int row, const std::string &restoreText) {
+    const PaletteRow *r = model_.row(row);
+    if (!r) return false;
+    const PaletteAction into{PaletteAction::Entered, r->providerId(), r->e->id, r->e->action, {}};
     if (!model_.descend(row)) return false;
+    if (startsWith(into.c, "fill:")) emit(into);
     closeContext();
     levelTexts_.push_back(restoreText);
     setQuery("", true);

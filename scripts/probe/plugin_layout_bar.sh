@@ -4,7 +4,7 @@
 # LEFT edge. Opens nine windows on two workspaces, chooses the style, and checks: the host's targets
 # sit where the plugin placed them (start on top, status/shortcuts/clock/bell at the bottom, the apps
 # between); the plugin's `slots` report has kinds, handles, groups and flags, and (Driftdock asks for
-# nothing: an offline bar, docs/plugins.md "Offline bars") each app's id and title; its `exits` command
+# desktop.read only: a confined bar, docs/plugins.md "Confined bars") each app's id and title; its `exits` command
 # tries open-url, notify, launch and the overview, each refused; the icon
 # under the pointer swells (the plugin is told the pointer: it asks for no network); the wheel scrolls
 # the apps (scroll-offset follows, targets move); a click on a placed app focuses its window.
@@ -70,7 +70,7 @@ shot scrolled
 echo "--- a click on the app under the pointer"
 "\$MSC_BIN" msg pointer \$ax \$ay press; sleep 0.1; "\$MSC_BIN" msg pointer \$ax \$ay release; sleep 1
 q pkg run dev.example.driftdock/slots | grep -o 'app#[0-9]*g[0-9]*+[a-z]*f[a-z]*'
-echo "--- the offline tier: titles in, nothing out"
+echo "--- confined: titles in, nothing out"
 m pkg list | grep driftdock
 q pkg run dev.example.driftdock/slots | grep -o 'app#[0-9]*[^ ]*\[probe.app[0-9]*|[^]]*\]' | head -3
 m pkg run dev.example.driftdock/exits

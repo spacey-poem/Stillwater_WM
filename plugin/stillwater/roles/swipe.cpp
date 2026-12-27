@@ -23,7 +23,7 @@
 //    cancels it at once); the camera always settles on a workspace.
 
 #include "interface.hpp"
-#include "ui/start_panel.hpp"
+#include "shell_ui/launcher/start_panel.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -90,14 +90,6 @@ void Interface::fullscreenSwipeUpdate(double dx, double dy) {
     const double down = swipe_.acc[1];
     if (down <= std::abs(swipe_.acc[0]) || down * swipeSensitivity() < kFullscreenExitPx) return;
     swipe_.exited = true;
-#ifdef MYSHELL_HAVE_MPV
-    if (videoFullscreen_) {
-        videoFullscreen_ = false;
-        videoPlace(true);
-        if (videoBus_ && !videoOwner_.empty()) videoBus_->fullscreen(videoOwner_, false);
-        return;
-    }
-#endif
     // The focused one if it's fullscreen, else every fullscreen window on screen.
     if (const Window *f = world.focused(); f && f->fullscreen() && (f->workspace == world.workspaces.active || pipMatches(*f))) {
         host.setFullscreen(f->id, false);
@@ -122,6 +114,7 @@ void Interface::swipeUpdate(double dx, double dy) {
     const double sens = swipeSensitivity();
     swipe_.acc[0] += dx;
     swipe_.acc[1] += dy;
+    swipe_.towardX = toward(1, 0) * sens, swipe_.towardY = toward(0, 1) * sens;
     if (!swipe_.locked) {
         if (std::hypot(swipe_.acc[0], swipe_.acc[1]) < kAxisLockPx) return;
         swipe_.locked = true;
@@ -130,7 +123,8 @@ void Interface::swipeUpdate(double dx, double dy) {
         const bool fullscreen = fullscreenShown();
         const double t = toward(swipe_.acc[0], swipe_.acc[1]);
         const bool overview = overviewShown();
-        const bool launcherOpen = skiaStart_ && skiaStart_->isOpen();
+        const bool plugin = ext_ && ext_->barPopout() == "launcher";
+        const bool launcherOpen = plugin || (skiaStart_ && skiaStart_->isOpen());
         if (!swipe_.along && !fullscreen && (overview || (t > 0 && !launcherOpen))) {
             swipe_.overview = true;
             swipe_.start = overview ? 1.f : 0.f;
@@ -147,6 +141,12 @@ void Interface::swipeUpdate(double dx, double dy) {
         if (!swipe_.along && !overview && !fullscreen) {
             swipe_.launcher = true;
             swipe_.travel = t * sens;
+            // One the bar's plugin draws opens or closes at once: its sheet has no way to follow the fingers.
+            if (plugin || (!launcherOpen && barPluginDraws("launcher"))) {
+                swipe_.pluginLauncher = true;
+                if (plugin == (t > 0)) barPluginPopout("start", false);
+                return;
+            }
             if (skiaStart_) {
                 swipe_.start = launcherOpen ? 1.f : 0.f;
                 swipe_.heading = t;
@@ -168,6 +168,7 @@ void Interface::swipeUpdate(double dx, double dy) {
         else host.overviewScrub(swipe_.start + static_cast<float>(swipe_.travel / kOverviewTravelPx), false);
         return;
     }
+    if (swipe_.pluginLauncher) return;
     if (swipe_.launcher) {
         const double d = toward(dx, dy);
         swipe_.travel += d * sens;
@@ -194,6 +195,7 @@ void Interface::swipeEnd() {
         skiaBarSync();
         return;
     }
+    if (s.pluginLauncher) return;
     if (s.launcher) {
         if (!skiaStart_) {
             broadcast(appsSwipe("end", 0.0));

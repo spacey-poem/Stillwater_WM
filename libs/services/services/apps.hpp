@@ -36,7 +36,9 @@ struct AppEntry {
     std::string exec;       // Exec=, field codes dropped (AppManager::cleanExec): run with /bin/sh -c
     bool terminal = false;  // Terminal=true: run inside a terminal
     bool game = false;      // Categories= has Game (sticky keys stand aside for it: policy/game_keys.cpp)
+    bool hasIcon = true;    // an icon was found for it (its lookup is done: iconPathFor answers at once)
     bool gameStore = false; // Categories= has PackageManager too (Lutris...): a launcher, not a game
+    bool shells = false;    // Categories= has TerminalEmulator or IDE: what runs in it may be meant to outlive its window
     // The shell's icon key (the id without ".desktop").
     std::string key() const { return id.size() > 8 && id.compare(id.size() - 8, 8, ".desktop") == 0 ? id.substr(0, id.size() - 8) : id; }
 };

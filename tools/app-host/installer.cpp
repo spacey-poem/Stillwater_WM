@@ -2,7 +2,9 @@
 
 #include "wl.hpp"
 
+#include "plugins/downloads.hpp"
 #include "plugins/image.hpp"
+#include "plugins/preview.hpp"
 #include "plugins/signature.hpp"
 #include "plugins/lang_config.hpp"
 #include "plugins/package.hpp"
@@ -181,7 +183,7 @@ public:
     }
 
 private:
-    enum class State { Review, Installing, Done, Failed };
+    enum class State { Review, Installing, Done, Removed, Failed };
 
     void read() {
         img::Index idx;
@@ -201,28 +203,68 @@ private:
         }
         for (const auto &p : plugins::discover())
             if (p.manifest.id == m_.id) installedVersion_ = p.manifest.version.empty() ? "?" : p.manifest.version;
+        {
+            plugins::EnabledList prev;
+            prev.load();
+            oldClass_ = prev.pluginClass(m_.id);
+            newClass_ = plugins::packageClass(m_, false);
+            classTransition_ = !oldClass_.empty() && !newClass_.empty() && oldClass_ != newClass_;
+        }
         publisherLine_ = publisher_.empty() ? stillwater::i18n::tr("installer.unsigned", "Not signed: nothing says who made it, or later who made an update")
                                             : stillwater::i18n::tr("installer.signed", "Signed by its author: only they can update it") + " (" +
                                                   plugins::signature::fingerprint(publisher_) + ")";
+        // Confined (claim() above refused one that has a way out too).
+        if (m_.permissions & plugins::kPermObserve)
+            asks_.push_back({"shield", "Private", "It can see what is listed here, and has no way to send it anywhere by itself"});
         // Everything it asks for, in words.
         for (uint32_t bit = 1; bit && bit <= plugins::PermLast; bit <<= 1) {
             if (!(m_.permissions & bit)) continue;
-            Ask a{plugins::permIcon(bit), plugins::permTitle(bit), plugins::permDetail(bit)};
+            Ask a{plugins::permIcon(bit), plugins::permTitle(bit, m_), plugins::permDetail(bit, m_)};
             if (bit == plugins::PermFiles && !m_.folders.empty()) {
                 std::string list;
                 for (const auto &f : m_.folders) list += (list.empty() ? "" : ", ") + f.title + (f.write ? " (read and change)" : " (read)");
                 a.detail = "It asks you to pick: " + list;
             }
+            if (bit == plugins::PermBackground && m_.background) a.detail = plugins::backgroundLine(m_.background);
             if (bit == plugins::PermNet) {
                 std::string list;
                 for (const auto &r : m_.net) list += (list.empty() ? "" : ", ") + r.text;
                 a.detail = list.empty() ? "No hosts listed: none" : list;
             }
+            if (bit == plugins::PermSockets) {
+                std::string list;
+                for (const auto &e : m_.endpoints) list += (list.empty() ? "" : ", ") + plugins::endpointLabel(e);
+                a.detail = list.empty() ? "None listed" : list;
+            }
             asks_.push_back(std::move(a));
+        }
+        if (!m_.publishes.empty()) {
+            std::string kinds;
+            for (const auto &k : m_.publishes) kinds += (kinds.empty() ? "" : ", ") + k;
+            asks_.push_back({"output", "Publishes: " + kinds, "Private plugins you allow can show it; they can't pass it on"});
         }
         for (const auto &b : m_.barStyles)
             asks_.push_back({"dock_to_bottom", "A bar style: " + (b.title.empty() ? b.id : b.title),
                              "It paints only the bar's look; the system draws what is on it"});
+        for (const auto &s : m_.lockScreens)
+            asks_.push_back({"lock_clock", "A lock screen: " + (s.title.empty() ? s.id : s.title),
+                             "It sees what you type there; it can't save it or send it anywhere"});
+        if (plugins::hasImePart(m_))
+            asks_.push_back({"keyboard", "An input method", "Sees your keys and text while selected; can't send them anywhere"});
+        if (bool sentence = false; plugins::hasCorrector(m_, &sentence))
+            asks_.push_back({"spellcheck", sentence ? "Corrects words by the sentence they are in" : "Corrects the words you type",
+                             "Sees them only in its own language; can't save or send them"});
+        for (const auto &d : m_.downloads) {
+            using stillwater::i18n::tr;
+            auto with = [](std::string t, const char *name, const std::string &v) {
+                if (const size_t at = t.find(name); at != std::string::npos) t.replace(at, std::strlen(name), v);
+                return t;
+            };
+            char size[32];
+            std::snprintf(size, sizeof size, "%.1f MB", double(plugins::downloadBytes(d)) / (1024 * 1024));
+            asks_.push_back({"download", with(tr("installer.download", "May use a download: {name}"), "{name}", d.title),
+                             with(with(tr("installer.download.desc", "If you ask for it: {size} from {host}"), "{size}", size), "{host}", plugins::downloadHost(d))});
+        }
         if (!m_.appPart.empty()) {
             const sto::State s = sto::state();
             asks_.push_back({"lock", "Its own encrypted storage",
@@ -250,9 +292,14 @@ private:
             return;
         }
         // On, with what the review showed: the consent Settings would ask for, given here.
+        if (classTransition_) {
+            std::error_code ec;
+            std::filesystem::remove_all(plugins::dataDir(m_.id) + "/storage", ec);
+        }
         plugins::EnabledList on;
         on.load();
-        on.enable(m_.id, m_.permissions, m_.net);
+        if (!newClass_.empty()) on.setPluginClass(m_.id, newClass_);
+        on.enable(m_, m_.permissions);
         std::vector<std::string> acts;  // its Files menu entries the person left on
         for (size_t i = 0; i < m_.fileActions.size(); ++i)
             if (actionOn_[i]) acts.push_back(m_.fileActions[i].id);
@@ -272,10 +319,34 @@ private:
         state_ = State::Done;
     }
 
+    void removeKeepStorage() {
+        std::error_code ec;
+        for (const auto &p : plugins::discover()) {
+            if (p.manifest.id != m_.id || p.system || p.preinstalled) continue;
+            if (!p.image.empty()) {
+                std::filesystem::remove(p.image, ec);
+                if (!ec && !p.dir.empty()) std::filesystem::remove_all(p.dir, ec);
+            } else if (!p.dir.empty()) {
+                std::filesystem::remove_all(p.dir, ec);
+            }
+        }
+        plugins::EnabledList on;
+        on.load();
+        on.disable(m_.id);  // keeps publisher and class pins while preserved storage remains
+        on.save();
+        if (ec) {
+            state_ = State::Failed;
+            error_ = "Couldn't remove the installed package: " + ec.message();
+        } else {
+            state_ = State::Removed;
+        }
+    }
+
     void act(const kit::Event &e) {
         if (e.kind != kit::Event::Click) return;
         if (e.is("inst/cancel") || e.is("inst/close")) done_ = true;
         else if (e.is("inst/ok") && state_ == State::Review && error_.empty()) install();
+        else if (e.is("inst/remove-keep") && state_ == State::Review && classTransition_) removeKeepStorage();
         else if (std::string rest; e.under("inst/action/", &rest) && state_ == State::Review) {
             const size_t i = size_t(std::atoi(rest.c_str()));
             if (i < actionOn_.size()) actionOn_[i] = !actionOn_[i];
@@ -283,6 +354,10 @@ private:
         else if (e.is("inst/usebar") && !m_.barStyles.empty()) {
             sendWm("SET_BAR_STYLE " + barStyleId(m_.id, m_.barStyles.front().id));
             done_ = true;
+        }
+        else if (e.is("inst/uselock") && !m_.lockScreens.empty()) {
+            if (plugins::setLockChoice({m_.id, m_.lockScreens.front().id})) done_ = true;
+            else storageNote_ = "Couldn't save the choice (" + plugins::lockChoicePath() + ")";
         }
         else if (e.is("inst/open")) {
             if (!m_.apps.empty()) spawn({"stillwater-app", m_.id, m_.apps.front().id});
@@ -302,11 +377,16 @@ private:
         const float tw = W - 2 * kPad;
 
         // Who it is.
-        const std::string icon = !m_.apps.empty() && !m_.apps.front().icon.empty() ? m_.apps.front().icon
+        const std::string icon = !m_.icon.empty() && m_.icon.rfind("assets/", 0) != 0 ? m_.icon
+                                 : !m_.apps.empty() && !m_.apps.front().icon.empty() ? m_.apps.front().icon
                                  : !m_.languages.empty() ? "translate"
                                  : "deployed_code";
-        kit::fill(ui_, {kPad, 24, 56, 56}, ui_.shapeRadius(56), P.primaryContainer);
-        kit::glyph(ui_, error_.empty() ? icon : "error", kPad + 28, 52, 30, P.colorOnPrimaryContainer);
+        if (error_.empty() && !m_.preview.empty()) {
+            plugins::preview::tile(ui_, {kPad, 20, 64, 64}, m_, "");  // docs/plugins.md "Icon and preview"
+        } else {
+            kit::fill(ui_, {kPad, 24, 56, 56}, 56 * plugins::preview::roundness(), P.primaryContainer);
+            kit::glyph(ui_, error_.empty() ? icon : "error", kPad + 28, 52, 30, P.colorOnPrimaryContainer);
+        }
         std::string heading;
         switch (state_) {
         case State::Review:
@@ -318,6 +398,7 @@ private:
             break;
         case State::Installing: heading = stillwater::i18n::tr("installer.installing", "Installing") + " " + name + "…"; break;
         case State::Done: heading = name + " " + stillwater::i18n::tr("installer.installed", "is installed"); break;
+        case State::Removed: heading = name + " removed"; break;
         case State::Failed: heading = stillwater::i18n::tr("installer.failed", "Couldn't install") + " " + name; break;
         }
         kit::label(ui_, heading, {kPad + 72, 26, tw - 72, 30}, kit::type::titleLarge, P.colorOnSurface);
@@ -340,14 +421,29 @@ private:
             if (!error_.empty()) {
                 para(error_, kit::type::bodyMedium, P.errorColor, 6);
             } else if (state_ == State::Done) {
-                if (!m_.barStyles.empty() && m_.apps.empty())
-                    para("It is on. Use its bar now, or later from Settings > Desktop > Bar styles from plugins.", kit::type::bodyMedium, P.colorOnSurface, 3);
+                if (!m_.lockScreens.empty())
+                    para("It is on. Use its lock screen now, or later from Settings > Lock screen.", kit::type::bodyMedium, P.colorOnSurface, 3);
+                else if (!m_.barStyles.empty() && m_.apps.empty())
+                    para("It is on. Use its bar now, or later from Settings > Desktop > Bar.", kit::type::bodyMedium, P.colorOnSurface, 3);
                 else para(m_.apps.empty() ? "It is on: Settings > Plugins shows it and what it may do."
                                      : "It is on, with what it asked for. Open it now, or later from your apps.",
                      kit::type::bodyMedium, P.colorOnSurface, 3);
                 if (!storageNote_.empty()) para(storageNote_, kit::type::bodySmall, P.colorOnSurfaceVariant, 3);
                 para("Settings > Plugins changes what it may do, or turns it off.", kit::type::bodySmall, P.colorOnSurfaceVariant, 2);
+            } else if (state_ == State::Removed) {
+                para("The installed package was removed. Its existing storage was preserved untouched, and its class and publisher pins were kept.",
+                     kit::type::bodyMedium, P.colorOnSurface, 4);
             } else {
+                if (classTransition_) {
+                    para("Warning: plugin class changed (" + oldClass_ + " → " + newClass_ +
+                             "). Continuing will wipe this app's existing storage and allow the new version access. "
+                             "Removing it will keep the existing storage untouched.",
+                         kit::type::bodyMedium, P.errorColor, 6);
+                    if (!m_.appPart.empty())
+                        para("If encrypted app storage is active, finish wiping its image with: sudo stillwater-storage reset-class " + m_.id,
+                             kit::type::bodySmall, P.colorOnSurfaceVariant, 3);
+                    cy += 4;
+                }
                 if (!unconfirmed_.empty()) para(unconfirmed_, kit::type::bodyMedium, P.errorColor, 6);
                 if (!m_.description.empty()) para(m_.description, kit::type::bodyMedium, P.colorOnSurface, 4);
                 para(publisherLine_, kit::type::bodySmall, P.colorOnSurfaceVariant, 2);
@@ -432,16 +528,29 @@ private:
             if (second) kit::pillButton(ui_, secondId, W - kPad - mw - 8 - kit::pillWidth(ui_, *second), by, *second);
         };
         if (state_ == State::Review && error_.empty()) {
-            const std::string verb = heading.substr(0, heading.find(' '));
-            const kit::PillSpec ok{.text = verb, .variant = kit::PillVariant::Filled, .compact = false};
-            const kit::PillSpec cancel{.text = stillwater::i18n::tr("common.cancel", "Cancel"), .variant = kit::PillVariant::Text, .compact = false};
-            pills(ok, "inst/ok", &cancel, "inst/cancel");
+            if (classTransition_) {
+                const kit::PillSpec wipe{.text = "Wipe storage & continue", .variant = kit::PillVariant::Filled, .destructive = true, .compact = false};
+                const kit::PillSpec rem{.text = "Remove & keep storage", .variant = kit::PillVariant::Outlined, .compact = false};
+                const kit::PillSpec cancel{.text = stillwater::i18n::tr("common.cancel", "Cancel"), .variant = kit::PillVariant::Text, .compact = false};
+                const float ww = kit::pillWidth(ui_, wipe), rw = kit::pillWidth(ui_, rem), cw = kit::pillWidth(ui_, cancel);
+                kit::pillButton(ui_, "inst/ok", W - kPad - ww, by, wipe);
+                kit::pillButton(ui_, "inst/remove-keep", W - kPad - ww - 8 - rw, by, rem);
+                kit::pillButton(ui_, "inst/cancel", W - kPad - ww - 8 - rw - 8 - cw, by, cancel);
+            } else {
+                const std::string verb = heading.substr(0, heading.find(' '));
+                const kit::PillSpec ok{.text = verb, .variant = kit::PillVariant::Filled, .compact = false};
+                const kit::PillSpec cancel{.text = stillwater::i18n::tr("common.cancel", "Cancel"), .variant = kit::PillVariant::Text, .compact = false};
+                pills(ok, "inst/ok", &cancel, "inst/cancel");
+            }
         } else if (state_ == State::Installing) {
             const kit::PillSpec wait{.text = stillwater::i18n::tr("installer.installing", "Installing") + "…", .variant = kit::PillVariant::Tonal, .compact = false, .enabled = false};
             pills(wait, "inst/wait", nullptr, {});
         } else if (state_ == State::Done) {
             const kit::PillSpec close{.text = stillwater::i18n::tr("common.close", "Close"), .variant = kit::PillVariant::Text, .compact = false};
-            if (!m_.barStyles.empty() && m_.apps.empty()) {
+            if (!m_.lockScreens.empty()) {
+                const kit::PillSpec use{.text = stillwater::i18n::tr("installer.useLock", "Use this lock screen"), .variant = kit::PillVariant::Filled, .compact = false};
+                pills(use, "inst/uselock", &close, "inst/close");
+            } else if (!m_.barStyles.empty() && m_.apps.empty()) {
                 const kit::PillSpec use{.text = stillwater::i18n::tr("installer.useBar", "Use this bar"), .variant = kit::PillVariant::Filled, .compact = false};
                 pills(use, "inst/usebar", &close, "inst/close");
             } else {
@@ -465,6 +574,8 @@ private:
     std::unique_ptr<Window> wl_;
     plugins::Manifest m_;
     std::string error_, installedVersion_, storageNote_, publisher_, publisherLine_, unconfirmed_;
+    std::string oldClass_, newClass_;
+    bool classTransition_ = false;
     std::vector<Ask> asks_;
     std::vector<bool> actionOn_;  // each of m_.fileActions: the switch
     State state_ = State::Review;

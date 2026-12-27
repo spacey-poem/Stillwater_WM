@@ -48,6 +48,8 @@ use smithay::{
 
 use smithay::wayland::drm_syncobj::{DrmSyncobjCachedState, DrmSyncobjHandler, DrmSyncobjState};
 
+use crate::asks::Ask;
+use crate::plugin::abi::{MsAsk, MsStr, ASK_ACTIVATION, ASK_DECORATION};
 use crate::state::{root_surface, ClientState, DndIcon, State};
 
 /// A blocked commit's fence signalled: let the client's held commits apply.
@@ -116,8 +118,23 @@ impl CompositorHandler for State {
     }
 
     fn commit(&mut self, surface: &WlSurface) {
+        crate::crash::test_crash("commit", wayland_backend::server::serving().map_or(0, |s| s.pid as u32));
         on_commit_buffer_handler::<Self>(surface);
         self.probe_commit(surface);
+        let of = root_surface(surface);
+        // (A lock that is opening over another desk than its own is on screen.)
+        let over = self.wm.lock_leaving.iter().any(|(l, _)| l.wl_surface() == &of);
+        if let Some(uid) = self.other_desk(&of).filter(|_| !over) {
+            self.on_desk(uid, |s| s.commit_away(surface, &of));
+            self.popups.commit(surface);
+            if let Some(PopupKind::Xdg(xdg)) = self.popups.find_popup(surface) {
+                if !xdg.is_initial_configure_sent() {
+                    let _ = xdg.send_configure();
+                }
+            }
+            self.parked_layer_commit(surface);
+            return;
+        }
         self.plugin_surface_commit(surface);
 
         // Whether this commit can change what's on screen. A window that
@@ -158,8 +175,11 @@ impl CompositorHandler for State {
                         // place it: the first configure carries its size.
                         self.wm.float_if_fixed(id);
                         self.plugin_sync();
-                        self.wm.relayout();
-                        tl.send_configure();
+                        // An interface of its own process places it later (asks.rs).
+                        if !self.window_hold(id) {
+                            self.wm.relayout();
+                            tl.send_configure();
+                        }
                     } else {
                         let has_buffer = with_states(surface, |s| {
                             s.data_map
@@ -315,6 +335,10 @@ impl DmabufHandler for State {
             notifier.failed();
         }
     }
+
+    fn new_surface_feedback(&mut self, surface: &WlSurface, _global: &DmabufGlobal) -> Option<smithay::wayland::dmabuf::DmabufFeedback> {
+        self.surface_formats(surface)
+    }
 }
 
 // ── Seat & selection ────────────────────────────────────────────────────
@@ -351,6 +375,10 @@ impl TabletSeatHandler for State {}
 
 impl SelectionHandler for State {
     type SelectionUserData = Vec<(String, Vec<u8>)>;
+
+    fn data_control_allowed(client: &Client) -> bool {
+        crate::users::sees_screen(client)
+    }
 
     fn new_selection(
         &mut self,
@@ -436,9 +464,11 @@ impl DataDeviceHandler for State {
 impl ClientDndGrabHandler for State {
     fn started(&mut self, _source: Option<WlDataSource>, icon: Option<WlSurface>, _seat: Seat<Self>) {
         self.dnd_icon = icon.map(|surface| DndIcon { surface, offset: Point::from((0, 0)) });
+        self.dnd_set(true);
     }
     fn dropped(&mut self, _target: Option<WlSurface>, _validated: bool, _seat: Seat<Self>) {
         self.dnd_icon = None;
+        self.dnd_set(false);
     }
 }
 
@@ -453,9 +483,11 @@ impl ServerDndGrabHandler for State {
         }
     }
     fn dropped(&mut self, _seat: Seat<Self>) {
+        self.dnd_set(false);
         self.plugin_drag_dropped();
     }
     fn cancelled(&mut self, _seat: Seat<Self>) {
+        self.dnd_set(false);
         self.plugin_drag_end(false);
     }
     fn finished(&mut self, _seat: Seat<Self>) {
@@ -533,6 +565,9 @@ impl XdgShellHandler for State {
             return;  // nothing behind the lock takes the keyboard
         }
         let Some(seat) = Seat::<State>::from_resource(&seat) else { return };
+        if self.other_desk(surface.wl_surface()).is_some() {
+            return;  // (nor from a desk that isn't on screen)
+        }
         let kind = PopupKind::Xdg(surface);
         let Ok(root) = find_popup_root_surface(&kind) else { return };
         let Ok(mut grab) = self.popups.grab_popup(root, kind, &seat, serial) else { return };
@@ -567,8 +602,8 @@ impl XdgShellHandler for State {
         let Some(start) = pointer.grab_start_data() else { return };
         // The plugin's, if it takes it; else a tiled window is rearranged by
         // its card and a floating one moves.
-        if self.plugin_move_request(id) {
-            self.begin_plugin_grab(start, serial);
+        if self.ask_move(id, start.clone(), serial) != Some(false) {
+            // The plugin's, or its answer is awaited (asks.rs).
         } else if !self.plugin.is_loaded() && self.drag_eligible(id) {
             // The core's own tile drag is the no-plugin fallback only.
             self.arm_tile_drag(id, start, serial, false);
@@ -586,14 +621,17 @@ impl XdgShellHandler for State {
         }
         let Some(start) = pointer.grab_start_data() else { return };
         // The plugin's, if it takes it (a PiP's resize, say).
-        if self.plugin_resize_request(id, edges as u32) {
-            self.begin_plugin_grab(start, serial);
+        if self.ask_resize(id, start.clone(), serial, edges.into(), edges as u32) {
             return;
         }
         self.begin_resize(id, start, serial, edges.into());
     }
 
     fn maximize_request(&mut self, surface: ToplevelSurface) {
+        if let Some(uid) = self.other_desk(surface.wl_surface()) {
+            self.on_desk(uid, |s| s.maximize_request(surface));
+            return;
+        }
         if let Some(id) = self.wm.find_toplevel(surface.wl_surface()) {
             if !self.wm.get(id).unwrap().maximized {
                 self.wm.toggle_maximize(id);
@@ -606,6 +644,10 @@ impl XdgShellHandler for State {
     }
 
     fn unmaximize_request(&mut self, surface: ToplevelSurface) {
+        if let Some(uid) = self.other_desk(surface.wl_surface()) {
+            self.on_desk(uid, |s| s.unmaximize_request(surface));
+            return;
+        }
         if let Some(id) = self.wm.find_toplevel(surface.wl_surface()) {
             if self.wm.get(id).unwrap().maximized {
                 self.wm.toggle_maximize(id);
@@ -613,19 +655,37 @@ impl XdgShellHandler for State {
         }
     }
 
-    fn fullscreen_request(&mut self, surface: ToplevelSurface, _output: Option<wl_output::WlOutput>) {
+    fn fullscreen_request(&mut self, surface: ToplevelSurface, output: Option<wl_output::WlOutput>) {
+        if let Some(uid) = self.other_desk(surface.wl_surface()) {
+            self.on_desk(uid, |s| s.fullscreen_request(surface, output));
+            return;
+        }
         if let Some(id) = self.wm.find_toplevel(surface.wl_surface()) {
             self.wm.set_fullscreen(id, true);
+            let asked = output.and_then(|o| Output::from_resource(&o));
+            if let Some(m) = asked.and_then(|o| self.wm.outputs.iter().find(|m| m.name == o.name())) {
+                let on = if m.primary { 0 } else { m.id };
+                self.asks.monitors.retain(|(w, _)| *w != id);
+                self.asks.monitors.push((id, on));
+            }
         }
     }
 
     fn unfullscreen_request(&mut self, surface: ToplevelSurface) {
+        if let Some(uid) = self.other_desk(surface.wl_surface()) {
+            self.on_desk(uid, |s| s.unfullscreen_request(surface));
+            return;
+        }
         if let Some(id) = self.wm.find_toplevel(surface.wl_surface()) {
             self.wm.set_fullscreen(id, false);
         }
     }
 
     fn minimize_request(&mut self, surface: ToplevelSurface) {
+        if let Some(uid) = self.other_desk(surface.wl_surface()) {
+            self.on_desk(uid, |s| s.minimize_request(surface));
+            return;
+        }
         if let Some(id) = self.wm.find_toplevel(surface.wl_surface()) {
             self.wm.set_minimized(id, true);
             self.focus_changed_by_wm();
@@ -633,6 +693,10 @@ impl XdgShellHandler for State {
     }
 
     fn title_changed(&mut self, surface: ToplevelSurface) {
+        if let Some(uid) = self.other_desk(surface.wl_surface()) {
+            self.on_desk(uid, |s| s.title_changed(surface));
+            return;
+        }
         if let Some(id) = self.wm.find_toplevel(surface.wl_surface()) {
             if self.wm.get_mut(id).unwrap().read_title() {
                 self.wm.ipc_dirty = true;
@@ -646,14 +710,25 @@ impl XdgShellHandler for State {
     /// here. Usually before its first commit (the plugin then first sees it
     /// floating); a late one is lifted out of its tile.
     fn parent_changed(&mut self, surface: ToplevelSurface) {
+        if let Some(uid) = self.other_desk(surface.wl_surface()) {
+            self.on_desk(uid, |s| s.parent_changed(surface));
+            return;
+        }
         let Some(id) = self.wm.find_toplevel(surface.wl_surface()) else { return };
         if surface.parent().is_some() {
             self.wm.float_as_dialog(id);
+            if self.wm.inherit_capture_hidden(id) {
+                self.capture_hidden_changed();
+            }
             self.needs_redraw = true;
         }
     }
 
     fn app_id_changed(&mut self, surface: ToplevelSurface) {
+        if let Some(uid) = self.other_desk(surface.wl_surface()) {
+            self.on_desk(uid, |s| s.app_id_changed(surface));
+            return;
+        }
         if let Some(id) = self.wm.find_toplevel(surface.wl_surface()) {
             if self.wm.get_mut(id).unwrap().read_title() {
                 self.wm.ipc_dirty = true;
@@ -756,6 +831,9 @@ impl State {
     /// Keyboard focus follows the window manager's focused window (unless a
     /// layer surface holds it exclusively).
     pub fn focus_changed_by_wm(&mut self) {
+        if self.desk_away {
+            return;  // (the keyboard is another desk's)
+        }
         let Some(kb) = self.seat.get_keyboard() else { return };
         // Locked: the keyboard is the lock's, whatever the windows do
         // behind it (a user switch swaps them all).
@@ -858,8 +936,28 @@ impl XdgDecorationHandler for State {
         toplevel.with_pending_state(|s| s.decoration_mode = Some(DecoMode::ClientSide));
     }
     fn request_mode(&mut self, toplevel: ToplevelSurface, mode: DecoMode) {
+        if let Some(uid) = self.other_desk(toplevel.wl_surface()) {
+            self.on_desk(uid, |s| s.request_mode(toplevel, mode));
+            return;
+        }
         let id = self.wm.find_toplevel(toplevel.wl_surface());
-        let ssd = mode == DecoMode::ServerSide && id.is_some_and(|id| self.plugin_decoration(id, true));
+        let mut ssd = false;
+        if let Some(id) = id.filter(|_| mode == DecoMode::ServerSide) {
+            // Not known yet: the client's own, until it is (asks.rs).
+            let ms = MsAsk { what: ASK_DECORATION, window: id, arg: 1, ..MsAsk::default() };
+            ssd = self.ask(&mut Some(Ask::Decoration { toplevel: toplevel.clone() }), &ms) == Some(true);
+        }
+        self.decorate(toplevel, ssd);
+    }
+    fn unset_mode(&mut self, toplevel: ToplevelSurface) {
+        self.request_mode(toplevel, DecoMode::ClientSide);
+    }
+}
+
+impl State {
+    /// Who draws a window's frame: the plugin (`ssd`) or the client.
+    pub(crate) fn decorate(&mut self, toplevel: ToplevelSurface, ssd: bool) {
+        let id = self.wm.find_toplevel(toplevel.wl_surface());
         if let Some(w) = id.and_then(|id| self.wm.get_mut(id)) {
             w.ssd = ssd;
         }
@@ -868,8 +966,14 @@ impl XdgDecorationHandler for State {
             toplevel.send_pending_configure();
         }
     }
-    fn unset_mode(&mut self, toplevel: ToplevelSurface) {
-        self.request_mode(toplevel, DecoMode::ClientSide);
+
+    /// The window comes up and has the focus.
+    pub(crate) fn activation_grant(&mut self, id: u64) {
+        if self.wm.get(id).is_some_and(|w| w.minimized) {
+            self.wm.set_minimized(id, false);
+        }
+        self.wm.focus_window(Some(id));
+        self.focus_changed_by_wm();
     }
 }
 
@@ -910,16 +1014,22 @@ impl XdgActivationHandler for State {
         if !launch {
             self.xdg_activation_state.remove_token(&token);
         }
-        let Some(id) = self.wm.find_toplevel(&surface) else { return };
-        let kind = if launch { crate::plugin::abi::MS_ACTIVATION_LAUNCH } else { crate::plugin::abi::MS_ACTIVATION_INPUT };
-        if !self.plugin_window_activation(id, kind, &token) {
+        if let Some(uid) = self.other_desk(&surface) {
+            self.on_desk(uid, |s| s.activation_asked(token, launch, surface));
             return;
         }
-        if self.wm.get(id).is_some_and(|w| w.minimized) {
-            self.wm.set_minimized(id, false);
+        self.activation_asked(token, launch, surface);
+    }
+}
+
+impl State {
+    fn activation_asked(&mut self, token: XdgActivationToken, launch: bool, surface: WlSurface) {
+        let Some(id) = self.wm.find_toplevel(&surface) else { return };
+        let kind = if launch { crate::plugin::abi::MS_ACTIVATION_LAUNCH } else { crate::plugin::abi::MS_ACTIVATION_INPUT };
+        let ms = MsAsk { what: ASK_ACTIVATION, window: id, arg: kind, token: MsStr::new(&token), ..MsAsk::default() };
+        if self.ask(&mut Some(Ask::Activation { id }), &ms) == Some(true) {
+            self.activation_grant(id);
         }
-        self.wm.focus_window(Some(id));
-        self.focus_changed_by_wm();
     }
 }
 

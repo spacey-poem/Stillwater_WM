@@ -12,12 +12,15 @@ include(cmake/DevOverrides.cmake)
 
 add_subdirectory(libs)
 add_subdirectory(plugin/stillwater)
+add_subdirectory(plugin/split)  # the interface in a process of its own (off unless the session asks: docs/split-plan.md)
 add_subdirectory(tools/settingsd)
 add_subdirectory(tools/overlay)
 add_subdirectory(tools/cast-picker)  # xdg-desktop-portal-wlr's chooser: the share picker
 add_subdirectory(tools/remote-desktop)  # the RemoteDesktop portal's backend
 add_subdirectory(tools/account-agent)
+add_subdirectory(tools/spatial)  # stillwater-spatial: what a window plays, heard from its side of the screen
 add_subdirectory(tools/lock)
+add_subdirectory(tools/face-presence)  # one face look before the dim: someone there keeps the session awake
 add_subdirectory(tools/autocorrect)  # myshell-autocorrect: the input-method daemon (C)
 add_subdirectory(tools/chrome-tabs)  # the browser extension's native messaging host
 add_subdirectory(tools/vault)  # myshell-vault: encrypted vaults (Files' Vault) as FUSE folders, its tray icon
@@ -28,6 +31,7 @@ if(TARGET sw::ui_kit)
     add_subdirectory(tools/files-neo)
     if(TARGET sw::plugin_draw)
         add_subdirectory(tools/app-host)  # stillwater-app: plugin apps in their own process
+        add_subdirectory(tools/lock-view)  # stillwater-lock-view: a lock screen package, in its own process
     endif()
     add_subdirectory(tools/wallpaper-viewer)
 endif()

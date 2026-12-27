@@ -4,8 +4,20 @@
   "version": "0.1.0",
   "sdk": "^1.0",
   "author": "Example",
-  "description": "A dock on the left edge: icons swell under the pointer, the apps scroll. Lays out the system's content offline: it may see what the bar shows, and can send none of it anywhere.",
+  "description": "A dock on the left edge: icons swell under the pointer, the apps scroll. Lays out the system's content, confined: it may see what the bar shows, and can send none of it anywhere.",
+  "icon": "dock_to_left",
+  "preview": [
+    { "box": [0, 0, 100, 100], "fill": ["tertiaryContainer", "surfaceContainerHigh"] },
+    { "box": [44, 18, 46, 50], "fill": "surface", "opacity": 0.85 },
+    { "box": [44, 18, 46, 9], "fill": "primary", "opacity": 0.45, "round": 0 },
+    { "box": [6, 8, 28, 84], "fill": "surface", "round": 1.6 },
+    { "box": [11, 14, 18, 18], "fill": "primary" },
+    { "box": [11, 37, 18, 18], "fill": "secondary" },
+    { "box": [11, 60, 18, 18], "fill": "tertiary" },
+    { "box": [15, 83, 10, 3], "fill": "onSurface", "round": "full" }
+  ],
   "parts": { "shell": "shell.wasm" },
+  "permissions": ["desktop.read", "feeds.read"],
   "contributes": {
     "barStyles": [
       { "id": "dock", "title": "Driftdock", "description": "A 64 px dock on the left with magnification",
@@ -14,6 +26,7 @@
     ],
     "commands": [ { "id": "slots", "title": "What slots does the bar get? (tests)" },
                   { "id": "exits", "title": "Try every way out (tests)" },
+                  { "id": "feeds", "title": "What feeds does it read? (tests)" },
                   { "id": "frames", "title": "How often were frames painted? (tests)" } ]
   }
 }

@@ -23,6 +23,11 @@ public:
         // one item
         std::string owner, accessed, created, changed, linkTarget, dims;
         bool linkBroken = false;
+        // owner and mode (the page's permissions card)
+        bool haveMode = false;
+        uint32_t mode = 0, uid = 0, gid = 0;  // st_mode & 07777
+        bool isDir = false;
+        std::string user, group;
         bool canComment = false;
         std::string comment;
         std::string trashFrom, trashDeleted;

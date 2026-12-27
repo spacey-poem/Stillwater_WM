@@ -6,7 +6,7 @@
   "author": "Stillwater",
   "description": "A sample plugin: floats probe-float windows, counts clicks on the desktop.",
   "parts": { "shell": "shell.wasm" },
-  "permissions": ["wm.read", "wm.manage", "wm.rules", "notify"],
+  "permissions": ["desktop.read", "wm.manage", "wm.rules"],
   "events": ["windows", "focus"],
   "contributes": {
     "desktopWidgets": [
@@ -23,7 +23,6 @@
       { "id": "float", "title": "Float the focused window", "keys": "Super+Alt+H" },
       { "id": "count", "title": "Count one up" },
       { "id": "status", "title": "Hello status" },
-      { "id": "notify", "title": "Say hello" },
       { "id": "trap", "title": "Stop with a trap (tests)" }
     ],
     "windowRules": [

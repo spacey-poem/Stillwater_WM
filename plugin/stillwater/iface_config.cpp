@@ -2,7 +2,6 @@
 // input_prefs.cpp), so the two share them:
 //   dock_width.conf        <width>
 //   shell_layout.conf      <uid> <sidebar|topbar> [compact]   (one per account; mac/ultra read as these)
-//   workspace_limits.conf  <capacity> <spawn limit>
 //   input.conf             key=value per line
 
 #include "util/config.hpp"
@@ -38,6 +37,8 @@ static const char *const kInputDefaults[][2] = {
     {"caps_key", "0"},       {"debounce_ms", "0"},    {"games_keys_off", "1"},
     // A game on a workspace of its own (Super+-), and while it has the focus only workspace keys.
     {"game_workspace", "1"},
+    // Floating containers, and small always-on-top windows put in one (roles/float_containers.cpp).
+    {"float_containers", "1"}, {"float_on_top", "1"},
 };
 
 void Interface::loadSettings() {
@@ -45,12 +46,16 @@ void Interface::loadSettings() {
         int w = 0;
         if (in >> w) settings_.dockWidth = std::clamp(w, 32, 96);
     }
-    loadShellLayout();
-    if (std::ifstream in(machineOrConfig("workspace_limits.conf")); in) {
-        int cap = 0, spawn = 0;
-        if (in >> cap) settings_.maxWindowsPerWorkspace = std::clamp(cap, 1, 16);  // before monitors are known only (roles/capacity.cpp)
-        if (in >> spawn) settings_.spawnLimit = std::clamp(spawn, 1, 16);
+    settings_.sideIcon = std::clamp(settings_.dockWidth, 54, 76) - 12;  // (before it had a size of its own it went by the breadth)
+    if (std::ifstream in(machineOrConfig("side_icon.conf")); in) {
+        int px = 0;
+        if (in >> px) settings_.sideIcon = std::clamp(px, 28, 64);
     }
+    if (std::ifstream in(machineOrConfig("island_icon.conf")); in) {
+        int px = 0;
+        if (in >> px) settings_.islandIcon = std::clamp(px, 20, 44);
+    }
+    loadShellLayout();
     for (auto &kv : kInputDefaults) settings_.input[kv[0]] = kv[1];
     settings_.input["MYSHELL_SENTENCE_GESTURES_ENABLED"] = "0";
     if (std::ifstream in(machineOrConfig("input.conf")); in) {
@@ -72,7 +77,9 @@ void Interface::loadShellLayout() {
     settings_.sideStyle = "islands";
     settings_.barEdge = "right";
     settings_.barStyle.clear();
+    settings_.barBuiltin.clear();
     settings_.barStyleHeight = 0;
+    settings_.barStyleFloat = settings_.barShrink = false;
     styleThickness_ = 0;
     std::string styleWord;
     // The compositor's file first; without a line for this account there, the account's own
@@ -110,6 +117,9 @@ void Interface::loadShellLayout() {
                 else if (w == "right" || w == "left") settings_.barEdge = w;
                 else if (w.rfind("style=", 0) == 0) styleWord = w.substr(6);
                 else if (w.rfind("height=", 0) == 0) settings_.barStyleHeight = std::max(0, std::atoi(w.c_str() + 7));
+                else if (w.rfind("builtin=", 0) == 0) settings_.barBuiltin = w.substr(8);
+                else if (w == "float") settings_.barStyleFloat = true;
+                else if (w == "shrink") settings_.barShrink = true;
                 else if (w == "bottom" && settings_.shellLayout == "sidebar" && settings_.sideStyle == "bar") {
                     settings_.shellLayout = "bottombar";
                 }
@@ -123,6 +133,14 @@ void Interface::loadShellLayout() {
 
 void Interface::saveDockWidth() const {
     if (std::ofstream out(machineOrConfig("dock_width.conf"), std::ios::trunc); out) out << settings_.dockWidth << "\n";
+}
+
+void Interface::saveIslandIcon() const {
+    if (std::ofstream out(machineOrConfig("island_icon.conf"), std::ios::trunc); out) out << settings_.islandIcon << "\n";
+}
+
+void Interface::saveSideIcon() const {
+    if (std::ofstream out(machineOrConfig("side_icon.conf"), std::ios::trunc); out) out << settings_.sideIcon << "\n";
 }
 
 void Interface::saveShellLayout() const {
@@ -143,13 +161,10 @@ void Interface::saveShellLayout() const {
         out << kept << me << " " << settings_.shellLayout
             << (settings_.shellCompact == 1 ? " compact" : "") << " " << settings_.sideStyle << " "
             << settings_.barEdge << (settings_.barStyle.empty() ? "" : " style=" + settings_.barStyle)
-            << (settings_.barStyle.empty() || settings_.barStyleHeight <= 0 ? "" : " height=" + std::to_string(settings_.barStyleHeight)) << "\n";
+            << (settings_.barStyle.empty() || settings_.barBuiltin.empty() ? "" : " builtin=" + settings_.barBuiltin)
+            << (settings_.barStyle.empty() || settings_.barStyleHeight <= 0 ? "" : " height=" + std::to_string(settings_.barStyleHeight))
+            << (settings_.barStyle.empty() || !settings_.barStyleFloat ? "" : " float") << (settings_.barShrink ? " shrink" : "") << "\n";
     }
-}
-
-void Interface::saveWorkspaceLimits() const {
-    if (std::ofstream out(machineOrConfig("workspace_limits.conf"), std::ios::trunc); out)
-        out << settings_.maxWindowsPerWorkspace << " " << settings_.spawnLimit << "\n";
 }
 
 void Interface::saveInput() const {

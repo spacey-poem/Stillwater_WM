@@ -30,5 +30,11 @@ int main() {
     CHECK(!unwrap(f2, 1001, "correct horse", back, why));
     const std::string k1 = imageKeyHex(m, "dev.stillwater.music"), k2 = imageKeyHex(m, "dev.stillwater.files");
     CHECK(k1.size() == 128 && k1 != k2 && k1 == imageKeyHex(m, "dev.stillwater.music"));
+    Master kvConn{}, kvConf{}, kvOther{}, kvAgain{};
+    CHECK(!kvKey(m, "other", "dev.stillwater.music", kvConn));
+    CHECK(kvKey(m, "connected", "dev.stillwater.music", kvConn));
+    CHECK(kvKey(m, "connected", "dev.stillwater.music", kvAgain) && kvConn == kvAgain);
+    CHECK(kvKey(m, "confined", "dev.stillwater.music", kvConf) && kvConf != kvConn);
+    CHECK(kvKey(m, "connected", "dev.stillwater.files", kvOther) && kvOther != kvConn);
     std::printf("keystore_test: ok (wrap %lld ms)\n", static_cast<long long>(ms));
 }

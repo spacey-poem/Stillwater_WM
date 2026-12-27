@@ -1,4 +1,4 @@
-// The desktop drawn here (ui/desktop.hpp) in place of the shell's QML desktop
+// The desktop drawn here (shell_ui/desktop/desktop.hpp) in place of the shell's QML desktop
 // (DesktopWindow.qml and the rest): started with the plugin whenever it has Skia, whatever
 // the bar is. It reads what the shell's settings say (TelemetryService.conf):
 //
@@ -30,9 +30,9 @@
 
 #include "services/desktop_files.hpp"
 #include "ui/bar_theme.hpp"
-#include "ui/desktop.hpp"
+#include "shell_ui/desktop/desktop.hpp"
 #include "ui/skia_gpu.hpp"
-#include "ui/widgets_popout.hpp"
+#include "shell_ui/popouts/widgets_popout.hpp"
 #include "ui/thumbnail.hpp"
 
 #include <filesystem>
@@ -271,10 +271,10 @@ void Interface::desktopSync() {
     const bool topbar = topBarLayout();
     // The sidebar's bar keeps its own edge (left, bottom) instead of the right.
     const int edge = sideBarEdge();
-    const float dock = float(effectiveDockWidth()) + 5.f;
+    const float dock = barFloats() ? 0.f : float(effectiveDockWidth()) + 5.f;
     const float right = topbar ? 5.f : edge == 0 ? dock : 0.f, left = !topbar && edge == 1 ? dock : 0.f;
     const float bottom = !topbar && edge == 2 ? dock : 0.f;
-    const float top = float(topStripPx());
+    const float top = float(topStripPx() + styleStripPx());
     c.area = {left, top, std::max(0.f, W - right - left), std::max(0.f, H - top - bottom)};
     desktop_->update(c);
 }

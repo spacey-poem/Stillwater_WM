@@ -7,13 +7,21 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 
 use stillwater_common::ipc::{encode, Event, Request};
+use smithay::backend::input::AxisSource;
 use smithay::reexports::calloop::generic::Generic;
 use smithay::reexports::calloop::{Interest, LoopHandle, Mode, PostAction, RegistrationToken};
 
+use crate::asks::AxisIn;
 use crate::state::State;
 use crate::wm::Wm;
 
+/// A client that has said this much without ending the line is dropped.
+const MAX_LINE: usize = 4 << 20;
+const MAX_CLIENTS: usize = 128;
+
 struct Client {
+    /// Whose program it is.
+    uid: u32,
     stream: UnixStream,
     subscribed: bool,
     inbuf: Vec<u8>,
@@ -24,6 +32,11 @@ pub struct IpcServer {
     path: PathBuf,
     clients: HashMap<u64, Client>,
     next_id: u64,
+    /// The client whose request is being answered, and those that wait for the plugin's word
+    /// (plugin_command_ask), by the question's serial.
+    asking: Option<u64>,
+    waiting: HashMap<u64, u64>,
+    serial: u64,
 }
 
 impl IpcServer {
@@ -53,7 +66,7 @@ impl IpcServer {
             }
             Err(e) => tracing::warn!("IPC socket {} failed: {e}", path.display()),
         }
-        IpcServer { path, clients: HashMap::new(), next_id: 1 }
+        IpcServer { path, clients: HashMap::new(), next_id: 1, asking: None, waiting: HashMap::new(), serial: 0 }
     }
 
     pub fn path(&self) -> &Path {
@@ -126,11 +139,16 @@ pub(crate) fn write_all_nonblocking(stream: &mut UnixStream, mut buf: &[u8]) -> 
 }
 
 impl State {
-    fn ipc_accept(&mut self, stream: UnixStream) {
+    pub fn ipc_accept(&mut self, stream: UnixStream) {
+        if self.ipc.clients.len() >= MAX_CLIENTS {
+            return;
+        }
         stream.set_nonblocking(true).ok();
         let id = self.ipc.next_id;
         self.ipc.next_id += 1;
         let Ok(read_half) = stream.try_clone() else { return };
+        let (pid, uid) = crate::state::peer_cred(&stream);
+        let uid = crate::users::uid_of(pid, uid);
         let token = self
             .loop_handle
             .insert_source(Generic::new(read_half, Interest::READ, Mode::Level), move |_, s, state: &mut State| {
@@ -144,8 +162,15 @@ impl State {
                             return Ok(PostAction::Remove);
                         }
                         Ok(n) => {
-                            if let Some(c) = state.ipc.clients.get_mut(&id) {
-                                c.inbuf.extend_from_slice(&buf[..n]);
+                            let Some(c) = state.ipc.clients.get_mut(&id) else { return Ok(PostAction::Remove) };
+                            c.inbuf.extend_from_slice(&buf[..n]);
+                            if c.inbuf.len() > MAX_LINE {
+                                // Whole lines first: a fast writer isn't an endless one.
+                                state.ipc_process(id);
+                                if state.ipc.clients.get(&id).is_some_and(|c| c.inbuf.len() > MAX_LINE) {
+                                    tracing::warn!("ipc: a client's line passed {MAX_LINE} bytes: dropped");
+                                    state.ipc.clients.remove(&id);
+                                }
                             }
                         }
                         Err(e) if e.kind() == ErrorKind::WouldBlock => break,
@@ -164,13 +189,32 @@ impl State {
                 }
             })
             .ok();
-        self.ipc.clients.insert(id, Client { stream, subscribed: false, inbuf: Vec::new(), token });
+        self.ipc.clients.insert(id, Client { uid, stream, subscribed: false, inbuf: Vec::new(), token });
+    }
+
+    /// Whose request it is: with a display manager it is about their own desk, and one who isn't on screen
+    /// changes nothing there (its monitors, the drawing) and presses no keys.
+    fn request_from(&mut self, uid: u32, req: Request) -> Vec<Event> {
+        if !crate::users::display() || matches!(req, Request::TestPointer { .. } | Request::TestKey { .. } | Request::RealKey { .. } | Request::Swipe { .. }) && uid == crate::users::primary_uid() {
+            return self.handle_request(req);
+        }
+        let theirs = matches!(
+            req,
+            Request::Plugin { .. } | Request::Subscribe | Request::Close { .. } | Request::ToggleMinimize { .. } | Request::ToggleMaximize { .. } | Request::ToggleFloating { .. } | Request::MoveToWorkspace { .. }
+        );
+        let last = matches!(req, Request::Backlight { .. }) && crate::users::just_left(uid);
+        if uid != self.wm.owner && uid != crate::users::primary_uid() && !theirs && !last {
+            return vec![Event::Error { message: "not on screen".into() }];
+        }
+        self.on_desk(uid, |s| s.handle_request(req)).unwrap_or_else(|| vec![Event::Error { message: "not signed in".into() }])
     }
 
     fn ipc_process(&mut self, id: u64) {
+        let mut uid;
         loop {
             let line = {
                 let Some(c) = self.ipc.clients.get_mut(&id) else { return };
+                uid = c.uid;
                 let Some(pos) = c.inbuf.iter().position(|b| *b == b'\n') else { return };
                 let line: Vec<u8> = c.inbuf.drain(..=pos).collect();
                 line
@@ -187,12 +231,22 @@ impl State {
                             c.subscribed = true;
                         }
                     }
-                    for ev in self.handle_request(req) {
+                    let outer = self.ipc.asking.replace(id);
+                    let events = self.request_from(uid, req);
+                    self.ipc.asking = outer;
+                    for ev in events {
                         self.ipc.send_to(id, &ev);
                     }
                 }
                 Err(e) => self.ipc.send_to(id, &Event::Error { message: format!("bad request: {e}") }),
             }
+        }
+    }
+
+    /// ms_host.command_answer.
+    pub fn ipc_command_answer(&mut self, serial: u64, text: String) {
+        if let Some(client) = self.ipc.waiting.remove(&serial) {
+            self.ipc.send_to(client, &Event::Text { text });
         }
     }
 
@@ -202,7 +256,7 @@ impl State {
         tracing::debug!("ipc request: {req:?}");
         // Made-up input reaches what only a person may answer (the share
         // picker, the overlay's buttons): test rigs only, never on hardware.
-        if matches!(req, Request::TestPointer { .. } | Request::TestKey { .. } | Request::RealKey { .. } | Request::PluginKey { .. } | Request::Swipe { .. })
+        if matches!(req, Request::TestPointer { .. } | Request::TestKey { .. } | Request::RealKey { .. } | Request::PluginKey { .. } | Request::PluginAxis { .. } | Request::Swipe { .. })
             && !self.test_input_allowed()
         {
             return vec![Event::Error { message: "test input is off on this session (MYSHELL_CORE_TEST_INPUT=1)".into() }];
@@ -266,13 +320,35 @@ impl State {
             Request::SetTuning { tuning } => self.set_tuning(tuning),
             Request::AppIcons { icons } => self.set_app_icons(icons),
             Request::Swipe { fingers, dx, dy, steps } => self.play_swipe(fingers, dx, dy, steps),
-            Request::TestPointer { x, y, button } => {
+            Request::TestPointer { x, y, button, right } => {
                 // As real motion: a move alone redraws only the cursor.
-                self.test_pointer(x, y, button);
+                self.test_pointer(x, y, button, right);
                 return vec![Event::Ok];
             }
             Request::TestKey { code, pressed } => self.test_key(code, pressed),
-            Request::RealKey { code, pressed } => {
+            Request::Activity => {
+                self.input_activity();
+                return vec![Event::Ok];
+            }
+            Request::Backlight { subsystem, name, value } => {
+                if !crate::users::display() {
+                    return vec![Event::Error { message: "only with a core that is the display manager".into() }];
+                }
+                let plain = !name.is_empty() && name.len() < 128 && !name.starts_with('.') && name.bytes().all(|b| b.is_ascii_alphanumeric() || b":_.-".contains(&b));
+                if !plain || !matches!(subsystem.as_str(), "backlight" | "leds") {
+                    return vec![Event::Error { message: "no such light".into() }];
+                }
+                self.spawn(&format!(
+                    "exec busctl call --quiet org.freedesktop.login1 /org/freedesktop/login1/session/auto org.freedesktop.login1.Session SetBrightness ssu {subsystem} '{name}' {value}"
+                ));
+                return vec![Event::Ok];
+            }
+            Request::RealKey { code, pressed, made_up } => {
+                use crate::secure_input::What;
+                let what = if pressed { What::Press(code + 8) } else { What::Release(code + 8) };
+                if made_up && !self.wm.locked && self.secure.refuses("test", what) {
+                    return vec![Event::Ok];
+                }
                 self.input_activity();
                 let time = self.time_ms();
                 self.key_input((code + 8).into(), if pressed { smithay::backend::input::KeyState::Pressed } else { smithay::backend::input::KeyState::Released }, time);
@@ -282,7 +358,10 @@ impl State {
                 self.plugin_key_raw(keysym, mods, pressed as u32);
             }
             Request::PluginAxis { dy, v120, source } => {
-                self.plugin_axis(0.0, dy, 0, v120, source);
+                // Asked as a real scroll is (with nothing in it for a client, should the answer be no).
+                let from = if source == 1 { AxisSource::Finger } else { AxisSource::Wheel };
+                let none = AxisIn { source: from, time: 0, h: 0.0, v: 0.0, v120_h: None, v120_v: None, stop_h: false, stop_v: false };
+                self.ask_axis(none, 0.0, dy, 0, v120, source);
             }
             Request::HeroOrigin { namespace, rect } => {
                 self.wm.hero_origins.insert(namespace, [rect.x as f32, rect.y as f32, rect.w as f32, rect.h as f32]);
@@ -333,7 +412,14 @@ impl State {
                 return vec![Event::Text { text: crate::render::blur_trace::result_json() }];
             }
             Request::Plugin { command } => {
-                let text = self.plugin_command(&command);
+                let Some(client) = self.ipc.asking else {
+                    return vec![Event::Text { text: self.plugin_command(&command) }]; // (the plugin itself)
+                };
+                self.ipc.serial += 1;
+                let serial = self.ipc.serial;
+                self.ipc.waiting.insert(serial, client);
+                let Some(text) = self.plugin_command_ask(serial, &command) else { return Vec::new() };
+                self.ipc.waiting.remove(&serial);
                 return vec![Event::Text { text }];
             }
             Request::GetMonitors => {
@@ -393,6 +479,8 @@ impl State {
                 }
                 return vec![Event::Monitors { monitors: self.list_monitors() }];
             }
+            // The display manager's: a person signs out (the relay), systemd stops the core.
+            Request::Quit if crate::users::display() => tracing::warn!("quit: not from here, this is the login screen's core"),
             Request::Quit => self.loop_signal.stop(),
         }
         self.needs_redraw = true;
@@ -419,8 +507,13 @@ impl Drop for IpcServer {
 
 impl State {
     /// Synthetic input over IPC: headless and nested runs, or
-    /// MYSHELL_CORE_TEST_INPUT=1 set when the session started.
+    /// MYSHELL_CORE_TEST_INPUT=1 set when the session started (0: off even headless,
+    /// to test what a live session refuses).
     pub fn test_input_allowed(&self) -> bool {
-        !matches!(self.backend, crate::state::Backend::Udev(_)) || stillwater_common::ipc::env_var("TEST_INPUT").is_some_and(|v| v == "1")
+        match stillwater_common::ipc::env_var("TEST_INPUT").as_deref() {
+            Some("1") => true,
+            Some("0") => false,
+            _ => !matches!(self.backend, crate::state::Backend::Udev(_)),
+        }
     }
 }

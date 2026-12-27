@@ -871,6 +871,7 @@ impl ImportMemWl for GlesRenderer {
                             destruction_callback_sender: self.destruction_callback_sender.clone(),
                             fbo_ctx: self.egl.get_context_handle() as usize,
                             fbo: Default::default(),
+                            counted: Default::default(),
                         });
                         if let Some(cache) = surface_lock.as_mut() {
                             cache.insert(id, new.clone());
@@ -1042,6 +1043,7 @@ impl ImportMem for GlesRenderer {
                 destruction_callback_sender: self.destruction_callback_sender.clone(),
                 fbo_ctx: self.egl.get_context_handle() as usize,
                 fbo: Default::default(),
+                counted: Counted::new(size),
             }
         }));
 
@@ -1189,6 +1191,7 @@ impl ImportEgl for GlesRenderer {
             destruction_callback_sender: self.destruction_callback_sender.clone(),
             fbo_ctx: self.egl.get_context_handle() as usize,
             fbo: Default::default(),
+            counted: Default::default(),
         }));
 
         Ok(texture)
@@ -1233,6 +1236,7 @@ impl ImportDma for GlesRenderer {
                 destruction_callback_sender: self.destruction_callback_sender.clone(),
                 fbo_ctx: self.egl.get_context_handle() as usize,
                 fbo: Default::default(),
+                counted: Default::default(),
             }));
             self.dmabuf_cache.insert(buffer.weak(), texture.clone());
             Ok(texture)

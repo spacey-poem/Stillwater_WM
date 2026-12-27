@@ -22,7 +22,7 @@ constexpr int kGap = 2;
 bool Interface::screenCovered() const {
     if (viewAimedOut()) return false;
     for (auto &[id, w] : world.windows) {
-        if (!w.mapped() || w.minimized() || !(w.maximized() || w.fullscreen())) continue;
+        if (!w.mapped() || w.minimized() || w.output || !(w.maximized() || w.fullscreen())) continue;
         if (w.workspace == world.workspaces.active || (w.fullscreen() && pipMatches(w))) return true;
     }
     return false;

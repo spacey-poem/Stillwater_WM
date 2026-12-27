@@ -1,6 +1,6 @@
 package stillwater:plugin@1.0.0;
 
-/// Windows, workspaces and outputs. Reads need `wm.read`, actions `wm.manage`, rules `wm.rules`.
+/// Windows, workspaces and outputs. Reads need `desktop.read` (older name: `wm.read`), actions `wm.manage`, rules `wm.rules`.
 interface wm {
     use types.{rect, extent};
 

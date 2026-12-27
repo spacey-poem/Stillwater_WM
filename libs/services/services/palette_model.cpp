@@ -17,7 +17,8 @@
 //   recent <pid,itemId,ms;...>
 //
 // The search is CommandPaletteManager::updateFilteredItems line for line,
-// so a query ranks the same in both.
+// so a query ranks the same in both; the one addition is key combinations
+// (paletteKeysOf), which find the focused app's shortcuts.
 
 #include "services/palette_model.hpp"
 #include "util/utf8.hpp"
@@ -27,6 +28,7 @@
 #include <cctype>
 #include <cstdlib>
 #include <unordered_set>
+#include <utility>
 
 namespace stillwater::svc {
 namespace {
@@ -142,6 +144,100 @@ std::vector<int> fuzzyPositions(std::u32string_view q, std::u32string_view t) {
         if (q[qi] == t[ti]) at.push_back(int(ti)), ++qi;
     if (qi < q.size()) at.clear();
     return at;
+}
+
+// ---- key combinations ----
+
+namespace {
+
+bool isModifier(const std::string &k) { return k == "ctrl" || k == "shift" || k == "alt" || k == "super"; }
+
+bool isFunctionKey(const std::string &k) {
+    return k.size() >= 2 && k.size() <= 3 && k[0] == 'f' && k[1] >= '1' && k[1] <= '9' && (k.size() == 2 || (k[2] >= '0' && k[2] <= '9'));
+}
+
+// One spelling for each key: menus say Control or Ctrl, "," or comma.
+std::string keyName(std::string k) {
+    static const std::map<std::string, std::string> same{
+        {"control", "ctrl"}, {"meta", "super"}, {"win", "super"}, {"option", "alt"}, {"+", "plus"}, {"-", "minus"}, {"=", "equal"},
+        {",", "comma"}, {".", "period"}, {"/", "slash"}, {"\\", "backslash"}, {"`", "grave"}, {"[", "bracketleft"}, {"]", "bracketright"},
+        {"del", "delete"}, {"esc", "escape"}, {"enter", "return"}, {"pgup", "page_up"}, {"pgdn", "page_down"}, {"ins", "insert"}};
+    const auto it = same.find(k);
+    return it == same.end() ? k : it->second;
+}
+
+// "Ctrl+Shift++" -> ctrl, shift, plus. `spaces`: they part keys too (a typed query).
+std::vector<std::string> splitKeys(std::string_view s, bool spaces) {
+    std::vector<std::string> out;
+    std::string cur;
+    const auto flush = [&] {
+        if (!cur.empty()) out.push_back(keyName(std::exchange(cur, {})));
+    };
+    for (size_t i = 0; i < s.size(); ++i) {
+        const char c = s[i];
+        // A "+" with nothing before it is the key, not the join.
+        if (c == '+' && cur.empty() && i > 0 && s[i - 1] == '+') out.push_back("plus");
+        else if (c == '+' || (spaces && c == ' ')) flush();
+        else cur += c;
+    }
+    flush();
+    return out;
+}
+
+}  // namespace
+
+PaletteKeys paletteKeysOf(std::string_view query) {
+    PaletteKeys q;
+    const std::string s = lowered(trim(query));
+    std::vector<std::string> keys = splitKeys(s, true);
+    if (keys.empty() || keys.size() > 5) return q;
+    int plain = 0;
+    bool modifier = false;
+    for (const std::string &k : keys) isModifier(k) ? void(modifier = true) : void(++plain);
+    // "ctrl" and "f5" are; "t", "alt text here" and "shift the row" aren't. A half-typed modifier
+    // ("ctrl+shi") is the one plain word.
+    if (plain > 1 || (!modifier && !isFunctionKey(keys[0]))) return q;
+    if (!isModifier(keys.back()) && s.back() != '+') {
+        q.last = keys.back();
+        keys.pop_back();
+    } else if (s.size() >= 2 && s.back() == '+' && s[s.size() - 2] == '+') {
+        q.last = "plus";
+        keys.pop_back();
+    }
+    for (const std::string &k : keys)
+        if (!isModifier(k)) return {};  // a key before a modifier: words
+    q.held = std::move(keys);
+    q.complete = !q.last.empty();
+    return q;
+}
+
+int paletteKeysScore(const PaletteKeys &q, std::string_view desc) {
+    if (!q) return 0;
+    int best = 0;
+    constexpr std::string_view kSep = " · ";
+    while (!desc.empty()) {
+        const size_t at = desc.find(kSep);
+        std::vector<std::string> keys = splitKeys(lowered(desc.substr(0, at)), false);
+        desc = at == std::string_view::npos ? std::string_view{} : desc.substr(at + kSep.size());
+        // A combination: a modifier, or a function key alone. "Tab" or "Window" is text.
+        if (keys.empty() || !(isModifier(keys[0]) ? keys.size() > 1 : keys.size() == 1 && isFunctionKey(keys[0]))) continue;
+        const auto take = [&](auto &&match) {
+            const auto it = std::find_if(keys.begin(), keys.end(), match);
+            if (it == keys.end()) return false;
+            keys.erase(it);
+            return true;
+        };
+        bool all = true;
+        for (const std::string &h : q.held) all = all && take([&](const std::string &k) { return k == h; });
+        if (!all) continue;
+        bool exact = true;
+        if (!q.last.empty() && !take([&](const std::string &k) { return k == q.last; })) {
+            exact = false;
+            if (!take([&](const std::string &k) { return startsWith(k, q.last); })) continue;
+        }
+        best = std::max(best, exact && keys.empty() ? 1000 : 500 - 20 * int(keys.size()) - (exact ? 0 : 10));
+    }
+    return best;
 }
 
 // ---- rows and providers ----------------------------------------------------
@@ -544,10 +640,17 @@ void PaletteModel::update(std::string_view query) {
         // row is showing: it goes above those (see below).
         std::vector<size_t> descriptionOnly;
         bool queryRowShown = false;
+        const PaletteKeys keys = paletteKeysOf(active);
         for (const auto &holder : providers_) {
             const PaletteProvider *p = holder.get();
             const PaletteGroup *g = group(p->group);
-            if (g && g->scopedOnly && p->group != groupFilter_) continue;
+            if (g && g->scopedOnly && p->group != groupFilter_) {
+                // The focused app's own shortcuts are found without its prefix.
+                if (!groupFilter_.empty() || !g->searchesTree || !keys.complete) continue;
+                for (const PaletteEntry &item : p->items)
+                    if (const int score = item.action.empty() ? 0 : paletteKeysScore(keys, item.desc)) scored_.push_back({&item, p, &p->group, score});
+                continue;
+            }
             for (const PaletteEntry &item : p->items) {
                 // A query row ("query:<verb>"): in a list scoped by a typed
                 // prefix, with text after it, it always shows, below the rows
@@ -567,7 +670,8 @@ void PaletteModel::update(std::string_view query) {
                     scored_.push_back({&item, p, &p->group, 1000});
                     continue;
                 }
-                int score = fuzzyScore(q, item.foldText);
+                int score = g && g->searchesTree ? paletteKeysScore(keys, item.desc) : 0;
+                if (score == 0) score = fuzzyScore(q, item.foldText);
                 bool descOnly = false;
                 if (score == 0 && !item.desc.empty()) {
                     score = fuzzyScore(q, item.foldDesc) / 2;
@@ -581,14 +685,17 @@ void PaletteModel::update(std::string_view query) {
 
         // A module whose tree a query searches whole ("this paste" finds
         // Edit › Paste): the rows found deeper carry their path.
+        // A key combination is looked for in every such tree, whatever the prefix.
         const PaletteGroup *fg = group(groupFilter_);
-        if (!active.empty() && fg && fg->searchesTree) {
+        const bool inTree = !active.empty() && fg && fg->searchesTree;
+        if (inTree || (groupFilter_.empty() && keys.complete)) {
             const auto walk = [&](auto &&self, const PaletteProvider *p, const std::string &parentId, const std::string &path, int depth) -> void {
                 const auto *kids = p->childrenOf(parentId);
                 if (!kids || depth > 32) return;
                 for (const PaletteEntry &child : *kids) {
                     const std::string childPath = path + " › " + child.text;
-                    const int score = fuzzyScore(q, child.foldText);
+                    int score = paletteKeysScore(keys, child.desc);
+                    if (score == 0 && inTree) score = fuzzyScore(q, child.foldText);
                     // Placeholders (no action, no children) stay out.
                     const bool usable = !child.action.empty() || p->childrenOf(child.id);
                     if (score > 0 && usable) {
@@ -602,7 +709,7 @@ void PaletteModel::update(std::string_view query) {
                 }
             };
             for (const auto &holder : providers_)
-                if (holder->group == groupFilter_)
+                if (const PaletteGroup *g = group(holder->group); inTree ? holder->group == groupFilter_ : g && g->searchesTree)
                     for (const PaletteEntry &top : holder->items) walk(walk, holder.get(), top.id, top.text, 0);
         }
 

@@ -141,6 +141,17 @@ int main() {
         unsetenv("MYSHELL_WM_SOCKET");
     }
 
+    // 5b. parseTileAreas
+    {
+        std::vector<MonitorInfo> ms(2);
+        ms[0].name = "eDP-1", ms[1].name = "DP-2";
+        parseTileAreas("EVENT:TILE_AREAS eDP-1 5 5 1856 1190 HDMI-9 1 2 3 4\n", ms);
+        check(ms[0].tiles == TileArea{5, 5, 1856, 1190}, "a monitor's tile area");
+        check(ms[1].tiles.w == 0, "one not named stays unknown");
+        parseTileAreas("EVENT:ERROR\n", ms);
+        check(ms[0].tiles.w == 1856, "another reply changes nothing");
+    }
+
     // 6. parseMonitorsJson
     {
         const std::string json = R"({

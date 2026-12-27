@@ -11,6 +11,7 @@ cp "$here/ui/fr_FR.json" "$pkg/ui/fr_FR.json"
 cp "$here/ac/fr.freq" "$pkg/ac/fr.freq"
 cp "$here/ac/fixes.txt" "$pkg/ac/fixes.txt"
 cp "$here/ac/keyboard.json" "$pkg/ac/keyboard.json"
+cp "$here/ac/rules.json" "$pkg/ac/rules.json"
 
 pack="$(command -v stillwater-pkg || true)"
 [ -x "$root/build/libs/plugins/stillwater-pkg" ] && pack="$root/build/libs/plugins/stillwater-pkg"

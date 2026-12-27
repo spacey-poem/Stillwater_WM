@@ -1,4 +1,4 @@
-// The greeter's status row: battery and network, read from sysfs (and nmcli for the Wi-Fi's
+// The status at the top right: battery, and on the greeter the network, read from sysfs (and nmcli for the Wi-Fi's
 // name). Cheap enough to read every few seconds from the lock's loop.
 #pragma once
 
@@ -17,6 +17,7 @@ struct Status {
     bool operator==(const Status &) const = default;
 };
 
-Status read();
+// `network` false: the battery only (no nmcli).
+Status read(bool network);
 
 }  // namespace lockstatus

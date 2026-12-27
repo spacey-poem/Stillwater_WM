@@ -6,7 +6,7 @@
 // shell's; it pushes each one's whole state as a SHELL_PALETTE line (format
 // in palette_model.cpp) and hears back what was chosen.
 //
-// No Skia and no host calls: ui/command_palette.cpp draws it, and
+// No Skia and no host calls: shell_ui/launcher/command_palette.cpp draws it, and
 // services/palette_controller.hpp holds what PaletteBody.qml held (the typed
 // text per level, the context menu, the space rules).
 
@@ -82,6 +82,18 @@ std::string pctDecodeField(std::string_view s);
 int fuzzyScore(std::u32string_view q, std::u32string_view t);
 // The code point indices of `t` the matcher above took (empty: no match).
 std::vector<int> fuzzyPositions(std::u32string_view q, std::u32string_view t);
+
+// A query that is a key combination ("ctrl+shift+t", "ctrl shift t", "f5", "ctrl+" while typing),
+// against the one a row's description carries ("button · Ctrl+Shift+T"). 0 = no match; the exact
+// combination scores above any other. Not the manager's: the search tries it before the texts.
+struct PaletteKeys {
+    std::vector<std::string> held;  // the modifiers, and the key once it is followed by something
+    std::string last;               // still being typed: a prefix
+    bool complete = false;          // has a key, not only modifiers
+    explicit operator bool() const { return !held.empty() || !last.empty(); }
+};
+PaletteKeys paletteKeysOf(std::string_view query);
+int paletteKeysScore(const PaletteKeys &q, std::string_view desc);
 
 class PaletteModel {
 public:

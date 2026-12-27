@@ -1,0 +1,19 @@
+# Topics' app part (app.wasm, world "standalone"): an MQTT client over the `sockets` interface.
+[package]
+name = "topics"
+version = "1.0.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+wit-bindgen = "0.64"
+stillwater-sockets = { path = "../../rust/stillwater-sockets" }
+
+[profile.release]
+opt-level = "s"
+panic = "abort"
+
+[workspace]

@@ -31,8 +31,18 @@ echo "--- the starter, copied out of the SDK as the guide says"
 cp -r "$sdk/examples/app-starter" "$t/my-app"
 sed -i "s|^exec .*build-app.sh.*|exec \"$sdk/scripts/build-app.sh\" \"\$here\" \"\${1:-\$here/out}\"|" "$t/my-app/build.sh"
 (cd "$t/my-app" && ./build.sh) 2>&1 | grep -v '^ *Compiling' | sed 's/^/  /'
+rm -rf "$t/my-app/out/target"
 echo "  wit -> $(readlink "$t/my-app/wit")"
 cp "$t/my-app/out/Starter.swapp" "$res/"
+
+echo "--- the bar starter, copied out as skills/stillwater-bar says, and Tidebar where it is"
+cp -r "$sdk/examples/bar-starter" "$t/my-bar"
+sed -i "s|^exec .*build-app.sh.*|exec \"$sdk/scripts/build-app.sh\" \"\$here\" \"\${1:-\$here/out}\"|" "$t/my-bar/build.sh"
+sed -i "s|path = \".*stillwater-egui\"|path = \"$sdk/rust/stillwater-egui\"|" "$t/my-bar/Cargo.toml"
+for b in "$t/my-bar" "$sdk/examples/tidebar" "$sdk/examples/backlit"; do
+    (cd "$b" && CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 ./build.sh) 2>&1 | grep -v '^ *Compiling' | sed 's/^/  /'
+    rm -rf "$b/out/target"  # /tmp has a quota
+done
 
 echo "--- Image Edit from its sources alone"
 mkdir -p "$t/imageedit/app"

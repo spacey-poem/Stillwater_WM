@@ -272,7 +272,12 @@ impl State {
                 // clobber the active gesture or leak to client windows.
                 return;
             } else if g.phase == GESTURE_BEGIN {
-                if self.plugin_gesture(g) {
+                // The swipes the plugin's rules name are its own; with rules, it is asked about none.
+                let taken = match self.asks.rules {
+                    Some((fingers, _)) => g.kind == GESTURE_SWIPE && g.fingers < 32 && fingers & (1 << g.fingers) != 0,
+                    None => false,
+                };
+                if (taken || self.asks.rules.is_none()) && (self.plugin_gesture(g) || taken) {
                     self.plugin_gesture_kind = Some(g.kind);
                     return;
                 }

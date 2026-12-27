@@ -3,7 +3,7 @@
 // ~/.local/share/MyShell/TelemetryService/clipboard/history.json (the Qt shell's
 // ClipboardHistoryModel's file, so either side reads the other's).
 //
-// The plugin records (glue/clipboard_glue.cpp): every new selection is read through
+// The plugin records (parts/clipboard_part.cpp): every new selection is read through
 // data-control (wl-paste, time-boxed and size-capped), classified here and put first.
 // The widgets popout's Clipboard tab shows it and copies entries back.
 //

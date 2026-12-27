@@ -17,6 +17,7 @@ void App::card(Box b) {
 }
 void App::section(const std::string &id, const std::string &title, float x, float &y, float w) {
     sectionY_[id] = y - kContentTop;
+    ui_.nextIsHeading();
     const std::string shown = page_ ? stillwater::i18n::tr("settings.section." + page_->id + "." + id, title) : title;
     label(ui_, shown, {x + 4, y, w - 8, 32}, type::titleMedium, ui_.pal().primary); y += 40;
 }
@@ -26,6 +27,7 @@ void App::row(const std::string &id, const std::string &title, const std::string
     y += h;
 }
 void App::content() {
+    const Ui::Group told(ui_, "content", kit::Role::Panel, stillwater::i18n::tr("settings.page." + page_->id, page_->title));
     const float paneW = std::max(1.f, wl_.width - contentLeft_);
     fill(ui_, {contentLeft_, kTitlebarH, paneW, float(wl_.height) - kTitlebarH}, 0, ui_.pal().windowBody);
     ui_.hit("content", {contentLeft_, kTitlebarH, paneW, float(wl_.height) - kTitlebarH}, 0, kWheel);
@@ -59,12 +61,15 @@ void App::content() {
         else if (page_->id == "desktop") desktop(x, y, w);
         else if (page_->id == "startup") startup(x, y, w);
         else if (page_->id == "lock") lockPage(x, y, w);
+        else if (page_->id == "signin") signinPage(x, y, w);
         else if (page_->id == "options") options(x, y, w);
         else if (page_->id == "calendars") calendars(x, y, w);
         else if (page_->id == "capture") capturePage(x, y, w);
+        else if (page_->id == "system_network") systemNetworkPage(x, y, w);
         else if (page_->id == "permissions") permissionsPage(x, y, w);
         else if (page_->id == "screen_time") screenTime(x, y, w);
         else if (page_->id == "disk_cleanup") diskCleanup(x, y, w);
+        else if (page_->id == "app_menus") appMenusPage(x, y, w);
         else if (page_->id == "assign_workspaces") assignWorkspaces(x, y, w);
         else if (page_->id == "plugins") pluginsPage(x, y, w);
         else if (page_->id.rfind("pkg-", 0) == 0) pkgSchemaPage(x, y, w);
@@ -79,6 +84,7 @@ void App::content() {
             }
         }
     }
+    y += std::clamp(termDock_.h, 44.f, 420.f) + 16;  // the end of the page can be scrolled clear of the terminal (44: folded, before its first frame)
     contentH_ = y - kContentTop;
     const float maximum = std::max(0.f, contentH_ - available);
     if (std::fabs(maximum - maxScroll_) > .1f) { maxScroll_ = maximum; ui_.wake(); }
@@ -88,7 +94,10 @@ void App::content() {
     if (maxScroll_ > 0) {
         const float track = available, thumb = std::max(32.f, track * available / std::max(available, contentH_));
         const float pos = kContentTop + (track - thumb) * scrollValue_ / maxScroll_;
-        ui_.hit("scrollbar", {float(wl_.width - 12), kContentTop, 12, track}, 0, kDrag);
+        const Box bar{float(wl_.width - 12), kContentTop, 12, track};
+        ui_.hit("scrollbar", bar, 0, kDrag);
+        if (ui_.access())
+            ui_.describe("scrollbar", bar, {.role = kit::Role::ScrollBar, .name = "Scroll", .range = {0, maxScroll_, available * 0.8f, scrollValue_, 0, true}});
         fill(ui_, {float(wl_.width - 9), pos, 6, thumb}, 3, fade(ui_.pal().colorOnSurfaceVariant, .65f * opacity));
     }
 }
@@ -137,6 +146,7 @@ void App::floating(Box b, stillwater::ui::Rgba fillColor, float a, float fillAlp
     rim_.ring(c, rimKey, rr, a, rp);
 }
 void App::titlebar() {
+    const Ui::Group told(ui_, "titlebar", kit::Role::ToolBar, "Title bar");
     const Box b{0, 0, float(wl_.width), kTitlebarH};
     const float barOpacity = float(effectiveSurfaceOpacity(appearCfg_, "bar"));
     const float defaultBarA = theme_.sheetOpacity >= 0 ? theme_.sheetOpacity : 0.65f;

@@ -128,6 +128,7 @@ void Interface::switcherBroadcast() {
 // First call opens the switcher, later ones move the selection (+1
 // forward, -1 back, wrapping).
 void Interface::switcherStep(int dir) {
+    bool opened = false;
     if (!switcher_.active) {
         if (overviewShown()) return;
         const Window *focused = world.focused();
@@ -138,11 +139,13 @@ void Interface::switcherStep(int dir) {
         switcher_.origin = origin;
         switcher_.index = 0;
         switcher_.active = true;
+        opened = true;
     }
     const int n = static_cast<int>(switcher_.list.size());
     switcher_.index = ((switcher_.index + dir) % n + n) % n;
     host.activate(switcher_.list[switcher_.index]);
     switcherBroadcast();
+    if (opened && barFloats()) skiaBarSync();  // it comes out with it
 }
 
 void Interface::switcherSelect(int index) {
@@ -160,6 +163,7 @@ void Interface::switcherCommit() {
     switcherPromote(picked);
     switcherUiHide();
     broadcast("EVENT:SWITCHER_END");
+    if (barFloats()) skiaBarSync();
 }
 
 void Interface::switcherCancel() {
@@ -169,6 +173,7 @@ void Interface::switcherCancel() {
     if (origin && world.windows.count(origin)) host.activate(origin);
     switcherUiHide();
     broadcast("EVENT:SWITCHER_END");
+    if (barFloats()) skiaBarSync();
 }
 
 // Alt+Tab / Alt+Shift+Tab step, Escape cancels. Commit is on Alt's release

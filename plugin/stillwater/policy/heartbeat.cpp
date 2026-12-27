@@ -38,11 +38,17 @@ void Interface::startHeartbeat() {
     if (!heartbeatTimer_) heartbeatTimer_ = host.timerStart(kHeartbeatTickMs, true);
 }
 
-// One look at `id`: send a ping if none is out, or see how long it has waited.
+// One look at `id`: send a ping if none is out, or see how long it has waited (onWindowPinged).
 void Interface::heartbeatCheck(uint64_t id) {
-    Hang &h = hangs_[id];
-    h.lastCheckMs = static_cast<int64_t>(host.timeMs());
+    hangs_[id].lastCheckMs = static_cast<int64_t>(host.timeMs());
     const int64_t r = host.windowPing(id);
+    if (!host.tellsPing()) onWindowPinged(id, r);
+}
+
+void Interface::onWindowPinged(uint64_t id, int64_t r) {
+    const auto it = hangs_.find(id);
+    if (it == hangs_.end()) return;
+    Hang &h = it->second;
     if (r < 0) {  // gone, or a core without window_ping
         hangs_.erase(id);
         return;
@@ -125,7 +131,7 @@ bool Interface::forceQuitWindow(uint64_t id) {
     const Window &w = it->second;
     const uint32_t pid = w.pid;
     // Never the X server or its satellite, which own every X11 app's window (glue/x11_glue.cpp).
-    if (pid <= 1 || pid == static_cast<uint32_t>(getpid()) || isWindowServer(pid)) {
+    if (pid <= 1 || pid == host.corePid() || isWindowServer(pid)) {
         host.error("force quit: refusing window " + std::to_string(id) + " (" + w.appId + "), pid " + std::to_string(pid));
         // Still worth asking it to go.
         closeWindow(id);

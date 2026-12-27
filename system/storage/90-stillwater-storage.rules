@@ -1,0 +1,5 @@
+# App storage's images (docs/storage.md) are nobody's disks: udisks, and so Nautilus, GNOME Disks and
+# every file dialog, leaves out both the image's loop device and the opened one over it. Without this
+# they list each app's space as a volume to mount.
+SUBSYSTEM=="block", KERNEL=="loop*", ATTR{loop/backing_file}=="/var/lib/stillwater-storage/*", ENV{UDISKS_IGNORE}="1"
+SUBSYSTEM=="block", KERNEL=="dm-*", ENV{DM_NAME}=="swstore-*", ENV{UDISKS_IGNORE}="1"

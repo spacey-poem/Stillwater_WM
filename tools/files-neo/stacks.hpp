@@ -23,8 +23,11 @@
 // files to $XDG_RUNTIME_DIR/stillwater/app-stacks/<package>.json (tools/app-host/stacks.cpp).
 // They come in here read-only beside the person's own (fromApp()): id "app:<package>/<stack>",
 // address stack://<package>/<stack>, each item a path in the app's storage (FsModel opens it
-// through appstorage). Files only offers files to them (App::offerToAppStack); the app answers.
+// through appstorage) or a file elsewhere the app was given. Files only offers files to them
+// (App::offerToAppStack); the app answers. An editable item can be edited in another app, a copy
+// of it (App::editStackItem). They go with the app: its file names its process.
 #include <cstdint>
+#include <map>
 #include <optional>
 #include <string>
 #include <vector>
@@ -37,6 +40,9 @@ public:
         std::string path, added;  // added: ISO 8601, local time. An app's: path in its storage
         bool dir = false;
         std::string name;         // an app's: what to show ("" the file's own name)
+        std::string key;          // an app's: its name for it, for editing it elsewhere
+        bool editable = false, editing = false;  // editing: it's out, this app keeps it read-only
+        std::string why;          // editing: the app's reason for turning the changed one down
     };
     struct Stack {
         std::string id, name, slug, created, updated;
@@ -105,6 +111,7 @@ private:
     std::string appDir_;
     std::vector<Stack> appStacks_;
     int64_t appStamp_ = -1;
+    std::map<std::string, int64_t> appPids_;  // per file, the process it's of
     std::string lastError_;
 };
 

@@ -5,6 +5,10 @@
 primary = akhil
 # Accounts the power menu can switch to (space or comma separated).
 users = user
+# A core that is the display manager (`stillwater-system-setup display`): its own account, and who
+# signs in there (none named: every account from uid 1000 on that has a shell). Apart from the two above.
+#display = stillwater
+#people = akhil user
 # After a user's first unlock this boot, later switches to them (and back to
 # the primary) skip the password. false: every switch asks.
 remember = true

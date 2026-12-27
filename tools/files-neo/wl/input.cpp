@@ -16,12 +16,8 @@ Input::Input(Display &wl) : wl_(wl) {
     std::setlocale(LC_CTYPE, "");
     composeTable_ = xkb_compose_table_new_from_locale(xkb_, std::setlocale(LC_CTYPE, nullptr), XKB_COMPOSE_COMPILE_NO_FLAGS);
     if (composeTable_) compose_ = xkb_compose_state_new(composeTable_, XKB_COMPOSE_STATE_NO_FLAGS);
-    if (wl.seat) {
-        static const wl_seat_listener listener = {
-            [](void *p, wl_seat *, uint32_t caps) { static_cast<Input *>(p)->capabilities(caps); },
-            [](void *, wl_seat *, const char *) {}};
-        wl_seat_add_listener(wl.seat, &listener, this);
-    }
+    wl.seatChanged = [this](uint32_t caps) { capabilities(caps); };
+    capabilities(wl.seatCaps);  // said already, perhaps
     if (wl.texts && wl.seat) {
         text_ = zwp_text_input_manager_v3_get_text_input(wl.texts, wl.seat);
         static const zwp_text_input_v3_listener listener = {
@@ -180,6 +176,9 @@ void Input::repeat() { uint64_t n = 0; if (read(repeatFd_, &n, sizeof(n)) > 0 &&
 void Input::cursor(uint32_t shape) {
     if (cursor_ && enterSerial_ && shape_ != shape) { wp_cursor_shape_device_v1_set_shape(cursor_, enterSerial_, shape); shape_ = shape; }
 }
+void Input::hideCursor() {
+    if (pointer_ && enterSerial_ && shape_ != ~0u) { wl_pointer_set_cursor(pointer_, enterSerial_, nullptr, 0, 0); shape_ = ~0u; }
+}
 void Input::textFocus(bool focus, bool password, const std::string &s, size_t cur, int x, int y) {
     if (focus_ == focus && password_ == password && surrounding_ == s && textCursor_ == cur && rectX_ == x && rectY_ == y) return;
     const bool reset = focus_ != focus || password_ != password;
@@ -201,6 +200,7 @@ void Input::commitFocus() {
     enabled_ = focus_; zwp_text_input_v3_commit(text_); ++commitSerial_;
 }
 Input::~Input() {
+    wl_.seatChanged = nullptr;
     if (pinch_) zwp_pointer_gesture_pinch_v1_destroy(pinch_);
     if (text_) zwp_text_input_v3_destroy(text_);
     if (cursor_) wp_cursor_shape_device_v1_destroy(cursor_);

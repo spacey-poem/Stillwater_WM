@@ -31,7 +31,7 @@ std::string themeIconPath(const std::string &name, const char *context);
 // process can't read, so what isn't found here is asked of its agent. While agent mode is on, a
 // miss is queued (iconAgentTake hands the plugin the queue to send) and returns "" for now; the
 // answer (iconAgentAnswer: a path this process can read, "" for none) bumps iconEpoch(), and a
-// cache that remembered the miss looks again (ui/app_icons.cpp). Thread-safe: the desktop's
+// cache that remembered the miss looks again (shell_ui/base/app_icons.cpp). Thread-safe: the desktop's
 // thread looks icons up too. `kind` is "app" (iconPathFor) or a theme context (themeIconPath).
 void setIconAgentMode(bool on);  // also forgets the last account's answers
 void iconAgentAnswer(const std::string &kind, const std::string &name, const std::string &path);

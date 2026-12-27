@@ -4,7 +4,8 @@
 # CRATE_DIR holds Cargo.toml, manifest.json, src/ and optionally assets/. The crate's
 # wit_bindgen::generate!({ path: "wit", ... }) finds the SDK's WIT through CRATE_DIR/wit, a link this
 # script makes (left alone when CRATE_DIR/wit is a real folder).
-# Out: OUT_DIR/<id>/ (manifest.json, app.wasm or shell.wasm, assets/) and OUT_DIR/<Name>.swapp
+# A package with parts.settings has that part's crate in CRATE_DIR/settings (its WIT path: "../wit").
+# Out: OUT_DIR/<id>/ (manifest.json, app.wasm, shell.wasm, ime.wasm, corrector.wasm or lock.wasm, assets/) and OUT_DIR/<Name>.swapp
 # (.swplugin for a package without an app part), packed with stillwater-pkg.
 #
 # Needs: cargo with the wasm32-unknown-unknown target (rustup target add wasm32-unknown-unknown;
@@ -12,6 +13,7 @@
 # and stillwater-pkg (installed with the WM). Unpacked toolchains instead: SWR_WASM_TOOLS,
 # SWR_WASM_SYSROOT, SWR_WASM_LD, SWR_WASM_LD_LIBS.
 # STILLWATER_WIT: another WIT folder (default: the SDK's own, ../wit from this script).
+# FEATURES: the crate's cargo features to build with (none).
 # APP_DIR: where manifest.json and assets/ are when not beside Cargo.toml (default CRATE_DIR).
 set -euo pipefail
 sdk="$(cd "$(dirname "$0")/.." && pwd)"
@@ -33,8 +35,8 @@ import json, re, sys
 d = sys.argv[1]
 m = json.load(open(sys.argv[2] + "/manifest.json"))
 parts = m.get("parts", {})
-part = "app" if "app" in parts else ("shell" if "shell" in parts else ("ime" if "ime" in parts else ""))
-if not part: sys.exit("manifest.json: no app, shell or ime part in \"parts\"")
+part = next((p for p in ("app", "shell", "ime", "corrector", "lock") if p in parts), "")
+if not part: sys.exit("manifest.json: no app, shell, ime, corrector or lock part in \"parts\"")
 toml = open(d + "/Cargo.toml").read()
 lib = re.search(r'^\[lib\][^\[]*?^name\s*=\s*"([^"]+)"', toml, re.M | re.S) or re.search(r'^name\s*=\s*"([^"]+)"', toml, re.M)
 name = re.sub(r"[^A-Za-z0-9._-]", "", m.get("name") or m["id"]) or m["id"]
@@ -65,9 +67,19 @@ pkg="$out/$id"
 rm -rf "$pkg.tmp"
 mkdir -p "$pkg.tmp"
 RUSTFLAGS="${flags[*]:-}" cargo build --release --target wasm32-unknown-unknown \
-    --manifest-path "$crate/Cargo.toml" --target-dir "$out/target"
+    --manifest-path "$crate/Cargo.toml" --target-dir "$out/target" --features "${FEATURES:-}"
 "$wasm_tools" component new "$out/target/wasm32-unknown-unknown/release/$lib.wasm" -o "$pkg.tmp/$file"
 "$wasm_tools" validate "$pkg.tmp/$file"
+# A settings part beside it (parts.settings: the pages it draws in Settings), a crate of its own in CRATE_DIR/settings.
+setfile="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["parts"].get("settings", ""))' "$pkgsrc/manifest.json")"
+if [ -n "$setfile" ]; then
+    [ -f "$crate/settings/Cargo.toml" ] || { echo "manifest.json has parts.settings, but there is no $crate/settings/Cargo.toml" >&2; exit 1; }
+    RUSTFLAGS="${flags[*]:-}" cargo build --release --target wasm32-unknown-unknown \
+        --manifest-path "$crate/settings/Cargo.toml" --target-dir "$out/target"
+    setlib="$(sed -n 's/^name *= *"\([^"]*\)".*/\1/p' "$crate/settings/Cargo.toml" | head -1 | tr - _)"
+    "$wasm_tools" component new "$out/target/wasm32-unknown-unknown/release/$setlib.wasm" -o "$pkg.tmp/$setfile"
+    "$wasm_tools" validate "$pkg.tmp/$setfile"
+fi
 cp "$pkgsrc/manifest.json" "$pkg.tmp/"
 [ -d "$pkgsrc/assets" ] && cp -r "$pkgsrc/assets" "$pkg.tmp/"
 rm -rf "$pkg"

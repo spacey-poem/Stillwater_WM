@@ -1,0 +1,21 @@
+package stillwater:plugin@1.0.0;
+
+/// A lock screen (docs/plugins.md "Lock screens"). It draws everything there is on it. The host keeps the
+/// password, checks it and unlocks: keys go to the host, which tells the plugin what became of them in the
+/// part `lock` of `system.read`, and `plugin.setting-changed` says "system:lock" when that changed.
+interface lock-screen {
+    use surface.{surface};
+    use draw.{canvas};
+    use input-types.{pointer-event, key-event, control-value};
+
+    /// One per monitor, as long as the screen is locked.
+    resource screen {
+        constructor(screen-id: string, host: surface);
+        frame: func(now-ms: u64);
+        paint: func(c: borrow<canvas>);
+        pointer: func(e: pointer-event) -> bool;
+        /// The keys the host had no use for (arrows, Page Up, ...): never what is typed.
+        key: func(e: key-event) -> bool;
+        control: func(id: string, v: control-value);
+    }
+}

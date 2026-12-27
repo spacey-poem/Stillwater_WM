@@ -14,7 +14,7 @@
 // any fbo through the begin() that takes it.
 #pragma once
 
-#include "stillwater/plugin.hpp"
+#include "stillwater/plugin.h"  // the canvas target and its rects; the C++ Host only by name: apps have none
 
 #include "include/core/SkFont.h"
 #include "include/core/SkImage.h"
@@ -36,6 +36,10 @@ class SkCanvas;
 class SkPictureRecorder;
 class SkShaper;
 class SkUnicode;
+
+namespace stillwater {
+class Host;
+}
 
 namespace stillwater::ui {
 
@@ -147,8 +151,10 @@ public:
     void setUiFamily(const std::string &family);
     // Material Symbols Rounded at a FILL and wght (variable axes).
     sk_sp<SkTypeface> icons(float fill, float weight);
-    // An icon by its ligature name ("home", "apps"), shaped once per font.
+    // An icon by its ligature name ("home", "apps"), shaped once per font. A name the font
+    // doesn't have gives "broken_image".
     sk_sp<SkTextBlob> icon(const std::string &name, const SkFont &font);
+    bool hasIcon(const std::string &name, const SkFont &font);
     bool hasIcons() { fontsUp(); iconsUp(); return iconBase_ != nullptr; }
 
     // Text shaped with full HarfBuzz fallback across system fonts (Noto CJK, Arabic, etc.).
