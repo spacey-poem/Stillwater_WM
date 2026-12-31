@@ -23,6 +23,17 @@ experimental floating windows mode but that also multiplies the number of caches
 - Other than that, this project has in concept most of what made for myself in Qt and wlroots and the features are a copy or a translation of those.
 - All of the Smithay (Rust) part has been done with AI (Mostly Gemini 3.1 pro) and large chunks of the shaders and functions have to be redone.
 
+<img width="1920" height="1080" alt="2026-12-31_16-34-25" src="https://github.com/user-attachments/assets/fbd598d8-bf4c-4e27-8b8e-e4dfaa3e97d5" />
+
+<img width="1920" height="1080" alt="2026-12-31_16-33-24" src="https://github.com/user-attachments/assets/2215c757-a36a-462a-b52a-a6f667cbea7a" />
+
+<img width="1920" height="1080" alt="2026-12-31_16-26-59" src="https://github.com/user-attachments/assets/65f9036e-4171-42fc-bcc8-7ea5fcff1c8d" />
+
+<img width="1920" height="1080" alt="2026-12-31_16-24-53" src="https://github.com/user-attachments/assets/bf82f15b-2d54-4356-9eef-8934c4ebf8ce" />
+
+<img width="1920" height="1080" alt="2026-12-31_16-31-07" src="https://github.com/user-attachments/assets/c3fd721b-399c-4773-b087-398d653c0397" />
+
+
 ## Limitations
 
 Know these before you install:
@@ -44,6 +55,11 @@ Know these before you install:
 See **INSTALL.md**. In short:
 
 ```bash
+
+tar -xf stillwater-v1.0.0-x86_64.tar.xz
+cd stillwater-v1.0.0-x86_64
+./install.sh --system
+
 ./install.sh --deps      # packages (dnf or apt), then a check
 ./install.sh --skia      # build Skia (first time only), the core and the C++ parts; install
                          # log out and pick "Stillwater" in the display manager
