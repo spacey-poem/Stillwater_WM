@@ -6,8 +6,9 @@
 //             pane (the shelf material: its surface colour, lighter). The bars run the window's
 //             width; the panes stand between them; a seam marks each piece off. A "sheet" is all
 //             glass: a top bar over shelf. The window asks for blur over all of itself
-//             (ext-background-effect-v1); with blur off every piece is opaque, still apart.
-//   chrome    the title, the window buttons (minimize, maximize, close; a popout only close), the
+//             (ext-background-effect-v1); with blur off every piece is opaque, still apart. "split": the
+//             left pane goes up to the window's top, the bar over the content alone (kit/window_chrome.hpp).
+//   chrome    the title, the window buttons (at the end the person chose; a popout only close), the
 //             left pane's fold button and its pages. Drawn after the app: its hits ("frame/...")
 //             are on top.
 //   areas     where the app draws its own controls: content, header, left, right, bottom (area()).
@@ -20,6 +21,7 @@
 
 #include "plugins/package.hpp"
 #include "ui/kit/ui.hpp"
+#include "ui/kit/window_chrome.hpp"
 
 #include <optional>
 #include <string>
@@ -56,6 +58,8 @@ public:
 
     // One of the areas (frame.wit) as laid out last; nullopt when the style has none.
     std::optional<kit::Box> area(std::string_view name) const;
+    // Where its parts are, for the keyboard and a screen reader: after layout(), before anything is drawn ("frame/top", ...).
+    void tellAreas(kit::Ui &ui) const;
     // The opaque part (the window's opaque region while it has glass).
     kit::Box opaque() const;
     bool animating() const { return animating_; }
@@ -69,6 +73,7 @@ public:
     bool movePress(uint64_t nowMs);
 
     const std::string &page() const { return page_; }
+    const std::string &title() const { return shownTitle_; }
     bool setPage(const std::string &id);  // false: no such page
     void setTitle(std::string t) { title_ = std::move(t); }
 
@@ -90,6 +95,7 @@ private:
     float L_ = 0, R_ = 0, sideTop_ = 0;  // the panes' widths now (eased), where they start
     std::string shownTitle_;
     float titleX_ = 0, titleW_ = 0;
+    kit::BarSlots slots_;              // the bar over a pane that folds
 };
 
 }  // namespace swapp

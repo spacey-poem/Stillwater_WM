@@ -22,6 +22,7 @@ pub mod abi;
 pub mod bridge;
 mod host;
 mod outer;
+mod places;
 pub mod sockets;
 
 use std::collections::{BTreeMap, HashMap};
@@ -156,6 +157,10 @@ struct World {
     ws: Option<MsWorkspaces>,
     out: Option<MsOutput>,
     outs: Vec<crate::wm::OutputMeta>,
+    /// Osk::serial: 0, not told yet.
+    faces: u64,
+    posture: u32,
+    field: crate::text_field::Said,
 }
 
 struct Loaded {
@@ -230,6 +235,8 @@ pub struct PluginHost {
     pub fd_watches: HashMap<Handle, RegistrationToken>,
     /// The watch whose fd_ready() is running, and whether it unwatched itself.
     fd_dispatch: Option<(Handle, bool)>,
+    /// place_share(): the page another program reads.
+    places: Option<places::Places>,
 }
 
 pub struct Process {
@@ -295,6 +302,7 @@ impl PluginHost {
             timers: HashMap::new(),
             fd_watches: HashMap::new(),
             fd_dispatch: None,
+            places: None,
             last: World::default(),
             scratch: Vec::new(),
             pids: HashMap::new(),
@@ -435,7 +443,18 @@ impl State {
         let scale = self.primary_output().map_or(1.0, |o| o.current_scale().fractional_scale());
         let popups = self.wm.focus.and_then(|id| self.wm.get(id)).map_or(0, |w| crate::users::popup_count(w.toplevel().wl_surface()));
         let typed = self.key_typed();
+        let cursor = self.cursor_kind();
+        let last = match self.field_last() {
+            Some(crate::text_field::By::Finger) => MS_INPUT_TOUCHED,
+            Some(crate::text_field::By::Mouse) => MS_INPUT_CLICKED,
+            None => 0,
+        };
+        let input = MS_INPUT_APART
+            | last
+            | if self.pointer_held { MS_INPUT_POINTER_HELD } else { 0 }
+            | if self.touch.finger { MS_INPUT_TOUCH_ONLY } else { 0 };
         let now = &mut *self.plugin.now;
+        (now.cursor, now.input) = (cursor, input);
         (now.popups_of, now.popups) = (self.wm.focus.unwrap_or(0), popups);
         now.locked = self.wm.locked as u32;
         now.idle_inhibited = idle_inhibited as u32;
@@ -575,6 +594,7 @@ impl State {
     fn plugin_forget(&mut self) {
         self.key_rules_clear();
         self.asks.rules = None;
+        self.asks.edges = 0;
         if !self.desk_away {
             self.set_secure_input(0); // its cards went with it
             self.screencopy.plugin_drop();
@@ -593,6 +613,7 @@ impl State {
     }
 
     fn plugin_init(&mut self, init: InitFn) -> Option<MsModule> {
+        self.plugin_places_forget();
         let mut out = MsModule::zeroed();
         let stash = std::mem::take(&mut self.plugin.stash);
         let host: *const MsHost = &*self.plugin.host;
@@ -714,6 +735,7 @@ impl State {
         crate::render::blur::time_again();
         self.plugin_canvas_told();
         self.plugin_frame();
+        self.plugin_places_tell();
         use smithay::backend::allocator::Fourcc;
         use smithay::backend::renderer::gles::{ffi, GlesTexture};
         use smithay::backend::renderer::Offscreen;
@@ -1239,6 +1261,10 @@ impl State {
             if w.fullscreen {
                 flags |= WIN_FULLSCREEN;
             }
+            // Once it has drawn itself so, not when it was told.
+            if w.page_only && w.toplevel().current_state().states.contains(smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::State::Fullscreen) {
+                flags |= WIN_PAGE_ONLY;
+            }
             if w.ssd {
                 flags |= WIN_SSD;
             }
@@ -1322,7 +1348,10 @@ impl State {
         if self.plugin.syncs.is_multiple_of(512) {
             self.plugin_purge();
         }
-        let cur = self.plugin_world();
+        let mut cur = self.plugin_world();
+        cur.faces = if self.desk_away { self.plugin.last.faces } else { self.osk_faces() };
+        cur.posture = self.posture();
+        cur.field = if self.desk_away { crate::text_field::Said { flags: 0, ..self.plugin.last.field } } else { self.field_now() };
         let last = std::mem::take(&mut self.plugin.last);
         let window = |state: &mut State, what: u32, id: u64, w: &WinSnap| {
             let sandbox = state.plugin_window_sandbox(id).unwrap_or_default();
@@ -1384,6 +1413,25 @@ impl State {
             self.plugin_call(|m| {
                 if let Some(f) = m.workspaces {
                     unsafe { f(m.this, &ws) }
+                }
+            });
+        }
+        if cur.faces != last.faces {
+            self.osk_tell_faces();
+        }
+        if cur.posture != last.posture {
+            let flags = cur.posture;
+            self.plugin_call(|m| {
+                if let Some(f) = m.posture {
+                    unsafe { f(m.this, flags) }
+                }
+            });
+        }
+        if cur.field != last.field {
+            let flags = self.field_flags(cur.field);
+            self.plugin_call(|m| {
+                if let Some(f) = m.text_field {
+                    unsafe { f(m.this, flags) }
                 }
             });
         }
@@ -2164,9 +2212,13 @@ impl State {
             props.keyless = item.input == INPUT_KEYLESS;
         }
         if set & ITEM_CONFIGURE != 0 {
-            // (An app makes a picture of the size it is told: no wild one.)
+            // (An app makes a picture of the size it is told: no wild one; 0x0 leaves the size to the app.)
             let most = self.outputs.iter().filter_map(|o| o.current_mode()).fold(4096, |m, d| m.max(2 * d.size.w.max(d.size.h)));
-            props.configure = Some((item.configure_w.min(most), item.configure_h.min(most)));
+            props.configure = if item.configure_w <= 0 || item.configure_h <= 0 {
+                Some((0, 0))
+            } else {
+                Some((item.configure_w.min(most), item.configure_h.min(most)))
+            };
         }
         if set & ITEM_SHADOW != 0 {
             props.shadow = Some(item.shadow != 0);
@@ -2324,7 +2376,13 @@ impl State {
         let full = output.current_transform().transform_size(mode.size);
         let scale = output.current_scale().fractional_scale();
         let whole = smithay::utils::Rectangle::<i32, smithay::utils::Physical>::from_size(full);
-        let r = match region {
+        // What the interface has of it (osk.rs).
+        let left = self.wm.inset_of(smithay::utils::Rectangle::from_size(self.output_geometry(&output).size));
+        let region = match region {
+            None if self.wm.inset != [0; 4] => Some(abi::MsRect { x: 0, y: 0, w: left.size.w, h: left.size.h }),
+            r => r,
+        };
+        let r = match region.map(|r| abi::MsRect { x: r.x + left.loc.x, y: r.y + left.loc.y, ..r }) {
             None => whole,
             Some(r) => {
                 let x0 = (r.x as f64 * scale).round() as i32;
@@ -2644,28 +2702,14 @@ impl State {
     fn set_window_space(&mut self, id: u64, space: crate::scene::Space) {
         use crate::scene::Space;
         let Some(w) = self.wm.get_mut(id) else { return };
-        let (ws, floating, minimized, was_fixed, was_output) = (w.ws, w.floating, w.minimized, w.screen_fixed, w.output);
-        w.output = match space {
-            Space::Output(o) => o,
-            _ => 0,
-        };
+        let (ws, was_output) = (w.ws, w.output);
         match space {
             // A window has no camera space: fixed to the screen. On an
             // extra output: fixed to that one's screen.
-            Space::Screen | Space::Camera | Space::Output(_) => {
-                if !was_fixed {
-                    w.screen_fixed = true;
-                    // Keep its spot: on screen, the camera offset is gone.
-                    self.wm.tiles[ws].remove(id);
-                }
-            }
+            Space::Screen | Space::Camera => self.wm.set_screen_fixed(id, true, 0),
+            Space::Output(o) => self.wm.set_screen_fixed(id, true, o),
             Space::Workspace(n) => {
-                if was_fixed {
-                    w.screen_fixed = false;
-                    if !floating && !minimized {
-                        self.wm.tiles[ws].insert(id, None);
-                    }
-                }
+                self.wm.set_screen_fixed(id, false, 0);
                 if n != usize::MAX && n != ws {
                     self.wm.move_to_workspace(id, n);
                 }

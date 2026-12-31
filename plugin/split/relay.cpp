@@ -305,7 +305,11 @@ struct Relay {
         // Those it will have to be asked for until it says itself. (The first: none.)
         core->key_rules(core->ctx, rules.data(), uint32_t(rules.size()));
         core->input_rules(core->ctx, swipes, everyAxis);
-        if (first) return;  // the core tells the world after init, as any plugin
+        if (first) {  // the core tells the world after init, as any plugin
+            // But not what runs for a person: that isn't the core's (takeOver), and the interface would start it again.
+            for (const auto &[h, c] : children) processOpen(h, c);
+            return;
+        }
         core->replay(core->ctx);
         for (const auto &[h, c] : children) processOpen(h, c);
         core->key_rules(core->ctx, rules.data(), uint32_t(rules.size()));
@@ -358,6 +362,7 @@ struct Relay {
             core->pointer_grab_end(core->ctx);
             core->cursor_hide(core->ctx, 0);
         }
+        core->touch_edges(core->ctx, 0);
         // A new build that doesn't come up: the last one that did.
         if (was == Starting && good >= 0 && image != good) {
             log(0, "interface: the new build didn't come up; back to the last one");
@@ -923,6 +928,19 @@ struct Relay {
             o.raw(px.data(), n);
             break;
         }
+        case h_window_read_open: {
+            const auto w = in.num<uint64_t>();
+            const auto scale = in.num<double>();
+            const auto cap = in.num<uint64_t>();
+            if (in.bad) return;
+            std::vector<uint8_t> px(size_t(std::min<uint64_t>(cap, 128u << 20)));
+            ms_rect at{};
+            const int rc = c->window_read_open(c->ctx, w, scale, px.empty() ? nullptr : px.data(), px.size(), &at);
+            const size_t n = rc && at.w > 0 && at.h > 0 && size_t(at.w) * size_t(at.h) * 4 <= px.size() ? size_t(at.w) * size_t(at.h) * 4 : 0;
+            o.num<int32_t>(rc), o.num(at.x), o.num(at.y), o.num(at.w), o.num(at.h), o.num(uint64_t(n));
+            o.raw(px.data(), n);
+            break;
+        }
         case h_window_scroll: {
             std::tuple<uint64_t, double, double, double, double, uint32_t> t;
             if (!getArgs(in, h.fn, t)) return;
@@ -1044,7 +1062,7 @@ struct Relay {
     static constexpr bool isAct(uint32_t fn) {
         switch (fn) {
         case h_pointer_grab_begin: case h_pointer_grab_end: case h_pointer_warp: case h_key_tap: case h_key_hold: case h_key_hold_end:
-        case h_dnd_start: case h_dnd_accept: case h_remote_input: case h_clipboard_set: case h_capture_grant: case h_capture_blank:
+        case h_dnd_start: case h_dnd_accept: case h_remote_input: case h_window_input: case h_clipboard_set: case h_capture_grant: case h_capture_blank:
         case h_record_start: return true;
         default: return false;
         }
@@ -1083,7 +1101,7 @@ struct Relay {
     // memory that can't change or shrink any more, so nothing of theirs can hold up the core. Why not, or null.
     uint64_t lookAt = 0;
     const char *keepLook(int from) {
-        constexpr off_t kMost = 24 << 20;
+        constexpr off_t kMost = 2 << 20;
         const int seals = from >= 0 ? ::fcntl(from, F_GET_SEALS) : -1;
         struct stat st{};
         if (seals < 0 || !(seals & F_SEAL_SHRINK) || !(seals & F_SEAL_WRITE) || ::fstat(from, &st) != 0 || st.st_size <= 0 || st.st_size > kMost) return "not a look";
@@ -1654,6 +1672,7 @@ struct Relay {
             if (c.pid) o << "child " << h << ' ' << c.pid << ' ' << c.tag << '\n';
         for (const auto &[path, l] : listeners) o << "socket " << l << ' ' << path << '\n';
         for (ms_handle h : recordings) o << "recording " << h << '\n';
+        for (ms_handle n : ghosts) o << "ghost " << n << '\n';
         o << "stash\n" << stash;
         return o.str();
     }
@@ -1690,6 +1709,7 @@ struct Relay {
                 std::getline(w, path);
                 listeners[path] = h;
             } else if (kind == "recording") recordings.insert(h);
+            else if (kind == "ghost") ghosts.insert(h);
         }
         stash.assign(std::istreambuf_iterator<char>(in), {});
         if (person >= 0) personRead = core->fd_watch(core->ctx, person, 1);
@@ -1791,6 +1811,9 @@ struct Relay {
         zombies.clear();
         if (sock >= 0) ::close(sock);
         state = Down;
+        // What it drew stays until the next relay's interface has drawn its own; only that one can take it down then.
+        ghostsMake();
+        if (!display || leaving) ghostsGo();
         const std::string all = display ? handOver() : stash;
         core->stash(core->ctx, all.data(), all.size());
         if (good >= 0) ::close(good);

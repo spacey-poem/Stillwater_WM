@@ -347,7 +347,7 @@ void drawVividHsvSlider(
 
     const float sbX = x + pad, sbY = y + 32.f, sbW = std::max(120.f, w - 2.f * pad), sbH = 26.f;
     const Box sb{sbX, sbY, sbW, sbH};
-    const bool hov = ui.hit(id, sb, 0, kDrag);
+    const bool hov = ui.hit(id, sb, 0, kDrag | kGrabX);
     const bool prs = ui.pressed(id);
     const float ratio = range.to > range.from ? std::clamp((range.value - range.from) / (range.to - range.from), 0.f, 1.f) : 0.f;
     const float padX = 6.f, availW = sbW - 2.f * padX;
@@ -817,6 +817,8 @@ void App::appearance(float x, float &y, float w) {
             y += gridCardH + 16.f;
         }
     }
+
+    styleCard(x, y, w);
 
     // ── Section 3: Colors (Vivid + Light/Dark Tabbed + In-App Preview) ──
     section("color", "Colors", x, y, w);

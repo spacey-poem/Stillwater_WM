@@ -18,6 +18,8 @@ struct GlassPanel {
     float blur = 10.f;              // blur sigma, canvas px
     float tint = 0.35f;             // the theme's surface over the blurred, bent backdrop (mode-aware)
     float ring = 1.f;               // the ring's width, canvas px (0: none); lit only by the theme's bloom
+    float chroma = 1.f;             // saturation multiplier to keep colors rich (1: unchanged)
+    float brightness = 0.f;         // screen-style luminance lift (0..1) so dark backdrops stay readable
 };
 
 // Over `rr` on `canvas` (its current transform: the lens's px scale with it).

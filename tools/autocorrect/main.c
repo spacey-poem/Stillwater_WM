@@ -34,6 +34,7 @@
 #include "decide.h"
 #include "popout.h"
 #include "pairs.h"
+#include "emoji.h"
 #include "rules.h"
 #include "typed.h"
 #include "utf8.h"
@@ -515,6 +516,16 @@ static void undoLastFix(void) {
     if (!g_lastFix.active && !wasUndone(g_undo.original)) noteUndone(g_undo.original);
 }
 
+// UTF-8 text sent by the shell (picks v5, e.g. emoji picker or OSK): commit
+// directly into the focused text-input-v3 field without touching the clipboard.
+static void commitExternalText(const char *text) {
+    if (!g_im || !g_current.active || !text || !text[0]) return;
+    zwp_input_method_v2_commit_string(g_im, text);
+    zwp_input_method_v2_commit(g_im, g_done_count);
+    g_lastFix.active = false;
+    setUndo(false);
+}
+
 // As much of `text` as fits, cut between letters.
 static void copyWhole(char *out, size_t size, const char *text) {
     size_t at = 0, n;
@@ -786,6 +797,31 @@ static bool runPairs(void) {
     return echo;
 }
 
+// --- emoji shortcodes (see emoji.h) ----------------------------------------
+
+// Same route as runPairs(): eligible in any non-secret, non-terminal field,
+// independent of autocorrect and language packs. True when we sent a
+// replacement or are seeing its echo land (so tryCorrect() skips it).
+static bool runEmoji(void) {
+    const ImState *s = &g_current;
+    if (!contentIsEligible(s->hint, s->purpose)) {
+        emojiReset();
+        return false;
+    }
+    if (hasSelection(s)) return false;
+    bool echo = false;
+    EmojiAction a = emojiUpdate(s->text, s->cursor, &echo);
+    if (a.kind == EMOJI_REPLACE) {
+        zwp_input_method_v2_delete_surrounding_text(g_im, a.deleteBefore, 0);
+        zwp_input_method_v2_commit_string(g_im, a.text);
+        zwp_input_method_v2_commit(g_im, g_done_count);
+        g_lastFix.active = false;
+        setUndo(false);
+        return true;
+    }
+    return echo;
+}
+
 // --- keyboard grab + virtual keyboard for WASM IME ---------------------
 
 // Keys the input method took: the app never saw them pressed, so it isn't
@@ -976,6 +1012,7 @@ static void handleActivate(void *d, struct zwp_input_method_v2 *im) {
     g_sent.active = false;
     setUndo(false);
     pairsReset();
+    emojiReset();
     learnBeginField();
 }
 
@@ -1021,6 +1058,7 @@ static void handleDone(void *d, struct zwp_input_method_v2 *im) {
         syncGrabState();
         popoutHide(); // the field lost focus
         pairsReset();
+        emojiReset();
         return;
     }
     if (!g_prevFieldActive && g_activeSource.hasWasm) {
@@ -1036,6 +1074,7 @@ static void handleDone(void *d, struct zwp_input_method_v2 *im) {
         return;
     }
     if (runPairs()) return;
+    if (runEmoji()) return;
     tryCorrect();
 }
 
@@ -1076,7 +1115,7 @@ static void registryGlobal(void *d, struct wl_registry *reg, uint32_t name,
     } else if (strcmp(iface, wp_cursor_shape_manager_v1_interface.name) == 0) {
         g_cursorShape = wl_registry_bind(reg, name, &wp_cursor_shape_manager_v1_interface, 1);
     } else if (strcmp(iface, zmyshell_autocorrect_v1_interface.name) == 0) {
-        g_picks = wl_registry_bind(reg, name, &zmyshell_autocorrect_v1_interface, ver < 4 ? ver : 4);
+        g_picks = wl_registry_bind(reg, name, &zmyshell_autocorrect_v1_interface, ver < 5 ? ver : 5);
     } else if (strcmp(iface, zwp_virtual_keyboard_manager_v1_interface.name) == 0) {
         g_vk_manager = wl_registry_bind(reg, name, &zwp_virtual_keyboard_manager_v1_interface, 1);
     }
@@ -1149,6 +1188,7 @@ int main(void) {
         .fractional = g_fractional, .cursorShape = g_cursorShape, .picks = g_picks, .im = g_im,
         .onPick = applyPick,
         .onUndo = undoLastFix,
+        .onCommitText = commitExternalText,
     };
     if (!popoutInit(&popout)) {
         fprintf(stderr, "[autocorrect] no wl_compositor/wl_shm — running without the suggestion popout\n");

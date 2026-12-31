@@ -917,7 +917,7 @@ bool isKnownShellAction(std::string_view a) {
     return a == "window.new" || a == "window.minimize" || a == "window.close" || a == "window.quit" ||
            a == "overview.toggle" || a == "settings.open" || a == "capture.hide" || a == "capture.show" ||
            a == "media.toggle" || a == "media.play-pause" || a == "media.next" || a == "media.previous" ||
-           a == "tabs.new" || a == "appmenu.scan" || a == "appmenu.scan.deep";
+           a == "tabs.new" || a == "appmenu.scan" || a == "appmenu.scan.deep" || a == "appmenu.learn";
 }
 
 bool isKnownScrollAction(std::string_view a) {

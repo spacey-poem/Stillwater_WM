@@ -1,12 +1,18 @@
 #include "app.hpp"
+#include "ui/kit/window_chrome.hpp"
+#include "util/qsettings_ini.hpp"
+#include "util/window_buttons.hpp"
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <optional>
+#include <utility>
 #include <vector>
 
 namespace settings {
 using namespace kit;
 using stillwater::svc::monoMs;
+namespace winbtn = stillwater::winbuttons;
 
 namespace {
 
@@ -232,6 +238,121 @@ void App::restoreBloomPreviewIfNeeded() {
     }
 }
 
+// ── Window buttons ── (util/window_buttons.hpp; settingsd keeps GNOME's and KDE's setting the same)
+
+void App::setWindowButtons(const winbtn::Layout &l) {
+    if (l == theme_.windowButtons) return;
+    theme_.windowButtons = l;  // here at once; the other windows see the file change
+    if (!stillwater::qs::setRaw(stillwater::qs::shellConfPath(), "WindowButtons", "layout", "\"" + winbtn::text(l) + "\""))
+        notify({Notice::Error, "Could not save TelemetryService.conf"});
+    dirty_ = true;
+}
+
+bool App::windowButtonsEvent(const Event &e) {
+    winbtn::Layout l = theme_.windowButtons;
+    std::string tail;
+    if (e.under("win/btnside/", &tail)) l.toSide(tail == "left");
+    else if (e.under("win/btnshow/", &tail)) {
+        const auto b = tail.rfind("maximize", 0) == 0 ? winbtn::Button::Maximize : winbtn::Button::Minimize;
+        l.has(b) ? l.remove(b) : l.add(b);
+    } else if (e.under("win/btn/")) {
+        if (!winBtnDraft_) return true;
+        l = *std::exchange(winBtnDraft_, std::nullopt);
+    } else return false;
+    setWindowButtons(l);
+    return true;
+}
+
+void App::windowButtonsCard(float x, float &y, float w) {
+    using winbtn::Button;
+    const auto &p = ui_.pal();
+    static constexpr struct { Button b; const char *id, *icon, *name; } kinds[] = {
+        {Button::Minimize, "minimize", "remove", "Minimize"}, {Button::Maximize, "maximize", "crop_square", "Maximize"}, {Button::Close, "close", "close", "Close"}};
+    const winbtn::Layout now = theme_.windowButtons;
+    section("buttons", "Window buttons", x, y, w);
+
+    // A window's titlebar, its buttons to be dragged along it and from one end to the other.
+    constexpr float prevH = 128.f, rowH = 64.f;
+    const auto [btnW, step] = kit::windowButtonPlaces(ui_.style());
+    const float top = y;
+    card({x, y, w, prevH + rowH + 2 * 64.f});
+    {
+        const float ww = std::min(440.f, w - 48.f);
+        const Box area{x, y, w, prevH}, win{x + (w - ww) / 2, y + 30.f, ww, prevH - 30.f + 24.f};
+        Ui::Scope clip(ui_, area);
+        rect(ui_, win, 14.f, p.windowBody, 1.f, fade(p.colorOnSurface, .14f));
+        {
+            Ui::Scope head(ui_, {win.x + 1, win.y + 1, win.w - 2, kit::kBarH});
+            rect(ui_, {win.x + 1, win.y + 1, win.w - 2, win.h}, 13.f, kit::barMaterial(ui_, true, 1));
+        }
+        fill(ui_, {win.x + 1, win.y + kit::kBarH, win.w - 2, win.h - kit::kBarH}, 0, p.windowBody);
+        fill(ui_, {win.x + 1, win.y + kit::kBarH, win.w - 2, 1}, 0, kit::barSeam(ui_, .6f));
+        label(ui_, "Window", {win.x, win.y, win.w, kit::kBarH}, type::titleSmall, p.colorOnSurfaceVariant, Align::Center);
+
+        const float cy = win.y + kit::kBarH / 2;
+        // Where the one in the hand would go: by the middles of those that stay.
+        winBtnDraft_.reset();
+        std::optional<Button> held;
+        for (const auto &k : kinds)
+            if (ui_.dragging(std::string("win/btn/") + k.id)) held = k.b;
+        const float px = ui_.pointer().fX;
+        winbtn::Layout shown = now;
+        if (held) {
+            shown.remove(*held);
+            const bool left = px < win.cx();
+            const auto &side = left ? shown.left : shown.right;
+            const float x0 = left ? win.x + kit::kWindowButtonEdge : win.right() - kit::kWindowButtonEdge - step * float(side.size()) + step - btnW;
+            size_t at = 0;
+            while (at < side.size() && px > x0 + step * float(at) + btnW / 2) ++at;
+            shown.place(*held, left, at);
+            winBtnDraft_ = shown;
+        }
+        const auto draw = [&](Button b, float at) {
+            const auto &k = kinds[int(b)];
+            const std::string id = std::string("win/btn/") + k.id;
+            const bool inHand = held == b;
+            const float rest = ui_.ease(id + "#x", at, "standard", true);
+            if (inHand) ui_.snap(id + "#x", std::clamp(px - btnW / 2, win.x + 4, win.right() - 4 - btnW));
+            const Box round{inHand ? std::clamp(px - btnW / 2, win.x + 4, win.right() - 4 - btnW) : rest, cy - btnW / 2,
+                            btnW, btnW};
+            const bool hov = ui_.hit(id, {round.cx() - step / 2, win.y, step, kit::kBarH}, 0, kClick | kDrag);
+            if (inHand) fill(ui_, {round.cx() - 14, round.cy() - 14, 28, 28}, 14, fade(p.primary, .35f));
+            kit::windowButton(ui_, b, round.cx(), round.cy(), false, true, 1, inHand ? 1.f : hov ? .5f : 0.f);
+            if (ui_.access()) ui_.describe(id, round, {.role = kit::Role::Button, .name = k.name});
+        };
+        for (const bool left : {true, false}) {
+            const auto &side = left ? shown.left : shown.right;
+            float at = left ? win.x + kit::kWindowButtonEdge : win.right() - kit::kWindowButtonEdge - step * float(side.size()) + step - btnW;
+            for (const Button b : side) {
+                if (held != b) draw(b, at);
+                at += step;
+            }
+        }
+        if (held) draw(*held, 0);
+        y += prevH;
+    }
+    drawDivider(ui_, x, y, w);
+    {
+        const std::vector<Segment> sides = {{"left", "Left", "", ""}, {"right", "Right", "", ""}};
+        const float sw = segmentedWidth(ui_, sides, 16.f);
+        const bool both = !now.left.empty() && !now.right.empty();
+        label(ui_, "Side", {x + 16.f, y + 12.f, w - sw - 44.f, 20.f}, type::titleSmall, p.colorOnSurface);
+        label(ui_, both ? "Some at each end; pick one for all" : "Or drag the buttons above into any order",
+              {x + 16.f, y + 32.f, w - sw - 44.f, 18.f}, type::bodySmall, p.colorOnSurfaceVariant);
+        segmented(ui_, "win/btnside", x + w - 16.f - sw, y + 14.f, sides, both ? "" : now.left.empty() ? "right" : "left", true, 16.f);
+        y += rowH;
+    }
+    for (const bool maximize : {false, true}) {
+        drawDivider(ui_, x, y, w);
+        drawWinSwitch(ui_, maximize ? "win/btnshow/maximize" : "win/btnshow/minimize", maximize ? "Maximize button" : "Minimize button",
+                      maximize ? "Without it: a double click on the titlebar" : "Without it: the app's icon in the bar", maximize ? "crop_square" : "remove",
+                      now.has(maximize ? Button::Maximize : Button::Minimize), true, x, y, w);
+    }
+    y = top + prevH + rowH + 2 * 64.f + 8.f;
+    label(ui_, "Apps that draw their own titlebar are told too, through GNOME's and KDE's settings.", {x + 4.f, y, w - 8.f, 18.f}, type::bodySmall, p.colorOnSurfaceVariant);
+    y += 18.f + 16.f;
+}
+
 void App::windows(float x, float &y, float w) {
     const auto &p = ui_.pal();
 
@@ -287,6 +408,8 @@ void App::windows(float x, float &y, float w) {
         }
         y += 16.f;
     }
+
+    windowButtonsCard(x, y, w);
 
     // ── Section 2: Edge bloom (a Light / Dark tab switches the system theme for a preview) ──
     section("bloom", "Edge bloom", x, y, w);

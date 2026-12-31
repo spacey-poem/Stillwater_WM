@@ -39,7 +39,7 @@ so="$(realpath "${1:-$here/build/plugin/stillwater/libstillwater-interface.so}")
 core="$(realpath "${CORE:-$here/target/release/stillwater-core}")"
 split="${SPLIT_DIR:-$here/build/split}"
 lock="${LOCK:-$here/build/tools/lock/stillwater-lock}"
-lockview="${LOCK_VIEW:-$here/build/tools/lock-view/stillwater-lock-view}"
+lockview="${LOCK_VIEW:-$here/target/release/stillwater-lock-view}"
 if [ -z "${PART:-}" ]; then
     export STAGE="$(realpath "${STAGE:-$here/build/stage}")"
     parts="${ONLY:-people login faults switch back looks page typing again places enough restart crash vain often$([ ! -x "$STAGE/usr/local/bin/stillwater-person" ] || echo " session")}"
@@ -167,7 +167,7 @@ helped() { grep -cE "$1" helper.log; }
 
 helper() {
     env PATH="$run/bin:$PATH" PERSON_PATH="$run/bin:$PATH" PERSON_LANG=C.UTF-8 PERSON_XDG_DATA_DIRS=/usr/share PERSON_DBUS_SYSTEM_BUS_ADDRESS=unix:path=/nonexistent \
-        PERSON_STILLWATER_LOCK_VIEW="$lockview" PERSON_STILLWATER_LOCK_VIEW_READ="$here:$run/as.so" PERSON_STILLWATER_STATE_DIR="$run/machine-state" PERSON_MYSHELL_NO_IDLE=1 PERSON_LD_PRELOAD="$run/as.so" PERSON_TEST_PEERS=1 \
+        PERSON_STILLWATER_LOCK_VIEW="$lockview" PERSON_STILLWATER_LOCK_THEMES="$here/crates/lock-view/themes" PERSON_STILLWATER_STATE_DIR="$run/machine-state" PERSON_MYSHELL_NO_IDLE=1 PERSON_LD_PRELOAD="$run/as.so" PERSON_TEST_PEERS=1 \
         PERSON_MYSHELL_LOCK_BIN="$lock" PERSON_STILLWATER_LOCK_TEST_PASSWORD=abc \
         PERSON___GL_SHADER_DISK_CACHE_PATH="$run/shader-cache" PERSON_MESA_SHADER_CACHE_DIR="$run/shader-cache" \
         python3 -I "$here/scripts/probe/display_helper.py" "$run" "$run/helper.sock" "$split/stillwater-person" "$me=$uid" "$two=$uid2" >>helper.out 2>&1 &
@@ -181,7 +181,7 @@ begin() {
         LD_PRELOAD="$run/as.so" MYSHELL_TEST_USER_SWITCH=1 MYSHELL_TEST_UID=990 STILLWATER_DISPLAY=1 \
         MYSHELL_CORE_INPUT_ALLOW="$here/build/tools/autocorrect/myshell-autocorrect:$here/build/probe/input_grab_probe" \
         MYSHELL_USER_SWITCH_SOCKET="$run/helper.sock" MYSHELL_LOCK_BIN="$lock" STILLWATER_DISPLAY_DIR="$run/display" \
-        STILLWATER_LOCK_VIEW="$lockview" STILLWATER_LOCK_VIEW_READ="$here:$run/as.so" \
+        STILLWATER_LOCK_VIEW="$lockview" STILLWATER_LOCK_THEMES="$here/crates/lock-view/themes" \
         STILLWATER_INTERFACE="$so" STILLWATER_INTERFACE_HOST="$split/stillwater-interface" STILLWATER_INTERFACE_AGAIN_MS=300 \
         "$core" --headless --plugin "$run/relay.so" >core.log 2>&1 &
     corePid=$!
@@ -418,18 +418,17 @@ switch)
     abc; into "$me"; soon "and their password does" 12 'shows "$me"'
     ;;
 back)
-    # Back at one's own lock, a plugin's (Backlit clock), after it had things to draw that nobody saw.
-    cfg="$run/home-$me/.config"; mkdir -p "$cfg"/{stillwater,MyShell} "home-$me/.local/share/stillwater/plugins"
-    cp -r "$here/build/plugin-pkg/dev.stillwater.backlit" "home-$me/.local/share/stillwater/plugins/"
+    # Back at one's own lock (Backlit), after it had things to draw that nobody saw.
+    cfg="$run/home-$me/.config"; mkdir -p "$cfg"/{stillwater,MyShell}
     look() { printf '[Theme]\nlastDarkMode=true\nseedColor=%s\nseedFromWallpaper=false\n' "$1" >"$cfg/MyShell/new"; mv "$cfg/MyShell/new" "$cfg/MyShell/TelemetryService.conf"; }
     held() { t "$me" plugin polkit | grep -q "requests held"; }
     dots() { shot "$1-0"; key 30 48; sleep 0.8; shot "$1-1"; python3 -I -c 'import sys; from PIL import Image, ImageChops
 a, b = (Image.open(p).convert("L") for p in sys.argv[1:3]); sys.exit(sum(ImageChops.difference(a, b).histogram()[24:]) < 400)' "$1-0.png" "$1-1.png"; }
     look "#20ff20"; helper; begin
     must "the login screen is up" 40 'log "session locked"'
-    sleep 1; one; abc; into "$me"; soon "the desktop" 12 'shows "$me"'; until_ 8 't "$me" plugin pkg list | grep -q backlit'
-    t "$me" plugin skiabar on >/dev/null; t "$me" plugin pkg enable dev.stillwater.backlit >/dev/null
-    echo "screen=dev.stillwater.backlit/backlit" >"$cfg/stillwater/lock_screen.conf"; sleep 1.5
+    sleep 1; one; abc; into "$me"; soon "the desktop" 12 'shows "$me"'; sleep 1
+    t "$me" plugin skiabar on >/dev/null
+    echo "theme=backlit" >"$cfg/stillwater/lock_screen.conf"; sleep 1.5
     check "a request for a password is shown at once" '! held'
     wm "$me" 0.5 SWITCH_USER >/dev/null; soon "somebody else has the screen: it waits" 5 'held'
     sleep 1; key 28; soon "it is shown when they are back" 5 'shows "$me" && ! held'
@@ -448,7 +447,7 @@ a, b = (Image.open(p).convert("L") for p in sys.argv[1:3]); sys.exit(sum(ImageCh
     ;;
 looks)
     cfg="$run/home-$me/.config" kept="display/people/$uid"
-    mkdir -p "$cfg"/{stillwater,MyShell} "home-$me/.local/share/stillwater/plugins"
+    mkdir -p "$cfg"/{stillwater,MyShell} "home-$me/.local/share/stillwater/lock-themes"
     look() { printf '[Theme]\nlastDarkMode=true\nseedColor=%s\nseedFromWallpaper=false\n[Time]\nformat=12h\n[Secrets]\ntoken=hush\n' "$1" >"$cfg/MyShell/new"; mv "$cfg/MyShell/new" "$cfg/MyShell/TelemetryService.conf"; }
     # The colour of the glow above the horizon and the cards: which of red, green and blue leads there.
     hue() { python3 -I -c '
@@ -456,7 +455,7 @@ import sys; from PIL import Image
 im = Image.open(sys.argv[1]).convert("RGB"); w, h = im.size
 im = im.crop((w * 2 // 5, h * 41 // 100, w * 3 // 5, h * 49 // 100)).resize((96, 48)); s = [sum(p[i] for p in im.getdata()) for i in range(3)]
 print("rgb"[s.index(max(s))] if max(s) > 1.03 * sorted(s)[1] else "-")' "$1.png"; }
-    view() { pgrep -P "$(pgrep -P "$corePid" -f 'stillwater-lock --greeter' | head -1)" -f "stillwater-lock-view.*--confine"; }
+    view() { pgrep -P "$(pgrep -P "$corePid" -f 'stillwater-lock --greeter' | head -1)" -f "stillwater-lock-view --serve"; }
     look "#20ff20"
     helper; begin
     must "the login screen is up" 40 'log "session locked"'
@@ -472,23 +471,23 @@ print("rgb"[s.index(max(s))] if max(s) > 1.03 * sorted(s)[1] else "-")' "$1.png"
     other; sleep 0.6; shot looks-other; check "the next one's are the next one's" '[ "$(hue looks-other)" != r ]'
     key 1; sleep 0.8; key 102 28; soon "theirs is a desk" 5 'shows "$me"'; wm "$me" 0.5 SWITCH_USER >/dev/null; soon "and back" 5 'shows "the login screen"'
     sleep 1.2; shot looks-first; check "in their colours again" '[ "$(hue looks-first)" = r ]'
-    # A lock screen of a package of theirs, from their home folder.
-    cp -r "$here/build/plugin-pkg/dev.stillwater.backlit" "home-$me/.local/share/stillwater/plugins/"
-    key 28; soon "back" 5 'shows "$me"'; until_ 8 't "$me" plugin pkg list | grep -q backlit'; t "$me" plugin pkg enable dev.stillwater.backlit >/dev/null
-    echo "screen=dev.stillwater.backlit/backlit" >"$cfg/stillwater/lock_screen.conf"
-    soon "its package goes along" 12 'grep -aq "screen=dev.stillwater.backlit/backlit" $kept && [ "$(stat -c %s $kept)" -gt 50000 ]'
+    # A theme of their own, from their home folder.
+    sed 's/"name": "Backlit[^"]*"/"name": "Mine own"/' "$here/crates/lock-view/themes/backlit.json" >"home-$me/.local/share/stillwater/lock-themes/mine.json"
+    key 28; soon "back" 5 'shows "$me"'
+    echo "theme=mine" >"$cfg/stillwater/lock_screen.conf"
+    soon "the theme itself goes along" 12 'grep -aq "Mine own" $kept'
     wm "$me" 0.5 QUIT_COMPOSITOR >/dev/null 2>&1; soon "signed out" 10 'status | grep -q "no one is in" && shows "the login screen"'
-    sleep 1.5; one; soon "their lock screen before they are in" 10 'view'; sleep 2.5; shot looks-plugin
+    sleep 1.5; shot looks-cards; one; soon "their lock screen before they are in" 10 'view'; sleep 1.5; shot looks-theme
     v="$(view)"
-    check "a picture of its own" '! cmp -s looks-plugin.png looks-first.png && ! log "lock screen is gone"'
+    check "a picture of its own" '! cmp -s looks-theme.png looks-first.png && ! log "drawing is gone"'
     check "shut off by the kernel" 'grep -q "^Seccomp:.2" /proc/$v/status && grep -q "^NoNewPrivs:.1" /proc/$v/status'
     check "with nothing of the core's to go by" '! tr "\\0" "\\n" </proc/$v/environ | grep -E "^(XDG_RUNTIME_DIR|WAYLAND_DISPLAY|DBUS_)"'
     key 48 48 28; sleep 1.2; shot looks-wrong; check "a wrong password: nobody" 'status | grep -q "no one is in"'; sleep 2
     abc; into "$me"; soon "the right one opens" 12 'shows "$me"'
     wm "$me" 0.5 QUIT_COMPOSITOR >/dev/null 2>&1; soon "out again" 10 'shows "the login screen"'
     sleep 1.5; one; soon "it is there once more" 10 'view'; sleep 1.5
-    kill -9 "$(view)"; soon "it ends: the built-in one, still theirs" 5 'log "lock screen is gone"'; sleep 1.2; shot looks-gone
-    check "in their colours too" '[ "$(hue looks-gone)" = r ]'
+    kill -9 "$(view)"; soon "it ends: a plain one" 5 'log "drawing is gone"'; sleep 0.4; shot looks-gone
+    soon "and it is started again" 5 'view'; sleep 1; shot looks-again; check "with their look" '! cmp -s looks-again.png looks-gone.png'
     # What isn't a look: as if there were none.
     head -c 3000 /dev/urandom >$kept; key 1; sleep 0.8; other; key 1; sleep 0.8; one; sleep 0.6; shot looks-noise
     check "noise in its place" '[ "$(hue looks-noise)" != r ] && pgrep -P $corePid -f "stillwater-lock --greeter"'
@@ -614,6 +613,8 @@ session)
     soon "nothing of theirs runs on" 10 '[ -z "$(theirs stillwater-settingsd)$(theirs stillwater-files-neo)$(theirs stillwater-person)$(theirs stillwater-autostart)" ]'
     ;;
 faults)
+    # A program the interface looks after, as settingsd is.
+    mkdir -p "home-$me/.config/stillwater"; echo "kept=exec sleep 173.25" >"home-$me/.config/stillwater/components.conf"
     begin
     must "without the helper: the login screen all the same" 40 'log "session locked"'
     soon "and it is said" 3 'log "no answer from myshell-userswitchd"'
@@ -629,8 +630,14 @@ faults)
     check "the setup isn't run again" '[ "$(cat $me/setup.txt)" = begun ]'
     sleep 1; shot again; check "their window stays" '[ "$(green again)" -gt 15 ]'
     # A new relay: the person and their programs stay.
+    canvases() { t "$me" plugin status | sed -n 's/^canvases: \([0-9]*\).*/\1/p'; }
+    kept="$(pgrep -fx "sleep 173.25")"; drawn="$(canvases)"
+    check "what the interface looks after runs, once" '[ "$(echo "$kept" | grep -c .)" = 1 ]'
     two_="$(field pid)"; { cat "$split/librelay.so"; echo x; } >relay.new; mv relay.new relay.so
     soon "a new relay takes over" 25 "up && [ \"\$(field pid)\" != $two_ ]"
+    sleep 3; check "nothing of the old interface stays on screen" '[ -n "$drawn" ] && [ "$(canvases)" = "$drawn" ]'
+    echo "canvases: $drawn before, $(canvases) after"
+    check "what it looks after is the same one, not started again" '[ -n "$kept" ] && [ "$(pgrep -fx "sleep 173.25")" = "$kept" ]'
     check "the same person" 'status | grep -qx "display: $me signed in"'
     check "their session as it was" '[ "$(cat $me/setup.txt)" = begun ] && [ "$(helped PERSON)" = 2 ]'
     check "msg from their side" 't $me plugin status | grep -q "^interface: up"'
@@ -646,6 +653,7 @@ faults)
     one; abc; into "$me"
     soon "in again" 12 '[ "$(grep -ac "display: the desktop after" core.log)" = 2 ]'
     kill -TERM $corePid; soon "the core ends: their process does" 12 '! pgrep -f "^$split/stillwater-person $run/setup.sh"'
+    pkill -fx "sleep 173.25"  # (theirs, left by the killed ones)
     ;;
 again)
     qt_() { find /usr/lib* -name "libQt6$1.so.6" 2>/dev/null | head -1; }

@@ -174,26 +174,9 @@ static void testClasses() {
     CHECK(!el.classChanged(pConn));
 }
 
-// Lock screens (docs/plugins.md): always confined, whatever they ask, and nothing else in the package.
-static void testLockScreens() {
-    auto pkg = [](const std::string &rest) {
-        Package p;
-        CHECK(parseManifest(R"({"id": "dev.example.lock", "contributes": {"lockScreens": [{"id": "clock", "title": "Clock"}, {"id": "clock"}]}, )" + rest + "}", p.manifest, p.error));
-        return p;
-    };
-    Package p = pkg(R"("parts": {"lock": "lock.wasm"})");
-    CHECK(p.manifest.lockScreens.size() == 1 && p.manifest.warnings.size() == 1 && confined(p));
-    p = pkg(R"("parts": {"lock": "lock.wasm"}, "permissions": ["desktop.read", "media.read", "system.read", "system.control", "apps.read", "apps.control"])");
-    CHECK(confined(p));
-    for (const char *exit : {"notify", "launch", "files", "net", "media", "mounts"}) {
-        p = pkg("\"parts\": {\"lock\": \"lock.wasm\"}, \"permissions\": [\"" + std::string(exit) + "\"]");
-        CHECK(classConflict(p.manifest).find(exit) != std::string::npos && !confined(p));
-    }
-    for (const char *part : {"app", "files", "ime", "settings", "shell"}) {
-        p = pkg("\"parts\": {\"lock\": \"lock.wasm\", \"" + std::string(part) + "\": \"x.wasm\"}");
-        CHECK(!classConflict(p.manifest).empty() && !confined(p));
-    }
-    // WASM IME packages are likewise confined and cannot hold exits or other code parts.
+// Input methods are always confined, and nothing else is in the package. Lock screens are no plugins any more.
+static void testInputMethods() {
+    // WASM IME packages are confined and cannot hold exits or other code parts.
     {
         auto imePkg = [](const std::string &rest) {
             Package ip;
@@ -232,17 +215,6 @@ static void testLockScreens() {
     Manifest m;
     std::string err;
     CHECK(!parseManifest(R"({"id": "dev.example.lock", "parts": {"lock": "lock.wasm"}})", m, err));
-    CHECK(!parseManifest(R"({"id": "dev.example.lock", "contributes": {"lockScreens": [{"id": "clock"}]}})", m, err));
-    // What it may ask of the system, and with what.
-    CHECK(lockActionAllowed(0, "submit") && lockActionAllowed(0, "reveal") && !lockActionAllowed(0, "suspend"));
-    CHECK(lockActionAllowed(PermSystemControl, "restart") && lockActionAllowed(PermSystemControl, "switch-user") && !lockActionAllowed(0, "switch-user") && !lockActionAllowed(PermSystemControl, "next") && lockActionAllowed(PermSystemControl | PermMediaRead, "next"));
-    CHECK(lockActionAllowed(PermWmRead | PermAppsControl, "close-all") && !lockActionAllowed(PermWmRead, "close-app") && lockActionAllowed(PermWmRead, "unlock"));
-    for (const char *no : {"", "launch", "wifi", "volume", "settings", "open-url", "UNLOCK"}) CHECK(!lockActionAllowed(~0u, no));
-    // The choice.
-    CHECK(lockChoice() == LockChoice{});
-    CHECK(setLockChoice({"dev.example.lock", "clock"}) && (lockChoice() == LockChoice{"dev.example.lock", "clock"}));
-    CHECK(!setLockChoice({"../x", "clock"}) && lockChoice().screen == "clock");
-    CHECK(setLockChoice({}) && lockChoice() == LockChoice{} && setLockChoice({}));
 }
 
 // Feeds: the kinds a manifest may list, and what a weather snapshot must hold.
@@ -347,6 +319,51 @@ static void testApps() {
     CHECK(!parseManifest(R"({"id": "dev.example.pad", "parts": {"app": "app.wasm"},
         "contributes": {"apps": [{"id": "pad", "windows": [{"id": "main"}]}], "barWidgets": [{"id": "w"}]}})", m3, err));
     CHECK(err.find("parts.shell") != std::string::npos);  // a drawn button still needs shell.wasm
+}
+
+// The styles a package brings: only .json files under its assets/, and a bar may name one of them.
+// Whose work is in it and under what (credits), and a bar's icons for the apps.
+static void testCredits() {
+    Manifest m;
+    std::string err;
+    const auto with = [&](const std::string &rest) { return m = Manifest(), parseManifest(R"({"id": "dev.example.c", "parts": {"shell": "shell.wasm"}, )" + rest + "}", m, err); };
+    CHECK(with(R"("license": {"name": "MIT", "url": "https://example.org/mit"}, "credits": [{"what": "App icons", "author": "A. Drawer",
+        "license": {"name": "GPL-3.0", "url": "https://example.org/gpl"}, "source": "https://example.org/icons"}, {"author": "nobody"}, {"what": "X", "source": "file:///etc/passwd"}])"));
+    CHECK(m.license == "MIT" && m.licenseUrl == "https://example.org/mit");
+    CHECK(!m.credits.empty() && m.credits[0].what == "App icons" && m.credits[0].license == "GPL-3.0" && m.credits[0].source == "https://example.org/icons");
+    for (const auto &c : m.credits) CHECK(!c.what.empty() && (c.source.empty() || c.source.rfind("https://", 0) == 0) && (c.licenseUrl.empty() || c.licenseUrl.rfind("https://", 0) == 0));
+    const auto bar = [&](const std::string &icons) {
+        CHECK(with(R"("contributes": {"barStyles": [{"id": "a", "sealed": {"appIcons": )" + icons + R"(}}], "settings": {"title": "S", "groups": []}})"));
+        return m.barStyles.size() == 1 ? m.barStyles[0].hints.appIcons : "no bar";
+    };
+    CHECK(bar(R"("assets/icons/apps.json")") == "assets/icons/apps.json");
+    CHECK(bar(R"("/etc/apps.json")").empty() && bar("7").empty() && !m.warnings.empty());
+    CHECK(bar(R"({"file": "assets/a.json", "setting": "no-such"})") == "assets/a.json" && m.barStyles[0].hints.appIconsSetting.empty() && !m.warnings.empty());
+}
+
+static void testStyles(const fs::path &root) {
+    Manifest m;
+    std::string err;
+    CHECK(parseManifest(R"({"id": "dev.example.looks", "name": "Looks", "contributes": {"styles": [
+        {"id": "a", "file": "assets/styles/a.json"}, {"id": "a", "file": "assets/b.json"}, {"id": "up", "file": "assets/../manifest.json"},
+        {"id": "out", "file": "/etc/passwd"}, {"id": "pic", "file": "assets/x.png"}, {"id": "gone", "file": "assets/gone.json"},
+        {"id": "link", "file": "assets/link.json"}, {"id": "big", "file": "assets/big.json"}]}})", m, err));
+    CHECK(m.styles.size() == 4 && m.warnings.size() == 4 && m.style("a") && m.style("a")->title == "Looks" && !m.style("up"));
+    const fs::path dir = root / "looks";
+    fs::create_directories(dir / "assets/styles");
+    std::ofstream(dir / "assets/styles/a.json") << "{}";
+    std::ofstream(root / "secret.json") << "secret";
+    std::ofstream(dir / "assets/big.json") << std::string(kMaxStyleBytes + 1, ' ');
+    fs::create_symlink(root / "secret.json", dir / "assets/link.json");
+    CHECK(styleText(dir, *m.style("a"), err) == "{}");
+    for (const char *id : {"gone", "link", "big"}) {
+        err.clear();
+        CHECK(styleText(dir, *m.style(id), err).empty() && !err.empty());
+    }
+    Manifest bar;
+    CHECK(parseManifest(R"({"id": "dev.example.bar", "parts": {"shell": "shell.wasm"}, "contributes": {"styles": [{"id": "a", "file": "assets/a.json"}],
+        "barStyles": [{"id": "x", "style": "a"}, {"id": "y", "style": "b"}]}})", bar, err));
+    CHECK(bar.barStyles[0].style == "a" && bar.barStyles[1].style.empty() && bar.warnings.size() == 1);
 }
 
 // A sealed bar's hints (clamped, unknown indicator: dot) and a package's icon pictures
@@ -897,6 +914,26 @@ static void testLanguages(const fs::path &root) {
     CHECK(m.inputSource("fr-azerty").second == &ld->inputs[0]);
     CHECK(m.warnings.size() == 1);  // "../bad.ttf"
 
+    // A spatial engine: it hears every app, so it has no way out and nothing beside it but its page.
+    {
+        auto pack = [](const std::string &parts, const std::string &rest = "") {
+            return R"({"id": "dev.example.sound", "parts": {"spatial": "spatial.wasm")" + parts + R"(}, "contributes": {"spatial": {"settingsPage": "main"}})" + rest + "}";
+        };
+        Package s;
+        CHECK(parseManifest(pack(R"(, "settings": "settings.wasm")"), s.manifest, s.error));
+        CHECK(hasSpatial(s.manifest) && s.manifest.spatialPage == "main" && s.manifest.warnings.empty());
+        CHECK(classConflict(s.manifest).empty() && confined(s) && packageClass(s.manifest) == "confined");
+        CHECK(!parseManifest(R"({"id": "dev.example.sound", "parts": {"spatial": "../x.wasm"}})", s.manifest, s.error));
+        for (const char *more : {R"("app": "app.wasm")", R"("shell": "shell.wasm")", R"("files": "f.wasm")", R"("ime": "i.wasm")", R"("corrector": "c.wasm")"}) {
+            CHECK(parseManifest(pack(std::string(", ") + more), s.manifest, s.error));
+            CHECK(!classConflict(s.manifest).empty());
+        }
+        for (const char *perm : {"net", "notify", "desktop.read"}) {
+            CHECK(parseManifest(pack("", std::string(R"(, "permissions": [")") + perm + "\"]"), s.manifest, s.error));
+            CHECK(!classConflict(s.manifest).empty());
+        }
+    }
+
     // A corrector: its part, told the sentence only if it asks, confined, and nothing beside it.
     {
         auto pack = [](const std::string &ac, const std::string &rest) {
@@ -1218,15 +1255,17 @@ int main() {
     testManifest();
     testPreview();
     testClasses();
-    testLockScreens();
+    testInputMethods();
     testFeeds();
     testApps();
     testBackground();
     testFiles(root);
+    testStyles(root);
     testSealedBar(root);
     testNet(root);
     testImages(root);
     testFileActions(root);
+    testCredits();
     testLanguages(root);
     testDownloads(root);
     testSigned(root);

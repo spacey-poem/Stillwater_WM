@@ -5,6 +5,7 @@
 
 pub mod blur;
 pub mod cover;
+mod turn;
 pub mod drawstats;
 pub mod elements;
 pub mod gputime;
@@ -15,6 +16,7 @@ pub mod windows_damage;
 pub mod blur_trace;
 mod compose;
 mod shadow_cache;
+mod stack;
 
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
@@ -98,6 +100,11 @@ struct Slot {
     /// the cached glass (`glass_room`), and its capture.
     backdrop_room: FxTexture,
     room: Option<blur::LiveBlur>,
+    /// One of a stack of windows: what is below it, blurred, and its shadow (stack.rs).
+    stack: Option<stack::StackPicture>,
+    /// Set when this slot crops the workspace's shared top-of-stack picture (`Fx::top_stacks`).
+    stack_ws: Option<usize>,
+    patch: FxTexture,
     /// Which blurs the glass shows, and how far it is on its way to others.
     glass_mix: Option<GlassMix>,
     live: Option<blur::LiveBlur>,
@@ -131,6 +138,9 @@ impl Default for Slot {
             backdrop_motion: FxTexture::default().in_bucket(B::Glass),
             backdrop_room: FxTexture::default().in_bucket(B::Glass),
             room: None,
+            stack: None,
+            stack_ws: None,
+            patch: FxTexture::default().in_bucket(B::Shadow),
             glass_mix: None,
             live: None,
             baked_bloom: None,
@@ -192,6 +202,8 @@ enum Glass {
     Far,
     /// What's really underneath, blurred this frame.
     Live,
+    /// A window of a stack: the desktop and the windows below it (stack.rs).
+    Stack,
 }
 
 enum Item {
@@ -208,6 +220,9 @@ enum Item {
         edge: Vec<Uniform<'static>>,
         /// High above the windows: reads the window picture (the slidebox).
         far: bool,
+        /// Its tone, and how much of the session's blur (under 1: its own of all that is under it, the desktop too).
+        tone: [f32; 4],
+        blur: f32,
     },
     /// Edge bloom for a `Glass::Live` item, resolved after `LiveBlur::update`
     /// so transmission samples what is actually behind the glass.
@@ -308,6 +323,12 @@ pub struct Fx {
     tex_pool: blur::TexturePool,
     /// 1x1 dummy texture bound when baking reflection-only bloom.
     dummy_tex: Option<GlesTexture>,
+    /// The shadows of windows lying over one another (stack.rs).
+    patches: stack::Patches,
+    /// Shared pre-blurred picture of all resting windows per floating workspace,
+    /// cropped by elements animating or floating above the stack (stack.rs).
+    top_stacks: HashMap<usize, stack::StackPicture>,
+    top_stacks_used: HashSet<usize>,
     /// Reusable uniform buffer across frames to avoid per-element Vec allocations.
     uniform_scratch: Vec<Uniform<'static>>,
     /// Per-(output, primary) cached scene and precomputed GlassLooks, so
@@ -318,6 +339,10 @@ pub struct Fx {
     /// front are the cursor's: a frame where only the pointer moved swaps
     /// those and reuses the rest (`FrameInput::cursor_only`).
     last_frame: HashMap<String, (Vec<OutputElement>, usize)>,
+    /// A finger held long enough (touch.rs): the ring round it, global logical.
+    pub touch_ring: Option<Point<f64, Logical>>,
+    /// A monitor that is being turned (turn.rs).
+    turn: Option<turn::Turn>,
     /// Shared half-res composite of DesktopPicture + WindowPicture (+ fixed,
     /// + motion) for `slidebox && far` live blooms, by (desktop, in flight):
     /// (tex, combo_serial, out_size, drawn_rects).
@@ -424,9 +449,14 @@ impl Fx {
             gains: HashMap::new(),
             tex_pool: blur::TexturePool::default(),
             dummy_tex: None,
+            patches: stack::Patches::default(),
+            top_stacks: HashMap::new(),
+            top_stacks_used: HashSet::new(),
             uniform_scratch: Vec::with_capacity(48),
             scene_cache: HashMap::new(),
             last_frame: HashMap::new(),
+            touch_ring: None,
+            turn: None,
             far_bloom_shared: HashMap::new(),
             covers: HashMap::new(),
             misses: Vec::new(),
@@ -585,6 +615,9 @@ impl Fx {
                 if let Some(r) = &mut slot.room {
                     r.recycle(tex_pool);
                 }
+                if let Some(s) = &mut slot.stack {
+                    s.recycle(tex_pool);
+                }
                 if let Some(c) = &mut slot.compose {
                     c.recycle(tex_pool);
                 }
@@ -597,6 +630,14 @@ impl Fx {
         let slots = &self.slots;
         self.slot_owner.retain(|k, _| slots.contains_key(k));
         self.used = used;
+        let top_used = std::mem::take(&mut self.top_stacks_used);
+        self.top_stacks.retain(|ws, s| {
+            let keep = top_used.contains(ws);
+            if !keep {
+                s.recycle(tex_pool);
+            }
+            keep
+        });
     }
 }
 
@@ -815,8 +856,10 @@ struct GlassLook {
     rect: [f32; 4],
     radius: f32,
     alpha: f32,
-    /// Height above the desktop.
+    /// Height above the desktop, for its shadow (0: it casts none).
     z: f32,
+    /// Its height, shadow or not.
+    at: f32,
     zoom: f32,
     glass: Glass,
     /// What its shadow falls on besides the desktop, highest first.
@@ -851,6 +894,8 @@ struct GlassLook {
     extent: Option<[f32; 4]>,
     /// The node's own bloom (strength, reach px) over the global look.
     bloom: Option<(f32, f32)>,
+    /// The node's own glass over the session's.
+    own: Option<scene::NodeGlass>,
     /// On the desktop plane (samples wallpaper blur rather than the full desktop blur).
     desktop: bool,
     /// At the bars' height (`Fx::ui_z`): its live glass crops the window picture.
@@ -875,6 +920,7 @@ impl GlassLook {
             radius,
             alpha,
             z,
+            at: z,
             zoom,
             glass,
             receivers: Vec::new(),
@@ -890,6 +936,7 @@ impl GlassLook {
             cuts: Vec::new(),
             extent: None,
             bloom: None,
+            own: None,
             desktop: false,
             far: false,
             ui: false,
@@ -965,9 +1012,11 @@ fn gather_relations(
     want_shadow: bool,
     want_rim: bool,
     want_fused: bool,
+    stacks: &stack::Stacks,
     g: &mut GlassLook,
 ) {
     let e = &scene[i];
+    let stack = stacks.at(e.rect);
     let shadow_m = if want_shadow { shadow_margin(cfg, e.z, e.zoom) } else { 0.0 };
     let shadow_area = [brect[0] - shadow_m, brect[1] - shadow_m, brect[2] + 2.0 * shadow_m, brect[3] + 2.0 * shadow_m];
     let vis = if want_shadow { scene::intersect(shadow_area, wm_screen) } else { None };
@@ -1008,6 +1057,8 @@ fn gather_relations(
             && !s.desktop
             && s.alpha > 0.5
             && s.z >= e.z - scene::PEER_Z_EPS
+            // (Over a window of the same stack its glass shows the shadow, blurred: stack.rs.)
+            && !(stack.holds(e.z) && stack.holds(s.z))
             && (below || !(s.alpha >= 0.999 && s.fill.is_some_and(|f| f[3] >= 0.999)))
         {
             let body = match s.what {
@@ -1026,7 +1077,10 @@ fn gather_relations(
             }
         }
 
-        if want_rim && s.alpha > 0.004 {
+        // Another window of a stack lies over or under it: nothing is joined to it, though edges
+        // happen to be in line.
+        let other = (s.z - e.z).abs() >= stack::SAME && stack.holds(e.z) && stack.holds(s.z);
+        if want_rim && !other && s.alpha > 0.004 {
             if let Some(o) = s.outline.filter(|o| o.cut) {
                 if let Some(join) = o.join {
                     let b = s.box_rect();
@@ -1037,7 +1091,7 @@ fn gather_relations(
             }
         }
 
-        if want_fused && s.alpha >= 0.5 {
+        if want_fused && !other && s.alpha >= 0.5 {
             let b = s.box_rect();
             let side = side_against(brect, b);
             if side != 0.0 {
@@ -1061,10 +1115,15 @@ fn gather_relations(
         visit(&scene[j], false);
     }
 
-    if recv_found.len() > MAX_RECEIVERS {
+    // A plain box over a stack tells more of them apart (stack_shadow).
+    let most = if stack.on() && e.outline.is_none() && e.edge.is_none() && e.content_clip.is_none() { stack::MAX_STACK_RECEIVERS } else { MAX_RECEIVERS };
+    if stack.on() {
+        recv_found = stack::merge_parts(recv_found);
+    }
+    if recv_found.len() > most {
         let mut idx: Vec<usize> = (0..recv_found.len()).collect();
         idx.sort_by(|&a, &b| recv_found[b].0.total_cmp(&recv_found[a].0));
-        idx.truncate(MAX_RECEIVERS);
+        idx.truncate(most);
         idx.sort_unstable();
         g.receivers = idx.into_iter().map(|k| recv_found[k].1).collect();
     } else {
@@ -1235,6 +1294,11 @@ struct Ctx<'a> {
     /// The windows layer's items that are fixed to the screen (unmoved by
     /// a slide): kept out of the camera's picture, in `Fx::fixed`.
     fixed: HashSet<usize>,
+    /// The windows' heights, and where in `items` the one being drawn starts (stack.rs).
+    stacks: stack::Stacks,
+    window_z: f32,
+    stack_from: usize,
+    stack_top_from: usize,
     /// The items in flight over the bars (after `ui_start`, at a height below theirs).
     motion: HashSet<usize>,
     /// The windows layer's items the bars' glass is not to see (they have a
@@ -1307,6 +1371,9 @@ impl Ctx<'_> {
 
     fn shadow(&mut self, g: &GlassLook) {
         if !self.wm.effects.shadows || g.alpha <= 0.01 {
+            return;
+        }
+        if self.stack_shadow(g) {
             return;
         }
         let Some(program) = self.fx.shaders.as_ref().map(|s| if g.outline.is_some() { s.shaped.shadow.clone() } else { s.shadow.clone() }) else { return };
@@ -1484,7 +1551,17 @@ impl Ctx<'_> {
         if !self.wm.effects.blur || g.glass == Glass::None || g.opaque || alpha <= 0.01 {
             return;
         }
+        if self.own_blur(g) < 1.0 {
+            // One picture with the desktop in it, blurred its own way.
+            self.fx.glass_mix(g.key, g.far, g.glass == Glass::Live, false);
+            return self.glass_from(g, Glass::Live, alpha);
+        }
         self.glass_room(g, alpha);
+        if g.glass == Glass::Stack && self.stack_update(g) {
+            // One picture with the desktop in it.
+            self.fx.glass_mix(g.key, false, false, self.wm.effects.animations);
+            return self.glass_from(g, Glass::Stack, alpha);
+        }
         // The desktop picture at its depth, near for windows, far above them,
         // is always there; what else is under a live glass goes over it (the
         // slidebox). As the item changes height or material each fades.
@@ -1501,6 +1578,26 @@ impl Ctx<'_> {
         if live > 0.0 {
             self.glass_from(g, Glass::Live, alpha * live);
         }
+    }
+
+    /// How much of the session's blur `g` has: all of it (1) but for a node that asked for less (node_glass), isn't
+    /// large, and isn't zoomed out with the desktop.
+    fn own_blur(&self, g: &GlassLook) -> f32 {
+        let Some(b) = g.own.map(|o| o.blur).filter(|b| *b < 0.99) else { return 1.0 };
+        let (out, r) = (self.out_size, phys_rect(g.extent.unwrap_or(g.rect), self.scale).size);
+        if self.desktop_zoomed() || r.w as i64 * r.h as i64 * 2 > out.w as i64 * out.h as i64 { 1.0 } else { b }
+    }
+
+    /// `g`'s lens: band and bend (logical px), curve, colour split.
+    fn lens_of(&self, g: &GlassLook) -> [f32; 4] {
+        let lc = &self.fx.lens_cfg;
+        g.own.and_then(|o| o.lens).unwrap_or([lc.band, lc.bend, lc.curve, if lc.rgb_split { 1.0 } else { 0.0 }])
+    }
+
+    /// `g`'s `tone`.
+    fn tone_of(&self, g: &GlassLook) -> [f32; 4] {
+        let t = self.fx.tone_uniforms();
+        g.own.map_or(t, |o| [t[0] * o.brightness, t[1], t[2] * o.saturation, t[3]])
     }
 
     /// Zoomed out under the plugin's overview: the blur of the room the
@@ -1536,7 +1633,7 @@ impl Ctx<'_> {
             .collect();
         let serial = self.fx.serial + 1;
         let (passes, radius_px) = (self.fx.blur_cfg.passes, self.fx.blur_cfg.radius);
-        let tone = self.fx.tone_uniforms();
+        let tone = self.tone_of(g);
         let noise = self.fx.blur_cfg.noise;
         let extent = g.extent.map(|e| phys_rect(e, self.scale));
         let trace = blur_trace::scope("glass room", || self.key_name(g.key));
@@ -1606,13 +1703,15 @@ impl Ctx<'_> {
                     return;
                 }
                 let (edge, _) = self.edge_uniforms(g, (rect.loc.x as f32, rect.loc.y as f32));
-                self.items.push(Item::Live { key: g.key, rect, radius, alpha, shape, extent, edge, far: g.ui });
+                let blur = self.own_blur(g);
+                self.items.push(Item::Live { key: g.key, rect, radius, alpha, shape, extent, edge, far: g.ui && blur >= 1.0, tone: self.tone_of(g), blur });
             }
-            Glass::Cached | Glass::Far => {
-                let tone = self.fx.tone_uniforms();
+            Glass::Cached | Glass::Far | Glass::Stack => {
+                let tone = self.tone_of(g);
                 let noise = self.fx.blur_cfg.noise;
                 let far = source == Glass::Far;
-                let Some((tex, serial, pic_opaque)) = self.fx.picture(g.desktop, far) else { return };
+                let below = if source == Glass::Stack { self.stack_crop(g.key, rect, false) } else { None };
+                let Some((tex, serial, pic_opaque)) = below.as_ref().map(|b| (b.tex.clone(), b.serial, b.opaque)).or_else(|| self.fx.picture(g.desktop, far)) else { return };
                 let Some(program) = self.fx.shaders.as_ref().map(|s| if shape.is_some() { s.shaped.glass.clone() } else { s.glass.clone() }) else { return };
                 let ts = tex.size();
                 let fx_ = ts.w as f64 / self.out_size.w.max(1) as f64;
@@ -1620,8 +1719,15 @@ impl Ctx<'_> {
                 // Zoomed out under the plugin's overview the picture (made at
                 // rest) is where the shrunken desktop is: the crop is read
                 // back through the camera, and fades at the picture's edge.
-                let (pic, edge) = self.desktop_crop(rect);
-                let src = Rectangle::<f64, Buffer>::new((pic[0] * fx_, pic[1] * fy_).into(), (pic[2] * fx_, pic[3] * fy_).into());
+                let (src, edge) = match &below {
+                    Some(b) => (b.src, [0.0, 0.0]),
+                    None => {
+                        let (pic, edge) = self.desktop_crop(rect);
+                        (Rectangle::<f64, Buffer>::new((pic[0] * fx_, pic[1] * fy_).into(), (pic[2] * fx_, pic[3] * fy_).into()), edge)
+                    }
+                };
+                let lens = self.lens_of(g);
+                let lens = (lens[0].max(lens[1]) * self.scale as f32).ceil() as i32 + 2;
                 let (edge_u, cast_reach) = self.edge_uniforms(g, (rect.loc.x as f32, rect.loc.y as f32));
                 self.u_buf.clear();
                 self.u_buf.extend([
@@ -1659,7 +1765,11 @@ impl Ctx<'_> {
                 let slot = self.fx.slot(g.key);
                 let el = if far { &mut slot.backdrop_far } else { &mut slot.backdrop };
                 el.set_opaque_part(opaque_part);
-                el.update_hinted(&tex, serial, src, rect, alpha, Some(&program), &self.u_buf, false, cast_hints!(cast_reach));
+                // Something below moved on: only what its blur reaches is drawn again.
+                let changed = below.as_ref().and_then(|b| b.changed);
+                if !changed.is_some_and(|c| el.patch_contents(&tex, serial, src, rect, alpha, &program, &self.u_buf, c, lens)) {
+                    el.update_hinted(&tex, serial, src, rect, alpha, Some(&program), &self.u_buf, false, cast_hints!(cast_reach));
+                }
                 let e = el.clone();
                 self.push(e);
             }
@@ -1731,12 +1841,12 @@ impl Ctx<'_> {
     }
 
     /// The rim's light and tint (`light`, `rim_tint`).
-    fn rim_light_uniforms(&self, _g: &GlassLook) -> [Uniform<'static>; 2] {
+    fn rim_light_uniforms(&self, g: &GlassLook) -> [Uniform<'static>; 2] {
         // One rim for every glass, focused or not (a window's ring in the
         // accent read as a solid border the popouts and bar don't have).
         let rc = &self.fx.rim_cfg;
         let tint = [1.0, 1.0, 1.0, rc.lift];
-        [Uniform::new("light", [rc.specular, rc.shininess, rc.back_light, 0.0]), Uniform::new("rim_tint", tint)]
+        [Uniform::new("light", [(rc.specular * g.own.map_or(1.0, |o| o.light)).min(1.0), rc.shininess, rc.back_light, 0.0]), Uniform::new("rim_tint", tint)]
     }
 
     /// The glass's edge for the glass program of an element at `origin`
@@ -1744,12 +1854,12 @@ impl Ctx<'_> {
     /// its own edge), the light and the casters; and the casters' reach.
     fn edge_uniforms(&self, g: &GlassLook, origin: (f32, f32)) -> (Vec<Uniform<'static>>, f32) {
         let k = g.zoom.max(0.3) * self.scale as f32;
-        let lc = &self.fx.lens_cfg;
+        let [band, bend, curve, split] = self.lens_of(g);
         let on = g.rim && g.ring_px > 0.0;
-        let lens = if on { [lc.band * k, lc.bend * k, lc.curve, g.ring_px * k] } else { [0.0; 4] };
+        let lens = if on { [band * k, bend * k, curve, g.ring_px * k] } else { [0.0; 4] };
         let (mut uniforms, reach) = self.caster_uniforms(g, origin);
         uniforms.push(Uniform::new("lens", lens));
-        uniforms.push(Uniform::new("lens_split", if on && lc.rgb_split { 1.0f32 } else { 0.0f32 }));
+        uniforms.push(Uniform::new("lens_split", if on { split } else { 0.0f32 }));
         uniforms.extend(self.rim_light_uniforms(g));
         (uniforms, reach)
     }
@@ -1811,7 +1921,15 @@ fn bloom_subpixel_shift(baked: &[Uniform<'_>], now: &[Uniform<'_>], max_shift: f
         // Opaque, or with the blur off: the reflection alone.
         let transmits = self.wm.effects.blur && g.glass != Glass::None && !g.opaque;
         let use_live = transmits && g.glass == Glass::Live;
-        let pic_info = if !transmits || use_live {
+        // (Its picture is up to date: the glass was drawn before.)
+        let below = if transmits && g.glass == Glass::Stack && self.fx.slots.get(&g.key).is_some_and(|s| s.stack.is_some() || s.stack_ws.is_some()) {
+            let area = logical_area(edge_reach(g.outline.map_or(g.rect, |o| o.bounds(g.rect)), g.edge.as_deref()), bloom_px * g.zoom.max(0.3) + 1.0)
+                .to_physical_precise_round(self.scale);
+            self.stack_crop(g.key, area, true)
+        } else {
+            None
+        };
+        let pic_info = if !transmits || use_live || below.is_some() {
             None
         } else {
             let Some((tex, serial, _)) = self.fx.picture(g.desktop, g.far) else { return trace.outcome("no picture") };
@@ -1831,6 +1949,9 @@ fn bloom_subpixel_shift(baked: &[Uniform<'_>], now: &[Uniform<'_>], max_shift: f
             let src = Rectangle::<f64, Buffer>::new((pic[0] * fx_, pic[1] * fy_).into(), (pic[2] * fx_, pic[3] * fy_).into());
             let xf = crop_xform(src, ts);
             (Some(tex), serial, src, xf)
+        } else if let Some(b) = below {
+            let xf = crop_xform(b.src, b.tex.size());
+            (Some(b.tex), b.serial, b.src, xf)
         } else {
             (None, 0, Rectangle::default(), [1.0, 1.0, 0.0, 0.0])
         };
@@ -1848,10 +1969,10 @@ fn bloom_subpixel_shift(baked: &[Uniform<'_>], now: &[Uniform<'_>], max_shift: f
             Uniform::new("bloom", [bloom_strength, reach_px, lambda, floor]),
             Uniform::new("glow", [t.bloom_back, if transmits { 1.0 } else { 0.0 }, t.bloom_reflect, if t.bloom_all_sides { 1.0 } else { 0.0 }]),
             // The ring it spreads: the glass's tone and lens (edge_uniforms).
-            Uniform::new("tone", self.fx.tone_uniforms()),
+            Uniform::new("tone", self.tone_of(g)),
             Uniform::new("lens", {
-                let (lc, k) = (&self.fx.lens_cfg, zoom * s);
-                if g.ring_px > 0.0 { [lc.band * k, lc.bend * k, lc.curve, g.ring_px * k] } else { [0.0; 4] }
+                let ([band, bend, curve, _], k) = (self.lens_of(g), zoom * s);
+                if g.ring_px > 0.0 { [band * k, bend * k, curve, g.ring_px * k] } else { [0.0; 4] }
             }),
             Uniform::new("lum", bloom_knee()),
         ];
@@ -1873,7 +1994,7 @@ fn bloom_subpixel_shift(baked: &[Uniform<'_>], now: &[Uniform<'_>], max_shift: f
             self.items.push(Item::LiveBloom {
                 key: g.key,
                 desktop: g.desktop,
-                far: g.ui,
+                far: g.ui && self.own_blur(g) >= 1.0,
                 area,
                 alpha,
                 program,
@@ -2383,6 +2504,7 @@ fn bloom_subpixel_shift(baked: &[Uniform<'_>], now: &[Uniform<'_>], max_shift: f
             Material::None => Glass::None,
             Material::Desktop => Glass::Cached,
             Material::Live => Glass::Live,
+            Material::Stack => Glass::Stack,
         };
         let looks = if let Some(cached) = self.cached_looks.as_ref().and_then(|v| v.get(i)).filter(|l| !l.is_empty()) {
             cached.clone()
@@ -2392,7 +2514,7 @@ fn bloom_subpixel_shift(baked: &[Uniform<'_>], now: &[Uniform<'_>], max_shift: f
             let mut looks = Vec::with_capacity(bodies.len());
             let sc = self.scale as f32;
             let (sw, sh) = (self.out_size.w as f32 / sc, self.out_size.h as f32 / sc);
-            let wm_screen = [0.0, 0.0, self.wm.output.size.w as f32, self.wm.output.size.h as f32];
+            let wm_screen = [0.0, 0.0, sw, sh];
             for (k, &(brect, bradius)) in bodies.iter().enumerate() {
                 let bkey = if k == 0 { key } else { key ^ ((k as u64) << 48) };
                 let mut g = GlassLook::new(bkey, brect, bradius, e.alpha, e.z, e.zoom, glass);
@@ -2411,6 +2533,7 @@ fn bloom_subpixel_shift(baked: &[Uniform<'_>], now: &[Uniform<'_>], max_shift: f
                 g.fx_alpha = e.fx_alpha;
                 g.rim = e.rim;
                 g.bloom = e.bloom;
+                g.own = e.glass;
                 if !multi && g.outline.is_none() {
                     g.boxes = e.glass_boxes.clone();
                 }
@@ -2438,6 +2561,7 @@ fn bloom_subpixel_shift(baked: &[Uniform<'_>], now: &[Uniform<'_>], max_shift: f
                     e.shadow,
                     e.rim,
                     e.zoom >= 0.999,
+                    &self.stacks,
                     &mut g,
                 );
                 if e.shadow && multi {
@@ -2472,7 +2596,8 @@ fn bloom_subpixel_shift(baked: &[Uniform<'_>], now: &[Uniform<'_>], max_shift: f
         let e = &scene[i];
         let m = shadow_margin(&self.fx.shadow_cfg, e.z, e.zoom);
         let area = [rect[0] - m, rect[1] - m, rect[2] + 2.0 * m, rect[3] + 2.0 * m];
-        let screen = [0.0, 0.0, self.wm.output.size.w as f32, self.wm.output.size.h as f32];
+        let sc = self.scale as f32;
+        let screen = [0.0, 0.0, self.out_size.w as f32 / sc, self.out_size.h as f32 / sc];
         scene::receivers(scene, i, area, screen, MAX_RECEIVERS)
     }
 
@@ -2493,6 +2618,8 @@ fn bloom_subpixel_shift(baked: &[Uniform<'_>], now: &[Uniform<'_>], max_shift: f
             return self.redacted_box(key, intersect(b, r), br, e.alpha);
         }
         match n.kind {
+            // (A clear one, a catcher of presses or only a shadow's box, shades nothing.)
+            NODE_RECT if n.color[3] <= 0.0 => {}
             NODE_RECT => {
                 let Some(program) = self.fx.shaders.as_ref().map(|s| s.rounded_rect.clone()) else { return out };
                 let area = logical_area(r, 0.0);
@@ -2913,7 +3040,8 @@ fn bloom_subpixel_shift(baked: &[Uniform<'_>], now: &[Uniform<'_>], max_shift: f
         let out = Rectangle::from_size(self.out_size);
         let ts = wall.texture.size();
         let placed = self.desktop_zoomed().then(|| {
-            let r = self.wm.to_camera([0.0, 0.0, self.wm.output.size.w as f32, self.wm.output.size.h as f32]);
+            let ((ox, oy), sc) = (self.wm.origin(), self.scale as f32);
+            let r = self.wm.to_camera([-ox, -oy, self.out_size.w as f32 / sc, self.out_size.h as f32 / sc]);
             let rest = [src.size.w / self.out_size.w.max(1) as f64, src.size.h / self.out_size.h.max(1) as f64];
             place_texture(r, r, src, ts, self.scale, rest)
         });
@@ -2958,8 +3086,9 @@ fn bloom_subpixel_shift(baked: &[Uniform<'_>], now: &[Uniform<'_>], max_shift: f
         let s = self.scale as f32;
         let r = [area.loc.x as f32 / s, area.loc.y as f32 / s, area.size.w as f32 / s, area.size.h as f32 / s];
         let p = self.wm.from_camera(r);
+        let p = [p[0] + self.wm.origin().0, p[1] + self.wm.origin().1, p[2], p[3]];
         let reach = self.fx.blur_cfg.radius * (1u32 << self.fx.blur_cfg.passes.min(6)) as f32;
-        let (w, h) = (self.wm.output.size.w.max(1) as f32, self.wm.output.size.h.max(1) as f32);
+        let (w, h) = ((self.out_size.w as f32 / s).max(1.0), (self.out_size.h as f32 / s).max(1.0));
         // The reach on screen, as a blur of the shrunken desktop's edge would
         // spread: in the picture (1 / zoom bigger) it's wider.
         let k = if r[2] > 0.0 { (p[2] / r[2]).max(1.0) } else { 1.0 };
@@ -3097,6 +3226,33 @@ fn bloom_subpixel_shift(baked: &[Uniform<'_>], now: &[Uniform<'_>], max_shift: f
             }
             self.bloom(&g);
         }
+    }
+
+    /// The ring round a held finger, wide enough to be seen beside it.
+    fn touch_ring(&mut self, geo: Rectangle<i32, Logical>) {
+        let Some(at) = self.fx.touch_ring.filter(|p| geo.to_f64().contains(*p)) else { return };
+        let Some(program) = self.fx.shaders.as_ref().map(|s| s.outline.clone()) else { return };
+        const R: f32 = 38.0;
+        let (x, y) = ((at.x - geo.loc.x as f64) as f32, (at.y - geo.loc.y as f64) as f32);
+        let r = [x - R, y - R, 2.0 * R, 2.0 * R];
+        let area = logical_area(r, 2.0);
+        let [bx, px] = box_uniforms(r, area, self.scale);
+        let slot = self.fx.slot(1 << 49);
+        slot.tint.update(
+            &program,
+            area,
+            1.0,
+            &[
+                Uniform::new("ring_c", [1.0, 1.0, 1.0, 1.0]),
+                Uniform::new("halo_c", [0.0, 0.0, 0.0, 0.45]),
+                Uniform::new("fill_c", [0.16, 0.16, 0.16, 0.16]),
+                Uniform::new("geom", [R, 3.0, 1.5]),
+                bx,
+                px,
+            ],
+        );
+        let e = slot.tint.clone();
+        self.push(e);
     }
 
     /// A tile drag's outlines: what a drop would do.
@@ -3325,6 +3481,8 @@ fn bloom_subpixel_shift(baked: &[Uniform<'_>], now: &[Uniform<'_>], max_shift: f
             extent: Option<Rectangle<i32, Physical>>,
             edge: Vec<Uniform<'static>>,
             far: bool,
+            tone: [f32; 4],
+            blur: f32,
         }
 
         let live_items: Vec<LiveItem> = self
@@ -3332,7 +3490,7 @@ fn bloom_subpixel_shift(baked: &[Uniform<'_>], now: &[Uniform<'_>], max_shift: f
             .iter()
             .enumerate()
             .filter_map(|(idx, it)| match it {
-                Item::Live { key, rect, radius, alpha, shape, extent, edge, far } => Some(LiveItem {
+                Item::Live { key, rect, radius, alpha, shape, extent, edge, far, tone, blur } => Some(LiveItem {
                     idx,
                     key: *key,
                     rect: *rect,
@@ -3342,6 +3500,8 @@ fn bloom_subpixel_shift(baked: &[Uniform<'_>], now: &[Uniform<'_>], max_shift: f
                     extent: *extent,
                     edge: edge.clone(),
                     far: *far,
+                    tone: *tone,
+                    blur: *blur,
                 }),
                 _ => None,
             })
@@ -3377,7 +3537,8 @@ fn bloom_subpixel_shift(baked: &[Uniform<'_>], now: &[Uniform<'_>], max_shift: f
                         && b.loc.x <= a.loc.x + a.size.w + pad
                         && a.loc.y - pad <= b.loc.y + b.size.h
                         && b.loc.y <= a.loc.y + a.size.h + pad;
-                    if touches {
+                    // (One with a blur of its own shares it with nobody.)
+                    if touches && live_items[i].blur >= 1.0 && live_items[j].blur >= 1.0 {
                         let pi = find(&mut parent, i);
                         let pj = find(&mut parent, j);
                         if pi != pj {
@@ -3408,6 +3569,8 @@ fn bloom_subpixel_shift(baked: &[Uniform<'_>], now: &[Uniform<'_>], max_shift: f
                     .collect();
                 let wall_id = self.fx.wall_elements.get(&self.fx.cur_output).map(|e| e.id().clone());
                 let desktop_els = &self.fx.desktop_elements;
+                // Its own blur is of the desktop too: nothing else is drawn under it.
+                let own = live_items[members[0]].blur;
                 // Zoomed out, the live part is what's above the desktop: the
                 // desktop range (the plugin's backdrop nodes, under the
                 // wallpaper, too) is drawn under the glass already, by its
@@ -3417,16 +3580,14 @@ fn bloom_subpixel_shift(baked: &[Uniform<'_>], now: &[Uniform<'_>], max_shift: f
                     .iter()
                     .filter_map(|it| match it {
                         Item::El(e) if !fading_backdrop_ids.contains(e.id())
-                            && Some(e.id()) != wall_id.as_ref()
-                            && !desktop_els.contains(e.id()) => Some(e),
+                            && (own < 1.0 || (Some(e.id()) != wall_id.as_ref() && !desktop_els.contains(e.id()))) => Some(e),
                         _ => None,
                     })
                     .collect();
 
                 let serial = self.fx.serial + 1;
                 let passes = self.fx.blur_cfg.passes;
-                let radius_px = self.fx.blur_cfg.radius;
-                let tone = self.fx.tone_uniforms();
+                let radius_px = self.fx.blur_cfg.radius * own;
                 let noise = self.fx.blur_cfg.noise;
                 let scale = self.scale;
                 let out_size = self.out_size;
@@ -3502,7 +3663,7 @@ fn bloom_subpixel_shift(baked: &[Uniform<'_>], now: &[Uniform<'_>], max_shift: f
                             Uniform::new("geo_size", [it.rect.size.w as f32, it.rect.size.h as f32]),
                             Uniform::new("radius", it.radius),
                             Uniform::new("xform", crop_xform(src, ts)),
-                            Uniform::new("tone", tone),
+                            Uniform::new("tone", it.tone),
                             Uniform::new("noise", noise),
                             Uniform::new("edge", [0.0f32, 0.0]),
                         ];
@@ -3657,14 +3818,18 @@ fn bloom_subpixel_shift(baked: &[Uniform<'_>], now: &[Uniform<'_>], max_shift: f
                 }
             }
             self.fx.effects_time += t0.elapsed();
-            let tone = self.fx.tone_uniforms();
             let noise = self.fx.blur_cfg.noise;
-            let reach = (self.fx.lens_cfg.band.max(self.fx.lens_cfg.bend) * self.scale as f32).ceil() as i32 + 2;
             // Each glass's fixed layer and what flies over it, put in right
             // above its crop once every glass is placed (inserting moves the items after it).
             let mut over: Vec<(usize, OutputElement)> = Vec::new();
             for it in &far_items {
                 self.fx.used.insert(it.key);
+                // How far a change under it shows: its lens's.
+                let reach = it.edge.iter().find_map(|u| match (&*u.name, &u.value) {
+                    ("lens", UniformValue::_4f(band, bend, ..)) => Some(band.max(*bend)),
+                    _ => None,
+                });
+                let reach = reach.unwrap_or(0.0).ceil() as i32 + 2;
                 let element = result.and_then(|_| {
                     let (tex, tex_serial, src) = self.fx.windows.crop(it.rect, origin)?;
                     let ts = tex.size();
@@ -3673,7 +3838,7 @@ fn bloom_subpixel_shift(baked: &[Uniform<'_>], now: &[Uniform<'_>], max_shift: f
                         Uniform::new("geo_size", [it.rect.size.w as f32, it.rect.size.h as f32]),
                         Uniform::new("radius", it.radius),
                         Uniform::new("xform", crop_xform(src, ts)),
-                        Uniform::new("tone", tone),
+                        Uniform::new("tone", it.tone),
                         Uniform::new("noise", noise),
                         Uniform::new("edge", [0.0f32, 0.0]),
                     ];
@@ -4213,6 +4378,8 @@ pub fn compose(renderer: &mut GlesRenderer, fx: &mut Fx, wm: &Wm, cursors: &mut 
         std::mem::swap(&mut fx.desktop, &mut dp);
         fx.extra_pictures.insert(String::new(), (wp, dp));
     }
+    let window_z = scene::z_of(&fx.shadow_cfg, level::WINDOW);
+    let stacks = stack::Stacks::of(&scene, wm, window_z);
     let mut ctx = Ctx {
         renderer,
         fx,
@@ -4231,6 +4398,10 @@ pub fn compose(renderer: &mut GlesRenderer, fx: &mut Fx, wm: &Wm, cursors: &mut 
         desktop_end: None,
         ui_start: None,
         fixed: HashSet::new(),
+        stacks,
+        window_z,
+        stack_from: 0,
+        stack_top_from: 0,
         motion: HashSet::new(),
         unseen: HashSet::new(),
         stand_ins: Vec::new(),
@@ -4283,6 +4454,7 @@ pub fn compose(renderer: &mut GlesRenderer, fx: &mut Fx, wm: &Wm, cursors: &mut 
     if input.primary && !wm.lock_hides_desktop() && covering.is_none() {
         ctx.update_desktop();
         ctx.desktop_end = Some(ctx.items.len());
+        ctx.stack_top_from = ctx.items.len();
         // A plugin's overview draws its own chrome (MS_TAKE_OVERVIEW).
         if wm.takeover & crate::plugin::abi::TAKE_OVERVIEW == 0 {
             ctx.overview_backdrop();
@@ -4291,13 +4463,21 @@ pub fn compose(renderer: &mut GlesRenderer, fx: &mut Fx, wm: &Wm, cursors: &mut 
     }
     let ui_z = ctx.fx.ui_z();
     let (mut over_from, mut over) = (0, Vec::new());
+    let mut stack_at = f32::NEG_INFINITY;
     for i in covering.unwrap_or(first_above)..scene.len() {
         if ctx.ui_start.is_none() && scene[i].z.max(scene[i].stack()) >= ui_z {
             ctx.ui_start = Some(ctx.items.len());
         }
         let first = ctx.items.len();
+        // A window's parts (its slab, bar and content) are at one height, one after the other.
+        if ctx.stacks.at(scene[i].rect).holds(scene[i].z) && !((scene[i].z - stack_at).abs() < stack::SAME) {
+            (stack_at, ctx.stack_from) = (scene[i].z, first);
+        }
         ctx.still = covering == Some(i);
         ctx.entry(&scene, i);
+        if ctx.ui_start.is_none() && scene[i].z <= ctx.window_z + stack::SAME {
+            ctx.stack_top_from = ctx.items.len();
+        }
         if std::mem::take(&mut ctx.still) {
             over_from = ctx.items.len();
         } else if covering.is_some() && ctx.items.len() > first {
@@ -4350,6 +4530,8 @@ pub fn compose(renderer: &mut GlesRenderer, fx: &mut Fx, wm: &Wm, cursors: &mut 
     }
     ctx.fx.set_cover(&input.output.name(), cover);
 
+    ctx.touch_ring(input.output_geo);
+
     // Cursor and drag icon on top.
     let cursor = cursor_elements(ctx.renderer, cursors, &input, scale);
     let n_cursor = cursor.len();
@@ -4394,14 +4576,15 @@ pub fn compose(renderer: &mut GlesRenderer, fx: &mut Fx, wm: &Wm, cursors: &mut 
     // backdrops (alpha 0, full-screen) cost three layers of fill under every
     // full-screen frame. Leaving it out damages its area once, as any
     // element going away does.
-    items
+    let els = items
         .into_iter()
         .rev()
         .filter_map(|i| match i {
             Item::El(e) if e.alpha() >= 0.5 / 255.0 => Some(e),
             Item::El(_) | Item::Live { .. } | Item::LiveBloom { .. } => None,
         })
-        .collect()
+        .collect();
+    fx.turned(renderer, input.output, out_size, els)
 }
 
 /// The frame a capture of this output gets while a window hidden from
@@ -4530,7 +4713,7 @@ fn cursor_elements(renderer: &mut GlesRenderer, cursors: &mut crate::cursor::Cur
 /// None: compose it in full (no kept frame, the scene changed, a drag icon
 /// or an overlay that draws per frame).
 fn cursor_frame(renderer: &mut GlesRenderer, fx: &mut Fx, wm: &Wm, cursors: &mut crate::cursor::Cursors, input: &FrameInput<'_>, scale: f64, out_size: Size<i32, Physical>) -> Option<Vec<OutputElement>> {
-    if input.dnd.is_some() || fx_boxes_on(fx) || fx.fading || fx.damage_overlay.on() {
+    if input.dnd.is_some() || fx.turning() || fx_boxes_on(fx) || fx.fading || fx.damage_overlay.on() {
         return None;
     }
     let name = input.output.name();
@@ -4742,13 +4925,29 @@ impl State {
 
 /// Renders a surface tree's geometry box into a new texture.
 pub fn snapshot(renderer: &mut GlesRenderer, surface: &WlSurface, geo: Rectangle<i32, Logical>, scale: f64) -> Option<GlesTexture> {
+    snapshot_of(renderer, surface, geo, scale, None)
+}
+
+/// The same with its open pop-ups on it, menus and tooltips: `geo` made larger by where they reach out of the window.
+pub fn snapshot_open(renderer: &mut GlesRenderer, surface: &WlSurface, geo: Rectangle<i32, Logical>, scale: f64) -> Option<(GlesTexture, Rectangle<i32, Logical>)> {
+    let area = PopupManager::popups_for_surface(surface).fold(geo, |a, (p, at)| a.merge(Rectangle::new(geo.loc + at, p.geometry().size)));
+    snapshot_of(renderer, surface, area, scale, Some(geo.loc)).map(|t| (t, area))
+}
+
+/// `popups`: where the window's geometry begins, which its pop-ups are placed by. None: without them.
+fn snapshot_of(renderer: &mut GlesRenderer, surface: &WlSurface, geo: Rectangle<i32, Logical>, scale: f64, popups: Option<Point<i32, Logical>>) -> Option<GlesTexture> {
     if geo.size.w <= 0 || geo.size.h <= 0 {
         return None;
     }
     let size = geo.size.to_f64().to_physical(scale).to_i32_round::<i32>();
     let loc = Point::<i32, Physical>::from((0, 0)) - geo.loc.to_physical_precise_round(scale);
-    let elems: Vec<WaylandSurfaceRenderElement<GlesRenderer>> =
-        render_elements_from_surface_tree(renderer, surface, loc, scale, 1.0, Kind::Unspecified);
+    // Front to back: later pop-ups (submenus) are above earlier ones.
+    let mut elems: Vec<WaylandSurfaceRenderElement<GlesRenderer>> = Vec::new();
+    for (popup, at) in popups.iter().flat_map(|_| PopupManager::popups_for_surface(surface)).collect::<Vec<_>>().into_iter().rev() {
+        let off: Point<i32, Physical> = (popups? + at - popup.geometry().loc).to_physical_precise_round(scale);
+        elems.extend(render_elements_from_surface_tree(renderer, popup.wl_surface(), loc + off, scale, 1.0, Kind::Unspecified));
+    }
+    elems.extend(render_elements_from_surface_tree(renderer, surface, loc, scale, 1.0, Kind::Unspecified));
     if elems.is_empty() || !blur::room_for(size.w, size.h) || !blur::time_for((size.w, size.h).into()) {
         return None;
     }

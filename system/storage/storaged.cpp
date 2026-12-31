@@ -24,14 +24,20 @@
 //   REKEY\n<old>\n<new>              the password changed (root: REKEY <uid>; the PAM module's chauthtok)
 //   LOCK                             closes every image of the asker's, forgets the key
 //   STATUS                           OK unset|locked|unlocked <images open>
-//   PASS app|files|interface         a pass for the asking process (below)
-//   CHECK-PASS <uid> <pid>\n<pass>   root and the network broker (system/net): OK app|files|interface, if it is that process's
+//   PASS app|files|interface|settings|agent   a pass for the asking process (below)
+//   CHECK-PASS <uid> <pid>\n<pass>   root and the network broker (system/net): OK and the role, if it is that process's
 //   OPEN <app id>\n<pass>\n<key>     the app's folder (made the first time), as a descriptor with "OK"
 //   KV-KEY <app id>\n<pass>\n<key>\n<confined|connected>   OK <64 hex chars> (256-bit KV key)
 //   CLOSE <app id>\n<pass>           unmounts it
 //   LIST\n<pass>                     OK <app id> ... (every image the asker has)
 //   FORGET-PUBLISHER <uid> <app id>  root: the next signed package of that id may have the space
 //   RESET-CLASS <uid> <app id>       root: wipes the app's image and clears its class pin so a new class may use the id
+//   SET-READ <name>\n<pass>          a sealed setting (settings.hpp): OK\n<text>, or NONE
+//   SET-WRITE|SET-ADD <name>\n<pass>\n<text>   in its place; or one more line
+//   SET-DROP <name>\n<pass>
+//   SET-LIST <prefix>\n<pass>        OK <name>=<size> ...
+//   EXE <pid>                        the asker's own process, one that can't be looked into (mode 711): OK <path>, only of Settings and the
+//                                    web agent. As good as the link in /proc is for the others, no better
 //
 // OPEN, CLOSE and LIST are for the system's own two programs, stillwater-app and Files. A process is
 // one of them when it has a pass: PASS is answered only to a connection made with the
@@ -46,6 +52,7 @@
 // same id signed by someone else, or by nobody, gets nothing. Files may open any.
 #include "../common/serve.hpp"
 #include "keystore.hpp"
+#include "settings.hpp"
 
 #include <algorithm>
 #include <cerrno>
@@ -435,7 +442,14 @@ struct Peer {
     pid_t pid = 0;
 };
 
-enum class Role { None, App, Files, Interface };  // Interface: keys for saved values only
+enum class Role { None, App, Files, Interface, Settings, Agent };  // Interface: keys for saved values, its settings. The last two: settings only
+constexpr const char *kRoles[] = {"", "app", "files", "interface", "settings", "agent"};  // as Role
+const char *nameOf(Role r) { return kRoles[int(r)]; }
+Role roleNamed(const std::string &n) {
+    for (int i = 1; i < int(std::size(kRoles)); ++i)
+        if (n == kRoles[i]) return Role(i);
+    return Role::None;
+}
 
 // The process's start time (clock ticks since boot, /proc/<pid>/stat field 22): with its pid, the
 // process itself. "" if it is gone. An exec keeps both.
@@ -486,13 +500,13 @@ bool mayAskPass(const Peer &peer) {
 }
 
 Role roleOf(const Peer &peer, const std::string &pass) {
-    if (cfg.anyClient) return pass == "app" ? Role::App : pass == "interface" ? Role::Interface : Role::Files;  // tests: the role by name
-    for (const char *role : {"app", "files", "interface"}) {
-        const std::string want = passFor(peer, role);
+    if (cfg.anyClient) return roleNamed(pass) == Role::None ? Role::Files : roleNamed(pass);  // tests: the role by name
+    for (int i = 1; i < int(std::size(kRoles)); ++i) {
+        const std::string want = passFor(peer, kRoles[i]);
         if (want.empty() || want.size() != pass.size()) continue;
         unsigned char diff = 0;
         for (size_t i = 0; i < want.size(); ++i) diff |= (unsigned char)(want[i] ^ pass[i]);
-        if (!diff) return *role == 'a' ? Role::App : *role == 'f' ? Role::Files : Role::Interface;
+        if (!diff) return Role(i);
     }
     return Role::None;
 }
@@ -552,7 +566,60 @@ bool sendReply(int fd, const std::string &line, int passFd = -1) {
     return ::sendmsg(fd, &mh, MSG_NOSIGNAL) == ssize_t(msg.size());
 }
 
-constexpr size_t kMaxRequest = 8192;
+constexpr size_t kMaxRequest = 8192, kMaxSetting = st::settings::kMostText + 1024;
+
+// Settings and the web agent, by the kernel's word: programs of the person's that nobody but root can look into.
+std::string exeFor(uint32_t uid, const std::string &arg) {
+    if (arg.empty() || arg.size() > 9 || arg.find_first_not_of("0123456789") != std::string::npos) return {};
+    std::string status;
+    if (!readAll("/proc/" + arg + "/status", status)) return {};
+    const size_t at = status.find("\nUid:\t");
+    if (at == std::string::npos || std::strtoul(status.c_str() + at + 6, nullptr, 10) != uid) return {};
+    char exe[PATH_MAX];
+    const ssize_t n = ::readlink(("/proc/" + arg + "/exe").c_str(), exe, sizeof exe);
+    const std::string is(exe, n > 0 ? size_t(n) : 0);
+    return is == STILLWATER_BINDIR "/stillwater-settings" || is == STILLWATER_BINDIR "/stillwater-web-agent" ? is : std::string();
+}
+
+// SET-...: what `role` may do with `name`.
+void settingRequest(int fd, Person &p, Role role, const std::string &verb, const std::string &name, const std::string &text) {
+    namespace ss = st::settings;
+    const bool all = verb == "SET-LIST";
+    const std::string one = all && !name.empty() && name.back() == '/' ? name + "x" : name;
+    const unsigned may = ss::isName(one) ? ss::may(nameOf(role), one) : 0;
+    const unsigned needs = verb == "SET-READ" ? ss::Read : verb == "SET-WRITE" ? ss::Write | ss::First : verb == "SET-ADD" ? ss::Add : verb == "SET-DROP" ? ss::Drop : ~0u;
+    if (!(may & needs)) return sendReply(fd, "ERR not for this program"), void();
+    if (!p.unlocked || !p.key) return sendReply(fd, "ERR locked: sign in with your password, or: stillwater-storage unlock"), void();
+    const std::string dir = userDir(p.uid) + "/settings";
+    if (!rootDir(dir, false)) return sendReply(fd, "ERR can't make " + dir), void();
+    const ss::Store store(dir, p.uid, *p.key);
+    std::string why;
+    if (verb == "SET-READ") {
+        if (!store.has(name)) return sendReply(fd, "NONE"), void();
+        std::string out;
+        if (why = store.read(name, out); why.empty()) {
+            std::string said = "OK\n" + out;
+            for (size_t off = 0; off < said.size();) {
+                const ssize_t n = ::send(fd, said.data() + off, said.size() - off, MSG_NOSIGNAL);
+                if (n <= 0) break;
+                off += size_t(n);
+            }
+            st::wipe(said), st::wipe(out);
+            return;
+        }
+    } else if (verb == "SET-LIST") {
+        std::string out = "OK";
+        for (const auto &[n, size] : store.list(name)) out += " " + n + "=" + std::to_string(size);
+        return sendReply(fd, out), void();
+    } else if (verb == "SET-WRITE") {
+        why = !(may & ss::Write) && store.has(name) ? "it is there already" : store.write(name, text);
+    } else if (verb == "SET-ADD") {
+        why = store.add(name, text);
+    } else {
+        why = store.drop(name) ? "" : "there is none";
+    }
+    sendReply(fd, why.empty() ? "OK" : "ERR " + why);
+}
 
 void handleRequest(int fd, std::string &req) {
     Peer peer;
@@ -560,13 +627,18 @@ void handleRequest(int fd, std::string &req) {
     socklen_t len = sizeof cred;
     if (::getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &cred, &len) != 0) return;
     peer.uid = cred.uid, peer.gid = cred.gid, peer.pid = cred.pid;
-    if (req.size() > kMaxRequest) return sendReply(fd, "ERR too long"), void();
+    const bool setting = req.compare(0, 4, "SET-") == 0;
+    if (req.size() > (setting ? kMaxSetting : kMaxRequest)) return sendReply(fd, "ERR too long"), void();
     std::vector<std::string> lines;
     for (size_t at = 0;;) {
         const size_t e = req.find('\n', at);
         lines.push_back(req.substr(at, e == std::string::npos ? std::string::npos : e - at));
         if (e == std::string::npos) break;
         at = e + 1;
+        if (setting && lines.size() == 2) {  // the rest is its text, as it is
+            lines.push_back(req.substr(at));
+            break;
+        }
     }
     st::wipe(req);
     struct WipeLines { std::vector<std::string> &l; ~WipeLines() { for (auto &s : l) st::wipe(s); } } wipeLines{lines};
@@ -621,7 +693,7 @@ void handleRequest(int fd, std::string &req) {
     }
     if (verb == "PASS") {
         if (!mayAskPass(peer)) return sendReply(fd, "ERR not allowed"), void();
-        if (arg != "app" && arg != "files" && arg != "interface") return sendReply(fd, "ERR bad role"), void();
+        if (roleNamed(arg) == Role::None) return sendReply(fd, "ERR bad role"), void();
         const std::string pass = passFor(peer, arg);
         return sendReply(fd, pass.empty() ? "ERR can't make a pass" : "OK " + pass), void();
     }
@@ -633,7 +705,7 @@ void handleRequest(int fd, std::string &req) {
         Peer asked;
         asked.uid = uint32_t(who), asked.pid = pid_t(pid);
         const Role role = roleOf(asked, line(1));
-        return sendReply(fd, role == Role::App ? "OK app" : role == Role::Files ? "OK files" : role == Role::Interface ? "OK interface" : "ERR no"), void();
+        return sendReply(fd, role == Role::None ? "ERR no" : std::string("OK ") + nameOf(role)), void();
     }
     if (verb == "FORGET-PUBLISHER" || verb == "RESET-CLASS") {
         if (!root) return sendReply(fd, "ERR not allowed"), void();
@@ -656,9 +728,16 @@ void handleRequest(int fd, std::string &req) {
         if (gone) logf("uid %lu: %s: publisher forgotten", who, id.c_str());
         return sendReply(fd, gone ? "OK" : "ERR no publisher is kept for it"), void();
     }
+    if (verb == "EXE") {
+        const std::string exe = exeFor(uid, arg);
+        return sendReply(fd, exe.empty() ? "ERR no" : "OK " + exe), void();
+    }
+    if (verb == "SET-READ" || verb == "SET-WRITE" || verb == "SET-ADD" || verb == "SET-DROP" || verb == "SET-LIST")
+        return settingRequest(fd, p, roleOf(peer, line(1)), verb, arg, line(2));
     if (verb == "OPEN" || verb == "LIST" || verb == "CLOSE" || verb == "KV-KEY") {
         const Role role = roleOf(peer, line(1));
         if (role == Role::None) return sendReply(fd, "ERR only the system's own apps may open app storage (if this is one, start it again)"), void();
+        if (role == Role::Settings || role == Role::Agent) return sendReply(fd, "ERR it has settings only"), void();
         // The interface runs plugins' shell parts, which save values but have no files.
         if (role == Role::Interface && verb != "KV-KEY") return sendReply(fd, "ERR the interface has no app's files"), void();
         const bool plugin = role == Role::App || role == Role::Interface;  // asks for a package: whose it is counts
@@ -803,7 +882,7 @@ int main(int argc, char **argv) {
     }
     logf("ready");
     serve::Limits limits;
-    limits.maxBytes = kMaxRequest;
+    limits.maxBytes = kMaxSetting;
     limits.untilEof = true;
     serve::loop(lfd, stopping, limits, [](uid_t) { return true; }, handleRequest, [] {});
     for (auto &[uid, p] : people) lock(p);  // shutdown: everything trimmed, unmounted, closed

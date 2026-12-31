@@ -7,6 +7,7 @@
 #include "shell_ui/base/hero.hpp"
 #include "ui/kit/icon.hpp"
 #include "ui/kit/paint.hpp"
+#include "ui/kit/state_glyph.hpp"
 #include "ui/skia_gpu.hpp"
 
 #include "include/core/SkCanvas.h"
@@ -90,7 +91,7 @@ bar::BarStyleSpec BarStyle::spec() const {
 }
 
 ui::BarView *BarStyle::create(const bar::BarStyleContext &ctx) {
-    if (!inst_.alive() || !inst_.error.empty()) return nullptr;
+    if (!wakeForBar(inst_)) return nullptr;
     return new WasmBarView(ctx, inst_, decl_, spec());
 }
 
@@ -101,7 +102,7 @@ WasmBarView::WasmBarView(const bar::BarStyleContext &ctx, Instance &inst, const 
     if (ctx.thickness > 0) spec_.thickness = std::clamp(ctx.thickness, spec.minThickness, spec.maxThickness);  // the person's height
     sealed_ = d.sealed || !inst.pkg.system;
     if (sealed_) {
-        icons_ = std::make_unique<ui::AppIcons>(ctx.host, ctx.iconPath);
+        icons_ = std::make_unique<ui::AppIcons>(ctx.host, ctx.gpu, ctx.iconPath);
         if (d.edge != "bottom" && !d.hints.layout)
             inst.log(1, "bar style " + d.id + ": a sealed bar is a bottom bar (its edge \"" + d.edge + "\" is ignored; \"layout\": true places it)");
         // Told where the pointer is (hover effects, magnification) only if it can't send it anywhere.
@@ -235,6 +236,7 @@ void WasmBarView::updateStrip() {
     const bool want = !model_.fullscreenActive || model_.held;
     if (want == stripShown_) return;
     stripShown_ = want;
+    stripAt_ = want ? host_.timeMs() : 0;
     host_.nodeSet(stripCanvas_, Node().rect(0, want ? 0 : -strip() - 8, rect().w, strip()).curve(MS_CURVE_DEFAULT));
     syncCatch();
 }
@@ -312,6 +314,23 @@ bool WasmBarView::atEdge() const {
     return e == Edge::Top ? py_ <= 1 : e == Edge::Bottom ? py_ >= model_.height - 2 : e == Edge::Left ? px_ <= 1 : px_ >= model_.width - 2;
 }
 
+uint32_t WasmBarView::touchEdge() const {
+    if (!canvas_ || !placed_ || !model_.catchInput || revealed_ || model_.fullscreenActive || !hides()) return 0;
+    const Edge e = edge();
+    return e == Edge::Top ? MS_SIDE_TOP : e == Edge::Bottom ? MS_SIDE_BOTTOM : e == Edge::Left ? MS_SIDE_LEFT : MS_SIDE_RIGHT;
+}
+
+void WasmBarView::touchDrag(uint32_t phase, float inward) {
+    constexpr float kFar = 24;
+    if (phase == MS_GESTURE_BEGIN) drawn_ = 0;
+    if (phase != MS_GESTURE_UPDATE) return;
+    const float was = drawn_;
+    drawn_ += inward;
+    if (was >= kFar || drawn_ < kFar) return;
+    pinned_ = true;
+    updateReveal();
+}
+
 void WasmBarView::dragSync() {
     const bool on = model_.floats && model_.dragging;
     uint64_t ws = model_.homeActive ? model_.homeUid : 0;
@@ -330,6 +349,7 @@ void WasmBarView::updateReveal() {
     if (liveUntil_ && host_.timeMs() >= liveUntil_) liveUntil_ = 0, applyMaterial();
     const bool hide = hides();
     bool want = !hide;
+    if (model_.fullscreenActive || !(model_.floats || covered())) pinned_ = false;
     dragSync();
     if (dragTired_ && dragEdge_ && !atEdge()) dragEdge_ = false;
     if (dragTired_ && !dragEdge_ && atEdge()) {  // asked for again: out for as long again
@@ -339,6 +359,7 @@ void WasmBarView::updateReveal() {
     }
     if (hide && dragTired_ && !model_.overview) want = false;
     else if (hide && model_.floats && model_.summoned && !model_.fullscreenActive) want = wasSummoned_ = true;
+    else if (hide && pinned_) want = true;
     else if (hide && !model_.fullscreenActive && px_ >= 0 && py_ >= 0 && px_ < model_.width && py_ < model_.height) {
         const ms_rect r = rect();
         const auto over = [&](const ms_rect &d, int by) {
@@ -367,6 +388,7 @@ void WasmBarView::reveal(bool on) {
     if (hideTimer_) host_.timerCancel(hideTimer_), hideTimer_ = 0;
     if (on == revealed_) return;
     revealed_ = on;
+    revealedAt_ = on ? host_.timeMs() : 0;
     liveUntil_ = on ? 0 : host_.timeMs() + 1500;
     applyMaterial();
     const ms_rect r = shownRect();
@@ -391,8 +413,21 @@ bool WasmBarView::timer(ms_handle t) {
     return true;
 }
 
+// Of a bar in two parts, the one its button is on. A dock that doesn't come out for its popouts but the start panel
+// (hides()): nothing to wait for.
+bool WasmBarView::out(const std::string &key) const {
+    if (!canvas_ || !placed_) return true;
+    const uint64_t now = host_.timeMs();
+    const Cell *c = strip() ? cellFor(key) : nullptr;
+    if (c && c->y < float(strip())) return !stripCanvas_ || (stripShown_ && now >= stripAt_ + ui::kRevealMs);
+    if ((model_.floats || strip()) && !revealed_ && !model_.startOpen) return true;
+    return revealed_ && now >= revealedAt_ + ui::kRevealMs;
+}
+
 bool WasmBarView::settled(ms_handle node) {
+    if (node && node == stripCanvas_) return stripAt_ = 0, true;
     if (!node || node != canvas_) return false;
+    if (revealed_) revealedAt_ = 0;
     if (liveUntil_ && !revealed_) liveUntil_ = 0, applyMaterial();
     return true;
 }
@@ -466,6 +501,7 @@ void WasmBarView::send(bool force) {
             if (inst_->seesDesktop())
                 for (const ui::BarGroup &g : model_.groups) put(flat, uint64_t(g.fixed * 2 + g.active));
             flat += '#';
+            put(flat, uint64_t(model_.arrange * 2 + model_.arrangeFixed));  // not told: a new picture is a new paint
             for (const Cell &c : cells_) {
                 put(flat, uint64_t(c.handle)), put(flat, uint64_t(c.kind)), put(flat, uint64_t(c.group)),
                     put(flat, uint64_t(c.pinned | (c.running << 1) | (c.focused << 2) | (c.minimized << 3)));
@@ -658,8 +694,9 @@ void WasmBarView::pointerEvent(uint32_t kind, float x, float y, uint32_t button,
 
 void WasmBarView::pointer(double x, double y) {
     px_ = x, py_ = y;
-    updateReveal();
     float lx = 0, ly = 0;
+    if (x > -9000) pinned_ = pinned_ && toBar(x, y, lx, ly) && ly >= float(strip());  // (that far out: a finger lifted)
+    updateReveal();
     const bool in = toBar(x, y, lx, ly);
     if (sealed_) {
         // The host's own targets; the plugin isn't told where the pointer is.
@@ -668,12 +705,14 @@ void WasmBarView::pointer(double x, double y) {
             else if (inside_) pointerEvent(SWR_POINTER_LEAVE, 0, 0);
         }
         inside_ = in;
+        if (in) hostUi_.pointerMove(lx, ly), ui_.pointerMove(lx, ly);
+        else hostUi_.pointerLeave(), ui_.pointerLeave();
         const Cell *c = in ? cellAt(lx, ly) : nullptr;
         const std::string h = c ? c->key : std::string();
         if (h != hovered_) {
             hovered_ = h;
             hostDirty_ = true;
-            if (drawsContent()) send(false);
+            if (drawsContent()) dirty_ = true, send(false);
             damage();
         }
         return;
@@ -698,7 +737,10 @@ void WasmBarView::pointer(double x, double y) {
 void WasmBarView::button(bool pressed) {
     if (sealed_) {  // the host runs its targets' clicks (hovered())
         pressed_ = pressed ? hovered_ : std::string();
-        if (drawsContent()) send(false);
+        if (pressed) hostUi_.press(kit::Ui::kLeftButton), ui_.press(kit::Ui::kLeftButton);
+        else hostUi_.release(kit::Ui::kLeftButton), ui_.release(kit::Ui::kLeftButton);
+        if (hovered_ == "previous" || hovered_ == "next") hostDirty_ = true, damage();
+        if (drawsContent()) dirty_ = true, send(false);
         return;
     }
     if (!inside_ || !surface_) return;
@@ -1099,6 +1141,12 @@ void WasmBarView::layoutSealed() {
             c.icon = pin, c.key = "pin:" + pin, c.pinned = true;
             add(std::move(c));
         }
+    // Full UI mode's button, before the desktop's.
+    if (model_.arrange) {
+        Cell c;
+        c.key = "arrange", c.arrange = true;
+        add(std::move(c));
+    }
     // Home, the desktop (workspace 0), after the idle pins as on the top bar: an app slot of no window, focused while it is up.
     if (layout()) {
         Cell c;
@@ -1521,6 +1569,7 @@ ms_frect boxWithin(const std::vector<swr_point> &o, float y0, float y1) {
 // The body the plugin gave the flight's shape: the core's own glass, lens, rim and shadow inside it, with the
 // window's picture (its canvas) between the glass and the edge's light, and under all else the plugin drew. (The plugin gives an outline and never sees what is behind it.)
 void WasmBarView::flightBody(Flying &fl) {
+    if (fl.body && fl.f.look) host_.nodeGlass(fl.body, fl.look ? &*fl.look : &fl.f.look->glass);
     if (fl.body) glassInside(fl.body, fl.outline, fl.f.radius, fl.f.glass, fl.bodyAlpha);
 }
 
@@ -1616,7 +1665,7 @@ void WasmBarView::flightPicture(SkCanvas *c, Flying &fl) {
 // The plugin's paint of this step. (`gpu`: a canvas on the GPU, for the window's picture.)
 void WasmBarView::flightRecord(SkCanvas *gpu, Flying &fl) {
     fl.due = false;
-    fl.over.reset(), fl.inside.reset(), fl.bent.clear();
+    fl.over.reset(), fl.inside.reset(), fl.bent.clear(), fl.look.reset();
     if (fl.square != glassFlights_) fl.square = glassFlights_, fl.fresh = true, fl.shows = nullptr;
     flightPicture(gpu, fl);
     if (!fl.picture || fl.failed || !surface_ || !inst_->alive()) return fl.outline.clear(), flightBody(fl);
@@ -1699,6 +1748,28 @@ bool readOutline(const uint8_t *in, size_t len, size_t at, float w, float h, flo
     return true;
 }
 }  // namespace
+
+// popout-look, flight-look: kept within what can still be read on and costs little.
+int32_t WasmBarView::lookOp(const uint8_t *in, size_t len) {
+    size_t at = 0;
+    uint32_t which = 0, has = 0;
+    float v[9];
+    if (!readAt(in, len, at, which) || !readAt(in, len, at, has)) return -1;
+    static constexpr float kLeast[9] = {0, 0, 1, 0, 0, 0.1f, 0.7f, 0, 0.3f}, kMost[9] = {40, 40, 8, 1, 4, 1, 1.3f, 2.5f, 1};
+    for (int i = 0; i < 9; ++i) {
+        if (!readAt(in, len, at, v[i]) || !std::isfinite(v[i])) return -1;
+        v[i] = std::clamp(v[i], kLeast[i], kMost[i]);
+    }
+    const ms_glass_look look{v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7]};
+    if (which == 0) {
+        popoutLook_.reset();
+        if (has) popoutLook_ = PopoutLook{look, v[8]};
+        return 0;
+    }
+    if (which != 1 || !has || painting_ != 4 || !flying_ || !flying_->f.look) return -1;  // (a card that isn't the bar's keeps its own)
+    flying_->look = look;
+    return 0;
+}
 
 int32_t WasmBarView::flightOp(uint32_t op, const uint8_t *in, size_t len, swr_out *out) {
     if (op == SWR_BAR_LAYOUT_FLIGHT_GLASS && painting_ == 0 && strip()) {
@@ -1822,6 +1893,7 @@ int32_t WasmBarView::layoutOp(uint32_t op, const uint8_t *in, size_t len, swr_ou
         swr_out_bytes(out, {reinterpret_cast<const uint8_t *>(&k), 4});
         return 0;
     }
+    if (op == SWR_BAR_LAYOUT_LOOK) return lookOp(in, len);
     if ((op >= SWR_BAR_LAYOUT_FLIGHT && op <= SWR_BAR_LAYOUT_FLIGHT_ICON) || op == SWR_BAR_LAYOUT_FLIGHT_GLASS) return flightOp(op, in, len, out);
     if (!layout()) return -1;  // only a bar that asked for it ("layout": true)
     switch (op) {
@@ -2039,6 +2111,12 @@ int32_t WasmBarView::drawSlot(const uint8_t *in, size_t len) {
             homeTile(*cv->ui, cx, cy, px);
             break;
         }
+        if (c->arrange) {
+            const SkRect mapped = cv->c->getTotalMatrix().mapRect(SkRect::MakeXYWH(cx - px / 2, cy - px / 2, px, px));
+            if (!model_.arrangeFixed) cv->ui->hit("arrange", {mapped.x(), mapped.y(), mapped.width(), mapped.height()});
+            arrangeTile(*cv->ui, cx, cy, px);
+            break;
+        }
         ui::AppIcons::Fx fx;
         fx.shadow = theme_.dark ? 0.45f : 0.25f;
         if (icons_ && !icons_->draw(*cv->ui, c->icon, SkRect::MakeXYWH(cx - px / 2, cy - px / 2, px, px), fx)) iconsWaiting_ = true;
@@ -2056,6 +2134,16 @@ int32_t WasmBarView::drawSlot(const uint8_t *in, size_t len) {
             drawTray(*cv->ui, *c, cx, cy, px, px, hasTint ? ink : kit::Palette::from(theme_).colorOnSurface);  // (its rect is the plugin's to say: no plate past it)
             break;
         }
+        if (c->status == "media-previous" || c->status == "media-next") {
+            const bool isPrev = c->status == "media-previous";
+            const SkRect mapped = cv->c->getTotalMatrix().mapRect(SkRect::MakeXYWH(cx - px / 2, cy - px / 2, px, px));
+            cv->ui->hit(c->key, {mapped.x(), mapped.y(), mapped.width(), mapped.height()});
+            const bool restart = isPrev && model_.media.positionAt(int64_t(host_.timeMs())) > 3000;
+            kit::drawStateGlyph(*cv->ui, c->key, {cx - px / 2, cy - px / 2, px, px},
+                                {isPrev ? kit::StateGlyph::Previous : kit::StateGlyph::Next, 0, restart ? "restart" : "", false, 0},
+                                kit::Palette::from(theme_).surfaceContainerLow, 1.f, &ink);
+            break;
+        }
         [[fallthrough]];
     case Cell::Shortcut:
     case Cell::Notify: kit::glyph(*cv->ui, c->icon, cx, cy, px, ink); break;
@@ -2068,6 +2156,16 @@ void WasmBarView::homeTile(kit::Ui &ui, float cx, float cy, float px) const {
     const kit::Palette P = kit::Palette::from(theme_);
     kit::fill(ui, {cx - px / 2, cy - px / 2, px, px}, px * 0.28f, P.secondaryContainer);
     kit::glyph(ui, "home", cx, cy, std::round(px * 0.62f), P.colorOnSecondaryContainer);
+}
+
+void WasmBarView::arrangeTile(kit::Ui &ui, float cx, float cy, float px) const {
+    const kit::Palette P = kit::Palette::from(theme_);
+    kit::fill(ui, {cx - px / 2, cy - px / 2, px, px}, px * 0.28f, P.surfaceContainerHighest);
+    const float g = std::round(px * 0.78f);
+    kit::drawStateGlyph(ui, "arrange", {cx - g / 2, cy - g / 2, g, g},
+                        {kit::StateGlyph::TileFloat, model_.arrange == ui::BarModel::Floating ? 100.f : 0.f,
+                         kit::tileFloatOn(theme_.windowButtons, model_.width, model_.height), false, 0},
+                        P.surfaceContainerHighest, model_.arrangeFixed ? 0.38f : 1.f);
 }
 
 // The host's part, in the person's theme: never recorded where the plugin could read it.
@@ -2113,6 +2211,11 @@ void WasmBarView::recordSealed(float w, float h) {
                 homeTile(hostUi_, cx, cy - 2, cellIcon);
                 break;
             }
+            if (c.arrange) {
+                if (!model_.arrangeFixed) hostUi_.hit("arrange", b);
+                arrangeTile(hostUi_, cx, cy - 2, cellIcon);
+                break;
+            }
             const float s = c.minimized ? cellIcon * 0.82f : cellIcon;
             ui::AppIcons::Fx fx;
             fx.opacity = c.minimized ? 0.55f : 1.f;
@@ -2132,7 +2235,15 @@ void WasmBarView::recordSealed(float w, float h) {
         }
         case Cell::Status:
             if (c.running) drawTray(hostUi_, c, cx, cy, glyphPx, std::round(glyphPx * 1.2f), ink);
-            else kit::glyph(hostUi_, c.icon, cx, cy, glyphPx, c.color.a > 0 ? c.color : ink);
+            else if (c.status == "media-previous" || c.status == "media-next") {
+                const bool isPrev = c.status == "media-previous";
+                const float g = std::round(glyphPx * 1.1f);
+                const bool restart = isPrev && model_.media.positionAt(int64_t(host_.timeMs())) > 3000;
+                hostUi_.hit(c.key, b);
+                kit::drawStateGlyph(hostUi_, c.key, {cx - g / 2, cy - g / 2, g, g},
+                                    {isPrev ? kit::StateGlyph::Previous : kit::StateGlyph::Next, 0, restart ? "restart" : "", false, 0},
+                                    P.surfaceContainerLow, 1.f, c.color.a > 0 ? &c.color : &ink);
+            } else kit::glyph(hostUi_, c.icon, cx, cy, glyphPx, c.color.a > 0 ? c.color : ink);
             break;
         case Cell::Shortcut:
         case Cell::Notify:

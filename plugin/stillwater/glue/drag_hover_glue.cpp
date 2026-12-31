@@ -107,10 +107,7 @@ bool Interface::barDropTimer(ms_handle t) {
         barOpenWidgets(what.substr(8), false);
         skiaBarSync();
     } else {
-        ui::hero::Launch l;
-        ms_rect r{};
-        if (skiaBar_->targetRect(what, r)) l.origin = r, l.hasOrigin = true, l.originRadius = skiaBar_->targetRadius(what);
-        ext_->dragOpen(what.substr(7), l);
+        ext_->dragOpen(what.substr(7), skiaBar_->launch(what));
     }
     return true;
 }

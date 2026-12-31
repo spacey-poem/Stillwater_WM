@@ -16,7 +16,7 @@
 #include "shell_ui/prompts/notify_ui.hpp"
 #include "shell_ui/capture/screencast.hpp"
 #include "shell_ui/capture/screenshot.hpp"
-#include "shell_ui/capture/screenshot_menu.hpp"
+#include "shell_ui/bar/shortcut_menu.hpp"
 #include "shell_ui/capture/scroll_capture.hpp"
 #include "shell_ui/launcher/start_panel.hpp"
 #include "shell_ui/bar/topbar.hpp"
@@ -48,6 +48,7 @@ uint32_t Interface::keyHas() const {
     uint32_t has = 0;
     if (gameMode_) has |= kGame;
     if (world.outputs.size() > 1) has |= kMonitors;
+    if (const Window *w = veil_.node ? world.focused() : nullptr; w && webAgentVeiled(w->id)) return has | kEvery;
     if (keyCapture_ || heldAlt_ || switcher_.active) return has | kEvery;
 #ifdef MYSHELL_HAVE_SKIA
     if (overlay_ && overlay_->isOpen()) return has | kEvery;
@@ -57,12 +58,13 @@ uint32_t Interface::keyHas() const {
     if (ext_ && ext_->popoutOpen()) return has | every;
 #ifdef MYSHELL_HAVE_SKIA
     const auto open = [](const auto *p) { return p && p->isOpen(); };
-    if (open(skiaPalette_) || open(skiaMenu_) || open(skiaStart_) || open(skiaCal_) || open(stripMenu_) || open(skiaTrayMenu_) || open(skiaWidgets_) ||
+    if (open(skiaPalette_) || open(skiaMenu_) || open(skiaStart_) || open(skiaCal_) || open(stripMenu_) || open(skiaControl_) || open(notifyCenter_) || open(shortcutsUi_) || open(skiaTrayMenu_) || open(skiaWidgets_) ||
         open(shotEditor_) || (skiaBar_ && skiaBar_->menuOpen()) || (castOverlay_ && castOverlay_->selecting()))
         return has | every;
-    if (open(skiaControl_) || open(skiaMedia_) || open(notifyCenter_) || open(shotMenu_) || open(shortcutsUi_) || open(iconMenu_) || (scrollCapUi_ && scrollCapUi_->picking())) has |= kEsc;
+    if (osk_.emojiMode()) return has | every;
+    if (open(skiaMedia_) || open(shotMenu_) || osk_.menuOpen() || (rotationMenu_ && rotationMenu_->isOpen()) || open(iconMenu_) || (scrollCapUi_ && scrollCapUi_->picking())) has |= kEsc;
 #endif
-    if (drag_.phase != Drag::Idle && drag_.phase != Drag::Landing) has |= kEsc;
+    if (freeGrab_.win || (drag_.phase != Drag::Idle && drag_.phase != Drag::Landing)) has |= kEsc;
     if (ownsOverview_ && ov_.open) has |= kOverview;
     for (const auto &[obj, armed] : undoArmed_)
         if (armed) has |= kUndo;
@@ -103,10 +105,10 @@ void Interface::keyRulesSync() {
     for (uint32_t sym : {0x1008ff2au, 0x1008ff14u, 0x1008ff31u, 0x1008ff17u, 0x1008ff16u, 0x1008ff15u, 0x1008ffb2u, 0x1008ff02u, 0x1008ff03u, 0x1008ff05u,
                          0x1008ff06u, 0x1008ff11u, 0x1008ff12u, 0x1008ff13u, 0x100812aau, 0x100812abu})
         add(sym, 0, 0);
-    // Super+1..0, Super+` and Super+- (with Shift the digits move a window): fixedKey.
+    // Super+1..0, Super+`, Super+- and Super+= (with Shift the digits move a window): fixedKey.
     const uint32_t shiftToo = has & kGame ? kShift : 0;
     for (uint32_t d = '0'; d <= '9'; ++d) add(d, kMain, kMain | kCtrl | kAlt | shiftToo);
-    for (uint32_t sym : {'`', '-'}) add(sym, kMain, kMain | kCtrl | kAlt | kShift);
+    for (uint32_t sym : {'`', '-', '='}) add(sym, kMain, kMain | kCtrl | kAlt | kShift);
     if (has & kGame) {
         host.keyRules(r);
         return;
@@ -117,6 +119,9 @@ void Interface::keyRulesSync() {
     if (ext_)
         for (const auto &[mods, sym] : ext_->boundKeys()) add(sym, mods & kFour, kFour);
     add('l', kLogo, kFour);                                             // lock
+    for (uint32_t sym : {'a', 'n', 'x'}) add(sym, kLogo, kFour);         // popoutByKey
+    add('s', kLogo | kAlt, kFour);                                      // the screen reader
+    add('.', kLogo, kFour);                                             // the emoji picker
     add(0xff61, 0, kCtrl | kLogo);                                      // Print
     for (uint32_t sym : {0x1008ff2du, 0x1008ffb8u, 0x1008ff4au}) add(sym, 0, 0);  // XF86ScreenSaver, FullScreen, LaunchA
     for (uint32_t sym : {kTab, kIsoLeftTab}) {
@@ -142,12 +147,19 @@ void Interface::keyRulesSync() {
 }
 
 void Interface::onHookDone() {
+    xPlaces();
+    spatialDrag();
+    speechSync();
+    oskLook();
+    webAgentVeil();
     keyRulesSync();
+    houseSync();
+    if (!std::exchange(quiet_, false)) stashStale_ = true;
     stashSync();
 }
 
 // A press on its way to the window (or the core's own binding): what onKey() notes on every key.
-void Interface::onKeyPassed(uint32_t sym, uint32_t /*mods*/) {
+void Interface::onKeyPassed(uint32_t sym, uint32_t) {
     kbdActivity();
     if (gameMode_) return;
     if (!shortcuts::isModifierSym(sym))

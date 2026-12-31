@@ -246,6 +246,12 @@ pub struct TabletToolHandle {
 }
 
 impl TabletToolHandle {
+    /// MyShell: whether this client has this tool (else it only knows a pointer).
+    pub fn known_to(&self, client: &Client) -> bool {
+        let inner = self.inner.lock().unwrap();
+        inner.instances.iter().any(|t| t.upgrade().is_ok_and(|t| t.client().is_some_and(|c| c.id() == client.id())))
+    }
+
     pub(super) fn new_instance<D>(
         &mut self,
         state: &mut D,

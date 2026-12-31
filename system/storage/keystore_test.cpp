@@ -1,5 +1,6 @@
 // keystore: wrap, unwrap, a wrong password, another uid, a re-wrap, the image keys (no root needed).
 #include "keystore.hpp"
+#include "settings.hpp"
 
 #include <chrono>
 #include <cstdio>
@@ -36,5 +37,37 @@ int main() {
     CHECK(kvKey(m, "connected", "dev.stillwater.music", kvAgain) && kvConn == kvAgain);
     CHECK(kvKey(m, "confined", "dev.stillwater.music", kvConf) && kvConf != kvConn);
     CHECK(kvKey(m, "connected", "dev.stillwater.files", kvOther) && kvOther != kvConn);
+    // Sealed settings.
+    {
+        namespace ss = settings;
+        char dir[] = "/tmp/keystore-test-XXXXXX";
+        CHECK(::mkdtemp(dir));
+        const std::string d = dir;
+        const ss::Store a(d, 1001, m);
+        std::string t;
+        CHECK(a.write("agent", "url=https://a\n").empty() && a.read("agent", t).empty() && t == "url=https://a\n");
+        CHECK(a.write("agent", "").empty() && a.read("agent", t).empty() && t.empty());
+        CHECK(!a.add("agent-history/1", "zero\n").empty() && a.write("agent-history/1", "one\n").empty() && a.add("agent-history/1", "two\n").empty() && a.read("agent-history/1", t).empty() && t == "one\ntwo\n");
+        CHECK(a.list("agent-history/").size() == 1 && a.list("agent-history/")[0].first == "agent-history/1");
+        const std::string f1 = d + "/agent-history@1";
+        std::string raw;
+        { std::ifstream in(f1, std::ios::binary); raw.assign(std::istreambuf_iterator<char>(in), {}); }
+        CHECK(raw.find("one") == std::string::npos);
+        const auto put = [&](const std::string &to, const std::string &s) { std::ofstream(to, std::ios::binary | std::ios::trunc) << s; };
+        put(f1, raw.substr(0, raw.size() - 3));  // cut off
+        CHECK(a.read("agent-history/1", t).empty() && t == "one\n" && a.add("agent-history/1", "three\n").empty() && a.read("agent-history/1", t).empty() && t == "one\nthree\n");
+        put(f1, raw.substr(raw.size() / 2) + raw.substr(0, raw.size() / 2));  // the lines changed about
+        CHECK(!a.read("agent-history/1", t).empty() && t.empty());
+        put(d + "/capture", raw);  // another's
+        CHECK(!a.read("capture", t).empty());
+        put(f1, raw);
+        CHECK(a.read("agent-history/1", t).empty() && !ss::Store(d, 1002, m).read("agent-history/1", t).empty());
+        CHECK(a.drop("agent-history/1") && !a.has("agent-history/1") && !a.drop("agent-history/1"));
+        CHECK(ss::isName("agent-history/1767000000000-12.jsonl") && !ss::isName("../key") && !ss::isName("a/../b") && !ss::isName("a/b/c") && !ss::isName("a@b") && !ss::isName("key\n") && !ss::isName(""));
+        CHECK(ss::may("settings", "agent") == (ss::Read | ss::Write) && !ss::may("files", "agent") && !ss::may("settings", "agent-key") && !ss::may("settings", "capture"));
+        CHECK(!(ss::may("agent", "agent") & ss::Write) && !ss::may("agent", "agentx"));
+        for (const char *n : {"agent", "capture"}) ::unlink((d + "/" + n).c_str());
+        CHECK(::rmdir(dir) == 0);
+    }
     std::printf("keystore_test: ok (wrap %lld ms)\n", static_cast<long long>(ms));
 }

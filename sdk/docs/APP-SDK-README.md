@@ -10,7 +10,7 @@ Stillwater source. Test them on a computer running Stillwater.
 - `examples/app-frames`, `examples/wasm-hello`: more examples
 - `rust/stillwater-egui`, `examples/egui-popout`: egui in a plugin (docs/apps.md "egui")
 - `examples/bar-starter`, `examples/tidebar`: a bar of your own, small and in full
-- `examples/backlit`: a lock screen of your own (docs/apps.md "Lock screens")
+- `docs/lock-themes.md`: a lock screen of your own, one JSON file
 - `skills/stillwater-bar/SKILL.md`: how to make a bar with popouts and animations, for people and for coding
   agents (Claude Code: `ln -s "$PWD/skills/stillwater-bar" ~/.claude/skills/`)
 - `VERSION`: the ABI version and when this SDK was made

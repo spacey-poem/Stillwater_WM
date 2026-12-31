@@ -14,7 +14,8 @@ using R = AccessLog::Rect;
 constexpr R kAll{0, 0, 800, 600};
 
 struct Frame : AccessLog {
-    void hit(const char *id, R b, uint32_t flags = kClick, R clipTo = kAll) { regions.push_back({id, b, clipTo, flags, group, order++}); }
+    void hit(const char *id, R b, uint32_t flags = kClick, R clipTo = kAll) { regions.push_back({id, b, clipTo, flags, groupAt(b), order++}); }
+    void area(const char *key, R b) { groups.push_back({key, Role::Panel, key, -1, order++, true, b}); }
     void say(const char *id, R b, Access a, bool part = false) { said.push_back({id, b, kAll, std::move(a), part, group, order++}); }
     void write(const char *s, R b, R clipTo = kAll, float size = 14) { runs.push_back({s, b, clipTo, size, group, order++, false, false}); }
     void icon(const char *s, R b) { runs.push_back({s, b, kAll, 20, group, order, false, true}); }
@@ -63,6 +64,22 @@ int main() {
         n = g.nodes();
         const auto *sw = byId(n, "row/sw");
         CHECK(sw && sw->is.name == "Dark mode" && (sw->is.states & kAccDisabled) && !(sw->is.states & kAccPressable));
+    }
+    {   // A dialog over a page: its words are its own, whatever lies behind them
+        Frame f;
+        const int top = f.open("page", Role::Panel);
+        f.write("Key debounce", {20, 60, 90, 18});
+        f.hit("page/row", {10, 100, 300, 40});
+        f.write("Behind", {20, 110, 60, 18});
+        f.group = top;
+        f.open("dlg", Role::Dialog);
+        f.write("New shortcut", {120, 110, 90, 18});
+        f.hit("dlg/listen", {20, 90, 60, 8});
+        const auto n = f.nodes();
+        const auto *row = byId(n, "page/row"), *listen = byId(n, "dlg/listen");
+        CHECK(row && row->is.name == "Behind" && row->is.description.empty());
+        CHECK(byName(n, "New shortcut") && byName(n, "New shortcut")->is.role == Role::Dialog);
+        CHECK(listen && listen->is.name != "Key debounce");
     }
     {   // Nothing drawn in it: the tooltip, else what is written beside it, else its glyph
         Frame f;
@@ -128,6 +145,39 @@ int main() {
         f.say("file/3", {10, 10, 90, 90}, {.role = Role::ListItem, .name = "a.txt", .key = "file:/x/a.txt"});
         const auto n = f.nodes();
         CHECK(n.size() == 1 && n[0].key == "k:file:/x/a.txt" && n[0].id == "file/3");
+    }
+    {   // Parts of a window somebody else draws in: what is loose goes by place, a list by where most of it lies, a dialog to none
+        Frame f;
+        f.area("top", {0, 0, 800, 52});
+        f.area("content", {200, 0, 600, 600});
+        f.hit("close", {760, 4, 40, 44});
+        f.hit("play", {300, 100, 40, 40});
+        const int was = f.open("songs", Role::List);
+        f.hit("song/7", {200, 20, 600, 40});  // half under the title bar
+        f.hit("song/8", {200, 60, 600, 40});
+        f.hit("song/9", {200, 100, 600, 40});
+        f.group = was;
+        f.open("dlg", Role::Dialog, "Name");
+        f.hit("dlg/ok", {400, 300, 80, 32});
+        const auto n = f.nodes();
+        const auto in = [&](const std::string &id) {
+            int p = byId(n, id)->parent, top = -1;
+            for (; p >= 0; p = n[size_t(p)].parent) top = p;
+            return top < 0 ? std::string() : n[size_t(top)].key;
+        };
+        CHECK(in("close") == "g:top" && in("play") == "g:content" && in("song/7") == "g:content" && in("dlg/ok") == "g:dlg");
+    }
+    {   // What the app calls a control, and where it is clipped; one without a name of its own by what is written in it, drawn before or after
+        Frame f;
+        f.write("Quiet Days", {20, 20, 90, 18}, {0, 0, 400, 300});
+        f.hit("row", {10, 10, 300, 40}, kClick, {0, 0, 400, 300});
+        f.say("row", {10, 10, 300, 40}, {.role = Role::ListItem});
+        f.hit("vol", {500, 10, 100, 30});
+        f.say("vol", {500, 10, 100, 30}, {.role = Role::Slider});
+        f.names["vol"] = {"Volume", "50 %"};
+        const auto n = f.nodes();
+        CHECK(byId(n, "row")->is.name == "Quiet Days" && byId(n, "row")->seenW == 400 && byId(n, "row")->seenH == 300);
+        CHECK(byId(n, "vol")->is.name == "Volume" && byId(n, "vol")->is.description == "50 %");
     }
     {   // An elided text is told whole
         Frame f;

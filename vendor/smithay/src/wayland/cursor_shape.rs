@@ -271,6 +271,8 @@ where
                         };
 
                         if !allow_setting_cursor(&handle, Serial(serial), &resource.id()) {
+                            let image = CursorImageStatus::Named(shape_to_cursor_icon(shape));
+                            state.cursor_refused(&seat, Serial(serial), image);
                             return;
                         }
 

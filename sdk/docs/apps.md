@@ -181,9 +181,13 @@ others and moves, resizes and maximizes like them.
     (the system draws them and tells you which one is shown), `"fold": false` for a tool strip
     that never folds (48–360 px wide; its pages are icons with tooltips).
   - `right`: `width`. It hides first when the window gets narrow.
+  - `"split": true`: the left pane goes up to the window's top with a header of its own, and the bar is over the
+    content alone (Files, Settings and Music look like that). Without it the bar runs over the pane.
   - `"opaque": true` on `left` or `right`: a solid pane instead of glass (an editor's tools and
     inspector). The top bar stays glass.
 - The left pane's folded state and page are remembered per window.
+- The window buttons are at the left or the right end, as the person chose for all windows. Draw your own
+  controls in the `header` area and never count on where the buttons are.
 
 **`barWidgets[]`** with `opens`: a bar button (or, with `"slot": "shortcut"`, a shortcut tile in
 the control centre that people can pin) that starts the app, raises it, or closes it. `"motion"` says how its window, or a
@@ -243,7 +247,9 @@ that until you say something changed:
 
 - `surface.invalidate()` after your state changes: one new `paint`.
 - `surface.request-frame()` while animating: `frame(now-ms)` then `paint`, once per display frame,
-  for as long as you keep asking.
+  for as long as you keep asking. Each one draws your whole window again, up to 165 times a second: ask only while
+  something moves, and for what goes on and on (a level meter) use a timer of 40 ms or more with `invalidate()`.
+  Frames that change nothing on screen come slower after a moment (10 a second), and a hidden window gets none.
 
 Only what changed on screen is redrawn and sent to the compositor; you don't manage damage.
 Coordinates are logical pixels with the window's top-left at 0,0. With a frame, ask
@@ -287,7 +293,9 @@ a tooltip (shown after half a second; the first line is the title, the rest wrap
 
 **Typing.** `controls::text_field` and `text_area` are the system's editors: selection, undo, input
 methods (preedit, candidates), cut, copy and paste. `controls::focus(id)` gives one the keyboard.
-Keys a field doesn't use go on to your `key`.
+Keys a field doesn't use go on to your `key`. In a popout the on-screen keyboard comes for them by itself. For a field
+you draw yourself there, call `controls::text_input(c, rect, secret)` in each paint while it has the keyboard (egui
+fields through `stillwater-egui` need nothing).
 
 **Dragging text.** Fields and text areas take text dropped on them, and a text area's selection can be
 dragged out, with nothing to do on your side. For your own drawing there are two regions (draw what
@@ -303,6 +311,36 @@ if controls::drop_text(c, "inbox", zone) { /* draw a highlight */ }
 
 Drops are copies of plain text (UTF-8; files arrive as their paths, one a line), up to 4 MiB; what you
 drag out, up to 1 MiB. Your app learns nothing about a drag until it is dropped on it.
+
+**Keyboard and screen readers.** In every app window Tab goes from control to control, F6 from part to part (title bar, side
+pane, content...), the arrows move inside a list or toolbar, Enter and Space press, Menu is a right click, and a
+screen reader hears all of it. The system's controls are in that without a line of yours. What you draw and
+hit-test yourself is not, until you say what it is, in the same `paint` and at the same place:
+
+```rust
+controls::begin_group(c, "songs", GroupKind::List, "Songs");         // one stop of Tab, the arrows inside
+for i in visible_rows {
+    draw_row(c, r, &song);
+    controls::region(c, &format!("song/{i}"), r, &RegionSpec {       // i: in the whole list, not on the screen
+        kind: RegionKind::Row, name: song.title, description: song.artist,
+        selected: playing, enabled: true, opens_menu: false, has_menu: true,
+    });
+}
+controls::end_group(c);
+controls::name_control(c, "seek", "Position", "0:42 of 3:10");       // a slider or an icon nothing drawn names
+```
+
+- A press on a region reaches your `pointer` as a press and a release in the middle of what shows of it (Menu: with
+  the right button), so your own hit test answers it and there is no second way to write.
+- A menu or a dialog you draw over the window is a group of kind `Menu` or `Dialog`: while it is drawn the
+  keyboard stays in it, and goes back to what opened it afterwards. Escape comes to your `key`, as before.
+- A list may draw only the rows that show. At its last row the system sends your `pointer` a scroll there, paints
+  again and goes on, so rows need ids that stay theirs while they scroll.
+- Tab and F6 come to your `key` first while no control has the keyboard: return true to keep them. While one has, Enter,
+  Space and the arrows are its; everything else is yours as ever. In a text area Tab is typed and Ctrl+Tab leaves it.
+- It draws nothing, and does next to nothing while nobody uses it. These calls need the Stillwater they came with (12).
+
+`packages/music` (in the SDK's repository) does all of this. Try yours without a mouse once.
 
 **Content controls.** For apps that show a catalogue (films, music, photos, books), `controls` also
 draws the larger pieces, in the system's look and motion, so you lay them out and the system paints,
@@ -486,7 +524,7 @@ broker at home and one on the internet, connecting again, and sending.
 
 ### Feeds
 
-A package can publish small snapshots for private plugins (bars, lock screens): list the kinds in the
+A package can publish small snapshots for private plugins (bars): list the kinds in the
 manifest (`"publishes": ["weather"]`) and call `feeds.publish(kind, data)`. Each call replaces the last; an empty list
 withdraws it. You aren't told whether anyone reads it. What is wrong with a snapshot is in the plugin's log
 (`stillwater-core msg plugin pkg log <id>`; an app part's is on its stderr). An app part's snapshot stays after the app
@@ -567,39 +605,8 @@ key in your popout and nothing else. A target is an item's id; "" where there is
 
 ### Lock screens
 
-A package whose only part is `"lock": "lock.wasm"` (world `lock`, `sdk/wit/lock.wit`) draws the whole lock screen, one
-`screen` per monitor, with `"contributes": {"lockScreens": [{"id", "title", "description"}]}`. The person picks it in
-Settings > Lock screen > Look. Start from `examples/backlit`.
-
-The system keeps the password. You are told what became of a key, never the key itself, and nothing you do unlocks a
-locked screen. Read `system.read("lock")`, one item, again whenever `setting-changed` says `system:lock`:
-
-| Field | |
-|---|---|
-| `phase` | `idle`, `checking`, `wrong`, `open` (the password was right, the apps are asked for), `unlocking` |
-| `length`, `presses`, `tries` | characters typed; keys so far; wrong tries so far (a change is your cue to animate) |
-| `can-reveal`, `text` | the eye may show; the typed text, only while the person has it shown |
-| `prompt`, `message` | whether text is wanted now; the line to show under the field |
-| `pin`, `pin-offered`, `pin-length` | a PIN is typed; one could be; how many digits it has |
-| `caps`, `finger`, `face`, `awake` | Caps Lock is on; the reader waits; the camera looks; the PC stays awake |
-| `armed` | what a second click would do now: `restart`, `shut-down`, `close-all`, `close-app <id>` |
-| `power-key` | counts presses of the power button: open your power menu |
-| `can-switch` | others can sign in beside this person: offer `switch-user` |
-| `wants-apps` | the password will show the apps rather than unlock |
-| `clock-12h`, `glow-1`, `glow-2`, `glow-3` | the clock's format; three colours of the person's theme |
-
-Also `accounts` (`name`, `current`, `on-screen`, `signed-in`), `players` and `up-next` (`media.read`), `battery`
-(`system.read`), and `open-apps` (`desktop.read`): the item `all` with `count` and `windows`, and in the phase `open` each app
-with `name`, `icon`, `windows`.
-
-`system.act`, only as the answer to a click or a key: `reveal`, `submit`, `clear`, `use-pin`, `pick-account`;
-`play-pause`, `next`, `previous`, `seek`, `play-item` (`media.read` and `system.control`); `suspend`, `screen-off`, `restart`,
-`shut-down`, `switch-user` (`system.control`); `show-apps`, `unlock` (`desktop.read`); `close-app`, `close-all` (with `apps.control`).
-`restart`, `shut-down` and closing need two: call it on each click, and show `armed` in between.
-
-You have no storage, no network, no links, and `settings.set` is refused, as you may know a password. A call may take 250 ms
-at most, and a frame should take a few: when yours crashes, hangs or stays slow, the built-in look takes over. So it does
-when the person holds Escape for 3 s.
+They are no plugins: a lock screen is a theme, one JSON file with no code (`docs/lock-themes.md`). Put yours in
+`~/.local/share/stillwater/lock-themes/` and pick it in Settings > Lock screen > Look.
 
 ### egui
 
@@ -705,11 +712,12 @@ matches it exactly.
 | `examples/wasm-hello` | a shell plugin (not an app): a bar widget with a popout, a desktop widget, window rules, a command |
 | `examples/bar-starter` | the template for a bar: its own drawing, two popouts, a widget, windows folding into it (`skills/stillwater-bar/SKILL.md` walks through it) |
 | `examples/tidebar` | a whole bar: launcher, menus, notifications, media, a feed, its own animations |
-| `examples/backlit` | a lock screen: a clock as the light source, the password field, media, power and open apps (egui) |
 | `examples/mqtt` | an MQTT client: `sockets`, an address the person gives, TLS, connecting again; `rust/stillwater-sockets` |
 | `examples/ime-starter` | a `.swlang` WASM input method (`world ime`, `ime.wasm`) translating romaji syllables from `assets/syllables.tsv` |
 | `examples/lang-starter` | a data-only `.swlang` language pack with a JSON plural-map UI catalog, AZERTY XKB layout, and UTF-8 autocorrect dictionary |
 | `rust/stillwater-corrector` | the system's spell check and autocorrect as a library, for a pack that brings all of it: word counts, fixes, keyboard, rules and hunspell dictionaries |
+| `examples/spatial-starter` | a sound engine (`world spatial`, `spatial.wasm`): makes what an app plays come from where its window is |
+| `examples/spatial` | the built-in sound engine: measured ears, a room, height by EQ, a settings page of its own |
 | `examples/corrector-starter` | a `.swlang` pack that corrects by its own code (`world corrector`, `corrector.wasm`): German compounds, and das or dass by the sentence |
 
 A language pack that needs a file it can't ship (a dictionary under another licence) lists it under `downloads` in its manifest;

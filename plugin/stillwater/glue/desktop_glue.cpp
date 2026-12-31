@@ -134,9 +134,6 @@ struct DesktopWidgetHostImpl final : stillwater::desktop::DesktopWidgetHost {
 }  // namespace
 
 void Interface::desktopStart() {
-    // The poll runs whether or not there is a desktop: the wallpaper, the greeter and the icon
-    // questions ride on it.
-    if (!desktopPoll_) desktopPoll_ = host.timerStart(1000, true);
     if (desktop_) return;
     // Built only from files this process has: the session account's own (not the greeter's,
     // which has none to show), or another account's once its agent has sent them. Built from an
@@ -428,8 +425,8 @@ void Interface::desktopRepaintHard() {
     desktopRedraws_ = 3;  // icons and widgets finish loading in the new mode
 }
 
-bool Interface::desktopTimer(ms_handle t) {
-    if (!t || t != desktopPoll_) return false;
+// Whether or not there is a desktop: the wallpaper, the greeter and the icon questions ride on it.
+void Interface::desktopLook() {
     desktopSync();
     greeterEnsure();
     agentIconFlush();
@@ -438,7 +435,6 @@ bool Interface::desktopTimer(ms_handle t) {
         --desktopRedraws_;
         host.canvasHardDamage(desktop_->canvas());  // hard: the blur behind glass is remade too
     }
-    return true;
 }
 
 bool Interface::desktopFdReady(ms_handle watch) {
@@ -506,7 +502,7 @@ bool Interface::desktopButton(uint32_t, bool) { return false; }
 bool Interface::desktopAxis(double, int32_t, uint32_t) { return false; }
 bool Interface::desktopGrabEnd() { return false; }
 bool Interface::desktopPaint(ms_handle, const ms_canvas_target &) { return false; }
-bool Interface::desktopTimer(ms_handle) { return false; }
+void Interface::desktopLook() {}
 void Interface::agentDesktopApply() {}
 void Interface::agentThumbsWanted(AgentAccount &) {}
 void Interface::agentThumbArrived(const std::string &, const std::string &, const std::string &) {}

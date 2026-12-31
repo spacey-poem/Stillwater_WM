@@ -1,7 +1,7 @@
 package stillwater:plugin@1.0.0;
 
 /// Feeds (docs/plugins.md "Feeds"): snapshots that go one way, from a connected package (one with the
-/// network, say) to confined ones (bars, lock screens), which can't send anything out.
+/// network, say) to confined ones (bars), which can't send anything out.
 interface feeds {
     record feed {
         /// Who publishes it: the package's id and its name for people.

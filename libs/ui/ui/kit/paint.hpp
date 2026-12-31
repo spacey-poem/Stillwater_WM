@@ -85,6 +85,8 @@ void glyph(Ui &ui, const std::string &name, float cx, float cy, float size, Rgba
 void rect(Ui &ui, Box b, float radius, Rgba color, float border = 0, Rgba borderColor = {});
 void fill(Ui &ui, Box b, float radius, Rgba color);
 void stroke(Ui &ui, Box b, float radius, float width, Rgba color);
+// A glass edge: a line inside the box that catches the light, most at its top.
+void lightEdge(Ui &ui, Box b, float radius, Rgba color);
 void circle(Ui &ui, float cx, float cy, float r, Rgba color);
 
 }  // namespace stillwater::ui::kit

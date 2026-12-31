@@ -12,9 +12,9 @@ use crate::bindings::corrector::Corrector;
 use crate::bindings::files_archive::FilesArchive;
 use crate::bindings::files_plugin::FilesPlugin;
 use crate::bindings::ime::Ime;
-use crate::bindings::lock::Lock;
 use crate::bindings::settings_ui::SettingsUi;
 use crate::bindings::shell::Shell;
+use crate::bindings::spatial::Spatial;
 use crate::bindings::standalone::Standalone;
 use crate::engine;
 use crate::ffi;
@@ -26,9 +26,9 @@ pub enum Inst {
     App(Standalone),
     Ime(Ime),
     Files(FilesPlugin),
-    Lock(Lock),
     Corrector(Corrector),
     Archive(FilesArchive),
+    Spatial(Spatial),
 }
 
 /// The worlds (swr_world).
@@ -37,9 +37,10 @@ pub const WORLD_SETTINGS_UI: u32 = 1;
 pub const WORLD_STANDALONE: u32 = 2;
 pub const WORLD_IME: u32 = 3;
 pub const WORLD_FILES_PLUGIN: u32 = 4;
-pub const WORLD_LOCK: u32 = 5;
+// 5 was a lock screen; not to be used again.
 pub const WORLD_CORRECTOR: u32 = 6;
 pub const WORLD_FILES_ARCHIVE: u32 = 7;
+pub const WORLD_SPATIAL: u32 = 8;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Kind {
@@ -48,7 +49,6 @@ pub enum Kind {
     Bar,
     Page,
     Window,
-    Screen,
 }
 
 pub struct Plugin {
@@ -90,8 +90,8 @@ impl Plugin {
         let bytes = std::fs::read(&cfg.wasm_path)
             .map_err(|e| anyhow::anyhow!("{}: {e}", cfg.wasm_path.display()))?;
         let (component, compiled) = engine::load_component(&bytes)?;
-        if cfg.world != WORLD_LOCK && cfg.world != WORLD_CORRECTOR {
-            crate::state::make_private_dir(&cfg.data_dir)?; // those two have no storage
+        if cfg.world != WORLD_CORRECTOR && cfg.world != WORLD_SPATIAL {
+            crate::state::make_private_dir(&cfg.data_dir)?; // those have no storage
         }
 
         // MiB of linear memory: what the host passes (it applies its own policy: the compositor at
@@ -108,7 +108,6 @@ impl Plugin {
             memory,
             (or(cfg.storage_mib, 16) as u64) << 20,
         );
-        state.lock = cfg.world == WORLD_LOCK;
         state.downloads_dir = cfg.downloads_dir.clone();
         let mut store = Store::new(engine, state);
         store.limiter(|s| &mut s.limits);
@@ -139,10 +138,6 @@ impl Plugin {
                 FilesPlugin::add_to_linker::<State, wasmtime::component::HasSelf<State>>(&mut linker, |s| s)?;
                 FilesPlugin::instantiate(&mut store, &component, &linker).map(Inst::Files)
             }
-            5 => {
-                Lock::add_to_linker::<State, wasmtime::component::HasSelf<State>>(&mut linker, |s| s)?;
-                Lock::instantiate(&mut store, &component, &linker).map(Inst::Lock)
-            }
             6 => {
                 Corrector::add_to_linker::<State, wasmtime::component::HasSelf<State>>(&mut linker, |s| s)?;
                 Corrector::instantiate(&mut store, &component, &linker).map(Inst::Corrector)
@@ -150,6 +145,10 @@ impl Plugin {
             7 => {
                 FilesArchive::add_to_linker::<State, wasmtime::component::HasSelf<State>>(&mut linker, |s| s)?;
                 FilesArchive::instantiate(&mut store, &component, &linker).map(Inst::Archive)
+            }
+            8 => {
+                Spatial::add_to_linker::<State, wasmtime::component::HasSelf<State>>(&mut linker, |s| s)?;
+                Spatial::instantiate(&mut store, &component, &linker).map(Inst::Spatial)
             }
             w => Err(wasmtime::Error::msg(format!("unknown world {w}"))),
         };
@@ -177,9 +176,9 @@ impl Plugin {
             Inst::App(_) => WORLD_STANDALONE,
             Inst::Ime(_) => WORLD_IME,
             Inst::Files(_) => WORLD_FILES_PLUGIN,
-            Inst::Lock(_) => WORLD_LOCK,
             Inst::Corrector(_) => WORLD_CORRECTOR,
             Inst::Archive(_) => WORLD_FILES_ARCHIVE,
+            Inst::Spatial(_) => WORLD_SPATIAL,
         }
     }
 
@@ -208,10 +207,19 @@ impl Plugin {
         ms: u32,
         f: impl FnOnce(&mut Store<State>, &Inst) -> wasmtime::Result<R>,
     ) -> Result<R, u32> {
+        self.call_for(what, if ms > 0 { engine::ticks(ms).min(self.deadline) } else { self.deadline }, f)
+    }
+
+    /// `call` with a deadline of its own, in ticks, also a longer one: what a host does off its main thread, once.
+    pub fn call_for<R>(
+        &mut self,
+        what: &str,
+        deadline: u64,
+        f: impl FnOnce(&mut Store<State>, &Inst) -> wasmtime::Result<R>,
+    ) -> Result<R, u32> {
         if self.dead.is_some() {
             return Err(ffi::SWR_DEAD);
         }
-        let deadline = if ms > 0 { engine::ticks(ms).min(self.deadline) } else { self.deadline };
         self.store.set_epoch_deadline(deadline);
         let t = Instant::now();
         engine::enter();

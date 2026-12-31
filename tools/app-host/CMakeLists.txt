@@ -26,7 +26,8 @@ foreach(xml
     ${APPHOST_WL_PROTOCOLS}/unstable/xdg-decoration/xdg-decoration-unstable-v1.xml
     ${APPHOST_WL_PROTOCOLS}/unstable/text-input/text-input-unstable-v3.xml
     ${APPHOST_WL_PROTOCOLS}/unstable/idle-inhibit/idle-inhibit-unstable-v1.xml
-    ${CMAKE_CURRENT_SOURCE_DIR}/../../protocols/ext-background-effect-v1.xml)
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../protocols/ext-background-effect-v1.xml
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../protocols/stillwater-touch-v1.xml)
     get_filename_component(base ${xml} NAME_WE)
     add_custom_command(OUTPUT ${_gen}/${base}-client-protocol.h ${_gen}/${base}-protocol.c
         COMMAND ${WAYLAND_SCANNER} client-header ${xml} ${_gen}/${base}-client-protocol.h
@@ -36,14 +37,14 @@ foreach(xml
 endforeach()
 
 set(_ext ${CMAKE_CURRENT_SOURCE_DIR}/../../plugin/stillwater)
-add_executable(stillwater-app main.cpp app.cpp stacks.cpp wl.cpp dnd.cpp frame.cpp folders.cpp endpoint_card.cpp net.cpp sockets.cpp outside.cpp media.cpp media_tags.cpp montage.cpp montage_graph.cpp mpris.cpp player.cpp video.cpp resolver.cpp installer.cpp compiled.cpp ${_ext}/ext/swr_dl.cpp ${_proto})
+add_executable(stillwater-app main.cpp app.cpp reach.cpp stacks.cpp wl.cpp dnd.cpp frame.cpp folders.cpp endpoint_card.cpp net.cpp sockets.cpp outside.cpp media.cpp media_tags.cpp montage.cpp montage_graph.cpp mpris.cpp player.cpp video.cpp resolver.cpp installer.cpp compiled.cpp ${_ext}/ext/swr_dl.cpp ${_proto})
 target_include_directories(stillwater-app PRIVATE ${_gen} ${CMAKE_CURRENT_SOURCE_DIR} ${_ext}
     ${CMAKE_CURRENT_SOURCE_DIR}/../../crates/plugin-runtime/include
     ${CMAKE_CURRENT_SOURCE_DIR}/../../plugin/include
     ${APPHOST_MPV_INCLUDE_DIRS} ${APPHOST_MEDIA_INCLUDE_DIRS})
 target_compile_definitions(stillwater-app PRIVATE MYSHELL_WASM_LIB="${MYSHELL_WASM_LIB}" MYSHELL_FFMPEG_SUFFIX="${MYSHELL_FFMPEG_SUFFIX}" MYSHELL_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
 target_compile_options(stillwater-app PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-Wall;-Wextra;-Wno-unused-parameter;-Wno-missing-field-initializers>)
-target_link_libraries(stillwater-app PRIVATE sw::net sw::services sw::plugin_draw sw::plugin_preview sw::plugins sw::ui_kit sw::util sw::video PkgConfig::APPHOST_DEPS ${CMAKE_DL_LIBS})
+target_link_libraries(stillwater-app PRIVATE sw::net sw::services sw::plugin_draw sw::plugin_preview sw::plugins sw::ui_kit sw::ui_a11y sw::util sw::video PkgConfig::APPHOST_DEPS ${CMAKE_DL_LIBS})
 set(_apphost_rpath "${MYSHELL_SKIA_RPATH}")
 if(MYSHELL_FFMPEG_RPATH)
     list(APPEND _apphost_rpath "${MYSHELL_FFMPEG_RPATH}")

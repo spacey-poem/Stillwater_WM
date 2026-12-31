@@ -58,6 +58,7 @@ const ROOM: f32 = 5.0; // a workspace's ground beside its apps
 const LEAD: f32 = 15.0; // a workspace's number before its apps
 const LONE: f32 = 26.0; // one with none
 const GAMES: u32 = 11; // the game workspace's number: a gamepad
+const AGENT: u32 = 12; // the agent's: its icon
 const REACH: f32 = 120.0; // the lens's radius
 
 thread_local! {
@@ -630,8 +631,8 @@ impl Face {
         for n in &plan.numbers {
             let at = pos2(lens.moved(ctx.animate_value_with_time(id.with(("number", n.is)), n.x, 0.2)), body.max.y - PAD - 5.0 - plan.icon / 2.0);
             let ink = if n.active { color(p.primary) } else { faded(p.on_surface, 0.72) };
-            if n.is == GAMES {
-                on.add(Picture::glyph("sports_esports", ink).at(Rect::from_center_size(at, vec2(15.0, 15.0))));
+            if n.is >= GAMES {
+                on.add(Picture::glyph(if n.is == AGENT { "smart_toy" } else { "sports_esports" }, ink).at(Rect::from_center_size(at, vec2(15.0, 15.0))));
             } else {
                 on.text(at, egui::Align2::CENTER_CENTER, n.is.to_string(), FontId::proportional(14.0), ink);
             }
@@ -705,6 +706,7 @@ impl bar_style::GuestBar for Bar {
         if bar_layout::painting(host) != FrameKind::Bar {
             return;
         }
+        flight::dress(host);
         let t0 = host::now_ms();
         let mut puts = Vec::new();
         let content = bar_layout::draws_content(host);
@@ -789,6 +791,12 @@ impl plugin::Guest for Guest {
                 bar.swell.set(magnification());
                 bar.relayout();
                 bar.egui.invalidate();
+            }
+            return;
+        }
+        if key == "glass-menus" {
+            if let Some(bar) = BAR.with(|b| b.borrow().upgrade()) {
+                flight::dress(bar.egui.surface());
             }
             return;
         }

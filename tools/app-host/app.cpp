@@ -19,6 +19,8 @@
 #include <chrono>
 #include <systemd/sd-bus.h>
 
+#include <xkbcommon/xkbcommon-keysyms.h>
+
 #include <algorithm>
 #include <cctype>
 #include <cerrno>
@@ -626,7 +628,7 @@ AppWindow *App::find(const std::string &id) const {
 }
 
 void App::frameWanted(draw::Surface &s) {
-    if (auto *w = of(s)) w->dirty = true;
+    if (auto *w = of(s); w && !painting) w->dirty = true;  // asked for while it paints: paint() says when
 }
 
 void App::closeWanted(draw::Surface &s) {
@@ -891,6 +893,7 @@ void App::openWindow(const std::string &id) {
     spec.minHeight = int(std::lround(decl->minHeight));
     spec.resizable = decl->resizable;
     w->wl = std::make_unique<Window>(d_, spec);
+    w->title = spec.title;
     if (decl->frame.any()) w->frame = std::make_unique<Frame>(decl->frame, pkg_.manifest.id + "/" + id, decl->kind == "popout");
     AppWindow *raw = w.get();
     w->wl->changed = [raw] { raw->dirty = true; };
@@ -903,6 +906,7 @@ void App::openWindow(const std::string &id) {
     w->s.h = float(spec.height);
     w->s.wake = [raw] { raw->dirty = true; };
     windows_.push_back(std::move(w));
+    reachWindow(*raw);
     swr_obj obj = 0;
     const swr_status st = call("window.new", [&] { return swr_window_new(p, S(id), reinterpret_cast<swr_cookie>(&raw->s), &obj); });
     if (st == SWR_OK && obj) raw->s.obj = obj;
@@ -929,6 +933,10 @@ void App::requestClose(AppWindow *w) {
 void App::closeWindow(AppWindow *w) {
     auto it = std::find_if(windows_.begin(), windows_.end(), [w](auto &u) { return u.get() == w; });
     if (it == windows_.end()) return;
+    if (reaching()) {  // Enter on its close button: after that
+        if (std::find(pendingClose_.begin(), pendingClose_.end(), w) == pendingClose_.end()) pendingClose_.push_back(w);
+        return;
+    }
     pendingClose_.erase(std::remove(pendingClose_.begin(), pendingClose_.end(), w), pendingClose_.end());
     if (w->s.obj && alive()) {
         const swr_obj obj = w->s.obj;
@@ -940,7 +948,7 @@ void App::closeWindow(AppWindow *w) {
 }
 
 void App::afterCall() {
-    if (inCall_) return;
+    if (inCall_ || reaching()) return;
     // Opens first (an app that closes one window and opens another in one call keeps running).
     while (!pendingOpen.empty()) {
         const std::string id = pendingOpen.front();
@@ -1181,12 +1189,14 @@ void App::paint(AppWindow &w) {
         const float k = w.wl->scale;
         player->window(std::max(1, int(std::ceil(W * k))), std::max(1, int(std::ceil(H * k))), k, w.wl->fullscreen);
     }
+    w.reach->before();
     w.ui.begin(c, d_.gpu(), theme_, nowMs(), windowRadius(), W, H);
     const kit::Palette &P = w.ui.pal();
     // A frame: its glass and opaque parts under the app, its chrome over it (frame.hpp).
     const Frame::Look look = w.frame ? frameLook(w) : Frame::Look{};
     if (w.frame) {
         w.frame->layout(w.ui, W, H, look);
+        w.frame->tellAreas(w.ui);
         w.frame->paintBack(w.ui, look);
     } else {
         kit::fill(w.ui, {0, 0, W, H}, 0, P.windowBody);
@@ -1204,14 +1214,32 @@ void App::paint(AppWindow &w) {
         w.wl->setRegions(look.glass, {int(std::ceil(o.x)), int(std::ceil(o.y)), int(std::floor(o.w)), int(std::floor(o.h))});
     }
     w.ui.end();
+    if (w.frame) w.wl->touch(w.ui.touchAreas(Frame::kHeader, [&](const std::string &id) { return draw::ownDrawing(w.s, id); }));
+    else w.wl->touch(w.ui.touchAreas());
     if (d_.logProfile) std::fprintf(stderr, "stillwater-app: profile record %.2f\n", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
     if (player && w.decl.layer == "video") {
         w.wl->keepAwake(player->playing());
         w.wl->setRegions(false, {});  // all of it is opaque
     }
     w.wl->present([&](SkSurface *s) { draw::flushScrollTiles(w.s, s); });
-    if (w.ui.moving() || w.s.wantsFrame) w.dirty = true;
-    w.blinkAt = w.s.focusedField.empty() ? 0 : nowMs() + 500;
+    const uint64_t now = nowMs();
+    w.repaintAt = w.s.focusedField.empty() ? 0 : now + 500;
+    auto again = [&](uint64_t at) { w.repaintAt = w.repaintAt ? std::min(w.repaintAt, at) : at; };
+    if (w.s.wantsFrame || (w.ui.moving() && !w.ui.movingAt())) {
+        // Asked for frame after frame with nothing to show for it: slower, until something shows (or input comes).
+        if (w.wl->nothingNew()) again(now + 100);
+        else w.dirty = true;
+    } else if (w.ui.moving()) {
+        again(w.ui.movingAt());
+    }
+    if (w.scope != w.s.scope) {  // known only now: the next frame is the first that keeps to it
+        w.scope = w.s.scope;
+        w.reach->before();
+        if (!w.scope.empty()) w.reach->opened(w.s.scopeIsMenu);
+        w.dirty = true;
+    }
+    w.reach->window(w.frame && !w.frame->title().empty() ? w.frame->title() : w.title, w.wl->width, w.wl->height, w.wl->activated);
+    w.reach->after(now);
     syncTextInput(w);
     afterCall();
 }
@@ -1372,7 +1400,7 @@ uint32_t App::cursorShape(const std::string &name) {
 // The pointer is over what the app draws itself (its surface's own hit, no control on top).
 bool App::overApp(AppWindow &w) {
     const std::string under = w.ui.under(kit::kClick | kit::kDrag);
-    return under.empty() || under == w.s.prefix();
+    return under.empty() || draw::ownDrawing(w.s, under);
 }
 
 uint32_t App::resizeCursor(uint32_t edge) {
@@ -1389,6 +1417,101 @@ uint32_t App::resizeCursor(uint32_t edge) {
     }
 }
 
+// A window's controls by keyboard and on the accessibility bus (reach.hpp).
+void App::reachWindow(AppWindow &w) {
+    AppWindow *raw = &w;
+    w.ui.setFocusable(true);
+    w.reach = std::make_unique<Reach>(
+        w.ui, w.dirty, pkg_.manifest.name.empty() ? pkg_.manifest.id : pkg_.manifest.name,
+        Reach::Hooks{
+            .button =
+                [this, raw](SkPoint at, uint32_t b, bool down) {
+                    const double x = raw->px, y = raw->py;
+                    raw->px = at.x(), raw->py = at.y();
+                    button(raw, b, down, 0, true);
+                    raw->px = x, raw->py = y;
+                },
+            .key = [this, raw](uint32_t sym, uint32_t mods, const std::string &utf8) { key(raw, sym, mods, utf8, true); },
+            .scroll =
+                [this, raw](SkPoint at, float dx, float dy) {
+                    if (!(dy && draw::surfaceScroll(raw->s, at.x(), at.y(), dy))) pointerEvent(*raw, SWR_POINTER_SCROLL, at.x(), at.y(), dy, dx);
+                },
+            .rules =
+                [raw] {
+                    kit::FocusMap::Rules r;
+                    r.scope = raw->scope;
+                    r.order = {"frame/top", "frame/left", "frame/content", "frame/right", "frame/bottom"};
+                    r.asDrawn = {"frame/bottom"};  // a transport has two rows and no order by place
+                    return r;
+                },
+            .typing = [raw] { return draw::typing(raw->s); },
+            .stopTyping = [raw] { draw::stopTyping(raw->s); },
+            .selectAll = [raw] { draw::selectField(raw->s); },
+            .keepsTab = [raw] { bool area = false; return draw::typing(raw->s, &area) && area; },
+            .replaceText =
+                [raw](const std::string &text) {
+                    draw::TextState ts;
+                    if (!draw::textState(raw->s, ts)) return;
+                    const uint32_t at = std::min<uint32_t>(ts.cursor, uint32_t(ts.surrounding.size()));
+                    draw::imeCommit(raw->s, text, at, uint32_t(ts.surrounding.size()) - at);
+                },
+            .home = w.frame ? "frame/content" : "",
+        });
+}
+
+bool App::reaching() const {
+    return std::any_of(windows_.begin(), windows_.end(), [](const auto &w) { return w->reach && w->reach->acting(); });
+}
+
+void App::button(AppWindow *w, uint32_t button, bool down, uint32_t serial, bool made) {
+    auto frameHit = [](const kit::Event &e) { return e.id.compare(0, 6, "frame/") == 0; };
+    if (down) {
+        w->pressed = true;
+        w->pressSerial = serial;
+        const kit::Event e = w->ui.press(button);
+        // A press on the frame's header row that no control took moves the window (twice:
+        // maximizes it); the app never sees it.
+        if (w->frame && !made && button == 0x110 && draw::ownDrawing(w->s, e.id) && w->frame->movesAt(float(w->px), float(w->py))) {
+            w->framePress = true;
+            if (w->frame->movePress(nowMs())) w->wl->setMaximized(!w->wl->maximized);
+            else w->wl->move(serial);
+            return;
+        }
+        if (!e.id.empty() && !frameHit(e)) draw::surfaceEvent(w->s, e);
+    } else {
+        const kit::Event e = w->ui.release(button);
+        w->pressed = false;
+        if (w->framePress) {
+            w->framePress = false;
+            w->dirty = true;
+            return;
+        }
+        if (w->frame && frameHit(e)) {
+            w->ui.takeDirty();
+            frameAct(w, w->frame->event(e, nowMs()));  // w may be gone (Close)
+            return;
+        }
+        if (!e.id.empty()) draw::surfaceEvent(w->s, e);
+    }
+    w->ui.takeDirty();
+    w->dirty = true;
+    afterCall();
+}
+
+void App::key(AppWindow *w, uint32_t sym, uint32_t mods, const std::string &utf8, bool again) {
+    const uint32_t m = mods & (SWR_MOD_SHIFT | SWR_MOD_CTRL | SWR_MOD_ALT | SWR_MOD_SUPER);  // MS_MOD_* share the bits
+    const std::string text = (m & (SWR_MOD_CTRL | SWR_MOD_SUPER)) ? std::string() : utf8;
+    // Tab goes through the window's controls, unless the app has a use of its own for it (while none of them has the ring)
+    const bool travel = !(m & ~SWR_MOD_SHIFT) && (sym == XKB_KEY_Tab || sym == XKB_KEY_ISO_Left_Tab || sym == XKB_KEY_F6);
+    if (travel && !again && !w->reach->holds() && !draw::typing(w->s) && alive() && draw::surfaceKey(w->s, sym, m, text)) return afterCall();
+    if (w->reach->key(sym, mods, utf8)) return afterCall();
+    if (travel) return;
+    const bool taken = alive() && draw::surfaceKey(w->s, sym, m, text);
+    afterCall();
+    // A popout-kind window goes with Escape unless the app took it.
+    if (!taken && sym == kEscape && (w->decl.kind == "popout" || !alive())) requestClose(w);
+}
+
 void App::wireInput() {
     d_.ime = [this](Window *wl, const Display::Ime &e) {
         AppWindow *w = find(wl);
@@ -1399,38 +1522,7 @@ void App::wireInput() {
         afterCall();
     };
     d_.motion = [this](Window *wl, double x, double y) {
-        if (HostWindow *h = hostWindow(wl)) {
-            h->motion(x, y);
-            return;
-        }
-        AppWindow *w = find(wl);
-        if (!w) return;
-        w->px = x, w->py = y;
-        // A resizable window's edge band: the resize cursor, and a press there resizes (the app
-        // never sees the pointer there: it has left the content).
-        w->edge = w->pressed ? 0 : resizeEdge(*w, x, y);
-        if (w->edge) {
-            d_.cursor(resizeCursor(w->edge));
-            if (w->inside) {
-                w->ui.pointerLeave();
-                pointerEvent(*w, SWR_POINTER_LEAVE, 0, 0);
-                w->inside = false;
-                w->dirty = true;
-            }
-            afterCall();
-            return;
-        }
-        w->ui.pointerMove(x, y);
-        if (w->pressed)
-            if (const kit::Event e = w->ui.drag()) draw::surfaceEvent(w->s, e);
-        pointerEvent(*w, w->inside ? SWR_POINTER_MOTION : SWR_POINTER_ENTER, float(x), float(y));
-        w->inside = true;
-        // The app's own shape over its drawing (frame.set-cursor, which `pointerEvent` may just have
-        // changed), a hand over a control.
-        const bool hidden = player && !player->pointerShown() && w == playerWindow();
-        d_.cursor(hidden ? Display::kNoCursor : overApp(*w) ? w->cursor : WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_POINTER);
-        if (w->ui.takeDirty()) w->dirty = true;
-        afterCall();
+        onMotion(wl, x, y, true);
     };
     // A drag of text: the drawing library finds what takes it under the ui's pointer (no pointer
     // events come while it lasts, so the pointer is ours to move).
@@ -1478,6 +1570,9 @@ void App::wireInput() {
         afterCall();
     };
     d_.button = [this](Window *wl, uint32_t button, bool down, uint32_t serial) {
+        if (kit::Ui::setTouchOnly(false)) {
+            for (auto &win : windows_) win->dirty = true;
+        }
         if (find(wl)) lastInputMs = nowMs();
         if (HostWindow *h = hostWindow(wl)) {
             h->button(button, down);
@@ -1486,6 +1581,7 @@ void App::wireInput() {
         }
         AppWindow *w = find(wl);
         if (!w) return;
+        if (down) w->reach->pressed();
         if (down && (button == 0x116 || button == 0x113)) {  // BTN_SIDE / BTN_BACK -> XF86Back
             if (alive()) draw::surfaceKey(w->s, 0x1008ff26u, 0, {});
             w->ui.takeDirty();
@@ -1505,38 +1601,7 @@ void App::wireInput() {
             w->edge = 0;
             return;
         }
-        auto frameHit = [](const kit::Event &e) { return e.id.compare(0, 6, "frame/") == 0; };
-        if (down) {
-            w->pressed = true;
-            w->pressSerial = serial;
-            const kit::Event e = w->ui.press(button);
-            // A press on the frame's header row that no control took moves the window (twice:
-            // maximizes it); the app never sees it.
-            if (w->frame && button == 0x110 && e.id == w->s.prefix() && w->frame->movesAt(float(w->px), float(w->py))) {
-                w->framePress = true;
-                if (w->frame->movePress(nowMs())) w->wl->setMaximized(!w->wl->maximized);
-                else w->wl->move(serial);
-                return;
-            }
-            if (!e.id.empty() && !frameHit(e)) draw::surfaceEvent(w->s, e);
-        } else {
-            const kit::Event e = w->ui.release(button);
-            w->pressed = false;
-            if (w->framePress) {
-                w->framePress = false;
-                w->dirty = true;
-                return;
-            }
-            if (w->frame && frameHit(e)) {
-                w->ui.takeDirty();
-                frameAct(w, w->frame->event(e, nowMs()));  // w may be gone (Close)
-                return;
-            }
-            if (!e.id.empty()) draw::surfaceEvent(w->s, e);
-        }
-        w->ui.takeDirty();
-        w->dirty = true;
-        afterCall();
+        this->button(w, button, down, serial, false);
     };
     d_.scroll = [this](Window *wl, double dx, double dy, int v120, uint32_t source) {
         const double sy = kit::scrollDelta(dy, v120, source);
@@ -1555,18 +1620,11 @@ void App::wireInput() {
     d_.key = [this](Window *wl, uint32_t sym, uint32_t mods, const std::string &utf8) {
         if (find(wl)) lastInputMs = nowMs();
         if (HostWindow *h = hostWindow(wl)) {
-            h->key(sym, mods, utf8);
+            h->typed(sym, mods, utf8);
             afterCall();
             return;
         }
-        AppWindow *w = find(wl);
-        if (!w) return;
-        const uint32_t m = mods & (SWR_MOD_SHIFT | SWR_MOD_CTRL | SWR_MOD_ALT | SWR_MOD_SUPER);  // MS_MOD_* share the bits
-        const std::string text = (m & (SWR_MOD_CTRL | SWR_MOD_SUPER)) ? std::string() : utf8;
-        const bool taken = alive() && draw::surfaceKey(w->s, sym, m, text);
-        afterCall();
-        // A popout-kind window goes with Escape unless the app took it.
-        if (!taken && sym == kEscape && (w->decl.kind == "popout" || !alive())) requestClose(w);
+        if (AppWindow *w = find(wl)) key(w, sym, mods, utf8, false);
     };
     // Releases go to the app's key() only (pressed false), never to a host control: an app tracks
     // what is held with them (an editor's Space to pan, Shift and Alt during a drag).
@@ -1584,6 +1642,195 @@ void App::wireInput() {
     d_.keyboardFocus = [this](Window *wl, bool) {
         if (AppWindow *w = find(wl)) w->dirty = true;
     };
+    d_.touchDown = [this](Window *wl, int32_t id, double x, double y, uint32_t serial) {
+        if (kit::Ui::setTouchOnly(true)) {
+            for (auto &win : windows_) win->dirty = true;
+        }
+        if (HostWindow *h = hostWindow(wl)) {
+            auto &hand = hostTouch_[wl];
+            for (const auto &a : hand.down(id, x, y, nowMs(), serial, kit::TouchHand::Grab::No)) {
+                if (a.kind == kit::TouchHand::Action::Scroll) h->scroll(a.dy);
+            }
+            return;
+        }
+        AppWindow *w = find(wl);
+        if (!w) return;
+        lastInputMs = nowMs();
+        applyTouch(*w, w->touchHand.down(id, x, y, nowMs(), serial, touchGrabAt(*w, x, y)));
+    };
+    d_.touchMotion = [this](Window *wl, int32_t id, double x, double y) {
+        if (HostWindow *h = hostWindow(wl)) {
+            if (auto it = hostTouch_.find(wl); it != hostTouch_.end()) {
+                for (const auto &a : it->second.motion(id, x, y, nowMs())) {
+                    if (a.kind == kit::TouchHand::Action::Scroll) h->scroll(a.dy);
+                }
+            }
+            return;
+        }
+        if (AppWindow *w = find(wl)) applyTouch(*w, w->touchHand.motion(id, x, y, nowMs()));
+    };
+    d_.touchUp = [this](Window *wl, int32_t id) {
+        if (HostWindow *h = hostWindow(wl)) {
+            if (auto it = hostTouch_.find(wl); it != hostTouch_.end()) {
+                for (const auto &a : it->second.up(id, nowMs())) {
+                    if (a.kind == kit::TouchHand::Action::Tap) {
+                        h->motion(a.x, a.y);
+                        h->button(0x110, true);
+                        h->button(0x110, false);
+                        h->leave();
+                    } else if (a.kind == kit::TouchHand::Action::RightClick) {
+                        h->motion(a.x, a.y);
+                        h->button(0x111, true);
+                        h->button(0x111, false);
+                        h->leave();
+                    } else if (a.kind == kit::TouchHand::Action::Scroll) {
+                        h->scroll(a.dy);
+                    }
+                }
+                afterCall();
+            }
+            return;
+        }
+        if (AppWindow *w = find(wl)) applyTouch(*w, w->touchHand.up(id, nowMs()));
+    };
+    d_.touchCancel = [this](Window *wl) {
+        if (auto it = hostTouch_.find(wl); it != hostTouch_.end()) it->second.cancel();
+        if (AppWindow *w = find(wl)) applyTouch(*w, w->touchHand.cancel());
+    };
+    d_.enableTouch();
+}
+
+void App::onMotion(Window *wl, double x, double y, bool fromPointer) {
+    if (fromPointer && kit::Ui::setTouchOnly(false)) {
+        for (auto &win : windows_) win->dirty = true;
+    }
+    if (HostWindow *h = hostWindow(wl)) {
+        h->motion(x, y);
+        return;
+    }
+    AppWindow *w = find(wl);
+    if (!w) return;
+    w->px = x, w->py = y;
+    // A resizable window's edge band: the resize cursor, and a press there resizes (the app
+    // never sees the pointer there: it has left the content).
+    w->edge = (!fromPointer || w->pressed) ? 0 : resizeEdge(*w, x, y);
+    if (w->edge) {
+        d_.cursor(resizeCursor(w->edge));
+        if (w->inside) {
+            w->ui.pointerLeave();
+            pointerEvent(*w, SWR_POINTER_LEAVE, 0, 0);
+            w->inside = false;
+            w->dirty = true;
+        }
+        afterCall();
+        return;
+    }
+    w->ui.pointerMove(x, y);
+    if (w->pressed)
+        if (const kit::Event e = w->ui.drag()) draw::surfaceEvent(w->s, e);
+    pointerEvent(*w, w->inside ? SWR_POINTER_MOTION : SWR_POINTER_ENTER, float(x), float(y));
+    w->inside = true;
+    if (fromPointer) {
+        // The app's own shape over its drawing (frame.set-cursor, which `pointerEvent` may just have
+        // changed), a hand over a control.
+        const bool hidden = player && !player->pointerShown() && w == playerWindow();
+        d_.cursor(hidden ? Display::kNoCursor : overApp(*w) ? w->cursor : WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_POINTER);
+    }
+    if (w->ui.takeDirty()) w->dirty = true;
+    afterCall();
+}
+
+kit::TouchHand::Grab App::touchGrabAt(AppWindow &w, double x, double y) const {
+    if (w.frame && w.frame->movesAt(float(x), float(y))) {
+        w.ui.pointerMove(x, y);
+        const bool own = w.ui.over().empty() || draw::ownDrawing(w.s, w.ui.over());
+        w.ui.pointerLeave();
+        if (own) return kit::TouchHand::Grab::TitleBar;
+    }
+    const auto kind = w.ui.touchGrabAt(x, y, 0);
+    if (kind == kit::Ui::TouchArea::Sideways) return kit::TouchHand::Grab::Sideways;
+    if (kind == kit::Ui::TouchArea::Any) return kit::TouchHand::Grab::Any;
+    return kit::TouchHand::Grab::No;
+}
+
+void App::applyTouch(AppWindow &w, const kit::TouchHand::Out &actions) {
+    for (const auto &a : actions) {
+        switch (a.kind) {
+        case kit::TouchHand::Action::Tap:
+            w.px = a.x; w.py = a.y;
+            w.ui.pointerMove(a.x, a.y);
+            pointerEvent(w, SWR_POINTER_ENTER, float(a.x), float(a.y));
+            w.inside = true;
+            button(&w, 0x110, true, a.serial, false);
+            button(&w, 0x110, false, a.serial, false);
+            w.ui.pointerLeave();
+            if (w.inside) pointerEvent(w, SWR_POINTER_LEAVE, 0, 0);
+            w.inside = false;
+            w.dirty = true;
+            afterCall();
+            break;
+        case kit::TouchHand::Action::RightClick:
+            w.px = a.x; w.py = a.y;
+            w.ui.pointerMove(a.x, a.y);
+            pointerEvent(w, SWR_POINTER_ENTER, float(a.x), float(a.y));
+            w.inside = true;
+            button(&w, 0x111, true, a.serial, false);
+            button(&w, 0x111, false, a.serial, false);
+            w.ui.pointerLeave();
+            if (w.inside) pointerEvent(w, SWR_POINTER_LEAVE, 0, 0);
+            w.inside = false;
+            w.dirty = true;
+            afterCall();
+            break;
+        case kit::TouchHand::Action::DragStart:
+            if (a.titleBar) {
+                w.touchDragging = false;
+                w.wl->move(a.serial);
+            } else {
+                w.touchDragging = true;
+                w.px = a.fromX; w.py = a.fromY;
+                w.ui.pointerMove(a.fromX, a.fromY);
+                pointerEvent(w, SWR_POINTER_ENTER, float(a.fromX), float(a.fromY));
+                w.inside = true;
+                button(&w, 0x110, true, a.serial, false);
+                onMotion(w.wl.get(), a.x, a.y, false);
+            }
+            break;
+        case kit::TouchHand::Action::DragMove:
+            if (w.touchDragging) onMotion(w.wl.get(), a.x, a.y, false);
+            break;
+        case kit::TouchHand::Action::DragEnd:
+            if (w.touchDragging) {
+                w.touchDragging = false;
+                if (a.cancelled) {
+                    w.pressed = false;
+                    w.framePress = false;
+                    w.ui.cancelPress();
+                } else {
+                    onMotion(w.wl.get(), a.x, a.y, false);
+                    button(&w, 0x110, false, 0, false);
+                }
+                w.ui.pointerLeave();
+                if (w.inside) pointerEvent(w, SWR_POINTER_LEAVE, 0, 0);
+                w.inside = false;
+                w.dirty = true;
+                afterCall();
+            }
+            break;
+        case kit::TouchHand::Action::Scroll:
+            w.px = a.x; w.py = a.y;
+            if (!(a.dy && draw::surfaceScroll(w.s, float(a.x), float(a.y), float(a.dy))))
+                pointerEvent(w, SWR_POINTER_SCROLL, float(a.x), float(a.y), float(a.dy), float(a.dx));
+            w.dirty = true;
+            afterCall();
+            break;
+        case kit::TouchHand::Action::ScrollStop:
+        case kit::TouchHand::Action::PinchBegin:
+        case kit::TouchHand::Action::PinchUpdate:
+        case kit::TouchHand::Action::PinchEnd:
+            break;
+        }
+    }
 }
 
 // ---- the loop ----
@@ -1602,8 +1849,18 @@ void App::tick() {
         call("timer", [&] { return swr_plugin_timer(p, id); });
         afterCall();
     }
-    for (auto &w : windows_)
-        if (w->blinkAt && w->blinkAt <= now) w->dirty = true, w->blinkAt = 0;
+    for (auto &w : windows_) {
+        if (w->repaintAt && w->repaintAt <= now) w->dirty = true, w->repaintAt = 0;
+        if (w->touchHand.active()) applyTouch(*w, w->touchHand.tick(now));
+    }
+    for (HostWindow *h : {static_cast<HostWindow *>(picker_.get()), static_cast<HostWindow *>(card_.get())}) {
+        if (!h) continue;
+        auto it = hostTouch_.find(h->wl());
+        if (it == hostTouch_.end() || !it->second.active()) continue;
+        for (const auto &a : it->second.tick(now)) {
+            if (a.kind == kit::TouchHand::Action::Scroll) h->scroll(a.dy);
+        }
+    }
     if (leaveAsked && background_ != Background::None) {  // the interface layer's SIGUSR1: not wanted any more
         log(1, "the background run was ended");
         background_ = Background::None;
@@ -1859,7 +2116,7 @@ int App::run(int listenFd) {
             if (w.dirty && w.wl->ready(nowMs())) paint(w);
         }
         for (HostWindow *h : {static_cast<HostWindow *>(picker_.get()), static_cast<HostWindow *>(card_.get())})
-            if (h && h->dirty() && h->ready(nowMs())) h->paint();
+            if (h && h->dirty() && h->ready(nowMs())) h->draw(nowMs());
         if (media) {
             mediaEvents();
             media->flush();
@@ -1879,11 +2136,16 @@ int App::run(int listenFd) {
         if (feedsDue_) next = std::min(next, feedsDue_);
         if (background_ == Background::Interval) next = std::min(next, backgroundUntil_);
         for (auto &w : windows_) {
-            if (w->blinkAt) next = std::min(next, w->blinkAt);
+            if (w->repaintAt) next = std::min(next, w->repaintAt);
+            if (const uint64_t t = w->touchHand.nextMs(); t) next = std::min(next, t);
             if (w->dirty && !w->wl->framePending) next = std::min(next, w->wl->restUntil);  // a frame that changed nothing
         }
-        for (HostWindow *h : {static_cast<HostWindow *>(picker_.get()), static_cast<HostWindow *>(card_.get())})
-            if (h && h->dirty()) next = std::min(next, h->restUntil());
+        for (HostWindow *h : {static_cast<HostWindow *>(picker_.get()), static_cast<HostWindow *>(card_.get())}) {
+            if (!h) continue;
+            if (h->dirty()) next = std::min(next, h->restUntil());
+            if (auto it = hostTouch_.find(h->wl()); it != hostTouch_.end())
+                if (const uint64_t t = it->second.nextMs(); t) next = std::min(next, t);
+        }
         const uint64_t now = nowMs();
         int timeout = next <= now ? 0 : int(std::min<uint64_t>(next - now, windows_.empty() && background_ != Background::None ? 5000 : 1000));
         if (media) {
@@ -1908,7 +2170,7 @@ int App::run(int listenFd) {
             log(3, "lost the Wayland connection");
             return 1;
         }
-        pollfd fds[22] = {{wl_display_get_fd(d_.display), POLLIN, 0}, {d_.repeatFd(), POLLIN, 0}, {listenFd, POLLIN, 0},
+        std::vector<pollfd> fds = {{wl_display_get_fd(d_.display), POLLIN, 0}, {d_.repeatFd(), POLLIN, 0}, {listenFd, POLLIN, 0},
                           {net ? net->fd() : -1, POLLIN, 0}, {-1, POLLIN, 0}, {-1, POLLIN, 0}, {-1, POLLIN, 0}, {-1, POLLIN, 0},
                           {video ? video->fd() : -1, POLLIN, 0}, {-1, POLLIN, 0}, {-1, POLLIN, 0},
                           {decoder ? decoder->fd() : -1, POLLIN, 0}, {sockets ? sockets->fd() : -1, POLLIN, 0}, {card_ ? card_->fd() : -1, POLLIN, 0},
@@ -1930,7 +2192,12 @@ int App::run(int listenFd) {
             const auto pf = player->fds();
             for (size_t i = 0; i < pf.size(); ++i) fds[17 + i].fd = pf[i];
         }
-        const int r = poll(fds, 22, timeout);
+        // The accessibility bus, by window (one may be gone by the time it is read: find it again)
+        std::vector<std::pair<const Window *, size_t>> readers;
+        for (auto &w : windows_) readers.push_back({w->wl.get(), fds.size()}), fds.push_back({w->reach->fd(), POLLIN, 0});
+        for (HostWindow *h : {static_cast<HostWindow *>(picker_.get()), static_cast<HostWindow *>(card_.get())})
+            if (h) readers.push_back({h->wl(), fds.size()}), fds.push_back({h->reach().fd(), POLLIN, 0});
+        const int r = poll(fds.data(), fds.size(), timeout);
         if (r > 0 && (fds[0].revents & POLLIN)) {
             if (wl_display_read_events(d_.display) < 0) {
                 log(3, "lost the Wayland connection");
@@ -1951,6 +2218,14 @@ int App::run(int listenFd) {
         if (r > 0 && sockets && (fds[12].revents & POLLIN))
             for (const auto &[id, open] : sockets->changed()) tellBoolean("socket:" + std::to_string(id), open);
         if (r > 0 && card_ && fds[13].revents) card_->readable();
+        if (r > 0)
+            for (const auto &[wl, at] : readers) {
+                if (!fds[at].revents) continue;
+                if (HostWindow *h = hostWindow(wl)) h->reach().readable();
+                else for (auto &w : windows_)
+                    if (w->wl.get() == wl) { w->reach->readable(); break; }
+                afterCall();
+            }
         if (media) media->dispatch();  // mpv, the workers, the bus: cheap when nothing is there
         if (video) video->dispatch();
         if (montage) montage->dispatch();

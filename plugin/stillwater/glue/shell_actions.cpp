@@ -162,6 +162,10 @@ bool Interface::shellOpenHere(const std::string &what, const std::string &arg) {
             host.activateWorkspace(0);
             return true;
         }
+        if (key == "arrange") {  // full UI mode: the workspace in view the other way
+            layoutToggle();
+            return true;
+        }
         if (key.rfind("win:", 0) == 0 || key.rfind("min:", 0) == 0) {
             host.activate(toId(key.substr(4)));
             return true;
@@ -252,7 +256,8 @@ void Interface::privacyCardOpen() {
             spec.items.push_back(std::move(it));
         }
     if (spec.items.empty()) spec.body = "Nothing is using the camera, the microphone or the screen now.";
-    if (remoteControlled()) spec.buttons = {{"stop-sharing", castSharing() ? "Stop sharing and control" : "Stop remote control"}};
+    if (webAgentLive()) spec.buttons = {{"stop-sharing", castSharing() || remoteControlled() ? "Stop the agent, sharing and control" : "Stop the agent"}};
+    else if (remoteControlled()) spec.buttons = {{"stop-sharing", castSharing() ? "Stop sharing and control" : "Stop remote control"}};
     else if (castSharing()) spec.buttons = {{"stop-sharing", "Stop sharing"}};
     const uint64_t old = privacyCard_;
     privacyContent_ = std::make_shared<ui::NoticeContent>(std::move(spec), [this](const std::string &a) { privacyPick(a); });
@@ -272,6 +277,7 @@ void Interface::privacyPick(std::string action) {
     if (action == "stop-sharing") {
         castRevoke(0);  // every grant: the portal's captures go gray and its sessions stop
         remoteEndAll();
+        webAgentEnd("stopped", false);
         return;
     }
     if (action != "select" || picked.empty()) return;
@@ -292,6 +298,17 @@ bool Interface::runQuickAction(const std::string &action, bool held, const std::
     if (action == "accounts") return accountsMenu();  // ui/session_glue.cpp (false: no overlay, the shell's)
     if (action == "overview") {
         toggleOverview();
+        return true;
+    }
+    if (action == "rotation") {
+        const std::string from = key.empty() ? shortcutKey("rotation") : key;
+        if (held) rotationMenu(from);
+        else rotationClick(from);
+        return true;
+    }
+    if (action == "keyboard") {
+        if (held) osk_.menu(skiaBar_ ? skiaBar_->launch(key.empty() ? overflowKey() : key) : ui::hero::Launch{});
+        else oskToggle();
         return true;
     }
     if (action == "screenshot") {

@@ -66,7 +66,7 @@ void gradient(Ui &ui, Box b, float radius, SkPoint a, SkPoint z, const std::vect
 
 // The breathing of a loading block: 0.45..0.75.
 float breathe(Ui &ui) {
-    ui.wake();
+    ui.wakeIn(kSlowFrameMs);
     const double t = double(ui.now() % 1600) / 1600.0;
     return 0.6f + 0.15f * float(std::sin(t * 2 * M_PI));
 }
@@ -478,7 +478,7 @@ void pageState(Ui &ui, const std::string &id, Box b, const PageStateSpec &s) {
     const Palette &P = ui.pal();
     if (s.loading) {
         // Three dots breathing in turn.
-        ui.wake();
+        ui.wakeIn(kSlowFrameMs);
         const float cycle = 1240;
         for (int i = 0; i < 3; ++i) {
             const float t = std::fmod(float(ui.now()) - float(i) * 160, cycle) / cycle;

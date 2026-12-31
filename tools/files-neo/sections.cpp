@@ -6,6 +6,7 @@
 // 3. Central folder view with grid/list mode and bottom status bar.
 // 4. Right details pane with preview card, metadata fields, close button, and display handle.
 #include <sys/stat.h>
+#include "ui/kit/window_chrome.hpp"
 #include "app.hpp"
 #include "fsguard.hpp"
 #include "util/appimage.hpp"
@@ -13,6 +14,7 @@
 #include "details.hpp"
 #include "media_viewer.hpp"
 #include "ui/kit/menu.hpp"
+#include "ui/kit/menu_motion.hpp"
 #include "tracker_index.hpp"
 #include "version.hpp"
 #include "include/codec/SkCodec.h"
@@ -166,177 +168,161 @@ void App::titlebar() {
     const auto &P = ui_.pal();
     const float barA = glass() ? barOpacity_ : 1.f;
     const float dockedT = std::clamp((contentLeft_ - kSidebarRail) / (kSidebarFull - kSidebarRail), 0.f, 1.f);
-
-    // Titlebar spans the entire top of the window using the theme's windowBar color
     const Box b{0, 0, float(wl_.width), kTitlebarH};
-    fill(ui_, b, 0, fade(P.windowBar, barA));
-    fill(ui_, {0, kTitlebarH - 1.f, float(wl_.width), 1.f}, 0, fade(P.outlineVariant, 0.35f));
+    const kit::BarSlots slots = kit::barSlots(theme_, b.w, contentLeft_, dockedT, !sidebarAutoCollapsed());
+    kit::barGround(ui_, {.W = b.w, .contentLeft = contentLeft_, .docked = dockedT, .bar = kit::barMaterial(ui_, wl_.activated, barA),
+                         .side = fade(P.surface, glass() ? shelfOpacity_ : 1.f), .seam = kit::barSeam(ui_, .45f)});
 
     Ui::Scope scope(ui_, b);
-    ui_.hit("titlebar", b, 0, kClick | kNoHover);
+    ui_.hit("titlebar", b, 0, kClick | kNoHover | kGrab);
 
-    // ── Shelf header & collapse button (positioned like tools/settings) ──
+    // ── The sidebar's header: the app's name and the fold button ──
     if (!sidebarAutoCollapsed()) {
-        const float toggleX = 18.f + (contentLeft_ - 44.f - 18.f) * dockedT;
-        iconButton(ui_, "sidebar/close", toggleX, 8, {
+        iconButton(ui_, "sidebar/close", slots.toggleX, 8, {
             .icon = sidebarOpen_ ? "left_panel_close" : "left_panel_open",
             .size = 36,
-            .radius = ui_.shapeRadius(36),
             .zoomHover = true,
             .tip = sidebarOpen_ ? "Collapse sidebar" : "Expand sidebar"
         });
 
-        if (dockedT > 0.05f) {
+        if (dockedT > 0.05f && slots.titleW > 20.f) {
             // A picker says what it's for: the app's title ("Export image"), open or save
             const char *icon = !pick_ ? "folder_open" : pick_->mode == "open" && !pick_->directory ? "file_open" : "save";
-            const std::string title = pick_ ? kit::elided(ui_, pick_->title, type::titleMedium, std::max(40.f, toggleX - 52.f)) : "Files";
-            glyph(ui_, icon, 22, kTitlebarH / 2, 22, fade(P.primary, dockedT), 1.f);
-            text(ui_, title, 44, midBaseline(ui_, type::titleMedium, 0, kTitlebarH),
-                 type::titleMedium, fade(P.colorOnSurface, dockedT));
+            if (slots.titleIcon) glyph(ui_, icon, 24, kTitlebarH / 2, 22, fade(P.primary, dockedT), 1.f);
+            label(ui_, pick_ ? pick_->title : "Files", {slots.titleX, 0, slots.titleW, kTitlebarH}, type::titleMedium, fade(P.colorOnSurface, dockedT));
         }
     }
 
-    // ── Navigation buttons (aligned with content pane at contentLeft_) ──
-    float curX = std::max(12.f, contentLeft_ + 8.f);
-    iconButton(ui_, "nav/back", curX, 8, {
-        .icon = "arrow_back",
-        .size = 36,
-        .radius = ui_.shapeRadius(36),
-        .zoomHover = true,
-        .enabled = settingsOpen_ || historyIndex_ > 0,
-        .tip = "Back"
-    });
-    curX += 36.f;
+    kit::windowButtons(ui_, b.w, {.maximized = wl_.maximized, .focused = wl_.activated});
 
-    iconButton(ui_, "nav/forward", curX, 8, {
-        .icon = "arrow_forward",
-        .size = 36,
-        .radius = ui_.shapeRadius(36),
-        .zoomHover = true,
-        .enabled = historyIndex_ + 1 < int(history_.size()),
-        .tip = "Forward"
-    });
-    curX += 36.f;
-
-    iconButton(ui_, "nav/up", curX, 8, {
-        .icon = "arrow_upward",
-        .size = 36,
-        .radius = ui_.shapeRadius(36),
-        .zoomHover = true,
-        .enabled = crumbs_.size() > 1,
-        .tip = "Up"
-    });
-    curX += 40.f;
+    // ── Navigation buttons (at the content's left edge) ──
+    float curX = slots.mainX;
+    {
+        kit::ToolGroup nav(ui_, curX, 3);
+        nav.add("nav/back", {.icon = "arrow_back", .enabled = settingsOpen_ || historyIndex_ > 0, .tip = "Back"});
+        nav.add("nav/forward", {.icon = "arrow_forward", .enabled = historyIndex_ + 1 < int(history_.size()), .tip = "Forward"});
+        nav.add("nav/up", {.icon = "arrow_upward", .enabled = crumbs_.size() > 1, .tip = "Up"});
+        curX += kit::ToolGroup::width(3) + 8.f;
+    }
 
     // ── Right Controls ──
-    // Separator between window controls and the rest of the titlebar
-    const float sepX = float(wl_.width) - 122.f;
-    fill(ui_, {sepX, 16.f, 1.f, 20.f}, 0, fade(P.outlineVariant, 0.5f));
-
-    // Window controls
-    iconButton(ui_, "minimize", float(wl_.width) - 114, 8, {.icon = "remove", .size = 36, .zoomHover = true, .tip = "Minimize"});
-    iconButton(ui_, "maximize", float(wl_.width) - 78, 8, {.icon = wl_.maximized ? "filter_none" : "crop_square", .size = 36, .zoomHover = true, .tip = wl_.maximized ? "Restore" : "Maximize"});
-    iconButton(ui_, "close", float(wl_.width) - 42, 8, {.icon = "close", .size = 36, .zoomHover = true, .tip = "Close"});
-
+    float rx = slots.mainRight;
     // The navigation tree's toggle
-    const float infoW = 36.f;
-    const float sortW = 36.f;
-    const float viewW = 36.f;
-
-    float rx = sepX - 12.f;
     if (!panelAutoHidden()) {
-        rx -= infoW;
-        iconButton(ui_, "panel/info", rx, 8, {
+        rx -= kit::kTool;
+        kit::toolButton(ui_, "panel/info", rx, {
             .icon = "account_tree",
             .checkable = true,
             .checked = panelOpen_,
-            .size = 36,
-            .radius = ui_.shapeRadius(36),
             .fill = panelOpen_ ? 1.f : 0.f,
-            .zoomHover = true,
             .tip = panelOpen_ ? "Hide the navigation tree (Ctrl I)" : "Show the navigation tree (Ctrl I)"
         });
+        rx -= 8.f;
     }
 
-    // Group button
-    const float groupW = 36.f;
-    rx -= groupW + 6.f;
-    groupButtonX_ = rx;
-    iconButton(ui_, "view/group", rx, 8, {
-        .icon = "view_agenda",
-        .size = 36,
-        .radius = ui_.shapeRadius(36),
-        .zoomHover = true,
-        .tip = "Group by"
-    });
-
+    // How the folder is shown: icons or a list, the order, the groups
     const bool isRecent = fsModel_.isRecent();
-
-    // Sort and show button
-    rx -= sortW + 6.f;
-    sortButtonX_ = rx;
-    iconButton(ui_, "view/sort", rx, 8, {
-        .icon = "sort",
-        .size = 36,
-        .radius = ui_.shapeRadius(36),
-        .zoomHover = !isRecent,
-        .enabled = !isRecent,
-        .tip = isRecent ? "Sorted by newest" : "Sort options"
-    });
-
-    // View mode button with animated Lottie glyph (Grid <-> List morph)
     const std::string curView = currentViewMode();
-    rx -= viewW + 6.f;
-    iconButton(ui_, "view/mode", rx, 8, {
-        .icon = "",
-        .size = 36,
-        .radius = ui_.shapeRadius(36),
-        .zoomHover = true,
-        .tip = (curView == "list") ? "Icons (Ctrl 1)" : "List (Ctrl 2)"
-    });
-    const float morphProgress = ui_.ease("view/mode/morph", (curView == "list") ? 1.f : 0.f, "emphasized", true);
-    const float glyphSize = 20.f;
-    drawMorph(ui_, Morph::GridList, {rx + (36.f - glyphSize) * 0.5f, 8.f + (36.f - glyphSize) * 0.5f, glyphSize, glyphSize}, morphProgress, P.colorOnSurfaceVariant);
+    rx -= kit::ToolGroup::width(3);
+    {
+        kit::ToolGroup view(ui_, rx, 3);
+        const Box mode = view.add("view/mode", {.icon = "", .tip = (curView == "list") ? "Icons (Ctrl 1)" : "List (Ctrl 2)"});
+        // An animated glyph (grid <-> list)
+        const float morphProgress = ui_.ease("view/mode/morph", (curView == "list") ? 1.f : 0.f, "emphasized", true);
+        drawMorph(ui_, Morph::GridList, {mode.cx() - 10.f, mode.cy() - 10.f, 20.f, 20.f}, morphProgress, P.colorOnSurfaceVariant);
+        sortButtonX_ = view.add("view/sort", {.icon = "sort", .zoomHover = !isRecent, .enabled = !isRecent,
+                                              .tip = isRecent ? "Sorted by newest" : "Sort options"}).x;
+        groupButtonX_ = view.add("view/group", {.icon = "view_agenda", .tip = "Group by"}).x;
+    }
 
     // Calculate space between left navigation and right tools to prevent any overlap
     const float availableForFilterAndAddress = rx - 12.f - curX;
-    const bool compactFilter = availableForFilterAndAddress < 280.f;
+    const bool compactFilter = sidebarAutoCollapsed() || availableForFilterAndAddress < 280.f;
+    filterCompact_ = compactFilter;
+    if (!compactFilter) filterPopoutOpen_ = false;
 
     float filterX = 0.f;
     float filterW = 0.f;
 
     if (compactFilter) {
-        filterW = 36.f;
-        filterX = rx - 6.f - filterW;
-        iconButton(ui_, "filter/compact_toggle", filterX, 8, {
-            .icon = focus_ == 1 ? "close" : "search",
-            .size = 36,
-            .radius = ui_.shapeRadius(36),
-            .zoomHover = true,
-            .tip = "Filter (Ctrl F)"
+        filterW = kit::kTool;
+        filterX = rx - 8.f - filterW;
+        filterBtnX_ = filterX;
+        filterBtnW_ = filterW;
+        const bool active = filterPopoutOpen_ || !filterEdit_.text.empty();
+        kit::toolButton(ui_, "filter/compact_toggle", filterX, {
+            .icon = "search",
+            .checkable = true,
+            .checked = active,
+            .fill = active ? 1.f : 0.f,
+            .tip = active ? "Filter active (Ctrl F)" : "Filter (Ctrl F)"
         });
     } else {
         filterW = std::clamp(availableForFilterAndAddress * 0.35f, 130.f, 200.f);
         filterX = rx - 8.f - filterW;
+        const Box filterBox{filterX, 8, filterW, 36};
         const std::string curFolder = crumbs_.empty() ? "Folder" : crumbs_.back().name;
-        const SearchSpec fs{.placeholder = "Filter " + curFolder, .hint = "Ctrl F", .focused = focus_ == 1};
-        searchField(ui_, "filter", {filterX, 8, filterW, 36}, filterEdit_, fs);
+        if (focus_ == 1) {
+            const SearchSpec fs{.placeholder = "Filter " + curFolder, .hint = "Ctrl F", .focused = true, .onGlass = true};
+            searchField(ui_, "filter", filterBox, filterEdit_, fs);
+        } else {
+            // Inactive filter capsule: drag moves window; double-click or single-click search icon activates
+            fill(ui_, filterBox, filterBox.h / 2.f, kit::toolGround(P));
+            ui_.hit("filter", filterBox, filterBox.h / 2.f, kClick | kNoHover | kGrab);
+            if (ui_.access()) ui_.describe("filter", filterBox, kit::accessOf(filterEdit_, "Filter " + curFolder, false, false));
+
+            kit::iconButton(ui_, "filter/icon", filterBox.x + 6.f, filterBox.cy() - 16.f, {
+                .icon = "search",
+                .size = 32.f,
+                .iconSize = 20.f,
+                .radius = 16.f,
+                .iconColor = P.colorOnSurfaceVariant,
+                .zoomHover = true,
+                .tip = "Filter (Ctrl F)"
+            });
+
+            float right = filterBox.right() - 6.f;
+            if (!filterEdit_.text.empty()) {
+                right -= 28.f;
+                kit::iconButton(ui_, "filter/clear", right, filterBox.cy() - 14.f, {
+                    .icon = "close",
+                    .size = 28.f,
+                    .radius = ui_.shapeRadius(28.f),
+                    .tip = "Clear"
+                });
+                right -= 8.f;
+            }
+
+            const Font f = type::bodyMedium;
+            const Box tb{filterBox.x + 40.f, filterBox.y, std::max(0.f, right - (filterBox.x + 40.f)), filterBox.h};
+            const float base = midBaseline(ui_, f, filterBox.y, filterBox.h);
+            SkCanvas *c = ui_.canvas();
+            c->save();
+            c->clipRect(tb.inset(0, 2).sk());
+            if (filterEdit_.text.empty()) {
+                text(ui_, "Filter " + curFolder, tb.x, base, f, P.colorOnSurfaceVariant);
+            } else {
+                text(ui_, filterEdit_.text, tb.x, base, f, P.colorOnSurface);
+            }
+            c->restore();
+        }
     }
 
     // ── Address Bar / Breadcrumbs in Title Bar ──
-    // Width is constrained to stop 12px before filterX: strictly never overlaps!
-    const float addrMaxW = std::max(0.f, filterX - 12.f - curX);
+    // Width is constrained to stop 8px before filterX: strictly never overlaps!
+    const float addrMaxW = std::max(0.f, filterX - 8.f - curX);
     const Box addrBox{curX, 8, addrMaxW, 36};
     if (editingPath_) {
         // Editable text input for path (Ctrl+L)
-        const SearchSpec ss{.placeholder = "Type a folder path", .focused = focus_ == 2};
+        const SearchSpec ss{.placeholder = "Type a folder path", .focused = focus_ == 2, .onGlass = true};
         searchField(ui_, "address/field", addrBox, pathEdit_, ss);
     } else {
         // Interactive breadcrumb bar (drag moves window; double-click opens text edit)
-        ui_.hit("address/area", addrBox, radiusSm, kClick | kNoHover);
+        if (addrMaxW > kit::kTool) fill(ui_, addrBox, addrBox.h / 2.f, kit::toolGround(P));
+        ui_.hit("address/area", addrBox, addrBox.h / 2.f, kClick | kNoHover | kGrab);
         Ui::Scope addrScope(ui_, addrBox);
 
-        float cx = curX + 4.f;
+        float cx = curX + 5.f;
         for (size_t i = 0; i < crumbs_.size(); ++i) {
             const bool last = (i == crumbs_.size() - 1);
             const std::string &crumbName = crumbs_[i].name;
@@ -346,9 +332,9 @@ void App::titlebar() {
 
             if (cx + cw > curX + addrMaxW - 8.f) break;
 
-            const Box cb{cx, 10, cw, 32};
+            const Box cb{cx, 12, cw, 28};
             const std::string cid = "crumb/" + std::to_string(i);
-            stateLayer(ui_, cid, cb, ui_.shapeRadius(32), P.colorOnSurface, {.zoomHover = true});
+            stateLayer(ui_, cid, cb, 14.f, P.colorOnSurface, {.zoomHover = true});
             if (ui_.access())
                 ui_.describe(cid, cb, {.role = kit::Role::Link, .name = crumbName, .states = kit::accIf(last, kit::kAccSelectable | kit::kAccSelected),
                                        .key = "crumb:" + crumbs_[i].path});
@@ -359,9 +345,9 @@ void App::titlebar() {
 
             if (!last) {
                 if (cx + 20.f > curX + addrMaxW - 8.f) break;
-                const Box chevBox{cx, 10, 20.f, 32};
+                const Box chevBox{cx, 12, 20.f, 28};
                 const std::string chevId = "crumb/sep/" + std::to_string(i);
-                stateLayer(ui_, chevId, chevBox, ui_.shapeRadius(32), P.colorOnSurface, {.zoomHover = true});
+                stateLayer(ui_, chevId, chevBox, 10.f, P.colorOnSurface, {.zoomHover = true});
                 if (ui_.access())
                     ui_.describe(chevId, chevBox, {.role = kit::Role::Button, .name = "Folders in " + crumbName, .states = kit::kAccPopup,
                                                    .key = "crumb/sep:" + crumbs_[i].path});
@@ -370,6 +356,29 @@ void App::titlebar() {
             }
         }
     }
+}
+
+// ── Compact Filter Popout ──
+void App::filterPopout() {
+    const float popW = std::min(260.f, std::max(160.f, float(wl_.width) - 16.f));
+    const float popH = 52.f;
+    const float iconRight = filterBtnX_ + filterBtnW_;
+    const float popX = std::clamp(iconRight - popW, 8.f, std::max(8.f, float(wl_.width) - popW - 8.f));
+    const float popY = kTitlebarH + 4.f;
+    const Box popBox{popX, popY, popW, popH};
+    filterPopBoxX_ = popX;
+    filterPopBoxY_ = popY;
+    filterPopBoxW_ = popW;
+    filterPopBoxH_ = popH;
+    filterPopBoxValid_ = true;
+
+    const Ui::Group told(ui_, "filterpop", kit::Role::Panel, "Filter");
+    kit::menuCard(ui_, "filter/popout", popBox, kit::menuCorner(ui_, radiusMd));
+
+    Ui::Scope scope(ui_, popBox);
+    const std::string curFolder = crumbs_.empty() ? "Folder" : crumbs_.back().name;
+    const SearchSpec fs{.placeholder = "Filter " + curFolder, .focused = focus_ == 1, .onGlass = false};
+    searchField(ui_, "filter", {popX + 8.f, popY + 8.f, popW - 16.f, 36.f}, filterEdit_, fs);
 }
 
 // ── Sidebar (Shelf & Shade) ──
@@ -390,7 +399,7 @@ void App::sidebar() {
 
     // Subtle edge border separating shelf from the box
     if (dockedT > 0.001f) {
-        fill(ui_, {contentLeft_ - 1, kTitlebarH, 1, h}, 0, fade(P.outlineVariant, .55f * dockedT));
+        fill(ui_, {contentLeft_ - 1, kTitlebarH, 1, h}, 0, fade(P.outlineVariant, .45f * dockedT));
     }
 
     // Shadow when extended as shade over content (sidebarW_ > contentLeft_)
@@ -458,7 +467,8 @@ void App::sidebar() {
             .radius = radiusSm,
             .leftPadding = 12.f + 4.f * (1.f - openT),
             .trailingWidth = (isDevice && pl.ejectable) ? 38.f : 0.f,
-            .itemKey = pl.id
+            .itemKey = pl.id,
+            .quiet = true
         });
         if (ui_.access())
             ui_.describe("place/" + pl.id, rb, {.role = kit::Role::ListItem, .name = pl.name, .description = pl.subtitle,
@@ -469,12 +479,11 @@ void App::sidebar() {
             const float gs = 22.f;
             const float gT = ui_.ease("place/" + pl.id + "#cf#amount", selected ? 1.f : 0.f, "standard", true);
             drawDriveActivity(ui_, "place/" + pl.id, {rb.x + lp, rb.y + (rH - gs) * 0.5f, gs, gs}, pl.busy,
-                              mix(P.colorOnSurfaceVariant, P.colorOnSecondaryContainer, std::clamp(gT, 0.f, 1.f)));
+                              mix(P.colorOnSurfaceVariant, P.primary, std::clamp(gT, 0.f, 1.f)));
         }
 
         if (openT > 0.05f) {
-            const float selT = ui_.ease("place/" + pl.id + "#cf#amount", selected ? 1.f : 0.f, "standard", true);
-            const auto textCol = mix(P.colorOnSurface, P.colorOnSecondaryContainer, std::clamp(selT, 0.f, 1.f));
+            const auto textCol = P.colorOnSurface;
             if (!pl.subtitle.empty()) {
                 // Two lines: the name, then a device's capacity or another place's problem (a warning)
                 text(ui_, pl.name, 48.f, y + 18.f, type::bodyMedium, fade(textCol, openT));
@@ -521,7 +530,8 @@ void App::sidebar() {
         .checked = settingsOpen_,
         .zoomHover = true,
         .radius = radiusSm,
-        .leftPadding = 12.f
+        .leftPadding = 12.f,
+        .quiet = true
     });
     if (openT > 0.05f) {
         text(ui_, "Settings", 48, midBaseline(ui_, type::bodyMedium, sbBox.y, 36), type::bodyMedium, fade(P.colorOnSurface, openT));
@@ -641,7 +651,7 @@ void App::folderView() {
         else navKind = NavKind::Push;
     }
     if (navKind == NavKind::Into && !navHasFromIcon_) navKind = NavKind::Push;
-    if (navKind != NavKind::None && !navOld_) navKind = NavKind::None;
+    if (navKind != NavKind::None && !navOld_ && !navOldSnap_) navKind = NavKind::None;
     // Into / Push: the old view stays underneath as a snapshot, the new one comes over it
     const bool oldBeneath = (navKind == NavKind::Into || navKind == NavKind::Push);
     fill(ui_, {left, kTitlebarH, totalW, h}, 0, P.windowBody);
@@ -667,6 +677,7 @@ void App::folderView() {
         //        in with a zoom-out around that icon
         //  Push (nothing to anchor to): the old folder stays, the new one slides up from below
         const SkRect V = SkRect::MakeXYWH(left, viewTop, w, viewH);
+        folderViewRect_ = V;
         constexpr float kSplit = 0.35f;  // share of the animation for the folder opening / closing
         auto smooth = [](float x) { x = std::clamp(x, 0.f, 1.f); return x * x * (3.f - 2.f * x); };
         struct NavXform {
@@ -696,10 +707,43 @@ void App::folderView() {
                 drawFolderOpen(ui_, fi.icon, open, P.windowBody, P.outlineVariant, kit::folderOverlayGlyph(fi.iconName));
                 if (tint) ui_.canvas()->restore();
             };
+            auto drawOld = [this](SkCanvas *c, const SkRect &clip) {
+                if (navOldSnap_) {
+                    if (navOldCropped_) {
+                        const SkRect src = SkRect::MakeWH(float(navOldSnap_->width()), float(navOldSnap_->height()));
+                        const SkRect dst = (!navOldView_.isEmpty()) ? navOldView_ : clip;
+                        c->drawImageRect(navOldSnap_, src, dst,
+                                         SkSamplingOptions(SkFilterMode::kLinear, SkMipmapMode::kLinear),
+                                         nullptr, SkCanvas::kStrict_SrcRectConstraint);
+                    } else {
+                        const float ow = navOldW_ > 0.f ? navOldW_ : float(wl_.width);
+                        const float oh = navOldH_ > 0.f ? navOldH_ : float(wl_.height);
+                        const float sx = float(navOldSnap_->width()) / std::max(1.f, ow);
+                        const float sy = float(navOldSnap_->height()) / std::max(1.f, oh);
+                        const SkRect src = SkRect::MakeLTRB(clip.fLeft * sx, clip.fTop * sy,
+                                                            clip.fRight * sx, clip.fBottom * sy);
+                        c->drawImageRect(navOldSnap_, src, clip,
+                                         SkSamplingOptions(SkFilterMode::kLinear),
+                                         nullptr, SkCanvas::kStrict_SrcRectConstraint);
+                    }
+                } else if (navOld_) {
+                    c->drawPicture(navOld_);
+                }
+            };
+            auto saveScaledFbo = [](SkCanvas *c, const SkRect &bounds, const SkMatrix &m, bool mipmap) {
+                SkPaint p;
+                if (!m.isIdentity()) {
+                    const SkSamplingOptions samp = mipmap
+                        ? SkSamplingOptions(SkFilterMode::kLinear, SkMipmapMode::kLinear)
+                        : SkSamplingOptions(SkFilterMode::kLinear);
+                    p.setImageFilter(SkImageFilters::MatrixTransform(m, samp, nullptr));
+                }
+                c->saveLayer(SkCanvas::SaveLayerRec(&bounds, &p));
+            };
             if (oldBeneath) {
                 cv->save();
                 cv->clipRect(V);
-                cv->drawPicture(navOld_);
+                drawOld(cv, V);
                 if (navKind == NavKind::Into) {
                     glyphOnTile(navFromIcon_, smooth(k / kSplit));
                 }
@@ -717,15 +761,24 @@ void App::folderView() {
                                                           S.fRight + (V.fRight - S.fRight) * kb, S.fBottom + (V.fBottom - S.fBottom) * kb);
                         const float rad = 6.f * (1.f - kb);
                         cv->clipRRect(SkRRect::MakeRectXY(R, rad, rad), true);
-                        // zoom about the centre of the target icon, so the page grows from the icon itself
-                        const float s0 = std::max(S.width() / V.width(), S.height() / V.height());
-                        const float sc = s0 + (1.f - s0) * kb;
-                        cv->translate(S.centerX(), S.centerY());
-                        cv->scale(sc, sc);
-                        cv->translate(-S.centerX(), -S.centerY());
+                        fill(ui_, {R.fLeft, R.fTop, R.width(), R.height()}, 0, P.windowBody);
+                        // Zoom the new view from a 100%-scale offscreen FBO so text and edges stay crisp;
+                        // center on R so the scaled content always covers all 4 edges of R.
+                        const float sc = std::max(R.width() / V.width(), R.height() / V.height());
+                        SkMatrix m;
+                        if (std::fabs(sc - 1.f) > 1e-4f ||
+                            std::fabs(R.centerX() - V.centerX()) > 1e-3f ||
+                            std::fabs(R.centerY() - V.centerY()) > 1e-3f) {
+                            m.setTranslate(R.centerX(), R.centerY());
+                            m.preScale(sc, sc);
+                            m.preTranslate(-V.centerX(), -V.centerY());
+                        }
+                        saveScaledFbo(cv, V, m, true);
                     }
                 } else {
-                    cv->translate(0.f, (1.f - navT) * V.height());
+                    const float dpr = std::max(0.5f, float(wl_.scale));
+                    const float ty = std::round((1.f - navT) * V.height() * dpr) / dpr;
+                    cv->translate(0.f, ty);
                 }
                 fill(ui_, {left, viewTop, w, viewH}, 0, P.windowBody);
             } else {
@@ -737,10 +790,15 @@ void App::folderView() {
                 navXform.c = cv;
                 navXform.saveCount = cv->save();
                 cv->clipRect(V);
-                cv->translate(S0.centerX(), S0.centerY());
-                cv->scale(zs, zs);
-                cv->translate(-S0.centerX(), -S0.centerY());
-                navXform.overlay = [this, V, S, S0, fi, k, zs, glyphOnTile, smooth]() {
+                // Render the settling parent view at 100% into an offscreen FBO and scale it smoothly
+                SkMatrix zm;
+                if (std::fabs(zs - 1.f) > 1e-4f) {
+                    zm.setTranslate(S0.centerX(), S0.centerY());
+                    zm.preScale(zs, zs);
+                    zm.preTranslate(-S0.centerX(), -S0.centerY());
+                }
+                saveScaledFbo(cv, V, zm, false);
+                navXform.overlay = [this, V, S, S0, fi, k, zs, &P, glyphOnTile, smooth]() {
                     SkCanvas *c2 = ui_.canvas();
                     const float shrink = smooth(k / (1.f - kSplit));  // page into the square
                     const float close = smooth((k - (1.f - kSplit)) / kSplit);  // then the folder closes
@@ -758,13 +816,35 @@ void App::folderView() {
                     c2->clipRect(V);
                     const float rad = 6.f * shrink;
                     c2->clipRRect(SkRRect::MakeRectXY(R, rad, rad), true);
-                    const float s0 = std::max(S.width() / V.width(), S.height() / V.height());
-                    const float sc = 1.f + (s0 - 1.f) * shrink;
-                    c2->translate(S.centerX(), S.centerY());
-                    c2->scale(sc, sc);
-                    c2->translate(-S.centerX(), -S.centerY());
-                    c2->clipRect(V);  // only the old folder view: the snapshot is the whole window
-                    c2->drawPicture(navOld_);
+                    fill(ui_, {R.fLeft, R.fTop, R.width(), R.height()}, 0, P.windowBody);
+                    // Aspect-fill R centered on R.center() so all 4 edges are always covered.
+                    const float sc = std::max(R.width() / V.width(), R.height() / V.height());
+                    const float dw = V.width() * sc;
+                    const float dh = V.height() * sc;
+                    const SkRect dst = SkRect::MakeXYWH(R.centerX() - dw * 0.5f, R.centerY() - dh * 0.5f, dw, dh);
+                    if (navOldSnap_) {
+                        if (navOldCropped_) {
+                            const SkRect src = SkRect::MakeWH(float(navOldSnap_->width()), float(navOldSnap_->height()));
+                            c2->drawImageRect(navOldSnap_, src, dst,
+                                              SkSamplingOptions(SkFilterMode::kLinear, SkMipmapMode::kLinear),
+                                              nullptr, SkCanvas::kStrict_SrcRectConstraint);
+                        } else {
+                            const float ow = navOldW_ > 0.f ? navOldW_ : float(wl_.width);
+                            const float oh = navOldH_ > 0.f ? navOldH_ : float(wl_.height);
+                            const float sx = float(navOldSnap_->width()) / std::max(1.f, ow);
+                            const float sy = float(navOldSnap_->height()) / std::max(1.f, oh);
+                            const SkRect src = SkRect::MakeLTRB(V.fLeft * sx, V.fTop * sy, V.fRight * sx, V.fBottom * sy);
+                            c2->drawImageRect(navOldSnap_, src, dst,
+                                              SkSamplingOptions(SkFilterMode::kLinear),
+                                              nullptr, SkCanvas::kStrict_SrcRectConstraint);
+                        }
+                    } else if (navOld_) {
+                        c2->translate(R.centerX(), R.centerY());
+                        c2->scale(sc, sc);
+                        c2->translate(-V.centerX(), -V.centerY());
+                        c2->clipRect(V);  // only the old folder view: the snapshot is the whole window
+                        c2->drawPicture(navOld_);
+                    }
                     c2->restore();
                 };
             }
@@ -2187,7 +2267,7 @@ void App::contextMenu() {
     menuBoxValid_ = true;
 
     // Card background with shadow and outline
-    kit::menuCard(ui_, "context_menu", menuBox, radiusMd);  // shadow, fill, outline; traps clicks
+    kit::menuCard(ui_, "context_menu", menuBox, kit::menuCorner(ui_, radiusMd));  // shadow, fill, outline; traps clicks
 
     Ui::Scope scope(ui_, menuBox);
     float y = my + 4.f - menuScroll_;

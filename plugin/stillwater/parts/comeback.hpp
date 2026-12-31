@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <functional>
 #include <map>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -52,6 +53,8 @@ public:
     uint64_t focused = 0;
     std::map<uint64_t, ms_rect> floats;  // the person's (float-user), by their numbers then
     std::map<uint64_t, bool> onTop;
+    std::set<uint32_t> floating;         // the workspaces whose windows floated
+    std::map<uint64_t, ms_rect> frees;   // where the ones that float were (roles/floating.cpp)
     const std::vector<Was> &all() const { return all_; }
     // For tests: what procStart would say.
     std::function<uint64_t(uint32_t)> alive = procStart;

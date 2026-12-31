@@ -22,9 +22,10 @@ public:
         uint64_t everyMs = 0;
     };
     explicit Background(Env &env);
-    // Once a second: starts what is due (one at a time), tells what isn't wanted any more to leave (it
+    // Every second while waiting(), else now and then: starts what is due (one at a time), tells what isn't wanted any more to leave (it
     // goes when it has no window open).
     void sync(const std::vector<Want> &wants);
+    bool waiting() const;  // sync() has something to start in the next seconds, or to look at again
     void opened(ms_handle process, const std::string &id);  // after a reload
     bool exited(ms_handle process, int32_t status);         // false: not one of these
     std::string describe(const std::string &id) const;      // for `msg plugin pkg info`
@@ -42,6 +43,7 @@ private:
     };
     Env &env_;
     uint64_t bornMs_;
+    bool changed_ = false;  // one ended since the last sync()
     std::map<std::string, Job> jobs_;
     bool due(const Job &j, uint64_t now) const;
 };

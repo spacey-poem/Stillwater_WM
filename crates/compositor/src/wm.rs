@@ -88,6 +88,15 @@ pub struct Win {
     pub floating: bool,
     pub maximized: bool,
     pub fullscreen: bool,
+    /// Its app is told it is full screen while it stays where and as large as it
+    /// is (window_page_only): a browser then shows the page alone.
+    pub page_only: bool,
+    /// A game, as the interface says (window_game): variable refresh goes by it.
+    pub game: bool,
+    /// An X11 window whose app is told where it is (window_popups_at).
+    pub knows_place: bool,
+    /// Where it is to float once it is shown (window_float_at).
+    pub float_at: Option<smithay::utils::Point<i32, Logical>>,
     pub minimized: bool,
     pub mapped: bool,
     /// Where it floats (output-relative), once placed.
@@ -184,6 +193,12 @@ impl Win {
     pub fn geo_size(&self) -> Size<i32, Logical> {
         self.window.geometry().size
     }
+}
+
+/// Wm::seen_spots(): windows and the shell's nodes, by id.
+struct Seen {
+    wins: Vec<(WinId, [f32; 4])>,
+    nodes: Vec<(u64, [f32; 4])>,
 }
 
 /// A window that closed: its last picture, shrinking and fading
@@ -303,6 +318,7 @@ desk_scene! {
     layer_styles: HashMap<String, stillwater_common::ipc::LayerStyle> = HashMap::new();
     dock_icons: HashMap<String, Rect> = HashMap::new();
     reserved: [i32; 4] = [0; 4];
+    inset: [i32; 4] = [0; 4];
     items: HashMap<ObjectId, crate::scene::ItemProps> = HashMap::new();
     nodes: std::collections::BTreeMap<u64, crate::scene::Node> = std::collections::BTreeMap::new();
     takeover: u32 = 0;
@@ -362,7 +378,7 @@ pub struct Wm {
     pub camera_shift: Spring,
     pub focus: Option<WinId>,
     pub focus_history: Vec<WinId>,
-    /// The primary output, global logical px.
+    /// The primary output less `inset`, global logical px (its corner the monitor's).
     pub output: Rectangle<i32, Logical>,
     /// The output's scale: the strip's offset is snapped to whole physical
     /// px with it, so everything a slide carries moves together (at a
@@ -390,6 +406,8 @@ pub struct Wm {
     pub dock_icons: HashMap<String, Rect>,
     /// Kept clear of tiles on top of the exclusive zones: top, right, bottom, left.
     pub reserved: [i32; 4],
+    /// Taken off the main monitor for the on-screen keyboard (osk.rs), the same order; `output` is what is left.
+    pub inset: [i32; 4],
     /// Something the shell lists changed.
     pub ipc_dirty: bool,
     pub snapshot_serial: u64,
@@ -420,6 +438,8 @@ pub struct Wm {
     pub settled: Vec<Settled>,
     /// The camera moved (false) or came to rest (true) in the last ticks.
     pub camera_events: Vec<bool>,
+    /// The plugin has heard where the camera is (not since a workspace came or went under it).
+    camera_said: bool,
     camera_moving: bool,
     /// Every connected output, the main one first (State::outputs_changed).
     pub outputs: Vec<OutputMeta>,
@@ -494,6 +514,7 @@ impl Wm {
             layer_anims: HashMap::new(),
             closing_layers: Vec::new(),
             reserved: [0; 4],
+            inset: [0; 4],
             hero_origins: HashMap::new(),
             layer_styles,
             dock_icons: HashMap::new(),
@@ -511,6 +532,7 @@ impl Wm {
             shroud: Shroud::default(),
             settled: Vec::new(),
             camera_events: Vec::new(),
+            camera_said: true,
             outputs: Vec::new(),
             camera_moving: false,
         }
@@ -560,12 +582,14 @@ impl Wm {
         // camera space where it was (then easing back).
         let slot = if self.slot_before == at { self.slot.value } else { 0.0 };
         let along = self.camera_along();
+        let seen = self.seen_spots();
         self.tiles.insert(at, crate::layout::Dwindle::default());
         self.remap_workspaces(|ws| if ws >= at { ws + 1 } else { ws });
-        let shifted = self.camera.value >= at as f32 - 0.5;
-        let d = if shifted { 1.0 - slot / 2.0 } else { slot / 2.0 };
-        self.camera.value += d;
-        self.camera.target += d;
+        // Where it is and where it goes, each by itself: on its way past the new one, only one of them moves.
+        for v in [&mut self.camera.value, &mut self.camera.target] {
+            *v += if *v >= at as f32 - 0.5 { 1.0 - slot / 2.0 } else { slot / 2.0 };
+        }
+        self.camera_said = false;
         // A slot still shutting elsewhere keeps shutting, moved along with
         // its workspaces.
         let closing = (self.slot_closing_before, self.slot_closing);
@@ -580,6 +604,7 @@ impl Wm {
         let rest = self.camera_along();
         self.camera_shift.reset(along - rest);
         self.camera_shift.target = 0.0;
+        self.back_to_spots(seen);
         self.ipc_dirty = true;
         self.relayout();
         true
@@ -598,18 +623,23 @@ impl Wm {
             w.ws = at.saturating_sub(1);
         }
         let on_it = self.active_ws == at;
+        let seen = self.seen_spots();
         self.clear_slot();
         self.tiles.remove(at);
         self.remap_workspaces(|ws| if ws > at { ws - 1 } else { ws });
         // Where it is and where it goes, each by itself: on its way past the removed one, only one of them moves.
+        // (Seeing the last one it stays there, over nothing now, and glides back: tick().)
         for v in [&mut self.camera.value, &mut self.camera.target] {
-            if *v > at as f32 + 0.5 || (on_it && at == count - 1) {
-                *v = (*v - 1.0).max(0.0);
+            if *v > at as f32 + 0.5 {
+                *v -= 1.0;
             }
         }
+        self.camera.target = self.camera.target.min((count - 2) as f32);
+        self.camera_said = false;
         if on_it {
             self.active_ws = at.min(count - 2);
         }
+        self.back_to_spots(seen);
         self.ipc_dirty = true;
         self.relayout();
         true
@@ -727,12 +757,23 @@ impl Wm {
         self.wins.iter().find(|w| w.toplevel().wl_surface() == surface).map(|w| w.id)
     }
 
-    /// Drawn on the output right now: shown at all, and fixed to the screen
-    /// or on a workspace any of whose area is on screen (`visible` is
-    /// visible_workspaces()). Only these get frame callbacks, and only
+    /// In view: on the screen itself, on a workspace any of whose area is on
+    /// screen (`visible` is visible_workspaces()), or on its way to one that isn't.
+    pub fn in_view(&self, w: &Win, visible: &[usize]) -> bool {
+        w.screen_fixed || visible.contains(&w.ws) || (!w.rect.is_settled() && self.in_sight(self.to_screen(w.ws, w.rect.value())))
+    }
+
+    /// Drawn on the output right now: shown at all, and in_view(). Only these get frame callbacks, and only
     /// their commits ask for a redraw.
     pub fn on_screen(&self, w: &Win, visible: &[usize]) -> bool {
-        w.visible() && (w.screen_fixed || visible.contains(&w.ws))
+        w.visible() && !self.tucked_away(w) && self.in_view(w, visible)
+    }
+
+    /// Minimized by the plugin (keep_drawn), which has flown it away and made it transparent: nothing of
+    /// it is seen, so it gets no frame callbacks and its commits draw nothing.
+    fn tucked_away(&self, w: &Win) -> bool {
+        let opacity = self.items.get(&w.surface_id()).and_then(|p| p.opacity.as_ref());
+        w.minimized && opacity.is_some_and(|o| o.target <= 0.002 && o.is_settled(0.002))
     }
 
     /// on_screen() for the toplevel whose root wl_surface is `root`; None
@@ -743,6 +784,17 @@ impl Wm {
     }
 
     // ── The camera strip ────────────────────────────────────────────────
+
+    /// Where what is left of the main monitor begins (osk.rs): added to what goes from the interface's px to the screen's.
+    pub fn origin(&self) -> (f32, f32) {
+        (self.inset[3] as f32, self.inset[0] as f32)
+    }
+
+    /// `r` less the inset.
+    pub fn inset_of(&self, r: Rectangle<i32, Logical>) -> Rectangle<i32, Logical> {
+        let [t, right, b, l] = self.inset;
+        Rectangle::new((r.loc.x + l, r.loc.y + t).into(), ((r.size.w - l - right).max(1), (r.size.h - t - b).max(1)).into())
+    }
 
     /// 0 at rest .. 1 in the overview.
     pub fn overview_progress(&self) -> f32 {
@@ -784,7 +836,7 @@ impl Wm {
     /// about the pivot.
     pub fn to_screen(&self, ws: usize, r: [f32; 4]) -> [f32; 4] {
         let along = self.along(ws);
-        let [x, y, w, h] = self.zoomed(r);
+        let [x, y, w, h] = self.shifted(self.zoomed(r));
         if self.vertical {
             [x, y + along, w, h]
         } else {
@@ -838,6 +890,11 @@ impl Wm {
         let l = (if self.vertical { self.output.size.h } else { self.output.size.w }) as f32;
         let p = self.rest_progress();
         l * lerp(1.0, c.zoom_out, p) + c.gap_rest + c.gap_out * p.min(1.0)
+    }
+
+    fn shifted(&self, r: [f32; 4]) -> [f32; 4] {
+        let (ox, oy) = self.origin();
+        [r[0] + ox, r[1] + oy, r[2], r[3]]
     }
 
     /// `r` zoomed about the pivot.
@@ -904,7 +961,7 @@ impl Wm {
     /// `r` (output-relative) zoomed with the camera about its pivot, not
     /// moved along the strip but by a slot (MS_SPACE_CAMERA).
     pub fn to_camera(&self, r: [f32; 4]) -> [f32; 4] {
-        let [x, y, w, h] = self.zoomed(r);
+        let [x, y, w, h] = self.shifted(self.zoomed(r));
         let a = self.camera_along_landed();
         if self.vertical {
             [x, y + a, w, h]
@@ -918,7 +975,8 @@ impl Wm {
         let z = self.zoom().max(0.01);
         let (cx, cy) = self.pivot();
         let a = self.camera_along_landed();
-        let (x, y) = if self.vertical { (r[0], r[1] - a) } else { (r[0] - a, r[1]) };
+        let (ox, oy) = self.origin();
+        let (x, y) = if self.vertical { (r[0] - ox, r[1] - oy - a) } else { (r[0] - ox - a, r[1] - oy) };
         [cx + (x - cx) / z, cy + (y - cy) / z, r[2] / z, r[3] / z]
     }
 
@@ -967,10 +1025,155 @@ impl Wm {
     pub fn map_space(&self, space: crate::scene::Space, r: [f32; 4]) -> [f32; 4] {
         use crate::scene::Space;
         match space {
-            Space::Screen | Space::Output(_) => r,
+            Space::Screen => self.shifted(r),
+            Space::Output(_) => r,
             Space::Workspace(ws) => self.to_screen(ws, r),
             Space::Camera => self.to_camera(r),
         }
+    }
+
+    /// map_space() the other way: what is at `r` on the screen, in `space`'s px.
+    fn unmap_space(&self, space: crate::scene::Space, r: [f32; 4]) -> [f32; 4] {
+        use crate::scene::Space;
+        if matches!(space, Space::Output(_)) {
+            return r;
+        }
+        // (Each is a scale and a shift.)
+        let ([ox, oy, _, _], z) = (self.map_space(space, [0.0; 4]), self.space_zoom(space).max(0.01));
+        [(r[0] - ox) / z, (r[1] - oy) / z, r[2] / z, r[3] / z]
+    }
+
+    /// What goes from one space to another stays where it is drawn, and goes on from there: `r` in `to`'s px, with the
+    /// speed it had on the screen. The one rule for every such change (a window to another workspace, onto the screen
+    /// itself and back, its titlebar with it), so nobody has to work out where something is to start from.
+    /// What can't be seen has no such place: it keeps the one it has in its space, or it would come flying in from
+    /// far off the screen.
+    pub fn keep_spot(&self, r: &mut RectSpring, from: crate::scene::Space, to: crate::scene::Space) {
+        use crate::scene::Space;
+        if from == to || matches!(from, Space::Output(_)) || matches!(to, Space::Output(_)) || !self.in_sight(self.map_space(from, r.value())) {
+            return;
+        }
+        let (v, t) = (self.unmap_space(to, self.map_space(from, r.value())), self.unmap_space(to, self.map_space(from, r.target())));
+        // A workspace goes by at the camera's speed.
+        let rides = |s: Space| if matches!(s, Space::Workspace(_)) { self.camera.velocity * self.step_now() / self.zoom().max(0.01) } else { 0.0 };
+        let along = if self.vertical { &mut r.y } else { &mut r.x };
+        along.velocity += rides(to) - rides(from);
+        for (s, i) in [(&mut r.x, 0), (&mut r.y, 1), (&mut r.w, 2), (&mut r.h, 3)] {
+            (s.value, s.target) = (v[i], t[i]);
+        }
+    }
+
+    /// Where what is seen of the workspaces is on the screen, before they are counted anew.
+    fn seen_spots(&self) -> Seen {
+        let at = |space, r: &RectSpring| Some(self.map_space(space, r.value())).filter(|r| self.in_sight(*r));
+        let ws = |w: &Win| crate::scene::Space::Workspace(w.ws);
+        Seen {
+            wins: self.wins.iter().filter(|w| w.mapped && !w.screen_fixed && !w.minimized).filter_map(|w| Some((w.id, at(ws(w), &w.rect)?))).collect(),
+            nodes: self.nodes.iter().filter(|(_, n)| n.in_workspace()).filter_map(|(h, n)| Some((*h, at(n.space, &n.rect)?))).collect(),
+        }
+    }
+
+    /// And there it still is (keep_spot's rule): with the camera between two of them, or a window on its way from one to
+    /// another, the new count alone would put some of it a whole screen away. It goes on to its place from there.
+    fn back_to_spots(&mut self, seen: Seen) {
+        let back = |wm: &Wm, space, r: &RectSpring, was: [f32; 4]| {
+            let now = wm.map_space(space, r.value());
+            let off = (now[0] - was[0]).abs().max((now[1] - was[1]).abs()) > 1.0;
+            let v = wm.unmap_space(space, was);
+            off.then_some((v[0], v[1]))
+        };
+        for (id, was) in seen.wins {
+            let to = self.get(id).and_then(|w| back(self, crate::scene::Space::Workspace(w.ws), &w.rect, was));
+            if let (Some((x, y)), Some(w)) = (to, self.get_mut(id)) {
+                (w.rect.x.value, w.rect.y.value) = (x, y);
+                w.rect_curve = Curve::Workspace;
+            }
+        }
+        for (h, was) in seen.nodes {
+            let to = self.nodes.get(&h).and_then(|n| back(self, n.space, &n.rect, was));
+            if let (Some((x, y)), Some(n)) = (to, self.nodes.get_mut(&h)) {
+                (n.rect.x.value, n.rect.y.value) = (x, y);
+                n.curve = Curve::Workspace;
+            }
+        }
+    }
+
+    /// On its way in a workspace, and all of that way out of sight: there at once, so nothing of a move nobody saw is
+    /// left to be seen when the camera comes. (One that gets larger grows there: its app has yet to draw
+    /// that size.)
+    fn arrive_unseen(&mut self) {
+        use crate::scene::Space;
+        let unseen = |wm: &Wm, space: Space, r: &RectSpring| {
+            let ([ax, ay, aw, ah], [bx, by, bw, bh]) = (wm.map_space(space, r.value()), wm.map_space(space, r.target()));
+            let (x, y) = (ax.min(bx), ay.min(by));
+            !r.is_settled() && !wm.in_sight([x, y, (ax + aw).max(bx + bw) - x, (ay + ah).max(by + bh) - y])
+        };
+        let arrive = |r: &mut RectSpring| {
+            for (s, place) in [(&mut r.x, true), (&mut r.y, true), (&mut r.w, false), (&mut r.h, false)] {
+                if place || s.target < s.value {
+                    s.reset(s.target);
+                }
+            }
+        };
+        let wins: Vec<WinId> = self
+            .wins
+            .iter()
+            .filter(|w| w.mapped && !w.screen_fixed && !w.minimized && !w.grabbed && unseen(self, Space::Workspace(w.ws), &w.rect))
+            .map(|w| w.id)
+            .collect();
+        for w in self.wins.iter_mut().filter(|w| wins.contains(&w.id)) {
+            arrive(&mut w.rect);
+        }
+        let nodes: Vec<u64> = self.nodes.iter().filter(|(_, n)| n.in_workspace() && unseen(self, n.space, &n.rect)).map(|(h, _)| *h).collect();
+        for h in nodes {
+            if let Some(n) = self.nodes.get_mut(&h) {
+                arrive(&mut n.rect);
+            }
+        }
+    }
+
+    /// Any of it on the main output.
+    fn in_sight(&self, r: [f32; 4]) -> bool {
+        let (w, h) = (self.output.size.w as f32, self.output.size.h as f32);
+        let [x, y, _, _] = self.shifted([0.0; 4]);
+        r[0] < x + w - 1.0 && r[0] + r[2] > x + 1.0 && r[1] < y + h - 1.0 && r[1] + r[3] > y + 1.0
+    }
+
+    /// Window `id` in another space (keep_spot).
+    fn window_keep_spot(&mut self, id: WinId, from: crate::scene::Space, to: crate::scene::Space) {
+        let Some(w) = self.get(id).filter(|w| w.mapped && !w.minimized) else { return };
+        let mut r = w.rect;
+        self.keep_spot(&mut r, from, to);
+        if let Some(w) = self.get_mut(id) {
+            if w.rect.value() != r.value() {
+                w.rect = r;
+                // The layout's target with it: relayout() only aims a window anew whose target changed, and one landing
+                // in a box the same as the one it left would stay parked where it is.
+                let t = r.target();
+                w.target.loc = (t[0].round() as i32, t[1].round() as i32).into();
+            }
+        }
+    }
+
+    /// Onto the screen itself (`output`: an extra one's), out of the tiling; or back into its workspace.
+    pub fn set_screen_fixed(&mut self, id: WinId, on: bool, output: u32) {
+        use crate::scene::Space;
+        let place = |w: &Win| match (w.screen_fixed, w.output) {
+            (_, o) if o != 0 => Space::Output(o),
+            (true, _) => Space::Screen,
+            _ => Space::Workspace(w.ws),
+        };
+        let Some(w) = self.get_mut(id) else { return };
+        let (from, was, ws, tiled) = (place(w), w.screen_fixed, w.ws, !w.floating && !w.minimized);
+        w.screen_fixed = on;
+        w.output = output;
+        let to = place(w);
+        if on && !was {
+            self.tiles[ws].remove(id);
+        } else if was && !on && tiled {
+            self.tiles[ws].insert(id, None);
+        }
+        self.window_keep_spot(id, from, to);
     }
 
     /// How much `space` is scaled on screen now.
@@ -1032,7 +1235,8 @@ impl Wm {
         (0..self.workspace_count())
             .filter(|&ws| {
                 let r = self.to_screen(ws, [0.0, 0.0, w, h]);
-                r[0] < w && r[0] + r[2] > 0.0 && r[1] < h && r[1] + r[3] > 0.0
+                let (x, y) = (r[0] - self.origin().0, r[1] - self.origin().1);
+                x < w && x + r[2] > 0.0 && y < h && y + r[3] > 0.0
             })
             .collect()
     }
@@ -1099,9 +1303,13 @@ impl Wm {
                 w.rect_curve = c;
             }
             let target = if let Some(r) = plugin_rect {
+                // configure(0, 0): once mapped, keep the client's committed natural size.
+                let g = (configure == Some((0, 0)) && w.mapped && !w.fullscreen && !w.maximized)
+                    .then(|| w.geo_size())
+                    .filter(|s| s.w > 0 && s.h > 0);
                 Rectangle::new(
                     (r[0].round() as i32, r[1].round() as i32).into(),
-                    ((r[2].round() as i32).max(1), (r[3].round() as i32).max(1)).into(),
+                    g.unwrap_or_else(|| ((r[2].round() as i32).max(1), (r[3].round() as i32).max(1)).into()),
                 )
             } else if w.fullscreen {
                 full
@@ -1152,8 +1360,8 @@ impl Wm {
             }
             // Ask the client for the size.
             let tl = w.toplevel().clone();
-            let activated = focus == Some(w.id);
-            let (fs, mx) = (w.fullscreen, w.maximized);
+            let activated = focus == Some(w.id) || w.knows_place;
+            let (fs, mx, told) = (w.fullscreen, w.maximized, w.fullscreen || w.page_only);
             let floating = w.floating;
             let send_size = std::mem::take(&mut w.send_size) || plugin_rect.is_some();
             // Once, and only when nothing else names a size.
@@ -1163,13 +1371,13 @@ impl Wm {
             }
             tl.with_pending_state(|s| {
                 if let Some((cw, ch)) = configure {
-                    s.size = Some((cw.max(1), ch.max(1)).into());
+                    s.size = (cw > 0 && ch > 0).then(|| (cw, ch).into());
                 } else if !floating || mx || fs || send_size {
                     s.size = Some(target.size);
                 } else if natural {
                     s.size = None;
                 }
-                set_state(&mut s.states, xdg_toplevel::State::Fullscreen, fs);
+                set_state(&mut s.states, xdg_toplevel::State::Fullscreen, told);
                 set_state(&mut s.states, xdg_toplevel::State::Maximized, mx);
                 set_state(&mut s.states, xdg_toplevel::State::Activated, activated);
                 // Never the tiled states (as the original: window.cpp sends
@@ -1205,6 +1413,10 @@ impl Wm {
             floating: false,
             maximized: false,
             fullscreen: false,
+            page_only: false,
+            game: false,
+            knows_place: false,
+            float_at: None,
             minimized: false,
             mapped: false,
             float_geo: None,
@@ -1277,7 +1489,8 @@ impl Wm {
         }
     }
 
-    pub fn map_window(&mut self, id: WinId) {
+    /// `quiet`: it doesn't take the focus.
+    pub fn map_window(&mut self, id: WinId, quiet: bool) {
         let fixed = self.wants_float(id);
         // Floated only now: any rect the plugin gave it was a tile's (it saw
         // a tiled window), so the core's spot wins until the plugin says again.
@@ -1286,6 +1499,7 @@ impl Wm {
             if let Some(w) = self.get_mut(id) {
                 if !w.floating {
                     w.floating = true;
+                    w.natural_size = true;
                     floated_now = true;
                     let ws = w.ws;
                     self.tiles[ws].remove(id);
@@ -1294,7 +1508,10 @@ impl Wm {
         }
         self.relayout();
         let spot = self.get(id).filter(|w| w.floating && w.float_geo.is_none()).and_then(|_| self.float_spot(id));
-        let plugin_rect = self.get(id).and_then(|w| self.items.get(&w.surface_id())).is_some_and(|p| p.rect.is_some());
+        let (plugin_rect, natural_cfg) = self
+            .get(id)
+            .and_then(|w| self.items.get(&w.surface_id()))
+            .map_or((false, false), |p| (p.rect.is_some(), p.configure == Some((0, 0))));
         let anim = self.effects.animations && self.takeover & crate::plugin::abi::TAKE_SPAWN == 0;
         if let Some(w) = self.get_mut(id) {
             w.mapped = true;
@@ -1302,9 +1519,14 @@ impl Wm {
                 // Its own size, centred over its parent or the work area
                 // (never the tile rect a plugin placed it in before it floated).
                 w.float_geo = Some(s);
-                w.keep_centred = true;
+                w.keep_centred = w.float_at.is_none();
                 if !plugin_rect || floated_now {
                     w.target = s;
+                }
+            } else if natural_cfg && !w.floating && !w.fullscreen && !w.maximized {
+                let s = w.geo_size();
+                if s.w > 0 && s.h > 0 {
+                    w.target.size = s;
                 }
             }
             w.rect.reset(rect_f(w.target));
@@ -1320,7 +1542,7 @@ impl Wm {
         let elsewhere = self
             .get(id)
             .is_some_and(|w| !w.screen_fixed && w.output == 0 && w.ws != self.active_ws && w.ws != 0);
-        if !elsewhere && !self.keyless(id) {
+        if !elsewhere && !quiet && !self.keyless(id) {
             self.focus_window(Some(id));
         }
         self.ipc_dirty = true;
@@ -1380,7 +1602,7 @@ impl Wm {
             self.focus = id;
             self.ipc_dirty = true;
             for w in &self.wins {
-                let act = Some(w.id) == id;
+                let act = Some(w.id) == id || w.knows_place;
                 let tl = w.toplevel();
                 tl.with_pending_state(|s| set_state(&mut s.states, xdg_toplevel::State::Activated, act));
                 if tl.is_initial_configure_sent() {
@@ -1424,6 +1646,16 @@ impl Wm {
         }
         self.relayout();
         self.ipc_dirty = true;
+    }
+
+    /// window_page_only. False: no such window.
+    pub fn set_page_only(&mut self, id: WinId, on: bool) -> bool {
+        let Some(w) = self.get_mut(id) else { return false };
+        if w.page_only != on {
+            w.page_only = on;
+            self.relayout();
+        }
+        true
     }
 
     pub fn toggle_floating(&mut self, id: WinId) {
@@ -1487,9 +1719,24 @@ impl Wm {
             .map(|p| p.target)
             .unwrap_or(area);
         let fit = |c: i32, lo: i32, span: i32, len: i32| c.min(lo + span - len).max(lo);
+        if let Some(at) = w.float_at {
+            return Some(Rectangle::new(at, size));
+        }
         let x = fit(over.loc.x + (over.size.w - size.w) / 2, area.loc.x, area.size.w, size.w);
         let y = fit(over.loc.y + (over.size.h - size.h) / 2, area.loc.y, area.size.h, size.h);
         Some(Rectangle::new((x, y).into(), size))
+    }
+
+    /// Where a floating window goes (window_float_at): one that is shown at once.
+    pub fn float_at(&mut self, id: WinId, at: smithay::utils::Point<i32, Logical>) {
+        let Some(w) = self.get_mut(id) else { return };
+        w.float_at = Some(at);
+        if w.mapped && w.floating && !w.grabbed {
+            let size = w.float_geo.map_or(w.target.size, |g| g.size);
+            w.float_geo = Some(Rectangle::new(at, size));
+            w.keep_centred = false;
+            self.relayout();
+        }
     }
 
     /// The window has a parent now (xdg_toplevel.set_parent, or
@@ -1530,13 +1777,14 @@ impl Wm {
         let icon = self.get(id).and_then(|w| self.dock_icons.get(&w.app_id)).copied();
         let anim = self.effects.animations;
         let taken = self.takeover & crate::plugin::abi::TAKE_MINIMIZE != 0;
+        let origin = self.origin();
         let Some(w) = self.get_mut(id) else { return };
         if w.minimized == on {
             return;
         }
         w.minimized = on;
         w.mini_target = icon
-            .map(|r| [r.x as f32, r.y as f32, r.w as f32, r.h as f32])
+            .map(|r| [r.x as f32 + origin.0, r.y as f32 + origin.1, r.w as f32, r.h as f32])
             .unwrap_or(fallback);
         w.mini.target = if on { 1.0 } else { 0.0 };
         if !anim {
@@ -1574,31 +1822,17 @@ impl Wm {
 
     pub fn move_to_workspace(&mut self, id: WinId, ws: usize) {
         let ws = ws.min(self.workspace_count() - 1);
-        let pitch = self.pitch();
-        let vertical = self.vertical;
         let Some(w) = self.get_mut(id) else { return };
         if w.ws == ws {
             return;
         }
-        let (old, floating, minimized) = (w.ws, w.floating, w.minimized);
-        // Keep its on-screen spot: the rect is re-expressed on the new strip
-        // slot so it glides across with the camera.
+        let (old, floating, minimized, fixed) = (w.ws, w.floating, w.minimized, w.screen_fixed);
         w.ws = ws;
-        let shift = (ws as f32 - old as f32) * pitch;
-        let axis = if vertical { &mut w.rect.y } else { &mut w.rect.x };
-        axis.value -= shift;
-        axis.target -= shift;
-        // The layout target moves with it: relayout() only re-aims a window
-        // whose target changed, and one landing in a tile the same box as the
-        // one it left (alone there, alone here) would otherwise stay parked
-        // a workspace away, in the gap past its workspace.
-        let shift_px = shift.round() as i32;
-        if vertical {
-            w.target.loc.y -= shift_px;
-        } else {
-            w.target.loc.x -= shift_px;
-        }
         w.rect_curve = Curve::Workspace;
+        // It glides from where it is seen. (One on the screen itself is on no workspace: it stays as it is.)
+        if !fixed {
+            self.window_keep_spot(id, crate::scene::Space::Workspace(old), crate::scene::Space::Workspace(ws));
+        }
         self.tiles[old].remove(id);
         if !floating && !minimized {
             self.tiles[ws].insert(id, None);
@@ -1701,17 +1935,22 @@ impl Wm {
             }
         };
 
+        self.arrive_unseen(); // (as it was seen last: before anything goes on)
         let cam_before = (self.camera.value, self.overview.value);
         // A step rides the style's Workspace curve (and may overshoot);
         // free scroll is the fingers' own motion, followed without bounce.
         let cam = if self.free_scroll { motion::firm(Curve::Workspace, style) } else { motion::spec(Curve::Workspace, style) };
+        let from = self.camera.value;
         step(&mut self.camera, cam, UNIT_SETTLE);
         // Retargeted while moving fast, a spring carries past the new
         // target — fine between workspaces, but past either end there's
-        // nothing to show: stop dead there.
+        // nothing to show: stop dead there. (One that is past the end already, its workspace gone, comes back from
+        // where it is.)
         let max = (self.workspace_count() - 1) as f32;
         if !self.free_scroll {
-            if self.camera.value > max && self.camera.target <= max {
+            if from > max {
+                self.camera.velocity = self.camera.velocity.min(0.0);
+            } else if self.camera.value > max && self.camera.target <= max {
                 self.camera.value = max;
                 self.camera.velocity = self.camera.velocity.min(0.0);
             } else if self.camera.value < 0.0 && self.camera.target >= 0.0 {
@@ -1940,10 +2179,12 @@ impl Wm {
         if cam_now != cam_before {
             self.camera_moving = true;
             self.camera_events.push(false);
-        } else if self.camera_moving {
+        } else if self.camera_moving || !self.camera_said {
+            // (Also when it was moved along with the workspaces, at rest: the interface's own count of that may be behind.)
             self.camera_moving = false;
             self.camera_events.push(true);
         }
+        self.camera_said = true;
 
         moving
     }
@@ -2066,7 +2307,11 @@ impl Wm {
             }
             r
         };
-        let mut screen = if w.screen_fixed { r } else { self.to_screen(w.ws, r) };
+        let mut screen = match (w.output, w.screen_fixed) {
+            (o, true) if self.extra_output(o).is_some() => r,
+            (_, true) => self.shifted(r),
+            _ => self.to_screen(w.ws, r),
+        };
         let mut alpha = 1.0;
         if w.opening {
             let s = w.open_scale.value;
@@ -2269,6 +2514,94 @@ mod landing_tests {
             assert!(wm.remove_workspace(removed));
             run(&mut wm, lands);
             assert_eq!((wm.active_ws, wm.camera.value), (lands, lands as f32), "{from} to {to}, {removed} removed");
+        }
+    }
+
+    /// And one put in while it is on its way past it.
+    #[test]
+    fn camera_past_a_new_workspace() {
+        for (from, at, to, new, lands) in [(0.0, 1.2, 2, 1, 3), (0.0, 0.3, 2, 2, 3), (2.0, 1.8, 0, 1, 0), (2.0, 0.4, 1, 3, 1)] {
+            let mut wm = wm();
+            wm.insert_workspace(1);
+            wm.insert_workspace(1);
+            wm.camera.reset(from);
+            wm.set_workspace(to);
+            wm.camera.value = at;
+            assert!(wm.insert_workspace(new));
+            run(&mut wm, lands);
+            assert_eq!((wm.active_ws, wm.camera.value), (lands, lands as f32), "{at} to {to}, one put in at {new}");
+        }
+    }
+
+    /// The last workspace goes with the camera on it: it glides off, no jump.
+    #[test]
+    fn camera_on_the_last_removed_workspace() {
+        let mut wm = wm();
+        wm.insert_workspace(1);
+        let last = wm.workspace_count() - 1;
+        wm.set_workspace(last);
+        wm.camera.reset(last as f32);
+        let was = wm.to_screen(last - 1, [0.0; 4])[wm.vertical as usize];
+        assert!(wm.remove_workspace(last));
+        let xs = run(&mut wm, last - 1);
+        assert!((xs[0] / 1.25 - was).abs() < 100.0, "jumped from {was} to {}", xs[0] / 1.25);
+        assert_eq!((wm.active_ws, wm.camera.value), (last - 1, (last - 1) as f32));
+    }
+
+    /// A workspace put in or taken out while the camera is between others: what of the shell's is seen in them stays there.
+    #[test]
+    fn a_new_count_moves_nothing_seen() {
+        use crate::scene::{Node, Space};
+        for (put_in, at) in [(true, 1), (true, 2), (true, 3), (false, 0), (false, 3)] {
+            let mut wm = wm();
+            for _ in 0..3 {
+                wm.insert_workspace(1);
+            }
+            wm.camera.reset(1.4);
+            wm.camera.target = 3.0;
+            for ws in [1, 2] {
+                let mut n = Node::new(0);
+                n.placed = true;
+                n.space = Space::Workspace(ws);
+                n.rect.reset([20.0, 30.0, 700.0, 500.0]);
+                wm.nodes.insert(ws as u64, n);
+            }
+            let spots = |wm: &Wm| [1u64, 2].map(|h| wm.map_space(wm.nodes[&h].space, wm.nodes[&h].rect.value()));
+            let was = spots(&wm);
+            assert!(if put_in { wm.insert_workspace(at) } else { wm.remove_workspace(at) });
+            for (a, b) in was.iter().zip(spots(&wm)) {
+                assert!(a.iter().zip(b).all(|(p, q)| (p - q).abs() < 1.1), "{put_in} {at}: {a:?} -> {b:?}");
+            }
+            assert_eq!(wm.nodes[&1].rect.target(), [20.0, 30.0, 700.0, 500.0]);
+        }
+    }
+
+    /// What is seen keeps its place on the screen and its speed there from space to space; what isn't, its own.
+    #[test]
+    fn a_spot_is_kept() {
+        use crate::scene::Space;
+        for vertical in [false, true] {
+            let mut wm = wm();
+            wm.vertical = vertical;
+            wm.insert_workspace(1);
+            wm.insert_workspace(1);
+            wm.camera.reset(1.0);
+            wm.camera.target = 2.0;
+            wm.tick(1.0 / 30.0);
+            let (a, b) = (Space::Workspace(1), Space::Workspace(0));
+            let mut r = RectSpring::new([20.0, 30.0, 400.0, 300.0]);
+            let was = wm.map_space(a, r.value());
+            let near = |x: [f32; 4], y: [f32; 4]| x.iter().zip(y).all(|(p, q)| (p - q).abs() < 0.01);
+            wm.keep_spot(&mut r, a, Space::Screen);
+            assert!(near(wm.map_space(Space::Screen, r.value()), was));
+            assert!(if vertical { r.y.velocity } else { r.x.velocity } < 0.0, "it was going with the camera");
+            wm.keep_spot(&mut r, Space::Screen, b);
+            assert!(near(wm.map_space(b, r.value()), was));
+            wm.keep_spot(&mut r, b, a);
+            assert!(near(r.value(), [20.0, 30.0, 400.0, 300.0]) && r.x.velocity.abs() + r.y.velocity.abs() < 0.1);
+            let mut far = RectSpring::new([20.0, 30.0, 400.0, 300.0]);
+            wm.keep_spot(&mut far, Space::Workspace(0), a);
+            assert!(wm.camera.value > 1.0 && near(far.value(), [20.0, 30.0, 400.0, 300.0]));
         }
     }
 

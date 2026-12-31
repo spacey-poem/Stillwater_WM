@@ -1,13 +1,13 @@
 // stillwater-storage-pass: starts one of the programs that may ask for app storage, with a pass
 // that proves it to stillwater-storaged (docs/storage.md "Who can reach a space").
 //
-//   stillwater-storage-pass app|files|interface [arguments...]
+//   stillwater-storage-pass app|files|interface|settings|agent [arguments...]
 //
 // Installed root:stillwater-storage, mode 2755 (stillwater-system-setup activate storage). Nobody is
 // in that group, so a connection that carries it can only come from this program: that is how the
 // daemon knows who asks. stillwater-app and stillwater-files-neo run it first thing (becomeTrusted in
 // libs/plugins/plugins/storage_client.cpp); so does stillwater-interface (plugin/split/process.cpp), which gets plugins'
-// keys for saved values only; anyone else may too, and gets the same genuine program:
+// keys for saved values only, Settings and stillwater-web-agent, for sealed settings; anyone else may too, and gets the same genuine program:
 //
 //   1. It asks the daemon for a pass, good for this process (pid and start time) and role only.
 //   2. It gives the group up for good.
@@ -58,10 +58,14 @@ std::string ask(const std::string &role) {
     return reply;
 }
 
-// Variables that name code to load, or files that name it, for the libraries these two programs use:
+// Variables that name code to load, or files that name it, for the libraries these programs use:
 // the dynamic loader's, the graphics, sound and crypto libraries' driver and module folders; and our
 // own for tests. Toolkits' (GTK, Qt) stay: they matter to the apps Files starts, not to it.
-bool loadsCode(const std::string &name, const char *value) {
+bool loadsCode(const std::string &name, const char *value, bool agent) {
+    // The agent sends a server's key: not past somebody's own certificates, nor with a log to read it by.
+    if (agent)
+        for (const char *p : {"SSL_CERT_", "SSLKEYLOGFILE", "CURL_", "STILLWATER_NET_", "STILLWATER_WEB_AGENT_TEST"})
+            if (name.compare(0, std::strlen(p), p) == 0) return true;
     for (const char *p : {"LD_", "GLIBC_TUNABLES", "GCONV_PATH", "LOCPATH", "STILLWATER_STORAGE", "STILLWATER_APP_DUMPABLE", "STILLWATER_WASM_LIB",
                           "STILLWATER_SYSTEM_PLUGINS", "STILLWATER_SETTINGS_PLUGINS", "LIBGL_DRIVERS_", "EGL_DRIVERS_", "GBM_BACKENDS_",
                           "__EGL_VENDOR_", "__EGL_EXTERNAL_", "LIBVA_DRIVERS_", "VDPAU_DRIVER_PATH", "PIPEWIRE_MODULE_DIR", "PIPEWIRE_CONFIG_",
@@ -74,11 +78,11 @@ bool loadsCode(const std::string &name, const char *value) {
     return false;
 }
 
-void cleanEnvironment() {
+void cleanEnvironment(bool agent) {
     std::vector<char *> keep;
     for (char **e = environ; e && *e; ++e) {
         const char *eq = std::strchr(*e, '=');
-        if (eq && !loadsCode(std::string(*e, size_t(eq - *e)), eq + 1)) keep.push_back(*e);
+        if (eq && !loadsCode(std::string(*e, size_t(eq - *e)), eq + 1, agent)) keep.push_back(*e);
     }
     ::clearenv();
     for (char *kv : keep) ::putenv(kv);
@@ -89,9 +93,10 @@ void cleanEnvironment() {
 int main(int argc, char **argv) {
     const std::string role = argc > 1 ? argv[1] : "";
     const char *program = role == "app" ? STILLWATER_BINDIR "/stillwater-app" : role == "files" ? STILLWATER_BINDIR "/stillwater-files-neo"
-                          : role == "interface" ? STILLWATER_BINDIR "/stillwater-interface" : nullptr;
+                          : role == "interface" ? STILLWATER_BINDIR "/stillwater-interface" : role == "settings" ? STILLWATER_BINDIR "/stillwater-settings"
+                          : role == "agent" ? STILLWATER_BINDIR "/stillwater-web-agent" : nullptr;
     if (!program) {
-        std::fputs("usage: stillwater-storage-pass app|files|interface [arguments...]\n", stderr);
+        std::fputs("usage: stillwater-storage-pass app|files|interface|settings|agent [arguments...]\n", stderr);
         return 2;
     }
     for (int fd; (fd = ::open("/dev/null", O_RDWR)) >= 0;)  // 0-2 open: nothing of ours lands there
@@ -110,7 +115,7 @@ int main(int argc, char **argv) {
             pass = ask(role);
     }
     if (::setresgid(rgid, rgid, rgid) != 0 || ::getegid() != rgid) return 126;
-    cleanEnvironment();
+    cleanEnvironment(role == "agent");
     int fd = -1;
     if (!pass.empty()) {
         fd = ::memfd_create("storage-pass", 0);  // inherited: the program closes it once read

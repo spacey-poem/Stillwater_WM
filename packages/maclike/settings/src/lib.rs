@@ -79,6 +79,13 @@ fn magnification() -> f32 {
     }
 }
 
+fn icons() -> bool {
+    !matches!(settings::get("app-icons"), Some(Value::Boolean(false)))
+}
+fn glass() -> bool {
+    !matches!(settings::get("glass-menus"), Some(Value::Boolean(false)))
+}
+
 struct Page {
     host: Surface,
     /// How far the little dock is put away, 0 to 1 (below 0: not drawn yet), and when that last moved.
@@ -126,7 +133,7 @@ impl settings_page::GuestPage for Page {
         Page { host, away: Cell::new(-1.0), last: Cell::new(0), said: RefCell::default() }
     }
     fn height(&self, _width: f32) -> f32 {
-        PAD + SCREEN + 6.0 + 2.0 * SLIDER + bar_settings::current().map_or(0.0, |b| ROW * (f32::from(b.can_float) + f32::from(b.can_shrink))) + 8.0
+        PAD + SCREEN + 6.0 + 2.0 * SLIDER + 2.0 * ROW + bar_settings::current().map_or(0.0, |b| ROW * (f32::from(b.can_float) + f32::from(b.can_shrink))) + 8.0
     }
     fn frame(&self, now_ms: u64) {
         let to = if bar_settings::current().is_some_and(|b| b.floats) { 1.0 } else { 0.0 };
@@ -146,6 +153,7 @@ impl settings_page::GuestPage for Page {
         rows.slider("size", "Dock size", &format!("{} px", bar.thickness), bar.thickness as f32, bar.min_thickness as f32, bar.max_thickness as f32);
         rows.slider("magnification", "Magnification", &if swell < 0.5 { "Off".to_string() } else { format!("{swell:.0}%") }, swell, 0.0, 100.0);
         let said = self.said.borrow();
+        rows.switch("glass", "Glass menus", "Menus and panels bend and tint what is behind them", glass());
         if bar.can_float {
             let about = if said.is_empty() { "Windows use its room; it comes out at the screen's edge" } else { &said };
             rows.switch("hide", "Hide the dock until needed", about, bar.floats);
@@ -153,6 +161,7 @@ impl settings_page::GuestPage for Page {
         if bar.can_shrink {
             rows.switch("shrink", "Shrink windows to their icon", "Straight into the dock, without its own animation", bar.shrinks);
         }
+        rows.switch("icons", "Matching app icons", "All on rounded tiles; an app without one here keeps its own picture", icons());
         if self.away.get() != to {
             self.host.request_frame();
         }
@@ -167,6 +176,8 @@ impl settings_page::GuestPage for Page {
         let did = match (id.as_str(), v) {
             ("size", ControlValue::Changed(px)) => bar_settings::set_thickness(px.round() as u32),
             ("magnification", ControlValue::Changed(n)) => settings::set("magnification", &Value::Integer(n.round() as i64)),
+            ("icons", ControlValue::Toggled(on)) => settings::set("app-icons", &Value::Boolean(on)),
+            ("glass", ControlValue::Toggled(on)) => settings::set("glass-menus", &Value::Boolean(on)),
             ("hide", ControlValue::Toggled(on)) => bar_settings::set_floats(on),
             ("shrink", ControlValue::Toggled(on)) => bar_settings::set_shrinks(on),
             _ => return,

@@ -94,9 +94,10 @@ bool contains(const std::vector<std::string> &v, const std::string &s) { return 
 Rgba barDivider(const kit::Palette &P) { return alpha(P.outlineVariant, P.outlineVariant.a * 0.8f); }
 }  // namespace
 
-SideBar::SideBar(const Host &host, Gpu &gpu, IconPath iconPath) : host_(host), gpu_(gpu), iconPath_(std::move(iconPath)), icons_(host, iconPath_) {}
+SideBar::SideBar(const Host &host, Gpu &gpu, IconPath iconPath) : host_(host), gpu_(gpu), iconPath_(std::move(iconPath)), icons_(host, gpu, iconPath_) {}
 
 SideBar::~SideBar() {
+    if (keepTimer_) host_.timerCancel(keepTimer_);
     if (canvas_) {
         gpu_.forget(canvas_);
         host_.nodeDestroy(canvas_);
@@ -382,8 +383,7 @@ SideBar::Frame SideBar::frame(Easer &e) {
     const float sbW = cw_ - colX();
     f.ring = restGlass() && !side ? kRing : 0;
     f.full = bw - 2 * f.ring;
-    f.slide = e("slide", revealed_ ? 0.f : bw + 20, "standard");
-    f.left = side ? colX() + kBarMargin + f.slide : colX() + inset + f.slide;
+    f.left = side ? colX() + kBarMargin : colX() + inset;
     const float islandW = side ? sbW - 2 * kBarMargin : bw;
     const float islandH = side ? islandW : f.full + 2 * f.ring;
     const float endGap = side ? kBarMargin : kEdgeGap, sectionGap = side ? kBarGap : kIslandGap;
@@ -482,7 +482,7 @@ SideBar::Frame SideBar::frame(Easer &e) {
         const size_t pinned = model_.shortcuts.size();
         const Fold fold = foldFor(H - endGap - islandH, statusTop, islandH, rows);
         const float w = islandW - 2 * rows.pad, pad = rows.pad;
-        const float blockX = side ? colX() + f.slide : f.left, blockW = side ? sbW : bw;
+        const float blockX = side ? colX() : f.left, blockW = side ? sbW : bw;
         f.cellFace = side ? (rows.two || fold.one ? std::min(22.f, std::floor(w / 2) - 1) : 22.f) : fold.one ? 18.f : 22.f;
         auto put = [&](Frame::StatusCell c, float x, float y, float cw, float ch, const char *block) {
             c.x = f.left + pad + e(std::string(block) + ":x:" + c.key, x, "standard", false, geo);
@@ -546,7 +546,7 @@ SideBar::Frame SideBar::frame(Easer &e) {
     // controls (drawMediaWide).
     const bool mediaShown = model_.media.shown;
     const float mediaTop = statusBottom + sectionGap, mediaLen = edge() == 2 ? mediaLength() : islandH;
-    const float mediaX = bareMedia() ? colX() + f.slide : f.left, mediaW = bareMedia() ? dbw : islandW;
+    const float mediaX = bareMedia() ? colX() : f.left, mediaW = bareMedia() ? dbw : islandW;
     f.media = {mediaX, e("isl:media:y", mediaTop, "standard", false, geo), mediaW, e("isl:media:h", mediaShown ? mediaLen : 0.f, "standard", false, geo)};
     f.mediaOpacity = e("media:o", mediaShown ? 1.f : 0.f, "fade");
     const float mediaBottom = mediaShown ? mediaTop + mediaLen : statusBottom;
@@ -586,7 +586,9 @@ SideBar::Frame SideBar::frame(Easer &e) {
     const float topGroupH = pinsH + f.sepH;
 
     // The icon column: home, then each workspace's cells, each cell easing its own size.
-    float acc = 0;
+    // Before them full UI mode's button.
+    f.arrangeH = e("arrange:h", model_.arrange ? iconSize : 0.f, "standard", true, still);
+    float acc = f.arrangeH;
     for (Row &row : rows_) {
         Frame::RowAt ra;
         ra.row = &row;
@@ -645,7 +647,7 @@ SideBar::Frame SideBar::frame(Easer &e) {
     const float room = restH - 2 * gut;
     f.colH = std::max(0.f, std::min(contentLive, room));
     const float centerShift = std::max(0.f, (room - f.colH) / 2);
-    const float dockLeft = dockX() + f.slide;
+    const float dockLeft = dockX();
     f.rest = {dockLeft, restTop, dbw, restH};
     f.mid = restTop + restH / 2;
 
@@ -708,6 +710,7 @@ SideBar::Fold SideBar::foldFor(float startTop, float statusTop, float islandH, c
     for (const BarGroup &g : model_.groups) icons += g.cells.size();
     for (const std::string &id : model_.dockPins) pins += icons <= kMaxIconsWithPins && contains(model_.pins, id);  // (the overview's leaving them out moves nothing)
     if (pins) need += float(pins) * cell + groupGap() + sepLine() + groupGap() - kIconInset;
+    if (model_.arrange) need += cell;
     for (const Row &row : rows_) {
         if (row.leaving) continue;
         float h = (row.ws == 0 ? cell : 0.f) + float(row.live) * cell;
@@ -765,7 +768,8 @@ void SideBar::update(const BarModel &model, const Theme &theme) {
     if (!canvas_) canvas_ = host_.nodeCreate(MS_NODE_CANVAS);
     if (!canvas_) return;
     if (geometry) {
-        host_.nodeSet(canvas_, Node().screen().rect(int32_t(x0_), int32_t(y0_), int32_t(sw_), int32_t(sh_)).z(model.z).shadow(true).rim(rimSent_).material(material_).instant());
+        if (!revealed_ && !sliding_) slidPx_ = awayPx();  // (past its edge at its new thickness too)
+        host_.nodeSet(canvas_, Node().screen().rectF(float(int32_t(x0_)) + slidX(), float(int32_t(y0_)) + slidY(), float(int32_t(sw_)), float(int32_t(sh_))).z(model.z).shadow(true).rim(rimSent_).material(material_).instant());
         // The bar style's strip runs edge to edge: its sides along the screen's edges are no
         // edges (the screen carries on past them), so the lens runs straight off the screen there.
         if (model.bar) {
@@ -806,6 +810,13 @@ void SideBar::setDockMenu(const DockMenuConfig &cfg) {
     }
 }
 
+bool SideBar::graceOver(ms_handle t) {
+    if (!t || t != keepTimer_) return false;
+    keepTimer_ = 0;
+    pointer(px_, py_);
+    return true;
+}
+
 void SideBar::tick() {
     if (revealed_ && keepUntil_) pointer(px_, py_);  // the grace may have run out
     damageAll();
@@ -816,11 +827,12 @@ void SideBar::pointer(double x, double y) {
     // The kit's regions are the canvas's own px; the layout's tests are canonical.
     float lx = 0, ly = 0;
     toCanon(float(x) - x0_, float(y) - y0_, lx, ly);
-    ui_.pointerMove(float(x) - x0_, float(y) - y0_);
+    ui_.pointerMove(float(x) - x0_ - slidX(), float(y) - y0_ - slidY());
     hovered_ = ui_.over();
     // FloatingDock.revealed: away over a maximized or fullscreen window (never with the menu
     // out); back for the pointer at the screen's right edge or on an island's resting place (not
     // over a fullscreen window).
+    const bool lifted = x <= -9000, wasOn = keepOut_;  // (a finger, the last one: the pointer is far out then)
     bool overIsland = false;
     const float left = colX() + model_.inset, bw = boxW();
     if (revealed_ && lx >= left && lx < left + bw && (model_.fullscreenActive || model_.maximizedActive)) {
@@ -829,9 +841,17 @@ void SideBar::pointer(double x, double y) {
         for (const Box &b : {f.bell, f.clock, f.status, f.media, f.shortcuts, f.start, f.rest})
             if (b.h > 0.5f && ly >= b.y && ly < b.y + b.h) overIsland = true;
     }
-    keepOut_ = lx >= cw_ - 2 || overIsland;  // at the screen's edge (the bar's)
+    keepOut_ = !lifted && (lx >= cw_ - 2 || overIsland);  // at the screen's edge (the bar's)
     const bool menuShown = menuOpen_ || spring_.value > 0;
-    const bool hide = !menuShown && (model_.fullscreenActive || model_.maximizedActive);
+    // Nor with a popout of its out: that goes back into it first.
+    const bool hide = !menuShown && !model_.hanging && (model_.fullscreenActive || model_.maximizedActive);
+    // Drawn out by a finger, or tapped: it stays until something else is touched.
+    const bool covered = model_.maximizedActive && !model_.fullscreenActive;
+    pinned_ = covered && (lifted ? pinned_ || (revealed_ && wasOn) : pinned_ && keepOut_);
+    if (slide_.held()) {
+        if (hide) return;
+        show(true);  // a popout opens: all the way out, from where the finger had it
+    }
     // Leaving the edge or the island is forgiven for a moment, so the dock can be reached.
     const uint64_t now = host_.timeMs();
     if (!model_.fullscreenActive && hide && revealed_ && !keepOut_ && ly >= 0) {
@@ -840,11 +860,9 @@ void SideBar::pointer(double x, double y) {
     }
     if (keepOut_) keepUntil_ = now + 700;
     const bool graceful = !model_.fullscreenActive && revealed_ && now < keepUntil_;
-    const bool revealed = !hide || (!model_.fullscreenActive && keepOut_) || graceful;
-    if (revealed != revealed_) {
-        revealed_ = revealed;
-        damageAll();
-    }
+    const bool revealed = !hide || (!model_.fullscreenActive && keepOut_) || pinned_ || graceful;
+    if (hide && revealed && graceful && !keepOut_ && !keepTimer_) keepTimer_ = host_.timerStart(uint32_t(keepUntil_ - now) + 10, false);
+    if (revealed != revealed_) show(revealed);
     if (ui_.takeDirty()) damageAll();
 }
 
@@ -1010,7 +1028,7 @@ void SideBar::syncNode(const Frame &f) {
     };
     if (model_.bar) {
         // One bar, square, edge to edge; the dock's box over it while its menu is out.
-        add({colX() + f.slide, 0, cw_ - colX(), L_}, 0);
+        add({colX(), 0, cw_ - colX(), L_}, 0);
         if (f.progress > 0) add(f.box, std::min(R, f.box.h / 2));
     } else {
         for (const Box &b : {f.clock, f.status, f.media, f.shortcuts, f.start, f.box}) add(b, std::min(R, b.h / 2));
@@ -1025,9 +1043,7 @@ void SideBar::syncNode(const Frame &f) {
         host_.nodeSet(canvas_, Node().shapes(shapes.data(), uint32_t(shapes.size())));
         sentShapes_ = shapes;
     }
-    // Slid all the way off: nothing (its shadows) left at the edge.
-    const bool away = f.slide >= boxW() + 19;
-    const bool catchOff = !model_.catchInput || !revealed_ || away;
+    const bool catchOff = !model_.catchInput || !revealed_;
     auto sameRects = [](const std::vector<ms_rect> &a, const std::vector<ms_rect> &b) {
         return a.size() == b.size() && (a.empty() || std::memcmp(a.data(), b.data(), a.size() * sizeof(ms_rect)) == 0);
     };
@@ -1037,11 +1053,65 @@ void SideBar::syncNode(const Frame &f) {
         sentCatch_ = rects;
         sentCatchOff_ = catchOff;
     }
-    if (!sentAny_ || away != awaySent_) {
-        host_.nodeSet(canvas_, Node().opacity(away ? 0.f : 1.f).instant());
-        awaySent_ = away;
-    }
     sentAny_ = true;
+}
+
+// Slid all the way off: nothing (its shadows) left at the edge.
+void SideBar::syncAway() {
+    const bool away = !revealed_ && !sliding_;
+    if (away == awaySent_) return;
+    host_.nodeSet(canvas_, Node().opacity(away ? 0.f : 1.f).instant());
+    awaySent_ = away;
+}
+
+void SideBar::show(bool on) {
+    revealed_ = on;
+    slide_.go(on, host_.timeMs(), hero::slowdown());
+    sliding_ = true;
+    syncAway();
+    applyMaterial();
+    damageAll();
+    host_.frameRequest();
+}
+
+void SideBar::slideFrame() {
+    if (!canvas_ || !placed_ || !sliding_) return;
+    const uint64_t now = host_.timeMs();
+    const float px = slide_.share(now) * awayPx();
+    if (px != slidPx_) {
+        slidPx_ = px;
+        host_.nodeSet(canvas_, Node().rectF(float(int32_t(x0_)) + slidX(), float(int32_t(y0_)) + slidY(), float(int32_t(sw_)), float(int32_t(sh_))).instant());
+    }
+    if (slide_.busy(now)) {
+        if (!slide_.held()) host_.frameRequest();
+        return;
+    }
+    sliding_ = false;
+    syncAway();
+    applyMaterial();
+}
+
+void SideBar::touchDrag(uint32_t phase, float inward) {
+    const uint64_t now = host_.timeMs();
+    if (phase == MS_GESTURE_BEGIN) {
+        if (!touchEdge()) return;
+        slide_.hold(awayPx(), now);
+        revealed_ = sliding_ = true;
+        syncAway();
+        applyMaterial();
+        damageAll();
+        return;
+    }
+    if (!slide_.held()) return;
+    if (phase == MS_GESTURE_UPDATE) {
+        slide_.pull(inward, now);
+        host_.frameRequest();
+        return;
+    }
+    pinned_ = phase == MS_GESTURE_END && slide_.stays(now);
+    px_ = py_ = -1e4;  // (the finger was on the bar's place)
+    keepOut_ = false, keepUntil_ = 0;
+    show(pinned_);
 }
 
 // At rest the dock is a window on the desktop: with Settings > Blur > Dock its glass is the
@@ -1070,7 +1140,7 @@ void SideBar::applyMaterial() {
         // picture beside a live one would show a seam along the join), and a rim only on glass
         // (the core leaves it out along a sheet hanging from the bar).
         if (hero::translucentBar(theme_))
-            m = (model_.held || raised || (cover && revealed_)) ? uint32_t(MS_MATERIAL_LIVE) : behind;
+            m = (model_.held || raised || (cover && (revealed_ || sliding_))) ? uint32_t(MS_MATERIAL_LIVE) : behind;
         else if (raised && theme_.glass) m = MS_MATERIAL_LIVE;
         rim = m != MS_MATERIAL_NONE;
     } else if (raised && theme_.glass) {
@@ -1204,7 +1274,7 @@ PopoutAnchor SideBar::anchor(const char *kind, float height) const {
         a.attach.radius = radius;
     };
     if (model_.bar) {
-        attach({colX() + f.slide, 0, cw_ - colX(), L_}, 0);
+        attach({colX(), 0, cw_ - colX(), L_}, 0);
         // Out of the bar's inner edge, level with its island (the start panel's bottom on the
         // start tile's); along the bottom bar, centred on it.
         const float W = cw_ - colX();
@@ -1266,7 +1336,7 @@ Rgba barStripFill(const Theme &theme, const kit::Palette &P) {
 // popouts drop out in (hero's: the top bar's tint over the glass, else the window card).
 void SideBar::drawBarStrip(const Frame &f) {
     if (!model_.bar) return;
-    kit::fill(ui_, M(kb(colX() + f.slide, 0, cw_ - colX(), L_)), 0, barStripFill(theme_, ui_.pal()));
+    kit::fill(ui_, M(kb(colX(), 0, cw_ - colX(), L_)), 0, barStripFill(theme_, ui_.pal()));
 }
 
 void SideBar::drawIslands(const Frame &f) {
@@ -1336,7 +1406,12 @@ void SideBar::drawIslands(const Frame &f) {
         if (open) fill(ui_, cb, radiusSm, P.secondaryContainer);
         stateLayer(ui_, "bell", cb, radiusSm, P.colorOnSurface, zoom);
         if (model_.bellOff) glyph(ui_, "notifications_off", cb.cx(), cb.cy(), 20, fade(open ? P.colorOnSecondaryContainer : P.colorOnSurfaceVariant, opacity));
-        else drawStateGlyph(ui_, "bell", kb(cb.cx() - 11, cb.cy() - 11, 22, 22), model_.bell, open ? P.secondaryContainer : P.windowCard, opacity);
+        else {
+            StateGlyph bg = model_.bell;
+            const char *dir = barPopoutDir(edge());
+            if (dir[0]) bg.on = bg.on.empty() ? dir : bg.on + " " + dir;
+            drawStateGlyph(ui_, "bell", kb(cb.cx() - 11, cb.cy() - 11, 22, 22), bg, open ? P.secondaryContainer : P.windowCard, opacity);
+        }
     };
     if (f.bell.h > 0.5f) {
         const kit::Box b = inner(f.bell);
@@ -1375,6 +1450,12 @@ void SideBar::drawIslands(const Frame &f) {
             const float cx = cb.cx(), cy = cb.cy();
             if (!sc.status) {
                 if (sc.key == "sc:clipboard") drawStateGlyph(ui_, sc.key, kb(cx - facePx / 2, cy - facePx / 2, facePx, facePx), {StateGlyph::Clipboard, 0, "", false, model_.clips}, ground, sc.opacity);
+                else if (sc.key == "more" || sc.key == "square") {
+                    const Rgba ink = open ? P.colorOnSecondaryContainer : sc.key == "square" ? P.colorOnSurface : P.colorOnSurfaceVariant;
+                    drawStateGlyph(ui_, sc.key, kb(cx - facePx / 2, cy - facePx / 2, facePx, facePx),
+                                   {sc.key == "more" ? StateGlyph::More : StateGlyph::Control, open ? 100.f : 0.f, barPopoutDir(edge()), false, 0},
+                                   ground, sc.opacity, &ink);
+                }
                 else if (const StateGlyph g = sc.key.rfind("sc:", 0) == 0 ? shortcutGlyph(sc.key.substr(3)) : StateGlyph{}) drawStateGlyph(ui_, sc.key, kb(cx - facePx / 2, cy - facePx / 2, facePx, facePx), g, ground, sc.opacity);
                 else glyph(ui_, sc.glyph, cx, cy, std::min(20.f, facePx), fade(open ? P.colorOnSecondaryContainer : sc.key == "square" ? P.colorOnSurface : P.colorOnSurfaceVariant, sc.opacity));
                 continue;
@@ -1453,7 +1534,7 @@ void SideBar::drawIslands(const Frame &f) {
 
     // The side bar's rule under the dock.
     if (f.barRule > 0) {
-        const float x = colX() + f.slide, w = cw_ - colX();
+        const float x = colX(), w = cw_ - colX();
         fill(ui_, M(kb(x + kBarMargin, std::round(f.barRule) - 0.5f, w - 2 * kBarMargin, 1)), 0.5f, barDivider(P));
     }
 
@@ -1466,7 +1547,6 @@ void SideBar::drawIslands(const Frame &f) {
         const float tr = plain ? radiusSm : std::min(partR, tile.h / 3);
         // The top bar's glyph: the dots turning into a close as the panel opens, following the
         // finger while a gesture holds it and easing on from there when it lets go.
-        if (!appsCloseAnim_) appsCloseObserver_ = std::make_unique<ColorObserver>(), appsCloseAnim_ = appsCloseAnimation(*appsCloseObserver_);
         const bool held = model_.startProgress >= 0.f;
         const float target = held ? model_.startProgress : (model_.startOpen ? 1.f : 0.f);
         float prog = target;
@@ -1476,15 +1556,12 @@ void SideBar::drawIslands(const Frame &f) {
         const Rgba ink = plain ? mix(P.colorOnSurface, P.colorOnSecondaryContainer, std::clamp(prog, 0.f, 1.f)) : P.colorOnSecondaryContainer;
         Layer l = zoom;
         stateLayer(ui_, "start", tile, tr, ink, l);
-        if (appsCloseAnim_) {
-            appsCloseObserver_->setColor(sk(ink).toSkColor());
-            appsCloseAnim_->seek(std::clamp(prog, 0.f, 1.f));
-            const float size = std::min(20.f, std::round(tile.w * 0.6f));
-            const SkRect dst = SkRect::MakeXYWH(tile.cx() - size / 2, tile.cy() - size / 2, size, size);
-            appsCloseAnim_->render(c, &dst);
-        } else {
-            glyph(ui_, prog > 0.5f ? "close" : "apps", tile.cx(), tile.cy(), 20, ink);
-        }
+        const float size = std::min(20.f, std::round(tile.w * 0.6f));
+        std::string on = barPopoutDir(edge());
+        if (held) on += on.empty() ? "direct" : " direct";
+        drawStateGlyph(ui_, "start", kb(tile.cx() - size / 2, tile.cy() - size / 2, size, size),
+                       {StateGlyph::AppsClose, target * 100.f, on, false, 0},
+                       plain ? tint(P.windowBody, fade(P.secondaryContainer, std::clamp(prog, 0.f, 1.f))) : P.secondaryContainer, 1, &ink);
         outline(f.start);
     }
 }
@@ -1621,6 +1698,16 @@ void SideBar::drawDock(const Frame &f) {
                 Ui::Scope area(ui_, viewBox);
                 // The active workspace's well, sliding between workspaces.
                 if (f.wellH > 0.5f) fill(ui_, D(kb(cellX, top + f.wellY, iconSize, f.wellH)), cellR, activeWell);
+                if (f.arrangeH > 0.5f && model_.arrange) {
+                    Ui::Scope slot(ui_, D(kb(colLeft, top, bw, f.arrangeH)));
+                    const kit::Box ib = D(kb(cellX, top, iconSize, iconSize));
+                    if (!model_.arrangeFixed) stateLayer(ui_, "arrange", ib, cellR, P.colorOnSurface, iconLayer);
+                    const float g = std::min(std::round(glyphSize * 0.9f), 26.f);
+                    drawStateGlyph(ui_, "arrange", kb(ib.cx() - g / 2, ib.cy() - g / 2, g, g),
+                                   {StateGlyph::TileFloat, model_.arrange == BarModel::Floating ? 100.f : 0.f,
+                                    tileFloatOn(theme_.windowButtons, model_.width, model_.height), false, 0},
+                                   baseGround, model_.arrangeFixed ? 0.38f : 1.f);
+                }
                 for (const Frame::RowAt &ra : f.rows) {
                     const Row &row = *ra.row;
                     const bool active = ra.active;
@@ -1634,8 +1721,8 @@ void SideBar::drawDock(const Frame &f) {
                         Ui::Scope strip(ui_, lb);
                         const Rgba on = !active ? P.colorOnSurfaceVariant : bottom ? P.primary : P.colorOnPrimaryContainer;
                         const float px = bottom ? kWideFixedFont : kIslandFixedFont;
-                        if (row.fixed == stillwater::util::kGameWorkspace)  // the game workspace: a gamepad
-                            glyph(ui_, "sports_esports", lb.cx(), lb.cy(), std::min(bottom ? lb.w : lb.h, px + 4.f), on, 1, 600);
+                        if (row.fixed >= stillwater::util::kGameWorkspace)  // the game workspace: a gamepad; the agent's: its icon
+                            glyph(ui_, row.fixed == stillwater::util::kAgentWorkspace ? "smart_toy" : "sports_esports", lb.cx(), lb.cy(), std::min(bottom ? lb.w : lb.h, px + 4.f), on, 1, 600);
                         else
                             label(ui_, std::to_string(row.fixed), lb, Font{px, 700}, on, Align::Center);
                     }
@@ -1883,7 +1970,8 @@ void SideBar::drawMediaWide(const Frame &f) {
         } else {
             glyph(ui_, "music_note", face.cx(), face.cy(), std::round(side * 0.75f), P.colorOnSurfaceVariant);
         }
-        constexpr float glyphPx = 18;
+        constexpr float glyphPx = 18, playGlyphPx = 22;
+        const Rgba cardGround = tint(P.windowBody, alpha(P.colorOnSecondaryContainer, 0.09f));
         const char *keys[3] = {"previous", "play", "next"};
         for (int i = 0; i < 3; ++i) {
             const kit::Box b{cx0 + float(i) * kMediaCell, cy - kMediaCell / 2, kMediaCell, kMediaCell};
@@ -1892,7 +1980,10 @@ void SideBar::drawMediaWide(const Frame &f) {
                 const float prog = ui_.ease("prog:side_play_pause", m.playing ? 1.f : 0.f, "emphasized");
                 drawMorph(ui_, Morph::PlayPauseLoading, {b.cx() - glyphPx / 2, b.cy() - glyphPx / 2, glyphPx, glyphPx}, prog, P.colorOnSurface);
             } else {
-                glyph(ui_, i == 0 ? "skip_previous" : "skip_next", b.cx(), b.cy(), glyphPx, P.colorOnSurfaceVariant);
+                const bool restart = i == 0 && m.positionAt(int64_t(host_.timeMs())) > 3000;
+                drawStateGlyph(ui_, keys[i], kb(b.cx() - playGlyphPx / 2, b.cy() - playGlyphPx / 2, playGlyphPx, playGlyphPx),
+                               {i == 0 ? StateGlyph::Previous : StateGlyph::Next, 0, restart ? "restart" : "", false, 0},
+                               cardGround, 1, &P.colorOnSurfaceVariant);
             }
         }
         // The title, then the artist in what room it leaves (none worth having: no artist).

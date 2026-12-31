@@ -16,6 +16,7 @@
 #include <memory>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace stillwater::ui::kit {
@@ -81,6 +82,7 @@ struct AccessNode {
     float x = 0, y = 0, w = 0, h = 0;  // the window's logical px
     Access is;
     std::string id;   // the region's ("" for a label or a group)
+    float seenX = 0, seenY = 0, seenW = 0, seenH = 0;  // a control's: what it is clipped to (its list), for scrolling it into view
 };
 bool operator==(const Access &a, const Access &b);
 bool operator==(const AccessNode &a, const AccessNode &b);
@@ -120,6 +122,9 @@ struct AccessLog {
         Role role = Role::Panel;
         std::string name;
         int parent = -1, order = 0;
+        bool area = false;  // where a part of the window is: what lies there and is in no group is in this one
+        Rect box;
+        std::vector<std::pair<int, int>> lies = {};  // of one in no other: how much of it lies in which area
     };
     std::vector<Region> regions;
     std::vector<Said> said;
@@ -127,8 +132,12 @@ struct AccessLog {
     std::vector<Group> groups;
     std::unordered_map<std::string, std::string> tips;   // region -> its tooltip
     std::unordered_map<std::string, std::string> whole;  // "Quarterly rep…" -> the text it was cut from
+    std::unordered_map<std::string, std::pair<std::string, std::string>> names;  // region -> what it is called, and says
     int group = -1, quiet = 0, order = 0;
     bool heading = false;
+
+    // The group of something drawn at `box` now: the open one, else the area it lies in.
+    int groupAt(const Rect &box);
 
     void clear();
 };

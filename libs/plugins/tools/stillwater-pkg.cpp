@@ -17,6 +17,7 @@
 #include "plugins/image.hpp"
 #include "plugins/lang_config.hpp"
 #include "plugins/package.hpp"
+#include "ui/style.hpp"
 #include "plugins/signature.hpp"
 #include "util/i18n.hpp"
 #include "util/json.hpp"
@@ -101,9 +102,9 @@ int info(const std::string &path) {
                 m.settingsPart.empty() ? "" : (" settings-ui=" + m.settingsPart).c_str(),
                 m.imePart.empty() ? "" : (" ime=" + m.imePart).c_str(),
                 m.filesPart.empty() ? "" : (" files=" + m.filesPart).c_str(),
-                m.lockPart.empty() ? "" : (" lock=" + m.lockPart).c_str(),
                 m.correctorPart.empty() ? "" : (" corrector=" + m.correctorPart).c_str(),
-                m.archivePart.empty() ? "" : (" archive=" + m.archivePart).c_str());
+                m.archivePart.empty() ? "" : (" archive=" + m.archivePart).c_str(),
+                m.spatialPart.empty() ? "" : (" spatial=" + m.spatialPart).c_str());
     if (!m.languages.empty()) {
         std::printf("languages:\n");
         for (const auto &l : m.languages) {
@@ -123,10 +124,14 @@ int info(const std::string &path) {
         std::printf("\npublishes:");
         for (const std::string &k : m.publishes) std::printf(" %s", k.c_str());
     }
+    for (const auto &s : m.styles) {
+        const bool good = image::readMember(path, idx, s.file, text, kMaxStyleBytes, err) && stillwater::ui::style::parse(text, &err);
+        std::printf("\nstyle: %s (%s)%s%s", s.title.c_str(), s.file.c_str(), good ? "" : ": CAN'T BE USED: ", good ? "" : err.c_str());
+    }
     for (const auto &d : m.downloads)
         std::printf("\ndownload: %s, %.1f MB from %s, %s", d.title.c_str(), double(downloadBytes(d)) / (1024 * 1024), downloadHost(d).c_str(), d.license.c_str());
     if (const std::string why = classConflict(m); !why.empty()) std::printf("\nclass: REFUSED: %s", why.c_str());
-    else std::printf("\nclass: %s", (m.permissions & kPermObserve) || !m.lockPart.empty() || hasImePart(m) || hasCorrector(m) ? "confined (told what it asks for, sends nothing)" : "not confined (told nothing about the desktop)");
+    else std::printf("\nclass: %s", (m.permissions & kPermObserve) || hasImePart(m) || hasCorrector(m) || hasSpatial(m) ? "confined (told what it asks for, sends nothing)" : "not confined (told nothing about the desktop)");
     std::string key;
     if (!image::signer(path, idx, key, err)) std::printf("\nsignature: BROKEN: %s", err.c_str());
     else if (key.empty()) std::printf("\nsignature: none");
@@ -391,6 +396,13 @@ int main(int argc, char **argv) {
         const char *dir = argv[argc - 2], *out = argv[argc - 1];
         std::string secret;
         if (!unsign && !signingKey(secret)) return 1;
+        std::string json;
+        Manifest m;
+        if (readFile(std::string(dir) + "/manifest.json", json) && parseManifest(json, m, err))
+            for (const auto &s : m.styles) {
+                const std::string text = styleText(dir, s, err);
+                if (text.empty() || !stillwater::ui::style::parse(text, &err)) return fail("style '" + s.id + "': " + err);
+            }
         if (!image::pack(dir, out, err, secret)) return fail(err);
         std::printf("%s\n", out);
         if (secret.empty()) std::fprintf(stderr, "stillwater-pkg: not signed%s\n", unsign ? "" : " (stillwater-pkg keygen makes a key)");

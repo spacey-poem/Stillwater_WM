@@ -3,7 +3,7 @@
 // read / change / enter). The details pane only lists these; here they change:
 //
 //   ┌ Owner and permissions                         rw-r--r--  644 ┐
-//   │ (person) akhil (you) · group akhil                            │
+//   │ (person) user (you) · group user                              │
 //   │          Last opened 20 Dec 2026, 10:15                       │
 //   │            Read   Write   Run                                 │
 //   │ You        [x]    [x]     [ ]                                 │

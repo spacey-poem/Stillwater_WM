@@ -389,6 +389,10 @@ void Interface::completeSwitch(uint32_t uid) {
     out.focusOrder = std::move(focusOrder_);
     out.fixedShown = std::move(fixedShown_);
     fixedShown_.clear();
+    out.freeRects = std::exchange(freeRects_, {});
+    freeGrab_ = {};
+    out.soloShown = std::exchange(soloShown_, 0);
+    soloMoves_.clear();
     fixedHeld_ = 0;
     tiles_.clear();
     restorePoints_.clear();
@@ -411,6 +415,8 @@ void Interface::completeSwitch(uint32_t uid) {
         glass_ = std::move(in.glass);
         focusOrder_ = std::move(in.focusOrder);
         fixedShown_ = std::move(in.fixedShown);
+        soloShown_ = in.soloShown;
+        freeRects_ = std::move(in.freeRects);
         userStates_.erase(it);
         if (const Window *w = world.focused()) switcherPromote(w->id);
     }
@@ -585,12 +591,17 @@ void Interface::saveUsers(std::ostream &o) const {
             o << '\n';
         }
     for (auto &[uid, st] : userStates_)
+        if (st.soloShown) o << "user-solo\t" << uid << ' ' << st.soloShown << '\n';
+    for (auto &[uid, st] : userStates_)
         for (auto &[ws, t] : st.tiles) {
             if (t.empty()) continue;
             o << "user-tiles\t" << uid << '\t' << ws << '\t';
             t.save(o);
             o << '\n';
         }
+    for (auto &[uid, st] : userStates_)
+        for (auto &[ws, t] : st.tiles)
+            if (t.floats()) o << "user-free-ws\t" << uid << '\t' << ws << '\n';
 }
 
 bool Interface::loadUsers(const std::string &kind, std::istream &f) {
@@ -611,6 +622,12 @@ bool Interface::loadUsers(const std::string &kind, std::istream &f) {
         uint32_t uid = 0;
         if (f >> uid)
             for (uint32_t n; f >> n;) userStates_[uid].fixedShown.push_back(n);
+    } else if (kind == "user-solo") {
+        uint32_t uid = 0, n = 0;
+        if (f >> uid >> n && n < kMaxWorkspaces) userStates_[uid].soloShown = n;
+    } else if (kind == "user-free-ws") {  // (after its tiles)
+        uint32_t uid = 0, ws = 0;
+        if (f >> uid >> ws && ws < kMaxWorkspaces) userStates_[uid].tiles[ws].setFloats(true);
     } else if (kind == "user-tiles") {
         uint32_t uid = 0, ws = 0;
         TileTree d;

@@ -29,6 +29,7 @@
 #include "shell_ui/base/hero.hpp"
 #include "ui/motion.hpp"
 #include "ui/kit/state_glyph.hpp"
+#include "shell_ui/base/popout_keys.hpp"
 #include "ui/kit/ui.hpp"
 
 #include <functional>
@@ -81,7 +82,8 @@ public:
     // Opens on a tab ("overview", "audio", "wifi", "bluetooth", "battery",
     // "tailscale", "display"); open already: switches to it (the caller closes on the
     // same trigger).
-    void open(const std::string &tab);
+    void open(const std::string &tab, bool byKey = false);
+    std::string tabName() const;
     void close();
     void update(const ControlConfig &cfg);
     bool timer(ms_handle t);
@@ -100,7 +102,9 @@ public:
     void pointer(double x, double y);
     bool button(uint32_t button, bool pressed);
     bool axis(double dy, int32_t v120y, uint32_t source);
-    bool key(uint32_t sym);
+    bool key(uint32_t sym, uint32_t mods = 0);
+    // The keyboard in it (base/popout_keys.hpp).
+    PopoutKeys &keys() { return keys_; }
     void paint(const ms_canvas_target &t);
     ms_handle canvas() const { return canvas_; }
 
@@ -137,6 +141,7 @@ private:
     void divider(float x, float w, float &y);
     void warmthRow(float x, float w, float &y);
     void onEvent(const kit::Event &e);
+    void reveal(const kit::AccessNode &n);
     void level(const std::string &id, const std::string &title, const std::string &device, const char *icon, const char *offIcon, int value, bool muted,
                int maxLevel, float x, float w, float &y, int minLevel = 0, bool canToggle = true, const char *toggleTip = nullptr);
     void switchRow(const std::string &id, const char *icon, const std::string &text, const std::string &sup, bool on, float x, float w, float &y, const kit::StateGlyph &state = {});
@@ -168,6 +173,7 @@ private:
     std::string copiedIp_;  // IP whose copy button shows "Copied" confirmation
     int warmK_ = 4500;      // what the warm light's switch turns on: the last one set
     kit::Ui ui_;
+    PopoutKeys keys_;
     std::function<void(const ControlAction &)> handler_;
 };
 

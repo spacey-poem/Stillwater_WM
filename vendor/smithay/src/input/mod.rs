@@ -159,6 +159,9 @@ pub trait SeatHandler: Sized {
     /// Callback that will be notified whenever a client requests to set a custom cursor image.
     fn cursor_image(&mut self, _seat: &Seat<Self>, _image: CursorImageStatus) {}
 
+    /// A client asked for a cursor image with a `serial` that isn't of the pointer's focus, so it was refused.
+    fn cursor_refused(&mut self, _seat: &Seat<Self>, _serial: Serial, _image: CursorImageStatus) {}
+
     /// Callback that will be notified whenever the keyboard led state changes.
     fn led_state_changed(&mut self, _seat: &Seat<Self>, _led_state: LedState) {}
 }

@@ -29,6 +29,7 @@
 #pragma once
 
 #include "stillwater/plugin.hpp"
+#include "shell_ui/prompts/card_words.hpp"
 #include "ui/bar_theme.hpp"
 #include "ui/kit/controls.hpp"
 #include "ui/kit/ui.hpp"
@@ -56,6 +57,9 @@ struct CardState {
     std::string wheel;       // for axis(): the card's kWheel region under the pointer ("" none)
 };
 
+// Whether something is being typed into: for the on-screen keyboard (glue/osk_glue.cpp).
+enum class Typing { None, Text, Secret };
+
 // What a card shows. draw() lays out and paints (it is also run against a 1x1 canvas to
 // measure) and returns the card's height for width W.
 class OverlayContent {
@@ -66,10 +70,16 @@ public:
     virtual float draw(kit::Ui &ui, float W) = 0;
     virtual void click(const kit::Event &) {}
     virtual void key(uint32_t /*sym*/, uint32_t /*mods*/) {}
+    // A key that isn't for it although it has the keyboard: the shell's own keys may have it (no client ever does).
+    virtual bool lets(uint32_t /*sym*/, uint32_t /*mods*/) const { return false; }
     // A scroll over the card: true when the card took it (its own list), false lets the
     // column scroll.
     virtual bool axis(double /*dy*/) { return false; }
     virtual float offsetX() const { return 0; }  // a shake
+    virtual CardWords words() const = 0;
+    // Its text field takes what is typed; how often that was pressed (its region is "field").
+    virtual Typing typing() const { return Typing::None; }
+    uint32_t fieldPresses = 0;
     // A caret or a countdown: the overlay repaints it every 500 ms while it is shown.
     virtual bool ticking() const { return false; }
     CardState state;
@@ -102,6 +112,8 @@ public:
     // The content's size changed (instant: no resize curve) / its look changed.
     void relayout(Id id, bool instant = false);
     void damage(Id id);
+    // The keyboard to a non-modal card, 0: to none, as a click would. Not while a modal one is up.
+    void focus(Id id);
 
     // Non-modal cards off the screen and back.
     void hideNonModal();
@@ -116,6 +128,7 @@ public:
     bool modalUp() const;             // a modal card is on the screen: all input is the overlay's
     size_t depth() const { return stack_.size(); }
     Id focused() const;
+    const OverlayContent *focusedContent() const;
     void update(const OverlayConfig &cfg);
 
     // Each returns true when the overlay took it: always while a modal card is up; otherwise
@@ -218,7 +231,9 @@ public:
     void click(const kit::Event &e) override;
     void key(uint32_t sym, uint32_t mods) override;
     bool axis(double dy) override;
+    CardWords words() const override;
     bool ticking() const override { return deadline_ != 0 || (spec_.input && state.focused); }
+    Typing typing() const override { return !spec_.input ? Typing::None : spec_.password ? Typing::Secret : Typing::Text; }
 
     // What the answer carries: the picked ids (in list order) and the field's text.
     bool hasResult() const { return !spec_.items.empty() || spec_.input; }

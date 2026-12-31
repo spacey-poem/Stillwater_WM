@@ -1,11 +1,14 @@
 #include "ui/kit/icon.hpp"
 #include "ui/kit/paint.hpp"
 #include "ui/picture.hpp"
+#include "ui/skia_gpu.hpp"
 #include "util/icon_theme_spec.hpp"
 #include "util/icons.hpp"
 
+#include <include/core/SkBitmap.h>
 #include <include/core/SkCanvas.h>
 #include <include/core/SkColorFilter.h>
+#include <include/core/SkFont.h>
 #include <include/core/SkImage.h>
 #include <include/core/SkPaint.h>
 #include <include/core/SkRRect.h>
@@ -14,6 +17,7 @@
 #include <include/effects/SkGradient.h>
 
 #include <algorithm>
+#include <cctype>
 #include <filesystem>
 #include <mutex>
 #include <string>
@@ -58,6 +62,17 @@ std::string iconPath(const std::string &name) {
     return result;
 }
 
+bool blankIcon(const sk_sp<SkImage> &img) {
+    SkBitmap bm;
+    if (!img || !bm.tryAllocPixels(SkImageInfo::MakeN32Premul(32, 32))) return !img;
+    bm.eraseColor(SK_ColorTRANSPARENT);
+    SkCanvas(bm).drawImageRect(img, SkRect::MakeWH(32, 32), SkSamplingOptions(SkFilterMode::kLinear, SkMipmapMode::kLinear));
+    for (int y = 0; y < 32; ++y)
+        for (int x = 0; x < 32; ++x)
+            if (SkColorGetA(bm.getColor(x, y)) > 12) return false;
+    return true;
+}
+
 sk_sp<SkImage> iconImage(const std::string &name, int targetSize) {
     if (name.empty()) return nullptr;
     const int px = targetSize > 0 ? targetSize : 64;
@@ -76,12 +91,57 @@ sk_sp<SkImage> iconImage(const std::string &name, int targetSize) {
         img = picture::ownSvg(svg, px);
     else
         img = picture::ofFile(iconPath(name), {.square = px, .most = std::max(512, px * 2)});
+    if (img && blankIcon(img)) img = nullptr;
 
     {
         std::lock_guard<std::mutex> lock(mu);
         cache[key] = img;
     }
     return img;
+}
+
+sk_sp<SkImage> letterIcon(Gpu &gpu, const std::string &appId, int px) {
+    px = std::clamp(px, 16, 512);
+    static std::mutex mu;
+    static std::unordered_map<std::string, sk_sp<SkImage>> made;
+    const std::lock_guard<std::mutex> lock(mu);
+    if (made.size() > 500) made.clear();
+    sk_sp<SkImage> &kept = made[appId + "@" + std::to_string(px)];
+    if (kept) return kept;
+    std::string id = appId;
+    if (id.size() > 8 && id.ends_with(".desktop")) id.resize(id.size() - 8);
+    const size_t dot = id.rfind('.');
+    size_t at = dot == std::string::npos || dot + 1 >= id.size() ? 0 : dot + 1;
+    while (at < id.size() && static_cast<unsigned char>(id[at]) < 0x80 && !std::isalnum(static_cast<unsigned char>(id[at]))) ++at;
+    std::string letter;
+    if (at < id.size()) {
+        letter = id[at];
+        if (static_cast<unsigned char>(id[at]) >= 0x80)
+            while (++at < id.size() && (static_cast<unsigned char>(id[at]) & 0xC0) == 0x80) letter += id[at];
+        else letter[0] = char(std::toupper(static_cast<unsigned char>(letter[0])));
+    }
+    SkBitmap bm;
+    if (!bm.tryAllocPixels(SkImageInfo::MakeN32Premul(px, px))) return nullptr;
+    bm.eraseColor(SK_ColorTRANSPARENT);
+    SkCanvas c(bm);
+    static constexpr uint32_t tones[] = {0xff4a78c8, 0xff3f8f7a, 0xff9a62b8, 0xffc0653f, 0xff5c7a94, 0xffb35273, 0xff6f8a3c, 0xff7a6bd0};
+    uint32_t h = 2166136261u;
+    for (const unsigned char ch : id) h = (h ^ ch) * 16777619u;
+    SkPaint p;
+    p.setAntiAlias(true), p.setColor(tones[h % std::size(tones)]);
+    const float s = float(px), in = s * .06f;
+    const SkRect r = SkRect::MakeLTRB(in, in, s - in, s - in);
+    c.drawRoundRect(r, r.width() * .225f, r.width() * .225f, p);
+    if (!letter.empty()) {
+        SkFont font(gpu.ui(600), s * .5f);
+        font.setSubpixel(true);
+        SkRect b;
+        font.measureText(letter.data(), letter.size(), SkTextEncoding::kUTF8, &b);
+        p.setColor(SK_ColorWHITE);
+        c.drawSimpleText(letter.data(), letter.size(), SkTextEncoding::kUTF8, s / 2 - b.centerX(), s / 2 - b.centerY(), font, p);
+    }
+    bm.setImmutable();
+    return kept = bm.asImage();
 }
 
 FolderLook folderLook(const std::string &name) {

@@ -54,6 +54,7 @@ Display::Display(const std::string &parent) {
                 };
                 wl_output_add_listener(proxy, &outListener, out);
             }
+            else if (stillwater::ui::kit::TouchAreas::bind(d.touch_, r, name, iface)) {}
             else if (!std::strcmp(iface, "ext_background_effect_manager_v1") && !d.effects_) {
                 d.effects_ = static_cast<ext_background_effect_manager_v1 *>(
                     wl_registry_bind(r, name, &ext_background_effect_manager_v1_interface, std::min(ver, uint32_t(1))));
@@ -275,6 +276,8 @@ Display::~Display() {
     if (effect_) ext_background_effect_surface_v1_destroy(effect_);
     if (decoration_) zxdg_toplevel_decoration_v1_destroy(decoration_);
     if (fractional_) wp_fractional_scale_v1_destroy(fractional_);
+    touchAreas_.end();
+    if (touch_) stillwater_touch_v1_destroy(touch_);
     if (viewport_) wp_viewport_destroy(viewport_);
     if (toplevel) xdg_toplevel_destroy(toplevel);
     if (xdg_) xdg_surface_destroy(xdg_);

@@ -59,9 +59,7 @@ void Interface::barPopoutsClose() {
 bool Interface::iconMenuOpen(const std::string &key, const std::string &kind, const std::string &id, bool clicked) {
     if (!iconMenuBar()) return false;
     barPopoutsClose();
-    ui::hero::Launch from;
-    ms_rect r{};
-    if (skiaBar_->targetRect(key, r)) from.origin = r, from.hasOrigin = true, from.originRadius = skiaBar_->targetRadius(key);
+    const ui::hero::Launch from = skiaBar_->launch(key);
     if (clicked) iconMenu_->clicked(key, kind, id, from);
     else iconMenu_->open(key, kind, id, from);
     skiaBarSync();

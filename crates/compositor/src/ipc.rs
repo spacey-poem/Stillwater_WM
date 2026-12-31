@@ -195,7 +195,7 @@ impl State {
     /// Whose request it is: with a display manager it is about their own desk, and one who isn't on screen
     /// changes nothing there (its monitors, the drawing) and presses no keys.
     fn request_from(&mut self, uid: u32, req: Request) -> Vec<Event> {
-        if !crate::users::display() || matches!(req, Request::TestPointer { .. } | Request::TestKey { .. } | Request::RealKey { .. } | Request::Swipe { .. }) && uid == crate::users::primary_uid() {
+        if !crate::users::display() || matches!(req, Request::TestPointer { .. } | Request::TestTouch { .. } | Request::TestPen { .. } | Request::TestFold { .. } | Request::TestKey { .. } | Request::RealKey { .. } | Request::Swipe { .. }) && uid == crate::users::primary_uid() {
             return self.handle_request(req);
         }
         let theirs = matches!(
@@ -256,7 +256,7 @@ impl State {
         tracing::debug!("ipc request: {req:?}");
         // Made-up input reaches what only a person may answer (the share
         // picker, the overlay's buttons): test rigs only, never on hardware.
-        if matches!(req, Request::TestPointer { .. } | Request::TestKey { .. } | Request::RealKey { .. } | Request::PluginKey { .. } | Request::PluginAxis { .. } | Request::Swipe { .. })
+        if matches!(req, Request::TestPointer { .. } | Request::TestTouch { .. } | Request::TestPen { .. } | Request::TestFold { .. } | Request::TestKey { .. } | Request::RealKey { .. } | Request::PluginKey { .. } | Request::PluginAxis { .. } | Request::Swipe { .. })
             && !self.test_input_allowed()
         {
             return vec![Event::Error { message: "test input is off on this session (MYSHELL_CORE_TEST_INPUT=1)".into() }];
@@ -320,6 +320,31 @@ impl State {
             Request::SetTuning { tuning } => self.set_tuning(tuning),
             Request::AppIcons { icons } => self.set_app_icons(icons),
             Request::Swipe { fingers, dx, dy, steps } => self.play_swipe(fingers, dx, dy, steps),
+            Request::TestPen { what, x, y, pressure, eraser, code } => self.test_pen(&what, (x, y).into(), pressure, eraser, code),
+            Request::TestFold { what } => {
+                self.folds.remove("");
+                if what != "gone" {
+                    self.folds.insert(String::new(), what == "on");
+                }
+            }
+            Request::TestTouch { what, id, x, y } => {
+                use crate::touch::Finger;
+                self.touch_added(String::new(), None);
+                if what == "down" {
+                    self.touch_wakes();
+                }
+                self.input_activity();
+                let og = self.primary_output().map(|o| self.output_geometry(o)).unwrap_or_default();
+                let at = (og.loc.x as f64 + x, og.loc.y as f64 + y).into();
+                match what.as_str() {
+                    "down" => self.touch_finger(id, Finger::Down(at)),
+                    "move" => self.touch_finger(id, Finger::Moved(at)),
+                    "up" => self.touch_finger(id, Finger::Up),
+                    _ => self.touch_cancel(),
+                }
+                self.touch_frame();
+                return vec![Event::Ok];
+            }
             Request::TestPointer { x, y, button, right } => {
                 // As real motion: a move alone redraws only the cursor.
                 self.test_pointer(x, y, button, right);
@@ -344,6 +369,7 @@ impl State {
                 return vec![Event::Ok];
             }
             Request::RealKey { code, pressed, made_up } => {
+                self.field_key();
                 use crate::secure_input::What;
                 let what = if pressed { What::Press(code + 8) } else { What::Release(code + 8) };
                 if made_up && !self.wm.locked && self.secure.refuses("test", what) {
@@ -443,8 +469,8 @@ impl State {
                 }
                 return vec![Event::Monitors { monitors: self.list_monitors() }];
             }
-            Request::SetMonitorTransform { name, transform } => {
-                if let Err(message) = self.set_monitor_transform(&name, &transform) {
+            Request::SetMonitorTransform { name, transform, passing } => {
+                if let Err(message) = self.set_monitor_transform(&name, &transform, passing) {
                     return vec![Event::Error { message }];
                 }
                 return vec![Event::Monitors { monitors: self.list_monitors() }];
@@ -469,6 +495,18 @@ impl State {
             }
             Request::SetMonitorMaxWindows { name, max_windows } => {
                 if let Err(message) = self.set_monitor_max_windows(&name, max_windows) {
+                    return vec![Event::Error { message }];
+                }
+                return vec![Event::Monitors { monitors: self.list_monitors() }];
+            }
+            Request::SetMonitorVrr { name, mode } => {
+                if let Err(message) = self.set_monitor_vrr(&name, &mode) {
+                    return vec![Event::Error { message }];
+                }
+                return vec![Event::Monitors { monitors: self.list_monitors() }];
+            }
+            Request::SetMonitorTearing { name, mode } => {
+                if let Err(message) = self.set_monitor_tearing(&name, &mode) {
                     return vec![Event::Error { message }];
                 }
                 return vec![Event::Monitors { monitors: self.list_monitors() }];

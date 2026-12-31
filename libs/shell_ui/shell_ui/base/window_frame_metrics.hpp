@@ -6,7 +6,5 @@
 
 namespace stillwater::ui::frame {
 constexpr int kBar = 52;
-constexpr int kIcon = 20, kIconX = 16, kTitleX = 44;
-constexpr int kButton = 36, kButtonY = 8;
-constexpr int kMinimizeRight = 112, kMaximizeRight = 76, kCloseRight = 40;  // each button's left edge from the bar's right end
+constexpr int kIcon = 20, kIconX = 16;  // the buttons: ui/kit/window_chrome.hpp
 }  // namespace stillwater::ui::frame

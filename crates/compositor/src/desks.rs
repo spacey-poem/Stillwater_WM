@@ -242,7 +242,8 @@ impl State {
         self.set_output_gamma(None);
         self.set_key_modes(Default::default(), crate::plugin::abi::MS_CAPS_LOCK, 0);
         self.game_keys = false;
-        self.cursor_hidden = false;
+        self.hands_off();
+        self.cursor_hide(false);
         self.cursor_named = None;
         self.luminance.interval_ms = 0;
         users::set_capture_clients("");
@@ -342,7 +343,7 @@ impl State {
         });
         if has_buffer && !mapped {
             self.introduce_surface(surface);
-            self.wm.map_window(id);
+            self.wm.map_window(id, false);
         } else if !has_buffer && mapped {
             if let Some(w) = self.wm.get_mut(id) {
                 w.mapped = false;

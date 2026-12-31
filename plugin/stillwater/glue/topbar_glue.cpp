@@ -41,6 +41,7 @@
 #ifdef MYSHELL_HAVE_SKIA
 #include "ui/bar_theme.hpp"
 #include "shell_ui/prompts/builtin_display_osd.hpp"
+#include "shell_ui/prompts/agent_pill.hpp"
 #include "shell_ui/prompts/modifier_hint.hpp"
 #include "shell_ui/launcher/switcher_ui.hpp"
 #include "shell_ui/popouts/calendar_popout.hpp"
@@ -56,15 +57,14 @@
 #include "shell_ui/bar/sidebar.hpp"
 #include "shell_ui/bar/topbar.hpp"
 #include "shell_ui/bar/water.hpp"
+#include "shell_ui/bar/shortcut_menu.hpp"
+#include "shell_ui/prompts/notify_ui.hpp"
 #include "shell_ui/base/window_frame.hpp"
 
 namespace {
 // The button it grows out of: the bar key's rect and corners.
 stillwater::ui::hero::Launch launchFrom(const stillwater::ui::BarView *bar, const std::string &key) {
-    stillwater::ui::hero::Launch l;
-    ms_rect r;
-    if (bar && !key.empty() && bar->targetRect(key, r)) l.origin = r, l.hasOrigin = true, l.originRadius = bar->targetRadius(key);
-    return l;
+    return bar ? bar->launch(key) : stillwater::ui::hero::Launch{};
 }
 }  // namespace
 #endif
@@ -356,7 +356,7 @@ std::string quickGlyph(const std::string &id) {
     static const std::map<std::string, std::string> icons = {
         {"settings", "settings"},      {"clipboard", "content_paste"}, {"screenshot", "screenshot_region"},
         {"notifications", "notifications"}, {"overview", "grid_view"},
-        {"widgets", "folder"},         {"shelf", "folder"}, {"accounts", "switch_account"}, {"power", "power_settings_new"},
+        {"widgets", "folder"},         {"shelf", "folder"}, {"accounts", "switch_account"}, {"power", "power_settings_new"}, {"keyboard", "keyboard"}, {"rotation", "screen_rotation"},
     };
     auto it = icons.find(id);
     return it == icons.end() ? "" : it->second;
@@ -490,7 +490,7 @@ void Interface::skiaBarStart() {
         skiaWidgets_->pours = [this, w = skiaWidgets_](bool opening) {
             if (!ext_ || skiaWidgets_ != w || !ui::frame::hasOrigin(w->launch())) return false;
             ext::PourSource s;
-            s.origin = w->launch().origin;
+            s.origin = w->launch().origin, s.key = w->launch().key;
             s.radius = w->radius(), s.z = w->z(), s.glass = w->glass();
             if (opening) {
                 s.box = [this, w] { return skiaWidgets_ == w ? w->box() : ms_rect{}; };
@@ -602,6 +602,8 @@ void Interface::skiaBarStart() {
     polkitStart();
     skiaMenuStart();
     if (!modHint_) modHint_ = new ui::ModifierHint(host, *gpu_);
+    if (!agentPill_) agentPill_ = new ui::AgentPill(host, *gpu_, [this](ui::AgentPill::Pressed p) { webAgentPillPressed(p == ui::AgentPill::Cross); });
+    if (!speechPill_) speechPill_ = new ui::AgentPill(host, *gpu_, [this](ui::AgentPill::Pressed) { speechStop(); });
     if (!skiaSwitcher_) {
         skiaSwitcher_ = new ui::SwitcherUi(host, *gpu_, [](const std::string &key) { return iconPathFor(key); });
         skiaSwitcher_->setSelectHandler([this](int idx) { switcherSelect(idx); });
@@ -613,7 +615,6 @@ void Interface::skiaBarStart() {
         broadcast("EVENT:SHELL_OPEN osd sync");
     }
     if (!skiaClock_) skiaClock_ = host.timerStart(ui::TopBar::msToNextMinute(), false);
-    if (!skiaThemePoll_) skiaThemePoll_ = host.timerStart(2000, true);
     skiaThemeStamp_ = -1;  // read it now
     uiServiceStart();      // the status icons' state
     skiaFlag_ = false;  // said again by the sync (a reload's new version too)
@@ -629,6 +630,9 @@ void Interface::waterSync(const ui::Theme &theme) {
         water_ = new ui::water::Stage(host, *gpu_);
         ui::hero::setWater(water_);
     }
+    // Popouts come out with a bar that is away, or wait for one the core moves and open where it is once it's out.
+    ui::hero::setGate({[this](const std::string &key) { return !skiaBar_ || skiaBar_->out(key); },
+                          [this](float &dx, float &dy) { return skiaBar_ && skiaBar_->slid(dx, dy); }, [this] { skiaBarSync(); }});
     // The core's popout glass: a gaussian of radius * 2^passes / 4 texels at half resolution.
     if (water_) water_->glassOf([this, theme](const ms_rect &box) { return popoutGlass(theme, box); });
     if (water_) water_->configure(theme, float(appearanceLast_.blurRadius) * float(1 << std::clamp(appearanceLast_.blurPasses, 1, 6)) * 0.5f, look_.shadow);
@@ -636,6 +640,7 @@ void Interface::waterSync(const ui::Theme &theme) {
 
 void Interface::waterStop() {
     ui::hero::setWater(nullptr);
+    ui::hero::setGate({});
     delete water_;
     water_ = nullptr;
 }
@@ -646,8 +651,15 @@ void Interface::skiaBarStop() {
     skiaMenuStop();
     delete skiaBuiltinOsd_;
     skiaBuiltinOsd_ = nullptr;
+    osk_.stop();
+    rotationMenu_.reset();
+    host.screenInset(0, 0, 0, 0);  // (nobody may be there to draw in it)
     delete modHint_;
     modHint_ = nullptr;
+    delete agentPill_;
+    agentPill_ = nullptr;
+    delete speechPill_;
+    speechPill_ = nullptr;
     delete skiaSwitcher_;
     skiaSwitcher_ = nullptr;
     if (builtinOsdFlag_) broadcast("EVENT:SHELL_FLAG skia_builtin_osd 0");  // the shell's own OSD again
@@ -695,8 +707,7 @@ void Interface::skiaBarStop() {
     skiaBar_.drop();
     barDropSync();
     if (skiaClock_) host.timerCancel(skiaClock_);
-    if (skiaThemePoll_) host.timerCancel(skiaThemePoll_);
-    skiaClock_ = skiaThemePoll_ = 0;
+    skiaClock_ = 0;
     uiServiceStop();
     if (skiaFlag_) broadcast("EVENT:SHELL_FLAG skia_bar 0");
     skiaFlag_ = false;
@@ -749,6 +760,11 @@ void Interface::skiaBarSync() {
     // popout-level items: one height, one draw slot, so no shadow of one darkens another.
     if (look_.windowRadius > 0) m.windowRadius = look_.windowRadius;
     m.homeActive = world.workspaces.active == 0;
+    if (freeMode()) {  // roles/floating.cpp
+        const uint32_t ws = world.workspaces.active;
+        m.arrange = floatsOn(ws) || (!arrangeable(ws) && startsFloating()) ? ui::BarModel::Floating : ui::BarModel::Tiled;
+        m.arrangeFixed = !arrangeable(ws);
+    }
     // The Qt bar's segments, as their glass shapes say: where they are, a
     // panel out of one (its shape grows past the bar), how many status
     // icons it shows.
@@ -1020,7 +1036,7 @@ void Interface::skiaBarSync() {
     if (!topBarLayout() || builtinBar())
         for (const std::string &id : shown) m.shortcuts.push_back({id, id == "screenshot" && castRecording() ? "stop" : quickIcon(id)});
     stripMenuModel(m);
-    m.held = (skiaControl_ && (skiaControl_->isOpen() || skiaControl_->canvas())) ||
+    m.hanging = (skiaControl_ && (skiaControl_->isOpen() || skiaControl_->canvas())) ||
              (skiaCal_ && (skiaCal_->isOpen() || skiaCal_->canvas())) ||
              (skiaTrayMenu_ && (skiaTrayMenu_->isOpen() || skiaTrayMenu_->canvas())) ||
              (stripMenu_ && (stripMenu_->isOpen() || stripMenu_->canvas())) ||
@@ -1029,8 +1045,10 @@ void Interface::skiaBarSync() {
              (iconMenu_ && iconMenu_->held()) ||
              (skiaMedia_ && (skiaMedia_->isOpen() || skiaMedia_->canvas())) ||
              (skiaStart_ && (skiaStart_->isOpen() || skiaStart_->canvas())) ||
-             (skiaPalette_ && (skiaPalette_->isOpen() || skiaPalette_->canvas())) ||
-             (skiaWidgets_ && (skiaWidgets_->isOpen() || skiaWidgets_->canvas())) ||
+             (notifyCenter_ && (notifyCenter_->isOpen() || notifyCenter_->canvas())) ||
+             (shotMenu_ && (shotMenu_->isOpen() || shotMenu_->canvas())) || osk_.menuHeld() || (rotationMenu_ && (rotationMenu_->isOpen() || rotationMenu_->canvas())) ||
+             (skiaWidgets_ && (skiaWidgets_->isOpen() || skiaWidgets_->canvas()));
+    m.held = m.hanging || (skiaPalette_ && (skiaPalette_->isOpen() || skiaPalette_->canvas())) ||
              // The menu pill keeps its canvas parked above the screen while hidden: only shown counts
              // (counting the canvas held the bar live for good with its blur on).
              (skiaMenu_ && (skiaMenu_->isOpen() || skiaMenu_->shown()));
@@ -1039,6 +1057,7 @@ void Interface::skiaBarSync() {
     for (const ui::BarStatus &x : m.status) statusShown_.push_back(x.key + (x.label.empty() ? "" : "=" + x.label));
     m.iconMenu = iconMenu_ ? iconMenu_->key() : std::string();
     skiaBar_->update(m, theme);
+    barTouchSync();
     mediaLine_.sync(m.media, builtinBar() && !topBarLayout() && !m.fullscreenActive);
     barDropSync();
     // The sidebar dock menu's world (after the model: a pin's menu goes once its app runs).
@@ -1244,6 +1263,8 @@ void Interface::skiaBarSync() {
         broadcast(std::string("EVENT:SHELL_FLAG skia_privacy ") + (privacyFlag_ ? "1" : "0"));
     }
     shotSync(frameAt(aShortcuts, true), skiaFlag_);
+    oskMenuSync(frameAt(aShortcuts, true));
+    rotationMenuSync(frameAt(aShortcuts, true));
     skiaMenuSync(theme, topBarLayout() ? float(topStripPx() + 5) : float(styleStripPx() + 10));
     builtinOsdSync(theme);
     // The sheets' glass: none for an opaque card, the cached desktop picture
@@ -1251,7 +1272,7 @@ void Interface::skiaBarSync() {
     if (skiaCal_) skiaCal_->setGlass(popoutGlass(skiaCal_->box()));
     if (skiaTrayMenu_) skiaTrayMenu_->setGlass(popoutGlass(skiaTrayMenu_->box()));
     if (stripMenu_) stripMenu_->setGlass(popoutGlass(stripMenu_->box()));
-    if (ext_) ext_->popoutGlass(popoutGlass(ext_->popoutBox()));
+    if (ext_) ext_->popoutGlass(ext_->popoutDressed() ? glassBehind(ext_->popoutBox(), gesture) : popoutGlass(ext_->popoutBox()));
     if (skiaMedia_) skiaMedia_->setGlass(popoutGlass(skiaMedia_->box()));
     skiaBar_->setGlass(world);
     if (skiaStart_) {
@@ -1431,13 +1452,7 @@ void Interface::trayMenuOpen(const std::string &sniKey, const std::string &barTa
     if (skiaCal_) skiaCal_->close();
     if (skiaMedia_) skiaMedia_->close();
     if (skiaStart_) skiaStart_->close();
-    ui::hero::Launch l;
-    ms_rect r{};
-    if (skiaBar_ && skiaBar_->targetRect(barTargetKey, r)) {
-        l.origin = r;
-        l.hasOrigin = true;
-        l.originRadius = skiaBar_->targetRadius(barTargetKey);
-    }
+    const ui::hero::Launch l = launchFrom(skiaBar_, barTargetKey);
     const std::string title = !found->title.empty() ? found->title : found->id;
     trayMenuBus_->target(found->service, found->menuPath);
     skiaTrayMenu_->open(sniKey, title, l);
@@ -1479,6 +1494,8 @@ void Interface::skiaMenuSync(const ui::Theme &theme, float barTop) {
 
 void Interface::skiaBarPointer(double x, double y) {
     if (skiaSwitcher_) skiaSwitcher_->pointer(x, y);
+    if (agentPill_) agentPill_->pointer(x, y);
+    if (speechPill_) speechPill_->pointer(x, y);
     if (!skiaBar_) return;
     if (skiaWidgets_) skiaWidgets_->pointer(x, y);
     if (skiaControl_) skiaControl_->pointer(x, y);
@@ -1493,6 +1510,7 @@ void Interface::skiaBarPointer(double x, double y) {
     if (skiaPalette_) skiaPalette_->pointer(x, y);
     if (skiaMenu_) skiaMenu_->pointer(x, y);
     skiaBar_->pointer(x, y);
+    barTouchSync();
     if (skiaBar_->hovered().rfind("menu:", 0) == 0) stripMenuHover(skiaBar_->hovered().substr(5));
     // The status block's hover: the shell unfolds its status strip on it.
     // (Only for the icons the sheet does not take: the others still open the Qt strip's.)
@@ -1534,9 +1552,7 @@ namespace {
 // (one popout closes as the next opens: it starts at the other's shape, the other is gone at once).
 template <class P, class... Others>
 void launchSheet(const ui::BarView *bar, const std::string &key, P *target, Others *...others) {
-    ui::hero::Launch l;
-    ms_rect r;
-    if (bar && bar->targetRect(key, r)) l.origin = r, l.hasOrigin = true, l.originRadius = bar->targetRadius(key);
+    ui::hero::Launch l = launchFrom(bar, key);
     (
         [&] {
             if (others && !l.hasTaken && others->closingShape(l.taken)) {
@@ -1631,6 +1647,8 @@ bool Interface::showPlayer(uint32_t pid, const std::string &title) {
 }
 
 void Interface::skiaBarButton(uint32_t button, bool pressed) {
+    if (agentPill_ && agentPill_->button(pointerX_, pointerY_, pressed)) return;
+    if (speechPill_ && speechPill_->button(pointerX_, pointerY_, pressed)) return;
     if (skiaSwitcher_ && skiaSwitcher_->button(button, pressed)) return;
     if (!skiaBar_) return;
     // The menu pill: a press on it is its own; one outside closes its menu and goes on.
@@ -1774,14 +1792,7 @@ void Interface::skiaBarButton(uint32_t button, bool pressed) {
             if (skiaMedia_) skiaMedia_->close();
             if (skiaStart_) skiaStart_->close();
             if (skiaTrayMenu_) skiaTrayMenu_->close();
-            ui::hero::Launch l;
-            ms_rect r{};
-            if (skiaBar_->targetRect(key, r)) {
-                l.origin = r;
-                l.hasOrigin = true;
-                l.originRadius = skiaBar_->targetRadius(key);
-            }
-            ext_->barClick(key.substr(7), l);
+            ext_->barClick(key.substr(7), launchFrom(skiaBar_, key));
         } else if (key.rfind("status:tray:", 0) == 0 && sniWatcher_) {
             const std::string sniKey = key.substr(12);
             const svc::SniItem *item = nullptr;
@@ -1922,7 +1933,7 @@ bool Interface::skiaBarAxis(double dy, int32_t v120y, uint32_t source) {
 }
 
 // The control sheet opened on `key`'s tab ("square": Overview), the other panels closed.
-void Interface::skiaControlOpen(const std::string &key) {
+void Interface::skiaControlOpen(const std::string &key, bool byKey) {
     if (barPluginPopout(key)) return;
     if (!skiaControl_ || !skiaBar_) return;
     broadcast("EVENT:SHELL_OPEN close panels");
@@ -1935,7 +1946,7 @@ void Interface::skiaControlOpen(const std::string &key) {
         launchSheet(skiaBar_, key, skiaControl_, skiaStart_, skiaCal_, skiaMedia_);
         if (brightness_) brightness_->refresh();  // a monitor that stopped answering (a wake) asked again
     }
-    skiaControl_->open(key == "square" ? "overview" : key.substr(7));
+    skiaControl_->open(key == "square" ? "overview" : key.substr(7), byKey);
     skiaBarSync();
 }
 
@@ -1965,13 +1976,13 @@ bool Interface::skiaCalendarKey(uint32_t sym, uint32_t mods) {
         return took;
     }
     if (skiaControl_ && skiaControl_->isOpen()) {
-        const bool took = skiaControl_->key(sym);
+        const bool took = skiaControl_->key(sym, mods);
         if (!skiaControl_->isOpen()) skiaBarSync();
         return took;
     }
     if (skiaCal_ && skiaCal_->key(sym, mods)) return true;
     if (stripMenu_ && stripMenu_->isOpen()) return stripMenuKey(sym);
-    if (shortcutsUi_ && shortcutsUi_->key(sym)) {
+    if (shortcutsUi_ && shortcutsUi_->key(sym, mods)) {
         skiaBarSync();
         return true;
     }
@@ -1992,7 +2003,7 @@ bool Interface::skiaCalendarKey(uint32_t sym, uint32_t mods) {
 // A plugin app's bar button (its window breaks out of the bar): the body the button sits on, the
 // whole bar (top, bottom, side) or the island holding it.
 bool Interface::barAttachAt(const ms_rect &origin, ui::hero::Attach &out) const {
-    if (!skiaBar_ || origin.w <= 0 || origin.h <= 0) return false;
+    if (!skiaBar_ || origin.w <= 0 || origin.h <= 0 || skiaBar_->away()) return false;
     const float cx = origin.x + origin.w * 0.5f, cy = origin.y + origin.h * 0.5f;
     float best = 1e9f;
     for (const char *kind : {"status", "start", "media", "clock", "shortcuts", "dock"}) {
@@ -2003,6 +2014,31 @@ bool Interface::barAttachAt(const ms_rect &origin, ui::hero::Attach &out) const 
         if (d < best) best = d, out = a;
     }
     return best < 4.f;  // on it (within a few px: an island's rim)
+}
+
+// The edge a finger may draw the bar out of, for the core (plugin.h touch_edges).
+void Interface::barTouchSync() {
+    const uint32_t side = skiaBar_ ? skiaBar_->touchEdge() : 0, sides = side ? 1u << side : 0;
+    if (sides == barTouch_) return;
+    barTouch_ = sides;
+    host.touchEdges(sides);
+}
+
+// A finger drawing the bar out of its edge (MS_GESTURE_EDGE).
+bool Interface::barTouchDrag(const ms_gesture &g) {
+    if (!skiaBar_) return false;
+    if (g.phase == MS_GESTURE_BEGIN) barTouchSide_ = g.fingers;
+    const double in = barTouchSide_ == MS_SIDE_TOP ? g.dy : barTouchSide_ == MS_SIDE_BOTTOM ? -g.dy : barTouchSide_ == MS_SIDE_LEFT ? g.dx : -g.dx;
+    skiaBar_->touchDrag(g.phase, float(in));
+    barTouchSync();
+    return true;
+}
+
+// Before a frame, and before the sheets: they go with it.
+void Interface::barSlideFrame() {
+    if (!skiaBar_) return;
+    skiaBar_->slideFrame();
+    barTouchSync();
 }
 
 bool Interface::skiaSettled(ms_handle node) {
@@ -2032,6 +2068,8 @@ bool Interface::skiaBarTimer(ms_handle t) {
     if (skiaMenu_ && skiaMenu_->timer(t)) { skiaBarSync(); return true; }
     if (skiaBuiltinOsd_ && skiaBuiltinOsd_->timer(t)) return true;
     if (modHint_ && modHint_->timer(t)) return true;
+    if (osk_.timer(t) || (rotationMenu_ && rotationMenu_->timer(t))) return true;
+    if (skiaBar_ && skiaBar_->graceOver(t)) return true;
     if (skiaWidgets_ && skiaWidgets_->timer(t)) { skiaBarSync(); return true; }
     if (skiaControl_ && skiaControl_->timer(t)) {
         skiaBarSync();
@@ -2066,27 +2104,28 @@ bool Interface::skiaBarTimer(ms_handle t) {
         if (skiaBar_) skiaBar_->tick();
         return true;
     }
-    if (t == skiaThemePoll_) {
-        // The theme or the pins changed (both files are the shell's), or the app list.
-        if (apps_) apps_->poll();
-        if (trayStore_.reloadIfChanged() && skiaTrayMenu_ && skiaTrayMenu_->isOpen()) {
-            for (const svc::SniItem &item : sniItems_) {
-                if (item.key == skiaTrayMenu_->itemKey() &&
-                    trayStore_.isHidden(svc::TrayStore::stableId(item.id, item.title, item.service))) {
-                    skiaTrayMenu_->close();
-                    break;
-                }
-            }
-        }
-        if (skiaBar_) skiaBarSync();
-        skiaBarLook();
-        decorationsThemed();
-        return true;
-    }
     return false;
 }
 
+// The theme or the pins changed (both files are the shell's), or the app list. (skiaClock_: the bar's UI is on.)
+void Interface::skiaBarTick() {
+    if (!skiaClock_) return;
+    if (apps_) apps_->poll();
+    if (trayStore_.reloadIfChanged() && skiaTrayMenu_ && skiaTrayMenu_->isOpen()) {
+        for (const svc::SniItem &item : sniItems_) {
+            if (item.key == skiaTrayMenu_->itemKey() && trayStore_.isHidden(svc::TrayStore::stableId(item.id, item.title, item.service))) {
+                skiaTrayMenu_->close();
+                break;
+            }
+        }
+    }
+    if (skiaBar_) skiaBarSync();
+    skiaBarLook();
+    decorationsThemed();
+}
+
 void Interface::onCanvasPaint(ms_handle node, const ms_canvas_target &t) {
+    stillwater::ui::kit::Ui::setTouchOnly(host.touchOnly());
     const char *who = "carry";
     if (water_) water_->painted(node, t);  // (a popout in a water run: its texture noted)
     if (water_ && water_->owns(node)) who = "water";  // (a compose canvas: compose draws it)
@@ -2109,12 +2148,17 @@ void Interface::onCanvasPaint(ms_handle node, const ms_canvas_target &t) {
     else if (skiaMenu_ && node == skiaMenu_->canvas()) skiaMenu_->paint(t), who = "menu";
     else if (skiaWidgets_ && node == skiaWidgets_->canvas()) skiaWidgets_->paint(t), who = "widgets";
     else if (skiaBuiltinOsd_ && skiaBuiltinOsd_->owns(node)) skiaBuiltinOsd_->paint(node, t), who = "osd";
+    else if (osk_.paint(node, t)) who = "keyboard";
+    else if (rotationMenu_ && node && node == rotationMenu_->canvas()) rotationMenu_->paint(t), who = "rotation";
     else if (modHint_ && modHint_->owns(node)) modHint_->paint(node, t), who = "modhint";
+    else if (agentPill_ && agentPill_->owns(node)) agentPill_->paint(node, t), who = "agent pill";
+    else if (speechPill_ && speechPill_->owns(node)) speechPill_->paint(node, t), who = "speech pill";
     else if (skiaSwitcher_ && skiaSwitcher_->owns(node)) skiaSwitcher_->paint(t), who = "switcher";
     else if (frames_ && frames_->owns(node)) frames_->paint(node, t), who = "frames";
     else if (growthPaint(node, t)) who = "growth";
     else carryPaint(node, t);
     statPaint(who, t);
+    quiet_ = true;
 }
 
 void Interface::statPaint(const char *who, const ms_canvas_target &t) {
@@ -2135,8 +2179,14 @@ void Interface::skiaBarUnload(std::ostream &o) {
     skiaMenuStop();
     delete skiaBuiltinOsd_;  // the new version asks the shell for its placement again
     skiaBuiltinOsd_ = nullptr;
+    osk_.stop();
+    rotationMenu_.reset();
     delete modHint_;
     modHint_ = nullptr;
+    delete agentPill_;
+    agentPill_ = nullptr;
+    delete speechPill_;
+    speechPill_ = nullptr;
     delete skiaSwitcher_;
     skiaSwitcher_ = nullptr;
     delete skiaWidgets_;
@@ -2210,6 +2260,7 @@ void Interface::skiaBarRestore(std::string_view rest) {
 // ---- the volume and brightness OSD (shell_ui/prompts/builtin_display_osd.hpp) --------------------------------
 
 void Interface::builtinOsdSync(const ui::Theme &theme) {
+    oskSync(theme);
     if (modHint_) {
         ui::ModifierHintConfig hc;
         hc.theme = theme;
@@ -2220,6 +2271,24 @@ void Interface::builtinOsdSync(const ui::Theme &theme) {
         hc.bottomInset = !topBarLayout() && sideBarEdge() == 2 ? float(effectiveDockWidth()) + 5.f : 0.f;
         modHint_->update(hc);
         modHint_->setGlass(ui::hero::glassMaterial(theme, windowsOnScreen(), modHint_->box()));
+    }
+    if (agentPill_) {
+        ui::AgentPillConfig ac;
+        ac.theme = theme;
+        ac.screenWidth = world.output.rect.w;
+        ac.scale = world.output.scale > 0 ? world.output.scale : 1.0;
+        ac.z = heights_.zFor(3.f);
+        ac.top = float(std::max(0, world.output.usable.y));
+        agentPill_->update(ac);
+        agentPill_->setGlass(ui::hero::glassMaterial(theme, windowsOnScreen(), agentPill_->box()));
+        webAgentPill();  // (a bar made again begins without it)
+        if (speechPill_) {
+            ac.top += float(agentPill_->box().h) + 8.f;  // below that one's place: neither jumps as the other comes
+            ac.icon = speech_.dictating() ? "mic" : "volume_up";
+            speechPill_->update(ac);
+            speechPill_->setGlass(ui::hero::glassMaterial(theme, windowsOnScreen(), speechPill_->box()));
+            speechPill();
+        }
     }
     switcherUiSync(theme);
     if (!skiaBuiltinOsd_) return;
@@ -2251,6 +2320,24 @@ void Interface::modHintLatched(uint32_t mods) {
     modHint_->latched(mods);
     if (mods) skiaBarSync();  // its glass for where it is now (builtinOsdSync)
 }
+
+void Interface::speechPillShow(const std::string &step) {
+    if (!speechPill_) return;
+    if (step.empty()) return speechPill_->hide();
+    const bool came = std::exchange(speechIcon_, speech_.dictating() ? 2 : 1) != (speech_.dictating() ? 2 : 1);
+    speechPill_->show(step, false);
+    if (came) skiaBarSync();  // its icon, its glass
+}
+
+std::string Interface::speechPillMsg() const { return speechPill_ ? speechPill_->describe() : "no pill (the Skia bar is off)"; }
+
+void Interface::agentPillShow(const std::string &step, bool paused, const std::string &button, bool cross) {
+    if (!agentPill_) return;
+    if (step.empty()) agentPill_->hide();
+    else agentPill_->show(step, paused, button, cross);
+}
+
+std::string Interface::agentPillMsg() const { return agentPill_ ? agentPill_->describe() : "no pill (the Skia bar is off)"; }
 
 void Interface::modHintCaps(bool on) {
     if (modHint_) modHint_->capsLock(on);
@@ -2812,7 +2899,9 @@ bool Interface::skiaBarAxis(double, int32_t, uint32_t) { return false; }
 bool Interface::skiaBarTimer(ms_handle) { return false; }
 bool Interface::skiaSettled(ms_handle) { return false; }
 bool Interface::barAttachAt(const ms_rect &, ui::hero::Attach &) const { return false; }
+bool Interface::barTouchDrag(const ms_gesture &) { return false; }
 bool Interface::skiaGpuFdReady(ms_handle) { return false; }
+void Interface::skiaBarTick() {}
 bool Interface::skiaCalendarKey(uint32_t, uint32_t) { return false; }
 void Interface::onCanvasPaint(ms_handle node, const ms_canvas_target &t) {}
 void Interface::statPaint(const char *, const ms_canvas_target &) {}
@@ -2840,6 +2929,8 @@ std::string Interface::builtinOsdMsg(std::string_view) { return "built without S
 void Interface::builtinOsdSync(const ui::Theme &) {}
 void Interface::modHintLatched(uint32_t) {}
 void Interface::modHintCaps(bool) {}
+void Interface::agentPillShow(const std::string &, bool, const std::string &, bool) {}
+std::string Interface::agentPillMsg() const { return "built without Skia"; }
 std::string Interface::modHintMsg() const { return "built without Skia"; }
 void Interface::switcherUiSync(const ui::Theme &) {}
 void Interface::switcherUiShow() {}

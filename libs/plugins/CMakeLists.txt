@@ -12,6 +12,7 @@ add_library(sw_plugins STATIC
     plugins/personal_words.cpp
     plugins/signature.cpp
     plugins/storage_client.cpp
+    plugins/sealed_settings.cpp
 )
 add_library(sw::plugins ALIAS sw_plugins)
 sw_apply_lib_defaults(sw_plugins)
@@ -32,7 +33,7 @@ target_link_libraries(sw_plugin_fetch PUBLIC sw::plugins PRIVATE sw::net PkgConf
 
 # stillwater-pkg: pack, inspect and install package images (plugins/image.hpp).
 add_executable(stillwater-pkg tools/stillwater-pkg.cpp)
-target_link_libraries(stillwater-pkg PRIVATE sw::plugins)
+target_link_libraries(stillwater-pkg PRIVATE sw::plugins sw::theme)  # sw::theme: a package's styles are checked as it is packed
 
 if(BUILD_TESTING)
     add_executable(plugin_package_test tests/package_test.cpp)

@@ -1,8 +1,11 @@
+#include "plugins/storage_client.hpp"
 #include "app.hpp"
 #include "single_instance.hpp"
 #include <cstdlib>
 #include <iostream>
 int main(int argc, char **argv) {
+    // To the sealed settings (docs/storage.md): as itself again, with a pass.
+    if (!(argc == 2 && std::string(argv[1]) == "--help")) stillwater::storage::becomeTrusted("settings", argc, argv);
     std::string page = "appearance", section; bool debug = false, readOnly = false, pageGiven = false;
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];

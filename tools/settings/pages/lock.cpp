@@ -19,6 +19,7 @@
 #include "command_link.hpp"
 #include "pointer_prefs.hpp"
 #include "util/i18n.hpp"
+#include "util/lock_theme.hpp"
 
 #include <algorithm>
 #include <csignal>
@@ -81,76 +82,44 @@ void App::lockQuery() {
     lockGreeter_ = v.find("greeter") != std::string::npos;
 }
 
-// How the lock looks: Horizon (built in), or a plugin's (docs/plugins.md "Lock screens"). The lock reads the choice
-// itself (plugins::lockChoice) and falls back to Horizon when that one can't run.
+// How the lock looks: a theme (docs/lock-themes.md), shipped or a file of the person's own.
 void App::lockLooks(float x, float &y, float w) {
     const auto &P = ui_.pal();
-    namespace pl = stillwater::plugins;
-    struct Row {
-        std::string key, title, sub, package;
-        const char *icon = "lock";
-        bool on = true, asks = false, bad = false, chosen = false;
-    };
-    pkgRefresh(false);
-    const pl::LockChoice now = pl::lockChoice();
-    std::vector<Row> rows{{"", "Horizon", "Built in", "", "lock"}};
-    bool found = false, runs = false;
-    for (const auto &p : pkgs_) {
-        const auto &m = p.manifest;
-        for (const auto &s : m.lockScreens) {
-            Row r{m.id + "/" + s.id, s.title.empty() ? s.id : s.title, "", m.id, "lock_clock"};
-            const bool see = m.permissions & pl::PermWmRead;
-            r.bad = !p.error.empty();
-            r.on = !r.bad && pkgEnabled_.enabled(m.id);
-            r.asks = r.on && (m.permissions & ~pkgEnabled_.granted(m.id)) != 0;
-            r.chosen = now == pl::LockChoice{m.id, s.id};
-            r.sub = "From " + (m.name.empty() ? m.id : m.name) + " \u00b7 ";
-            r.sub += r.bad ? "it can't run" : !r.on ? "the plugin is turned off" : r.asks ? "it waits for your permission"
-                     : see ? "Private: it sees what you type and your open apps, and can't send anything out"
-                           : "Private: it sees what you type, and can't send anything out";
-            if (r.chosen) found = true, runs = r.on && !r.bad;
-            if (r.chosen && !runs) r.sub += ", so Horizon shows";
-            rows.push_back(std::move(r));
-        }
-    }
-    rows.front().chosen = !found;
+    namespace lt = stillwater::locktheme;
+    namespace pv = stillwater::plugins::preview;
+    if (lockThemesAt_ < 0 || monoMs() - lockThemesAt_ > 3000) lockThemes_ = lt::all(), lockTheme_ = lt::chosen(), lockThemesAt_ = monoMs();
     section("locklook", "Look", x, y, w);
-    label(ui_, rows.size() > 1 ? "The system checks your password, whichever is used. If a plugin's fails, Horizon takes over."
-                               : "Lock screens from plugins show here once installed.",
-          {x + 4, y - 6, w - 8, 22}, type::bodyMedium, P.colorOnSurfaceVariant);
+    label(ui_, "Also what the login screen looks like once you are picked there.", {x + 4, y - 6, w - 8, 22}, type::bodyMedium, P.colorOnSurfaceVariant);
     y += 24;
     constexpr float kRowH = 72;
-    card({x, y, w, kRowH * float(rows.size())});
-    for (size_t i = 0; i < rows.size(); ++i) {
-        const Row &r = rows[i];
+    card({x, y, w, kRowH * float(std::max<size_t>(1, lockThemes_.size()))});
+    if (lockThemes_.empty()) {
+        listRow(ui_, "lock/look/none", {x + 4, y + 4, w - 8, kRowH - 8}, {.icon = "lock", .text = "Horizon", .supportingText = "Built in", .flags = kNoHover});
+        y += kRowH;
+    }
+    for (size_t i = 0; i < lockThemes_.size(); ++i) {
+        const auto &t = lockThemes_[i];
         if (i) fill(ui_, {x + 16, y, w - 32, 1}, 0, fade(P.outlineVariant, 0.6f));
-        const bool usable = r.on && !r.asks && !r.bad, inUse = r.chosen && r.on && !r.asks;
-        const PillSpec pill{.text = inUse ? "In use" : r.bad ? "Details" : r.asks ? "Allow..." : usable ? "Use" : "Turn on",
-                            .variant = inUse || r.bad ? PillVariant::Tonal : PillVariant::Filled, .compact = true, .enabled = !inUse && !readOnly_};
+        const bool inUse = t.id == lockTheme_;
+        const PillSpec pill{.text = inUse ? "In use" : "Use", .variant = inUse ? PillVariant::Tonal : PillVariant::Filled, .compact = true, .enabled = !inUse && !readOnly_};
         const float pw = pillWidth(ui_, pill);
-        const Box slot = listRow(ui_, "lock/look/row/" + r.package, {x + 4, y + 4, w - 8, kRowH - 8}, {
-            .text = r.title,
-            .supportingText = r.sub,
-            .leftPadding = pl::preview::kRowLead,
+        const Box slot = listRow(ui_, "lock/look/row/" + t.id, {x + 4, y + 4, w - 8, kRowH - 8}, {
+            .text = t.name,
+            .supportingText = t.own ? t.description.empty() ? "Your own" : "Your own \u00b7 " + t.description : t.description,
+            .leftPadding = pv::kRowLead,
             .trailingWidth = pw,
-            .flags = r.package.empty() ? kNoHover : kClick,
+            .flags = kNoHover,
         });
-        const Box square = pl::preview::rowSquare({x + 4, y + 4, w - 8, kRowH - 8});
-        const float seen = r.bad || !r.on ? 0.5f : 1.f;
-        if (const auto *p = r.package.empty() ? nullptr : pkgFind(r.package)) pl::preview::tile(ui_, square, p->manifest, p->dir, seen);
-        else pl::preview::tile(ui_, square, r.icon, seen);
-        pillButton(ui_, r.bad ? "lock/look/row/" + r.package : usable ? "lock/look/use/" + r.key : "lock/look/on/" + r.package,
-                   slot.right() - pw, slot.cy() - pillHeight(pill) / 2, pill);
+        pv::tile(ui_, pv::rowSquare({x + 4, y + 4, w - 8, kRowH - 8}), t.id == "horizon" ? "lock" : "lock_clock", 1.f);
+        pillButton(ui_, "lock/look/use/" + t.id, slot.right() - pw, slot.cy() - pillHeight(pill) / 2, pill);
         y += kRowH;
     }
     y += 24;
 }
 
-// "" is Horizon, else <package>/<screen>.
-void App::lockUse(const std::string &key) {
-    const size_t at = key.find('/');
-    if (at == std::string::npos ? stillwater::plugins::setLockChoice({}) : stillwater::plugins::setLockChoice({key.substr(0, at), key.substr(at + 1)})) return;
-    notify({Notice::Info, "Couldn't save the choice (" + stillwater::plugins::lockChoicePath() + ")."});
+void App::lockUse(const std::string &id) {
+    lockThemesAt_ = -1;
+    if (!stillwater::locktheme::choose(id)) notify({Notice::Info, "Couldn't save the choice (" + stillwater::locktheme::choicePath() + ")."});
 }
 
 void App::lockPage(float x, float &y, float w) {
@@ -204,20 +173,8 @@ bool App::lockEvent(const Event &e) {
         return true;
     }
     std::string rest;
-    if (e.under("lock/look/use/", &rest) || e.is("lock/look/use/")) {
+    if (e.under("lock/look/use/", &rest)) {
         if (!readOnly_) lockUse(rest);
-    } else if (e.under("lock/look/on/", &rest)) {
-        // Turned on as the Plugins page does: what it asks for comes first.
-        if (const auto *p = pkgFind(rest); p && p->error.empty() && !readOnly_) {
-            if (p->manifest.permissions == 0) pkgSetEnabled(rest, true, 0);
-            else {
-                pkgConsent_ = rest;
-                pkgDetail_.clear();
-                navigate("plugins");
-            }
-        }
-    } else if (e.under("lock/look/row/", &rest)) {
-        if (!rest.empty()) navigate("plugins/" + rest);
     } else if (e.is("lock/set")) {
         if (readOnly_ || lockPin_.text.size() < 4 || lockPw_.text.empty()) return true;
         const auto r = wmAsk("SET_LOCK_PIN " + lockPin_.text + " " + lockPw_.text, {"EVENT:LOCK_PIN_RESULT "}, 15000);

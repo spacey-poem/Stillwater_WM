@@ -82,6 +82,7 @@ void Interface::onCamera(float position, float zoom, bool settled) {
     cameraMoving_ = !settled;
     spatial_.viewMoved();
     if (!restoreHeld_.empty()) restoreHeldCamera();
+    soloFlightsView();
     // The bar's model says whether the view is zoomed out (BarModel::overviewHeld): told as it
     // starts and once it has closed.
     if (wasHeld != viewZoomedOut()) skiaBarSync();
@@ -101,6 +102,7 @@ void Interface::onCamera(float position, float zoom, bool settled) {
 // (they ask for each next frame themselves). One that came to rest is told as the core's settled().
 void Interface::onFrame(uint64_t nowUs) {
 #ifdef MYSHELL_HAVE_SKIA
+    barSlideFrame();  // first: what comes out of the bar goes with it
     for (ms_handle h : ui::hero::frameAll(nowUs)) onSettled(h);
     if (water_)
         for (const auto &[h, state] : water_->takeLanded()) waterLanded(h, state);
@@ -114,6 +116,9 @@ void Interface::onFrame(uint64_t nowUs) {
 }
 
 void Interface::onSettled(ms_handle item) {
+#ifdef MYSHELL_HAVE_SKIA
+    if (ui::hero::parked(item)) return;
+#endif
     if (shotSettled(item) || notifySettled(item) || skiaSettled(item) || heroSettled(item) || dragSettled(item)) return;
     if (appMorphSettled(item)) return;
     // A window's run landing (a minimize also tells the shell below).

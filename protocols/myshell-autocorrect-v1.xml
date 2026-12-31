@@ -20,7 +20,7 @@
     DEALINGS IN THE SOFTWARE.
   </copyright>
 
-  <interface name="zmyshell_autocorrect_v1" version="4">
+  <interface name="zmyshell_autocorrect_v1" version="5">
     <description summary="keyboard picks for the autocorrect popout">
       myshell-autocorrect (an input-method-v2 client) shows a popout of
       alternatives under the text cursor, but deliberately never grabs the
@@ -107,5 +107,16 @@
       </description>
       <arg name="count" type="uint"/>
     </request>
+
+    <event name="commit_text" since="5">
+      <description summary="insert UTF-8 text into the active text field">
+        Sent by the shell (for example, when picking an emoji from the
+        on-screen keyboard or emoji picker) so the input-method client
+        commits arbitrary UTF-8 (including multi-codepoint emoji sequences)
+        directly at the cursor without touching the clipboard. Ignored if
+        no text field is currently active.
+      </description>
+      <arg name="text" type="string"/>
+    </event>
   </interface>
 </protocol>

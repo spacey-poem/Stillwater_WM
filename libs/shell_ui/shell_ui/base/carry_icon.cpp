@@ -47,7 +47,7 @@ float ramp(float v, float a, float b) { return clamp01((v - a) / (b - a)); }
 const SkSamplingOptions kLinear(SkFilterMode::kLinear, SkMipmapMode::kLinear);
 }  // namespace
 
-CarryIcon::CarryIcon(const Host &host, Gpu &gpu, AppIcons::IconPath iconPath) : host_(host), gpu_(gpu), icons_(host, std::move(iconPath)) {}
+CarryIcon::CarryIcon(const Host &host, Gpu &gpu, AppIcons::IconPath iconPath) : host_(host), gpu_(gpu), icons_(host, gpu, std::move(iconPath)) {}
 
 CarryIcon::~CarryIcon() {
     for (auto &[node, s] : nodes_) {
@@ -196,8 +196,9 @@ bool CarryIcon::heroNow(ms_handle node, ms_frect &box, ms_frect &picture) const 
     if (it == nodes_.end() || it->second.mode != Hero) return false;
     const State &s = it->second;
     const SkRect b = heroBox(s.ox, s.oy, s.w, s.h, s.gx, s.gy, s.cardW, s.cardH, s.t), p = heroPicture(s.ox, s.oy, s.w, s.h, s.t);
-    box = {b.fLeft, b.fTop, b.width(), b.height()};
-    picture = {p.fLeft, p.fTop, p.width(), p.height()};
+    const float k = s.zoom;
+    box = {b.fLeft * k, b.fTop * k, b.width() * k, b.height() * k};
+    picture = {p.fLeft * k, p.fTop * k, p.width() * k, p.height() * k};
     return true;
 }
 
@@ -234,7 +235,8 @@ void CarryIcon::outline(ms_handle node, const State &s) {
     uint32_t material = MS_MATERIAL_LIVE;
     if (s.mode == Hero) {
         c = heroBox(s.ox, s.oy, s.w, s.h, s.gx, s.gy, s.cardW, s.cardH, s.t);
-        r = lerp(s.radius, s.cardRadius, s.t);
+        c = SkRect::MakeXYWH(c.fLeft * s.zoom, c.fTop * s.zoom, c.width() * s.zoom, c.height() * s.zoom);
+        r = lerp(s.radius, s.cardRadius, s.t) * s.zoom;
     } else {
         const float e = ease(s.t);
         c = clipAt(s.w, s.h, s.gx, s.gy, s.cardW, s.cardH, e, nullptr);
@@ -245,6 +247,10 @@ void CarryIcon::outline(ms_handle node, const State &s) {
     }
     const ms_fshape shape{{c.fLeft, c.fTop, std::max(1.f, c.width()), std::max(1.f, c.height())}, r, 0};
     host_.nodeSet(node, Node().shapesF(&shape, 1).material(material).rim(true).shadow(true).instant());
+}
+
+void CarryIcon::setZoom(ms_handle node, float k) {
+    if (auto it = nodes_.find(node); it != nodes_.end() && it->second.mode == Hero && k > 0.f) it->second.zoom = k;
 }
 
 void CarryIcon::retarget(ms_handle node, float cardW, float cardH, float cardRadius, float iconPx) {

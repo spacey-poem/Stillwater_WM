@@ -3,7 +3,9 @@
 # downstream targets never hit static-archive ordering issues with sw::util.
 add_library(sw_theme OBJECT
     ui/bar_theme.cpp
+    ui/style.cpp
     ui/motion.cpp
+    ../util/util/window_buttons.cpp  # what bar_theme.cpp reads the layout with: not everyone who takes the theme links sw::util (the lock)
     ui/kit/palette.cpp
 )
 add_library(sw::theme ALIAS sw_theme)
@@ -27,6 +29,7 @@ if(Skia_FOUND)
         ui/font_fallback.cpp
         ui/kit/access.cpp
         ui/kit/focus_map.cpp
+        ui/kit/key_nav.cpp
         ui/kit/controls.cpp
         ui/kit/frame_damage.cpp
         ui/kit/fx.cpp
@@ -39,7 +42,10 @@ if(Skia_FOUND)
         ui/kit/paint.cpp
         ui/kit/state_glyph.cpp
         ui/kit/text_area.cpp
+        ui/kit/touch_hand.cpp
         ui/kit/ui.cpp
+        ui/kit/window_chrome.cpp
+        ui/style_choice.cpp
     )
     add_library(sw::ui_kit ALIAS sw_ui_kit)
     sw_apply_lib_defaults(sw_ui_kit)
@@ -99,6 +105,19 @@ if(BUILD_TESTING OR MYSHELL_TESTS)
         target_compile_options(kit_ripple_test PRIVATE -Wall -Wextra)
         set_target_properties(kit_ripple_test PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON)
         add_test(NAME kit_ripple COMMAND kit_ripple_test)
+
+        add_executable(slider_origin_test tests/slider_origin_test.cpp)
+        target_link_libraries(slider_origin_test PRIVATE sw::ui_kit)
+        target_compile_options(slider_origin_test PRIVATE -Wall -Wextra -Wno-missing-field-initializers)
+        set_target_properties(slider_origin_test PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON)
+        add_test(NAME kit_slider_origin COMMAND slider_origin_test)
+
+        add_executable(style_test tests/style_test.cpp)
+        target_link_libraries(style_test PRIVATE sw::ui_kit)
+        target_compile_definitions(style_test PRIVATE SW_STYLES="${CMAKE_CURRENT_SOURCE_DIR}/../../data/styles")
+        target_compile_options(style_test PRIVATE -Wall -Wextra -Wno-missing-field-initializers)
+        set_target_properties(style_test PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON)
+        add_test(NAME kit_style COMMAND style_test)
 
         add_executable(access_test tests/access_test.cpp)
         target_link_libraries(access_test PRIVATE sw::ui_kit)

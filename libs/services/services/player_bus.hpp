@@ -44,6 +44,7 @@ struct PlayerOptions {
     std::string appId, identity, qml, mprisName;  // Open only: who it is for, and its skin (unused: the skin is the player's)
     double start = 0, volume = 100;
     bool paused = false, fullscreen = false;
+    bool detached = false;  // caller doesn't own the stream (closing/disconnecting caller keeps it playing)
     std::vector<std::string> mpvOptions;  // "name=value"
 };
 

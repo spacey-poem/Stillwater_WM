@@ -59,6 +59,9 @@ struct Instance final : plugins::draw::Owner {
     bool seesDesktop() const { return confined && (perms & plugins::PermWmRead); }
     std::unique_ptr<plugins::SettingsStore> settings;
     std::string error;               // why it isn't running ("" running)
+    // It has only bars, and none of them is in use: known to the registry, its code not loaded (Host::Impl::wake).
+    bool asleep = false;
+    uint64_t usedAt = 0;             // when it was last woken or asked something
     uint64_t loadMs = 0;             // how long its load and init took
     std::deque<std::string> logTail; // its last lines (msg plugin pkg log)
     std::map<uint32_t, ms_handle> timers;  // the plugin's timer id -> the host's
@@ -135,6 +138,9 @@ inline std::string take(swr_buf &b) {
 // A call into the plugin: never nested (a call from inside one of its own callbacks is refused);
 // a trap stops it (trapped()).
 swr_status guarded(Instance &inst, const char *what, const std::function<swr_status()> &f);
+// Its bar is about to be made: it runs now (true), can't (its error says why), or is still being compiled: the bar is
+// made again once it is there (contributionsChanged).
+bool wakeForBar(Instance &inst);
 // The surface asked for a frame: its wake runs at the next display frame (about 16 ms).
 void requestFrame(Instance &inst);
 

@@ -22,7 +22,7 @@ namespace {
 constexpr float kPadX = 16, kPadY = 14, kRowGap = 8, kHeadH = 24, kImg = 44, kImgGap = 12;
 constexpr float kBannerW = 400, kBannerGap = 10;
 constexpr int kTickMs = 100, kLeaveMs = 420;
-constexpr uint32_t kEscape = 0xff1b;
+constexpr uint32_t kEscape = 0xff1b, kDelete = 0xffff, kKpDelete = 0xff9f, kHome = 0xff50, kLeft = 0xff51, kUp = 0xff52, kRight = 0xff53, kDown = 0xff54, kEnd = 0xff57;
 constexpr Font kApp{11, 400}, kSummary{14, 600}, kBody{13, 400};
 
 std::string pct(const std::string &p) {
@@ -154,6 +154,12 @@ float drawCard(Ui &ui, NotifyImages &imgs, const std::string &id, float x, float
     IconButtonSpec xs;
     xs.icon = "close", xs.size = 24, xs.iconSize = 16;
     iconButton(ui, id + "/x", x + width - kPadX - 24, y + L.headY, xs);
+    if (ui.access()) {
+        std::string says = c.app + (c.time.empty() ? "" : ", " + c.time);
+        if (!c.body.empty()) says += ", " + c.body;
+        ui.describe(id + "/card", b, {.role = Role::ListItem, .name = c.summary.empty() ? c.app : c.summary, .description = says});
+        ui.describe(id + "/x", {x + width - kPadX - 24, y + L.headY, 24, 24}, {.role = Role::Button, .name = "Dismiss"});
+    }
 
     // Image, summary and body.
     float tx = x + kPadX;
@@ -468,7 +474,53 @@ constexpr float kPanelW = 420, kPanelH = 560, kHeaderH = 56, kListPad = 12, kLis
 constexpr uint32_t kCenterCloseMs = 400;
 }  // namespace
 
-NotifyCenter::NotifyCenter(const Host &host, Gpu &gpu) : host_(host), gpu_(gpu), heroSheet_(host) {}
+NotifyCenter::NotifyCenter(const Host &host, Gpu &gpu)
+    : host_(host), gpu_(gpu), heroSheet_(host),
+      keys_(host, ui_, {"list", "head"}, "list",
+            {.button = [this](uint32_t b, bool down) { down ? void(ui_.press(b)) : void(onEvent(ui_.release(b))); }, .reveal = [this](const AccessNode &n) { reveal(n); },
+             .damage = [this] { damage(); }, .way = [this](const AccessNode &n, uint32_t sym) { return way(n, sym); }}) {}
+
+size_t NotifyCenter::cardOf(const std::string &id) const {
+    size_t i = 0;
+    while (i < cards_.size() && id.rfind("c" + std::to_string(cards_[i].id) + "/", 0) != 0) ++i;
+    return i;
+}
+
+// Up and down go from one notification to the next, left and right through its buttons.
+std::optional<std::string> NotifyCenter::way(const AccessNode &n, uint32_t sym) const {
+    const size_t i = cardOf(n.id);
+    if (i == cards_.size()) return {};
+    const auto card = [&](size_t k) { return "c" + std::to_string(cards_[k].id) + "/"; };
+    const bool up = sym == kUp, down = sym == kDown, home = sym == kHome, end = sym == kEnd;
+    if (up || home || down || end) {
+        if (home) return card(0) + "card";
+        // As far as is drawn: one more at a time.
+        if (end) {
+            size_t last = i;
+            for (const AccessNode &o : ui_.accessNodes())
+                if (const size_t k = cardOf(o.id); k < cards_.size()) last = std::max(last, k);
+            return card(last) + "card";
+        }
+        if (up ? i == 0 : i + 1 == cards_.size()) return std::string();
+        return card(up ? i - 1 : i + 1) + "card";
+    }
+    if (sym != kLeft && sym != kRight) return {};
+    std::vector<std::string> parts{card(i) + "card"};
+    for (size_t a = 0; a < cards_[i].actions.size(); ++a) parts.push_back(card(i) + "a" + std::to_string(a));
+    parts.push_back(card(i) + "x");
+    size_t at = size_t(std::find(parts.begin(), parts.end(), n.id) - parts.begin()) + (sym == kRight ? 1 : size_t(-1));
+    return at < parts.size() ? parts[at] : std::string();
+}
+
+// The whole card of the control.
+void NotifyCenter::reveal(const AccessNode &of) {
+    AccessNode n = of;
+    if (const size_t i = cardOf(of.id); i < cards_.size())
+        for (const AccessNode &o : ui_.accessNodes())
+            if (o.id == "c" + std::to_string(cards_[i].id) + "/card") n = o;
+    const float top = kHeaderH + 6, bottom = h_ - kListPad - 6;
+    scroll_ = std::max(0.f, scroll_ + (n.y < top ? n.y - top : n.y + n.h > bottom ? std::min(n.y + n.h - bottom, n.y - top) : 0.f));  // paint() holds it to the end
+}
 
 NotifyCenter::~NotifyCenter() {
     if (closeTimer_) host_.timerCancel(closeTimer_);
@@ -488,12 +540,13 @@ void NotifyCenter::damage() {
     if (canvas_) host_.canvasDamage(canvas_);
 }
 
-void NotifyCenter::open(const hero::Launch &l) {
+void NotifyCenter::open(const hero::Launch &l, bool byKey) {
     if (open_) return;
     if (canvas_) destroyNode();
     if (closeTimer_) host_.timerCancel(closeTimer_), closeTimer_ = 0;
     open_ = true;
     ui_.reset();
+    keys_.opened(byKey);
     scroll_ = 0;
     const float W = float(cfg_.screenWidth), H = float(cfg_.screenHeight);
     w_ = std::min(kPanelW, W - 2 * kGap);
@@ -519,6 +572,7 @@ void NotifyCenter::open(const hero::Launch &l) {
 void NotifyCenter::close() {
     if (!open_) return;
     open_ = false;
+    keys_.closed();
     ui_.pointerLeave();
     if (!canvas_) return;
     host_.nodeSet(canvas_, Node().catchPointer(false).instant());
@@ -574,13 +628,20 @@ bool NotifyCenter::button(uint32_t button, bool pressed) {
             close();
             return false;
         }
+        keys_.pointer();
         ui_.press(button);
         ui_.takeDirty();
         damage();
         return true;
     }
     const bool mine = contains(px_, py_);
-    const Event e = ui_.release(button);
+    if (onEvent(ui_.release(button))) return true;
+    if (ui_.takeDirty()) damage();
+    return mine;
+}
+
+// What a click does; true: something.
+bool NotifyCenter::onEvent(const Event &e) {
     if (e.kind == Event::Click) {
         if (e.is("markall")) return emit({NotifyAction::MarkAll, 0, {}}), damage(), true;
         if (e.is("dnd")) return emit({NotifyAction::Dnd, 0, {}}), damage(), true;
@@ -594,8 +655,7 @@ bool NotifyCenter::button(uint32_t button, bool pressed) {
             return true;
         }
     }
-    if (ui_.takeDirty()) damage();
-    return mine;
+    return false;
 }
 
 bool NotifyCenter::axis(double dy, int32_t v120y, uint32_t source) {
@@ -607,13 +667,22 @@ bool NotifyCenter::axis(double dy, int32_t v120y, uint32_t source) {
     return true;
 }
 
-bool NotifyCenter::key(uint32_t sym) {
-    if (!open_ || sym != kEscape) return false;
+bool NotifyCenter::key(uint32_t sym, uint32_t mods) {
+    if (!open_) return false;
+    // Delete: the notification the keyboard is on.
+    if (const auto n = sym == kDelete || sym == kKpDelete ? keys_.held() : std::nullopt)
+        if (const size_t i = cardOf(n->id); i < cards_.size()) {
+            emit({NotifyAction::Remove, cards_[i].id, {}});
+            damage();
+            return true;
+        }
+    if (sym != kEscape) return keys_.key(sym, mods);
     close();
     return true;
 }
 
 bool NotifyCenter::timer(ms_handle t) {
+    if (keys_.timer(t)) return true;
     if (!t || t != closeTimer_) return false;
     closeTimer_ = 0;
     if (!open_) destroyNode();
@@ -634,15 +703,20 @@ void NotifyCenter::paint(const ms_canvas_target &t) {
     cv->save();
     cv->drawColor(SkColors::kTransparent, SkBlendMode::kSrc);
     cv->scale(s, s);
+    keys_.before();
     ui_.begin(cv, gpu_, cfg_.theme, host_.timeMs(), cfg_.radius, w_, h_);
     const Palette &P = ui_.pal();
     rect(ui_, {0, 0, w_, h_}, cfg_.radius, fade(P.surfaceContainerHigh, hero::cardAlpha(cfg_.theme)), 1, P.outlineVariant);
     // Header.
+    {
+    Ui::Group head(ui_, "head", Role::ToolBar, "Notifications");
     label(ui_, "Notifications", {16, 0, w_ - 140, kHeaderH}, type::titleMedium, P.colorOnSurface);
     IconButtonSpec q;
     q.size = 32, q.icon = "do_not_disturb_on", q.tip = cfg_.dnd ? "Turn off do not disturb" : "Do not disturb";
     q.variant = Variant::Tonal, q.checkable = true, q.checked = cfg_.dnd, q.centerFill = true;
-    iconButton(ui_, "dnd", w_ - 12 - 32 - (cards_.empty() ? 0 : 2 * (32 + 4)), (kHeaderH - 32) / 2, q);
+    const Box dnd{w_ - 12 - 32 - (cards_.empty() ? 0 : 2 * (32 + 4)), (kHeaderH - 32) / 2, 32, 32};
+    iconButton(ui_, "dnd", dnd.x, dnd.y, q);
+    if (ui_.access()) ui_.describe("dnd", dnd, {.role = Role::Toggle, .name = "Do not disturb", .states = kAccCheckable | accIf(cfg_.dnd, kAccChecked)});
     if (!cards_.empty()) {
         IconButtonSpec b;
         b.size = 32, b.tip = "Clear all", b.icon = "clear_all";
@@ -650,7 +724,9 @@ void NotifyCenter::paint(const ms_canvas_target &t) {
         b.tip = "Mark all read", b.icon = "done_all";
         iconButton(ui_, "markall", w_ - 12 - 32 * 2 - 4, (kHeaderH - 32) / 2, b);
     }
+    }
     // The list.
+    Ui::Group list(ui_, "list", Role::List, "Notifications");
     const Box view{kListPad, kHeaderH, w_ - 2 * kListPad, h_ - kHeaderH - kListPad};
     if (cards_.empty()) {
         label(ui_, cfg_.dnd ? "No notifications · Do not disturb is on" : "No notifications", view, type::bodyMedium, P.colorOnSurface, Align::Center);
@@ -659,9 +735,10 @@ void NotifyCenter::paint(const ms_canvas_target &t) {
         {
             Ui::Scope scope(ui_, view, view.x, view.y - scroll_);
             float y = 0;
+            const float beyond = ui_.access() ? view.h : 4;  // the keyboard goes on to the next one
             for (const NoteCard &c : cards_) {
                 const float ch = cardHeight(ui_, images_, c, view.w, 0);
-                if (y + ch >= scroll_ - 4 && y <= scroll_ + view.h + 4)
+                if (y + ch >= scroll_ - beyond && y <= scroll_ + view.h + beyond)
                     drawCard(ui_, images_, "c" + std::to_string(c.id), 0, y, view.w, c, 0, fade(P.windowCard, 1.f));
                 y += ch + kListGap;
             }
@@ -677,6 +754,7 @@ void NotifyCenter::paint(const ms_canvas_target &t) {
     ui_.end();
     cv->restore();
     painting.done();
+    keys_.after();
     if (ui_.moving()) host_.canvasDamage(canvas_);
 }
 

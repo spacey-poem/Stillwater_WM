@@ -1,0 +1,15 @@
+{
+  "format": 1,
+  "name": "Glow",
+  "description": "A soft light goes with the pointer, edges catch it, and buttons give a little when pressed.",
+  "motion": { "give": { "bounce": 0.45, "time": 420 } },
+  "states": { "hover": 0.16, "press": 0.14 },
+  "hover": { "spot": 90, "soft": 1, "base": 0.3, "line": 0.18, "leave-curve": "fade" },
+  "press": { "scale": 0.96, "curve": "give" },
+  "select": { "from": "centre" },
+  "corners": { "button": "shape", "icon-button": "shape", "segmented": "shape", "tools": "shape", "chip": "shape" },
+  "button": {
+    "tonal": { "ground": { "color": "on-surface", "alpha": 0.1 }, "ink": "on-surface" },
+    "outlined": { "ink": "on-surface", "line": "outline-variant" }
+  }
+}

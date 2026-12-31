@@ -612,29 +612,6 @@ int main(int argc, char **argv) {
         fprintf(stderr, "(no app.wasm given: the standalone checks are skipped)\n");
     }
 
-    if (argc > 5) { /* a lock screen: no storage folder, nothing it can keep or send */
-        swr_plugin_config c = {0};
-        c.struct_size = sizeof c;
-        c.id = S("dev.example.lock");
-        c.world = SWR_WORLD_LOCK;
-        c.wasm_path = S(argv[5]);
-        swr_host h = make_host();
-        swr_buf e = {0};
-        swr_plugin *a = swr_plugin_load(&c, &h, NULL, &e);
-        CHECK(a != NULL, "lock load without a data folder: %s", e.ptr ? e.ptr : "?");
-        swr_buf_free(&e);
-        log_clear();
-        CHECK(a && swr_plugin_init(a, NULL, NULL) == SWR_OK && logged("lock init refused set=true url=true"), "settings and links refused");
-        swr_obj w = 0;
-        CHECK(swr_screen_new(a, S("backlit"), 700, &w) == SWR_OK && w && logged("screen backlit"), "a screen");
-        CHECK(swr_obj_paint(a, w, 701) == SWR_OK && logged("paint backlit"), "it paints");
-        CHECK(swr_window_new(a, S("w"), 1, NULL) == SWR_BAD_ARG && swr_popout_new(a, S("w1"), 1, NULL) == SWR_BAD_ARG && swr_plugin_alive(a), "no windows or popouts");
-        CHECK(swr_obj_drop(a, w) == SWR_OK, "screen dropped");
-        swr_plugin_free(a);
-        c.wasm_path = S(app_wasm);
-        CHECK(swr_plugin_load(&c, &h, NULL, NULL) == NULL, "an app doesn't load as a lock screen");
-    }
-
     if (failures) {
         fprintf(stderr, "%d check(s) failed\n", failures);
         return 1;

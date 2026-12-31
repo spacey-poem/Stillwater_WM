@@ -46,12 +46,13 @@ const InputPrefs &inputDefaults() {
     static const InputPrefs d = {{"mouse_speed", 0},    {"mouse_accel", 1},    {"mouse_scroll", 1},
                                  {"mouse_natural", 0},  {"touchpad_speed", 0}, {"touchpad_scroll", 1},
                                  {"touchpad_swipe", 1}, {"tap_to_click", 1},   {"touchpad_natural", 1},
-                                 {"mouse_debounce_ms", 0}, {"wheel_debounce_ms", 0}};
+                                 {"mouse_debounce_ms", 0}, {"wheel_debounce_ms", 0},
+                                 {"pen_button", 1}, {"pen_button2", 2}, {"pen_eraser", 3}, {"pen_pressure", 0}};
     return d;
 }
 
 const InputPrefs &keyboardDefaults() {
-    static const InputPrefs d = {{"sticky_keys", 0}, {"sticky_ms", 3000}, {"shift_caps", 0}, {"caps_key", 0}, {"debounce_ms", 0}, {"games_keys_off", 1}, {"game_workspace", 1}, {"float_containers", 1}, {"float_on_top", 1}};
+    static const InputPrefs d = {{"sticky_keys", 0}, {"sticky_ms", 3000}, {"shift_caps", 0}, {"caps_key", 0}, {"debounce_ms", 0}, {"games_keys_off", 1}, {"game_workspace", 1}, {"float_containers", 1}, {"float_on_top", 1}, {"floating_windows", 0}, {"floating_start", 0}, {"x11_floating", 1}, {"osk_float", 0}, {"osk_left", 0}, {"osk_top", 0}, {"osk_auto", 1}, {"osk_secret", 0}, {"rotate_auto", 1}, {"rotate_flip", 0}};
     return d;
 }
 
@@ -90,13 +91,20 @@ InputPrefs fetchInputPrefs() {
 }
 
 bool sendInputPref(const std::string &key, double value) {
-    const int fd = connectWm();
-    if (fd < 0) return false;
+    static int fd = -1;
     char num[32];
     std::snprintf(num, sizeof num, "%.4g", value);
-    const bool ok = sendLine(fd, "SET_INPUT " + key + " " + num + "\n");
-    ::close(fd);
-    return ok;
+    const std::string line = "SET_INPUT " + key + " " + num + "\n";
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        if (fd < 0) fd = connectWm();
+        if (fd < 0) return false;
+        char sink[512];
+        while (::recv(fd, sink, sizeof sink, MSG_DONTWAIT) > 0) {}
+        if (sendLine(fd, line)) return true;
+        ::close(fd);
+        fd = -1;
+    }
+    return false;
 }
 
 GameKeys parseGameKeys(const std::string &line) {

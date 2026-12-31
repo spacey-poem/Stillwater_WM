@@ -89,6 +89,7 @@ void CalendarPopout::editTimer(const std::string &key) {
         endEdit_.set("", now);
     }
     durField_ = 0;
+    fieldPresses_ = 0;
     mode_ = 2;
     retarget();
 }

@@ -72,6 +72,7 @@ add_executable(myshell-autocorrect
     learn.c
     decide.c
     pairs.c
+    emoji.c
     typed.c
     ${IM_SOURCE}
     ${IM_HEADER}
@@ -134,12 +135,20 @@ add_executable(decide-test EXCLUDE_FROM_ALL
 target_compile_definitions(decide-test PRIVATE EVAL_LEXICON_DIR="${ENGLISH_DIR}")
 target_link_libraries(decide-test PRIVATE sw::util m ${CMAKE_DL_LIBS})
 
-# pairs.c (auto-closed brackets) against scripted text states — see
+# pairs.c (auto-closed brackets and quotes) against scripted text states — see
 # eval/pairs-test.c. Not built by default:
 #   cmake --build <dir> --target pairs-test && <dir>/pairs-test
 add_executable(pairs-test EXCLUDE_FROM_ALL
     eval/pairs-test.c
     pairs.c
+)
+
+# emoji.c (inline colon shortcodes) against scripted text states — see
+# eval/emoji-test.c. Not built by default:
+#   cmake --build <dir> --target emoji-test && <dir>/emoji-test
+add_executable(emoji-test EXCLUDE_FROM_ALL
+    eval/emoji-test.c
+    emoji.c
 )
 
 # Sentence-level replay through the daemon's own decision code — see

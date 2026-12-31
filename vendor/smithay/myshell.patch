@@ -1,5 +1,5 @@
-diff -ru -x Cargo.toml -x myshell.patch -x MYSHELL-PATCHES.md -x Cargo.toml.orig -x .cargo_vcs_info.json -x .cargo-ok /home/akhil/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/smithay-0.7.0/src/backend/renderer/gles/mod.rs vendor/smithay/src/backend/renderer/gles/mod.rs
---- /home/akhil/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/smithay-0.7.0/src/backend/renderer/gles/mod.rs	2006-07-24 06:51:28.000000000 +0530
+diff -ru -x Cargo.toml -x myshell.patch -x MYSHELL-PATCHES.md -x Cargo.toml.orig -x .cargo_vcs_info.json -x .cargo-ok /home/user/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/smithay-0.7.0/src/backend/renderer/gles/mod.rs vendor/smithay/src/backend/renderer/gles/mod.rs
+--- /home/user/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/smithay-0.7.0/src/backend/renderer/gles/mod.rs	2006-07-24 06:51:28.000000000 +0530
 +++ vendor/smithay/src/backend/renderer/gles/mod.rs	2026-11-07 21:54:36.743637086 +0530
 @@ -150,6 +150,8 @@
          texture: GlesTexture,
@@ -176,8 +176,8 @@ diff -ru -x Cargo.toml -x myshell.patch -x MYSHELL-PATCHES.md -x Cargo.toml.orig
              opaque_damage.extend_from_slice(damage);
          } else if alpha != 1f32 || opaque_regions.is_empty() {
              non_opaque_damage.extend_from_slice(damage);
-diff -ru -x Cargo.toml -x myshell.patch -x MYSHELL-PATCHES.md -x Cargo.toml.orig -x .cargo_vcs_info.json -x .cargo-ok /home/akhil/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/smithay-0.7.0/src/backend/renderer/gles/texture.rs vendor/smithay/src/backend/renderer/gles/texture.rs
---- /home/akhil/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/smithay-0.7.0/src/backend/renderer/gles/texture.rs	2006-07-24 06:51:28.000000000 +0530
+diff -ru -x Cargo.toml -x myshell.patch -x MYSHELL-PATCHES.md -x Cargo.toml.orig -x .cargo_vcs_info.json -x .cargo-ok /home/user/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/smithay-0.7.0/src/backend/renderer/gles/texture.rs vendor/smithay/src/backend/renderer/gles/texture.rs
+--- /home/user/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/smithay-0.7.0/src/backend/renderer/gles/texture.rs	2006-07-24 06:51:28.000000000 +0530
 +++ vendor/smithay/src/backend/renderer/gles/texture.rs	2026-11-07 21:54:18.511513233 +0530
 @@ -37,6 +37,8 @@
              size,
@@ -215,8 +215,8 @@ diff -ru -x Cargo.toml -x myshell.patch -x MYSHELL-PATCHES.md -x Cargo.toml.orig
          let _ = self
              .destruction_callback_sender
              .send(CleanupResource::Texture(self.texture));
-diff -ru -x Cargo.toml -x myshell.patch -x MYSHELL-PATCHES.md -x Cargo.toml.orig -x .cargo_vcs_info.json -x .cargo-ok /home/akhil/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/smithay-0.7.0/src/wayland/input_method/input_method_handle.rs vendor/smithay/src/wayland/input_method/input_method_handle.rs
---- /home/akhil/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/smithay-0.7.0/src/wayland/input_method/input_method_handle.rs	2006-07-24 06:51:28.000000000 +0530
+diff -ru -x Cargo.toml -x myshell.patch -x MYSHELL-PATCHES.md -x Cargo.toml.orig -x .cargo_vcs_info.json -x .cargo-ok /home/user/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/smithay-0.7.0/src/wayland/input_method/input_method_handle.rs vendor/smithay/src/wayland/input_method/input_method_handle.rs
+--- /home/user/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/smithay-0.7.0/src/wayland/input_method/input_method_handle.rs	2006-07-24 06:51:28.000000000 +0530
 +++ vendor/smithay/src/wayland/input_method/input_method_handle.rs	2026-11-01 13:49:06.740286822 +0530
 @@ -3,7 +3,7 @@
      sync::{Arc, Mutex},
@@ -400,8 +400,8 @@ diff -ru -x Cargo.toml -x myshell.patch -x MYSHELL-PATCHES.md -x Cargo.toml.orig
 +        }
      }
  }
-diff -ru -x Cargo.toml -x myshell.patch -x MYSHELL-PATCHES.md -x Cargo.toml.orig -x .cargo_vcs_info.json -x .cargo-ok /home/akhil/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/smithay-0.7.0/src/wayland/selection/data_device/dnd_grab.rs vendor/smithay/src/wayland/selection/data_device/dnd_grab.rs
---- /home/akhil/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/smithay-0.7.0/src/wayland/selection/data_device/dnd_grab.rs	2006-07-24 06:51:28.000000000 +0530
+diff -ru -x Cargo.toml -x myshell.patch -x MYSHELL-PATCHES.md -x Cargo.toml.orig -x .cargo_vcs_info.json -x .cargo-ok /home/user/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/smithay-0.7.0/src/wayland/selection/data_device/dnd_grab.rs vendor/smithay/src/wayland/selection/data_device/dnd_grab.rs
+--- /home/user/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/smithay-0.7.0/src/wayland/selection/data_device/dnd_grab.rs	2006-07-24 06:51:28.000000000 +0530
 +++ vendor/smithay/src/wayland/selection/data_device/dnd_grab.rs	2026-11-09 06:35:45.642894078 +0530
 @@ -45,6 +45,8 @@
      icon: Option<WlSurface>,
@@ -488,8 +488,8 @@ diff -ru -x Cargo.toml -x myshell.patch -x MYSHELL-PATCHES.md -x Cargo.toml.orig
      }
  
      fn relative_motion(
-diff -ru -x Cargo.toml -x myshell.patch -x MYSHELL-PATCHES.md -x Cargo.toml.orig -x .cargo_vcs_info.json -x .cargo-ok /home/akhil/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/smithay-0.7.0/src/wayland/selection/data_device/mod.rs vendor/smithay/src/wayland/selection/data_device/mod.rs
---- /home/akhil/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/smithay-0.7.0/src/wayland/selection/data_device/mod.rs	2006-07-24 06:51:28.000000000 +0530
+diff -ru -x Cargo.toml -x myshell.patch -x MYSHELL-PATCHES.md -x Cargo.toml.orig -x .cargo_vcs_info.json -x .cargo-ok /home/user/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/smithay-0.7.0/src/wayland/selection/data_device/mod.rs vendor/smithay/src/wayland/selection/data_device/mod.rs
+--- /home/user/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/smithay-0.7.0/src/wayland/selection/data_device/mod.rs	2006-07-24 06:51:28.000000000 +0530
 +++ vendor/smithay/src/wayland/selection/data_device/mod.rs	2026-11-09 06:35:45.639134491 +0530
 @@ -119,6 +119,28 @@
      fn action_choice(&mut self, available: DndAction, preferred: DndAction) -> DndAction {
@@ -520,8 +520,8 @@ diff -ru -x Cargo.toml -x myshell.patch -x MYSHELL-PATCHES.md -x Cargo.toml.orig
  }
  
  /// Events that are generated during client initiated drag'n'drop
-diff -ru -x Cargo.toml -x myshell.patch -x MYSHELL-PATCHES.md -x Cargo.toml.orig -x .cargo_vcs_info.json -x .cargo-ok /home/akhil/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/smithay-0.7.0/src/wayland/selection/data_device/server_dnd_grab.rs vendor/smithay/src/wayland/selection/data_device/server_dnd_grab.rs
---- /home/akhil/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/smithay-0.7.0/src/wayland/selection/data_device/server_dnd_grab.rs	2006-07-24 06:51:28.000000000 +0530
+diff -ru -x Cargo.toml -x myshell.patch -x MYSHELL-PATCHES.md -x Cargo.toml.orig -x .cargo_vcs_info.json -x .cargo-ok /home/user/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/smithay-0.7.0/src/wayland/selection/data_device/server_dnd_grab.rs vendor/smithay/src/wayland/selection/data_device/server_dnd_grab.rs
+--- /home/user/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/smithay-0.7.0/src/wayland/selection/data_device/server_dnd_grab.rs	2006-07-24 06:51:28.000000000 +0530
 +++ vendor/smithay/src/wayland/selection/data_device/server_dnd_grab.rs	2026-11-09 06:35:45.647924674 +0530
 @@ -44,6 +44,8 @@
      pending_offers: Vec<wl_data_offer::WlDataOffer>,
@@ -601,8 +601,8 @@ diff -ru -x Cargo.toml -x myshell.patch -x MYSHELL-PATCHES.md -x Cargo.toml.orig
      }
  
      fn relative_motion(
-diff -ru -x Cargo.toml -x myshell.patch -x MYSHELL-PATCHES.md -x Cargo.toml.orig -x .cargo_vcs_info.json -x .cargo-ok /home/akhil/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/smithay-0.7.0/src/wayland/text_input/mod.rs vendor/smithay/src/wayland/text_input/mod.rs
---- /home/akhil/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/smithay-0.7.0/src/wayland/text_input/mod.rs	2006-07-24 06:51:28.000000000 +0530
+diff -ru -x Cargo.toml -x myshell.patch -x MYSHELL-PATCHES.md -x Cargo.toml.orig -x .cargo_vcs_info.json -x .cargo-ok /home/user/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/smithay-0.7.0/src/wayland/text_input/mod.rs vendor/smithay/src/wayland/text_input/mod.rs
+--- /home/user/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/smithay-0.7.0/src/wayland/text_input/mod.rs	2006-07-24 06:51:28.000000000 +0530
 +++ vendor/smithay/src/wayland/text_input/mod.rs	2026-11-01 12:16:46.408038705 +0530
 @@ -55,7 +55,7 @@
      zwp_text_input_manager_v3::{self, ZwpTextInputManagerV3},
@@ -632,8 +632,8 @@ diff -ru -x Cargo.toml -x myshell.patch -x MYSHELL-PATCHES.md -x Cargo.toml.orig
                  }
              }
              zwp_text_input_manager_v3::Request::Destroy => {
-diff -ru -x Cargo.toml -x myshell.patch -x MYSHELL-PATCHES.md -x Cargo.toml.orig -x .cargo_vcs_info.json -x .cargo-ok /home/akhil/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/smithay-0.7.0/src/wayland/text_input/text_input_handle.rs vendor/smithay/src/wayland/text_input/text_input_handle.rs
---- /home/akhil/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/smithay-0.7.0/src/wayland/text_input/text_input_handle.rs	2006-07-24 06:51:28.000000000 +0530
+diff -ru -x Cargo.toml -x myshell.patch -x MYSHELL-PATCHES.md -x Cargo.toml.orig -x .cargo_vcs_info.json -x .cargo-ok /home/user/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/smithay-0.7.0/src/wayland/text_input/text_input_handle.rs vendor/smithay/src/wayland/text_input/text_input_handle.rs
+--- /home/user/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/smithay-0.7.0/src/wayland/text_input/text_input_handle.rs	2006-07-24 06:51:28.000000000 +0530
 +++ vendor/smithay/src/wayland/text_input/text_input_handle.rs	2026-11-01 13:49:33.786272648 +0530
 @@ -19,6 +19,8 @@
      instances: Vec<Instance>,

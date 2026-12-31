@@ -612,7 +612,7 @@ void testMenuGenHelpers() {
     CHECK(prompt.find("STRICT GROUNDING") != std::string::npos);
     CHECK(prompt.find("\"id\":\"calc\"") != std::string::npos);
     const std::string agy = findAgyBinary();
-    CHECK(!agy.empty() || !std::filesystem::exists("/home/akhil/.local/bin/agy"));
+    CHECK(!agy.empty() || !std::filesystem::exists("/home/user/.local/bin/agy"));
 
     std::string unwrapped, err;
     const char *env = R"({"status":"SUCCESS","response":"{\"version\":1}\n","structured_output":{"version":1,"menus":[{"title":"Mode","items":[]}]}})";

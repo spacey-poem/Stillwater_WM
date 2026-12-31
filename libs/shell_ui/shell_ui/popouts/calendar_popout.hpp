@@ -82,6 +82,8 @@ public:
     void setHandler(std::function<void(const PopoutAction &)> h) { handler_ = std::move(h); }
 
     bool isOpen() const { return open_; }
+    // The field of a timer's end was pressed, so somebody means to type (0: not since it is there). For the on-screen keyboard.
+    uint32_t fieldPresses() const { return open_ && mode_ == 2 && !durationMode_ ? fieldPresses_ : 0; }
     void open();
     void close();
     void toggle() { isOpen() ? close() : open(); }
@@ -197,6 +199,7 @@ private:
     // The right column: mode 0 list, 1 pick a setting, 2 edit.
     int mode_ = 0;
     std::string editKey_, editId_;
+    uint32_t fieldPresses_ = 0;
     int editValue_ = 0, durH_ = 1, durM_ = 0;
     kit::LineEdit endEdit_;      // the typed end ("18:00", "6pm", "45m")
     bool durationMode_ = false;  // FOR (hours and minutes) rather than UNTIL

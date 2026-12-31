@@ -88,15 +88,12 @@ std::string iconOf(const svc::Note &n) {
     if (icon.rfind("file://", 0) == 0) icon = icon.substr(7);
     if (!icon.empty() && icon[0] == '/') return isFile(icon) ? icon : "";
     if (!icon.empty())
-        if (std::string f = iconPathFor(icon); !f.empty()) return f;
+        if (std::string f = iconPathOwn(icon); !f.empty()) return f;
     return "";
 }
 
 ui::hero::Launch notifyLaunch(const ui::BarView *bar, const std::string &key) {
-    ui::hero::Launch l;
-    ms_rect r;
-    if (bar && !key.empty() && bar->targetRect(key, r)) l.origin = r, l.hasOrigin = true, l.originRadius = bar->targetRadius(key);
-    return l;
+    return bar ? bar->launch(key) : ui::hero::Launch{};
 }
 }  // namespace
 
@@ -127,14 +124,11 @@ void Interface::notifyStart() {
         notifyCenter_ = new ui::NotifyCenter(host, *gpu_);
         notifyCenter_->setHandler([this](const ui::NotifyAction &a) { notifyAct(a); });
     }
-    if (!notifyTimer_) notifyTimer_ = host.timerStart(2000, true);  // the ini: Settings may have changed it
     notifyFlag_ = false;  // said again by skiaBarSync
     notifyCenterCards();
 }
 
 void Interface::notifyStop() {
-    if (notifyTimer_) host.timerCancel(notifyTimer_);
-    notifyTimer_ = 0;
     delete notifyBanners_;
     notifyBanners_ = nullptr;
     delete notifyCenter_;
@@ -372,6 +366,7 @@ void Interface::notifyCommand(std::string_view args) {
     if (verb == "toggle") {
         if (!(notifyCenter_ && notifyCenter_->isOpen()) && barPluginOpen("notifications", "", !val.empty() ? val : !notifyKey_.empty() ? notifyKey_ : overflowKey(), false)) return;
         toggleAt(val);
+        if (popoutKeyed_ && notifyCenter_ && notifyCenter_->isOpen()) notifyCenter_->keys().opened(true);
         if (notifyCenter_ && notifyCenter_->isOpen()) notifyStore_->markAllRead(), notifyState();  // reading clears the badge
     } else if (verb == "dnd") notifyStore_->setDnd(val == "1");
     else if (verb == "banners") notifyStore_->setBanners(val == "1");
@@ -466,25 +461,27 @@ bool Interface::notifyButton(uint32_t button, bool pressed) {
 }
 
 bool Interface::notifyAxis(double dy, int32_t v120y, uint32_t source) { return notifyCenter_ && notifyCenter_->axis(dy, v120y, source); }
-bool Interface::notifyKey(uint32_t sym) {
-    if (!notifyCenter_ || !notifyCenter_->key(sym)) return false;
+bool Interface::notifyKey(uint32_t sym, uint32_t mods) {
+    if (!notifyCenter_ || !notifyCenter_->key(sym, mods)) return false;
     skiaBarSync();
     return true;
 }
 
 bool Interface::notifyTimerFired(ms_handle t) {
-    if (t && t == notifyTimer_) {
-        // The ini changed (Settings, by the shell's Qt side): read it again.
-        struct stat st{};
-        const int64_t m = ::stat(iniPath(accountPaths(notifyStoreUid_)).c_str(), &st) == 0 ? int64_t(st.st_mtim.tv_sec) * 1000000000 + st.st_mtim.tv_nsec : 0;
-        if (m != notifyIniMtime_) {
-            notifyIniMtime_ = m;
-            if (notifyStore_ && notifyStore_->reloadSettings()) skiaBarSync(), notifyState();
-        }
-        return true;
-    }
     if (notifyBanners_ && notifyBanners_->timer(t)) return true;
     return notifyCenter_ && notifyCenter_->timer(t);
+}
+
+std::string Interface::notifyIni() const { return notifyCenter_ ? iniPath(accountPaths(notifyStoreUid_)) : std::string(); }
+
+// The ini changed (Settings, by the shell's Qt side): read it again.
+void Interface::notifyLook() {
+    if (!notifyCenter_) return;
+    struct stat st{};
+    const int64_t m = ::stat(notifyIni().c_str(), &st) == 0 ? int64_t(st.st_mtim.tv_sec) * 1000000000 + st.st_mtim.tv_nsec : 0;
+    if (m == notifyIniMtime_) return;
+    notifyIniMtime_ = m;
+    if (notifyStore_ && notifyStore_->reloadSettings()) skiaBarSync(), notifyState();
 }
 
 bool Interface::notifySettled(ms_handle node) { return notifyCenter_ && notifyCenter_->settled(node); }
@@ -511,6 +508,8 @@ void Interface::notifyBell(bool &, bool &) const {}
 void Interface::notifyArrive(uint32_t, svc::DaemonEvent &) {}
 void Interface::notifySwitchAccount() {}
 void Interface::notifyStop() {}
+void Interface::notifyLook() {}
+std::string Interface::notifyIni() const { return {}; }
 void Interface::notifyDrain() {}
 void Interface::notifySync(const ui::PopoutFrame &, bool) {}
 void Interface::notifyCommand(std::string_view) {}
@@ -520,7 +519,7 @@ void Interface::notifyLocalWithdraw(uint32_t) {}
 bool Interface::notifyPointer(double, double) { return false; }
 bool Interface::notifyButton(uint32_t, bool) { return false; }
 bool Interface::notifyAxis(double, int32_t, uint32_t) { return false; }
-bool Interface::notifyKey(uint32_t) { return false; }
+bool Interface::notifyKey(uint32_t, uint32_t) { return false; }
 bool Interface::notifyTimerFired(ms_handle) { return false; }
 bool Interface::notifySettled(ms_handle) { return false; }
 bool Interface::notifyPaint(ms_handle, const ms_canvas_target &) { return false; }

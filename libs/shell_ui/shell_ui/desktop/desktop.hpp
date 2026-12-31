@@ -34,9 +34,11 @@
 #include "ui/bar_theme.hpp"
 #include "shell_ui/base/dnd.hpp"
 #include "ui/kit/ui.hpp"
+#include "ui/style.hpp"
 #include "ui/thumbnail.hpp"
 
 #include "include/core/SkImage.h"
+#include "include/core/SkRRect.h"
 #include "include/core/SkRect.h"
 #include "include/core/SkRefCnt.h"
 
@@ -84,6 +86,7 @@ public:
     void setHandler(std::function<void(const DesktopAction &)> h) { handler_ = std::move(h); }
     void setWidgetPlugins(std::vector<desktop::DesktopWidgetPlugin *> plugins);
     void tickWidgets(uint64_t nowMs);
+    bool widgetsTick() const;  // one of them shown asks for it
     void update(const DesktopConfig &cfg);
     void setFiles(const svc::DesktopSnapshot &snap);
 
@@ -175,7 +178,8 @@ private:
     void drawCard();
     void drawPluginWidget(desktop::DesktopWidgetPlugin &plugin, const std::string &key);
     void drawWidgetChrome(const std::string &prefix, const kit::Box &card, bool chrome);
-    void drawMenu();
+    void drawMenu(float corner, float tint);
+    void menuGlass(const Style::Glass *g, const SkRRect &shown, float alpha);
     void drawPicker();
     void drawImage(const std::string &file, kit::Box b, float opacity = 1.f, bool shadow = false);
 
@@ -223,6 +227,7 @@ private:
     float menuOriginX_ = 0, menuOriginY_ = 0;
     int menuCellX_ = 0, menuCellY_ = 0;
     ms_handle menuCanvas_ = 0;
+    bool menuGlass_ = false;
     kit::Ui menuUi_;
 
     // The desktop-level modal widget picker.

@@ -1,5 +1,5 @@
 // The screenshot tool's place in the interface (shell_ui/capture/screenshot.hpp, the
-// editor; shell_ui/capture/screenshot_menu.hpp, the button's menu): the captures, the
+// editor; shell_ui/bar/shortcut_menu.hpp, the button's menu): the captures, the
 // files, the clipboard, text recognition, and the shell's asks.
 //
 //   capture   a window: host.surfaceCapture (its own content, no focused
@@ -40,7 +40,7 @@
 #include "shell_ui/capture/screencast.hpp"
 #include "shell_ui/capture/scroll_capture.hpp"
 #include "shell_ui/capture/screenshot.hpp"
-#include "shell_ui/capture/screenshot_menu.hpp"
+#include "shell_ui/bar/shortcut_menu.hpp"
 #include "shell_ui/capture/shot_render.hpp"
 #include "ui/skia_gpu.hpp"
 #include "shell_ui/bar/topbar.hpp"
@@ -92,7 +92,7 @@ void Interface::shotStart() {
         shotEditor_->setHandler([this](const ui::ShotAction &a) { shotAction(a); });
     }
     if (!shotMenu_) {
-        shotMenu_ = new ui::ScreenshotMenu(host, *gpu_);
+        shotMenu_ = new ui::ShortcutMenu(host, *gpu_);
         shotMenu_->setHandler([this](const std::string &what) {
             if (what == "screen") shotCaptureScreen();
             else if (what == "screencast") castOpen();
@@ -176,10 +176,11 @@ void Interface::shotSync(const ui::PopoutFrame &frame, bool on) {
         scrollCapUi_->update(sc);
     }
     if (shotMenu_) {
-        ui::ShotMenuConfig mc;
+        ui::ShortcutMenuConfig mc;
         mc.frame() = frame;
-        mc.castEnabled = castAvailable() && !castRecording();
-        mc.scrollEnabled = host.hasWindowProbe();
+        mc.rows = {{"screen", "screenshot_monitor", "Screenshot"},
+                   {"screencast", "screen_record", "Screencast", castAvailable() && !castRecording()},
+                   {"scroll", "swipe_vertical", "Scrolling capture", host.hasWindowProbe()}};
         shotMenu_->update(mc);
         shotMenu_->setGlass(popoutGlass(theme, shotMenu_->box()));
     }
@@ -312,10 +313,7 @@ void Interface::shotAction(const ui::ShotAction &a) {
 
 namespace {
 ui::hero::Launch shotLaunch(const ui::BarView *bar, const std::string &key) {
-    ui::hero::Launch l;
-    ms_rect r;
-    if (bar && !key.empty() && bar->targetRect(key, r)) l.origin = r, l.hasOrigin = true, l.originRadius = bar->targetRadius(key);
-    return l;
+    return bar ? bar->launch(key) : ui::hero::Launch{};
 }
 }  // namespace
 
@@ -342,8 +340,19 @@ void Interface::shotCommand(std::string_view args) {
     }
 }
 
+// A finger came down on something of ours: whether it takes hold of it at once, or scrolls (and drags once held).
+bool Interface::onTouch() {
+    if (shotEditor_ && shotEditor_->isOpen()) return true;  // it is drawn in
+    float x = 0, y = 0;
+    if (split_.hover || gripEdges() || decorationAt(x, y)) return true;
+    const ui::kit::Ui *ui = ui::kit::Ui::pointed();
+    return ui && ui->grabs();
+}
+
 bool Interface::shotPointer(double x, double y) {
     if (shotMenu_) shotMenu_->pointer(x, y);
+    osk_.menuPointer(x, y);
+    if (rotationMenu_) rotationMenu_->pointer(x, y);
     if (scrollCapUi_) {
         scrollCapUi_->pointer(x, y);
         if (scrollCapUi_->picking()) return true;  // picking covers everything
@@ -363,18 +372,22 @@ bool Interface::shotButton(uint32_t button, bool pressed) {
     if (!(shotEditor_ && shotEditor_->busy())) scrollCapButton(pressed);
     if (castOverlay_ && castOverlay_->button(button, pressed)) return true;
     if (shotEditor_ && shotEditor_->button(button, pressed)) return true;
-    return shotMenu_ && shotMenu_->button(button, pressed);
+    return (shotMenu_ && shotMenu_->button(button, pressed)) || osk_.menuButton(button, pressed) || (rotationMenu_ && rotationMenu_->button(button, pressed));
 }
 
 bool Interface::shotAxis(double dx, double dy, int32_t v120x, int32_t v120y, uint32_t source) {
     return shotEditor_ && shotEditor_->axis(dx, dy, v120x, v120y, source);
 }
 
+bool Interface::shotPinch(const ms_gesture &g) {
+    return shotEditor_ && shotEditor_->pinch(g.phase, g.scale, g.dx, g.dy);
+}
+
 bool Interface::shotKey(uint32_t sym, uint32_t mods) {
     if (scrollCapUi_ && scrollCapUi_->key(sym)) return true;
     if (castOverlay_ && castOverlay_->key(sym, mods)) return true;
     if (shotEditor_ && shotEditor_->key(sym, mods)) return true;
-    return shotMenu_ && shotMenu_->key(sym);
+    return (shotMenu_ && shotMenu_->key(sym)) || osk_.menuKey(sym) || (rotationMenu_ && rotationMenu_->key(sym));
 }
 
 void Interface::shotKeyUp(uint32_t sym) {
@@ -390,7 +403,7 @@ bool Interface::shotTimer(ms_handle t) {
 }
 
 bool Interface::shotMenuOpen() const { return shotMenu_ && shotMenu_->isOpen(); }
-bool Interface::shotSettled(ms_handle node) { return shotMenu_ && shotMenu_->settled(node); }
+bool Interface::shotSettled(ms_handle node) { return osk_.settled(node) || (rotationMenu_ && rotationMenu_->settled(node)) || (shotMenu_ && shotMenu_->settled(node)); }
 
 bool Interface::shotPaint(ms_handle node, const ms_canvas_target &t) {
     if (shotEditor_ && node == shotEditor_->canvas()) return shotEditor_->paint(t), true;
@@ -475,11 +488,13 @@ void Interface::onOutputCaptured(ms_handle, const ms_capture *cap) {
 }
 void Interface::shotCommand(std::string_view) {}
 bool Interface::shotPointer(double, double) { return false; }
+bool Interface::onTouch() { return false; }
 bool Interface::shotButton(uint32_t, bool pressed) {
     scrollCapButton(pressed);
     return false;
 }
 bool Interface::shotAxis(double, double, int32_t, int32_t, uint32_t) { return false; }
+bool Interface::shotPinch(const ms_gesture &) { return false; }
 bool Interface::shotKey(uint32_t, uint32_t) { return false; }
 void Interface::shotKeyUp(uint32_t) {}
 bool Interface::shotTimer(ms_handle) { return false; }

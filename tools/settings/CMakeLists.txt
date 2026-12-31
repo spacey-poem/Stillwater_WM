@@ -49,6 +49,7 @@ foreach(xml
     ${WL_PROTOCOLS}/unstable/xdg-decoration/xdg-decoration-unstable-v1.xml
     ${WL_PROTOCOLS}/unstable/text-input/text-input-unstable-v3.xml
     ${_SW_PROTO_DIR}/ext-background-effect-v1.xml
+    ${_SW_PROTO_DIR}/stillwater-touch-v1.xml
     ${_SW_PROTO_DIR}/myshell-settings-v1.xml)
     get_filename_component(base ${xml} NAME_WE)
     add_custom_command(OUTPUT ${GEN}/${base}-client-protocol.h ${GEN}/${base}-protocol.c
@@ -61,13 +62,13 @@ endforeach()
 add_executable(stillwater-settings main.cpp single_instance.cpp app.cpp edge_rim.cpp access.cpp sidebar.cpp content.cpp notices.cpp notice_queue.cpp terminal.cpp pages.cpp
     net_usage.cpp net_broker.cpp screen_usage.cpp power_prefs.cpp appearance_prefs.cpp display_prefs.cpp
     wl/display.cpp wl/egl.cpp wl/input.cpp
-    pages/wifi.cpp pages/system_network.cpp pages/bluetooth.cpp pages/location.cpp pages/battery.cpp pages/sound.cpp pages/player.cpp pages/appearance.cpp pages/cursor.cpp pages/windows.cpp pages/display.cpp pages/desktop_preview.cpp pages/experiments.cpp blur_trace.cpp pages/timers.cpp pages/time.cpp pages/language.cpp pages/ime.cpp ime_store.cpp pages/pointer.cpp pointer_prefs.cpp pages/keys.cpp shortcut_keys.cpp pages/startup.cpp pages/lock.cpp pages/signin.cpp fingerprint_pam.cpp ${_SW_FPRINT} pages/options.cpp ${_SW_FILES_PREFS} pages/calendars.cpp pages/capture.cpp pages/permissions.cpp pages/screen_time.cpp pages/disk_cleanup.cpp pages/app_menus.cpp pages/assign_workspaces.cpp pages/plugins_page.cpp pages/packages.cpp pages/desktop.cpp pages/tray.cpp pages/notifications.cpp fan_curve.cpp
+    pages/wifi.cpp pages/system_network.cpp pages/bluetooth.cpp pages/location.cpp pages/battery.cpp pages/sound.cpp pages/player.cpp pages/appearance.cpp pages/style.cpp pages/cursor.cpp pages/windows.cpp pages/display.cpp pages/rotation.cpp pages/desktop_preview.cpp pages/experiments.cpp blur_trace.cpp pages/timers.cpp pages/time.cpp pages/language.cpp pages/ime.cpp ime_store.cpp pages/pointer.cpp pointer_prefs.cpp pages/keys.cpp shortcut_keys.cpp pages/startup.cpp pages/lock.cpp pages/signin.cpp fingerprint_pam.cpp ${_SW_FPRINT} pages/options.cpp ${_SW_FILES_PREFS} pages/calendars.cpp pages/capture.cpp pages/permissions.cpp pages/screen_time.cpp pages/disk_cleanup.cpp pages/app_menus.cpp pages/agent.cpp pages/speech.cpp pages/accessibility.cpp pages/assign_workspaces.cpp pages/plugins_page.cpp pages/packages.cpp pages/desktop.cpp pages/tray.cpp pages/notifications.cpp fan_curve.cpp
     plugins/register.cpp plugin_ui.cpp ../../plugin/stillwater/ext/swr_dl.cpp
     ${PROTO_SOURCES})
 target_include_directories(stillwater-settings PRIVATE ${GEN} ${CMAKE_CURRENT_SOURCE_DIR})
 set_source_files_properties(pages/desktop_preview.cpp PROPERTIES INCLUDE_DIRECTORIES "${_SW_TILING_DIRS}")
 target_compile_options(stillwater-settings PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-Wall;-Wextra;-Wno-unused-parameter;-Wno-missing-field-initializers;-fno-rtti>)
-target_link_libraries(stillwater-settings PRIVATE sw::ui_a11y sw::plugin_draw sw::plugin_fetch sw::plugin_preview sw::net sw::ui_kit sw::ui_terminal sw::plugins sw::services sw::video sw::util PkgConfig::DEPS ${CMAKE_DL_LIBS} Threads::Threads)
+target_link_libraries(stillwater-settings PRIVATE sw::ui_a11y sw::plugin_draw sw::plugin_fetch sw::plugin_preview sw::net sw::ui_kit sw::ui_terminal sw::plugins sw::services sw::speech sw::video sw::util PkgConfig::DEPS ${CMAKE_DL_LIBS} Threads::Threads)
 target_include_directories(stillwater-settings PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../../plugin/stillwater)
 target_compile_definitions(stillwater-settings PRIVATE MYSHELL_WASM_LIB="${MYSHELL_WASM_LIB}")
 set_target_properties(stillwater-settings PROPERTIES ENABLE_EXPORTS ON BUILD_WITH_INSTALL_RPATH ON INSTALL_RPATH "${MYSHELL_SKIA_RPATH}")

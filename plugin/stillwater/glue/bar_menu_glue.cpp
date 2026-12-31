@@ -279,9 +279,8 @@ bool Interface::barPluginOpen(const std::string &kind, const std::string &tab, c
     barCardsClose();
     if (skiaPalette_) skiaPalette_->close();
     if (skiaTrayMenu_) skiaTrayMenu_->close();
-    ui::hero::Launch from;
-    ms_rect r{};
-    if (skiaBar_->targetRect(key, r)) from.origin = r, from.hasOrigin = true, from.originRadius = skiaBar_->targetRadius(key);
+    ui::hero::Launch from = skiaBar_->launch(key);
+    const ms_rect r = from.origin;
     if (from.hasOrigin && kind == "media")  // the song and its buttons beside it (`mediaButtons`) are one thing
         for (const char *k : {"previous", "play", "next"})
             if (ms_rect b{}; skiaBar_->targetRect(k, b) && b.w > 0 && b.y == r.y) {

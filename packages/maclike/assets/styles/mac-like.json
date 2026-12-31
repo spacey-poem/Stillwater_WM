@@ -1,0 +1,67 @@
+{
+  "format": 1,
+  "name": "Mac-like",
+  "description": "After macOS: small corners, plain buttons, red, yellow and green window buttons on the left.",
+  "window-buttons": {
+    "place": "close,minimize,maximize:", "size": 14, "pitch": 23, "marks": "hover", "shapes": "drawn",
+    "close": { "ground": "#ff5f57", "ink": { "color": "#4c0002", "alpha": 0.85 }, "line": { "color": "#000000", "alpha": 0.12 }, "wash": "#000000", "press": 0.22 },
+    "minimize": { "ground": "#febc2e", "ink": { "color": "#5c3a00", "alpha": 0.85 }, "line": { "color": "#000000", "alpha": 0.12 }, "wash": "#000000", "press": 0.22 },
+    "maximize": { "ground": "#28c840", "ink": { "color": "#003a08", "alpha": 0.85 }, "line": { "color": "#000000", "alpha": 0.12 }, "wash": "#000000", "press": 0.22 },
+    "unfocused": { "ground": { "light": "#c6c6ca", "dark": "#56565a" }, "ink": "on-surface", "line": { "color": "#000000", "alpha": 0.08 } }
+  },
+  "title-bar": {
+    "ground": { "light": "#f3f3f5", "dark": "#353538" },
+    "unfocused": { "light": "#e9e9ec", "dark": "#2a2a2d" },
+    "line": { "light": { "color": "#000000", "alpha": 0.1 }, "dark": { "color": "#000000", "alpha": 0.45 } }
+  },
+  "motion": { "aqua": { "curve": [0.25, 0.1, 0.25, 1], "time": 160 }, "drop": { "bounce": 0.22, "time": 380 } },
+  "menu": {
+    "effect": "pop", "scale": 0.72, "corner": 13,
+    "open": { "curve": "drop" }, "close": { "curve": "aqua" },
+    "glass": {
+      "setting": "glass-menus",
+      "band": 20, "bend": 18, "curve": 2.6, "split": 0.35, "light": 1.0, "blur": 0.6, "brightness": 1.02, "saturation": 1.12, "tint": 0.55,
+      "from": { "band": 38, "bend": 36, "curve": 1.6, "split": 0.9, "light": 2.2, "blur": 0.16, "brightness": 1.08, "saturation": 1.35, "tint": 0.3 }
+    }
+  },
+  "states": { "hover": 0.05, "press": 0.14 },
+  "hover": { "effect": "fade", "curve": "aqua" },
+  "select": { "effect": "fade", "curve": "aqua" },
+  "corners": { "button": 7, "icon-button": 7, "chip": 7, "segmented": 8, "tools": 9 },
+  "button": {
+    "filled": { "ground": "primary", "ink": "on-primary", "hover": 0.04, "press": 0.16, "edge": { "color": "#ffffff", "alpha": 0.3 } },
+    "tonal": { "ground": { "color": "on-surface", "alpha": 0.1 }, "ink": "on-surface" },
+    "outlined": {
+      "ground": { "light": "#ffffff", "dark": { "color": "#ffffff", "alpha": 0.18 } }, "ink": "on-surface",
+      "line": { "light": { "color": "on-surface", "alpha": 0.16 }, "dark": "none" }, "edge": { "color": "#ffffff", "alpha": 0.14 }
+    },
+    "text": { "ink": "primary" },
+    "elevated": {
+      "ground": { "light": "#ffffff", "dark": { "color": "#ffffff", "alpha": 0.18 } }, "ink": "on-surface",
+      "line": { "light": { "color": "on-surface", "alpha": 0.16 }, "dark": "none" }, "edge": { "color": "#ffffff", "alpha": 0.14 }
+    }
+  },
+  "icon-button": {
+    "standard": { "ink": "on-surface-variant", "on": { "ground": { "color": "on-surface", "alpha": 0.12 }, "ink": "on-surface" } },
+    "filled": { "ground": "primary", "ink": "on-primary", "off": { "ground": { "color": "on-surface", "alpha": 0.1 }, "ink": "on-surface" } },
+    "tonal": { "ground": { "color": "on-surface", "alpha": 0.14 }, "ink": "primary", "off": { "ground": { "color": "on-surface", "alpha": 0.07 }, "ink": "on-surface" } },
+    "outlined": { "ink": "on-surface", "line": { "color": "on-surface", "alpha": 0.16 }, "on": { "ground": "primary", "ink": "on-primary", "line": "none" } }
+  },
+  "chip": {
+    "off": { "ground": { "color": "on-surface", "alpha": 0.07 }, "ink": "on-surface", "glyph": "on-surface-variant", "wash": "on-surface", "line": "none" },
+    "on": { "ground": "primary", "ink": "on-primary", "line": "none" }
+  },
+  "switch": {
+    "off": { "ground": { "light": { "color": "on-surface", "alpha": 0.5 }, "dark": { "color": "#ffffff", "alpha": 0.2 } }, "ink": "#ffffff", "line": "none", "hover": 0, "press": 0.06 },
+    "on": { "ground": "primary", "ink": { "light": "#ffffff", "dark": "on-primary" }, "line": "none", "hover": 0, "press": 0.1 },
+    "handle": 20
+  },
+  "row": { "chosen": { "ground": "primary", "ink": "on-primary" } },
+  "segmented": {
+    "row": { "ground": { "color": "on-surface", "alpha": 0.08 }, "ink": "on-surface" },
+    "chosen": {
+      "ground": { "light": "#ffffff", "dark": { "color": "#ffffff", "alpha": 0.24 } }, "ink": "on-surface",
+      "line": { "light": { "color": "on-surface", "alpha": 0.1 }, "dark": "none" }, "edge": { "color": "#ffffff", "alpha": 0.14 }
+    }
+  }
+}

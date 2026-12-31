@@ -508,7 +508,7 @@ void CalendarPopout::onEvent(const Event &e) {
     } else if (e.is("tmode")) {
         setDurationMode(!durationMode_);
     } else if (e.is("tfield")) {
-        // The typed end has the keys already (editKey).
+        ++fieldPresses_;  // the typed end has the keys already (editKey)
     } else if (e.is("tgo")) {
         commitEdit();
         retarget();

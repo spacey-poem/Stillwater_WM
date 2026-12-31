@@ -11,7 +11,9 @@ use std::f32::consts::TAU;
 use crate::stillwater::plugin::draw::{Canvas, Vertex};
 use crate::stillwater::plugin::surface::Surface;
 use crate::stillwater::plugin::types::{Point, Rect};
-use crate::stillwater::plugin::window_motion::{self, Flight};
+use crate::stillwater::plugin::settings;
+use crate::stillwater::plugin::types::Value;
+use crate::stillwater::plugin::window_motion::{self, Flight, GlassLook};
 
 const COLS: usize = 12;
 const ROWS: usize = 40;
@@ -23,6 +25,29 @@ thread_local! {
 pub fn report() -> String {
     let [a, b, c, d] = SEEN.with(|s| s.replace([0; 4]));
     format!("minimize frames={a}; restore frames={b}; popout open={c} close={d}")
+}
+
+/// Menus and panels at rest: clear, a lens round them that parts the colours a little, light on the edge.
+const REST: GlassLook = GlassLook { band: 20.0, bend: 18.0, curve: 2.6, split: 0.35, light: 1.0, blur: 0.6, brightness: 1.02, saturation: 1.12 };
+const TINT: f32 = 0.55;
+/// As one starts: a thick drop, that bends and shines more and blurs less.
+const DROP: GlassLook = GlassLook { band: 38.0, bend: 36.0, curve: 1.6, split: 0.9, light: 2.2, blur: 0.16, brightness: 1.08, saturation: 1.35 };
+
+/// The setting "glass-menus".
+fn glass() -> bool {
+    !matches!(settings::get("glass-menus"), Some(Value::Boolean(false)))
+}
+/// Tells the host what the popouts are made of: with each paint of the bar, it only keeps it.
+pub fn dress(bar: &Surface) {
+    window_motion::popout_look(bar, glass().then_some(REST), TINT);
+}
+fn settling(t: f32) -> GlassLook {
+    let m = |a, b| mix(a, b, t);
+    GlassLook {
+        band: m(DROP.band, REST.band), bend: m(DROP.bend, REST.bend), curve: m(DROP.curve, REST.curve), split: m(DROP.split, REST.split),
+        light: m(DROP.light, REST.light), blur: m(DROP.blur, REST.blur), brightness: m(DROP.brightness, REST.brightness),
+        saturation: m(DROP.saturation, REST.saturation),
+    }
 }
 
 fn smooth(t: f32) -> f32 {
@@ -81,6 +106,9 @@ pub fn paint(bar: &Surface, c: &Canvas, f: &Flight) {
     // 0 at rest, 1 in the bar.
     let run = if f.minimizing { f.progress } else { 1.0 - f.progress };
     if popout {
+        if glass() {
+            window_motion::flight_look(bar, settling(1.0 - smooth(run)));
+        }
         // Out of the button's edge that faces it.
         let run = if f.minimizing { smooth(run) } else { run.powi(3) };
         let from = (t.x + t.w / 2.0, if t.y + t.h / 2.0 < w.y + w.h / 2.0 { t.y + t.h } else { t.y });

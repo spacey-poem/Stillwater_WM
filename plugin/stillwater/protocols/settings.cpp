@@ -295,7 +295,7 @@ void Interface::pushLook() const {
 //
 // The plugin owns the compositor's look: TelemetryService.conf's appearance keys (what the
 // shell's AppearanceManager and the Settings app write) are read at load, again whenever the
-// file changes (polled each second) and on a light/dark flip, and applied through the same
+// file changes (glue/housekeeping_glue.cpp) and on a light/dark flip, and applied through the same
 // requests the shell sends (each group only when its values changed). The shell's own pushes
 // still land the same way; with the file the truth, they agree. The colours derived from the
 // palette (decoration and splash palettes) are ui/theme_sync.cpp's.

@@ -157,8 +157,8 @@ void App::ime(float x, float &y, float w) {
         yy += 64;
 
         listRow(ui_, "ime/autoclose", {x + 4, yy, w - 8, 64},
-                {.icon = "code", .text = i18n::tr("settings.ime.autoclose", "Auto-close brackets"),
-                 .supportingText = i18n::tr("settings.ime.autoclose.desc", "Puts in the closing ), ] or } as you type the opening one"),
+                {.icon = "code", .text = i18n::tr("settings.ime.autoclose", "Auto-close brackets & quotes"),
+                 .supportingText = i18n::tr("settings.ime.autoclose.desc", "Puts in the closing ), ], } or \" as you type the opening one"),
                  .zoomHover = true, .trailingWidth = 72.f, .flags = kClick});
         toggleSwitch(ui_, "ime/autoclose/sw", x + w - 64, yy + 18, ime_.autoclose(), true, false);
         y += 216;

@@ -10,6 +10,7 @@
 // Event ids:
 //   pkg/sw/<id>  pkg/row/<id>  pkg/consent/ok/<id>  pkg/consent/cancel  pkg/back
 //   pkg/perm/<id>/<perm>  pkg/open/<page id>  pkg/style/<style id>  pkg/clear/<id>  pkg/remove/<id>  pkg/unupdate/<id>
+//   pkg/credit/{source | license}/<id>/<number>
 //   pkg/dl/{get | cancel | remove | source | license}/<id>/<download id>
 //   pkgset/<id>/<key>/{sw | seg/<v> | radio/<v> | slider | dec | inc | text}  pkgreset/<id>
 //
@@ -23,6 +24,7 @@
 #include "pointer_prefs.hpp"
 #include "services/launcher.hpp"
 #include "util/i18n.hpp"
+#include "util/qsettings_ini.hpp"
 
 #include <sys/stat.h>
 #include <unistd.h>
@@ -74,13 +76,13 @@ std::string svgOf(const plugins::Package &p, const std::string &icon) {
 
 // A confined plugin (plugins::confined): why it may see so much.
 constexpr const char *kPrivateLine = "Private: it can see what is listed here, and has no way to send it anywhere by itself";
-constexpr const char *kPrivateLock = "Private: it sees what you type on the lock screen, and can't save it or send it anywhere";
 constexpr const char *kPrivateIme = "Private: it sees what you type and surrounding text, and can keep some of it, but can't send it anywhere";
 constexpr const char *kPrivateCorrector = "Private: it sees the words you type, and can't save them or send them anywhere";
+constexpr const char *kPrivateSpatial = "Private: it hears what your apps play, and can't save it or send it anywhere";
 const char *privateLine(const plugins::Manifest &m) {
-    if (!m.lockPart.empty()) return kPrivateLock;
     if (plugins::hasImePart(m)) return kPrivateIme;
     if (plugins::hasCorrector(m)) return kPrivateCorrector;
+    if (plugins::hasSpatial(m)) return kPrivateSpatial;
     return kPrivateLine;
 }
 
@@ -97,7 +99,7 @@ std::vector<std::string> reachLines(uint32_t bit, const plugins::Manifest &m) {
 // A permission's second line: for net, the hosts themselves (what the person approves).
 std::string permLine(uint32_t bit, const plugins::Manifest &m) {
     if (bit == plugins::PermBackground && m.background) return plugins::backgroundLine(m.background);
-    if (bit != plugins::PermNet && bit != plugins::PermSockets) return plugins::permDetail(bit, m);
+    if (bit != plugins::PermNet && bit != plugins::PermSockets) return plugins::permDetail(bit);
     std::string out;
     for (const auto &l : reachLines(bit, m)) out += (out.empty() ? "" : ", ") + l;
     return out.empty() ? "None listed" : out;
@@ -156,6 +158,9 @@ std::string groupFor(const std::string &want) {
 }
 
 }  // namespace
+
+// A package's style: the system's own card asks (glue/package_style_glue.cpp).
+void App::styleAsk(const std::string &id) { wmSendLine("STYLE_ASK " + id); }
 
 // ---- state ----------------------------------------------------------------------------------
 
@@ -306,7 +311,7 @@ std::string App::pkgStateText(const plugins::Package &p) const {
     if (!pkgEnabled_.enabled(id)) return stillwater::i18n::tr("settings.pkg.state.off", "Off");
     if (p.manifest.permissions & ~pkgEnabled_.granted(id)) return stillwater::i18n::tr("settings.pkg.state.asks", "Waits for your permission");
     const auto it = pkgStatus_.find(id);
-    if (it == pkgStatus_.end()) return stillwater::i18n::tr("settings.pkg.state.on", "On");
+    if (it == pkgStatus_.end() || it->second.state == "asleep") return stillwater::i18n::tr("settings.pkg.state.on", "On");  // (a bar not in use)
     if (it->second.state == "running") return stillwater::i18n::tr("settings.pkg.state.running", "Running");
     if (it->second.state == "loading") return stillwater::i18n::tr("settings.pkg.state.starting", "Starting");
     const std::string stopped = stillwater::i18n::tr("settings.pkg.state.stopped", "Stopped");
@@ -329,7 +334,7 @@ void App::pkgList(float x, float &y, float w) {
         size_t more = 0;  // lines beyond each permission's first
         for (uint32_t bit : permBits(p.manifest.permissions))
             if (const size_t n = reachLines(bit, p.manifest).size(); n > 1) more += n - 1;
-        return 88.f + (plugins::confined(p) ? 24.f : 0.f) + 48.f * float(permBits(p.manifest.permissions).size() + p.manifest.fileActions.size() + (plugins::hasImePart(p.manifest) ? 1 : 0) + (plugins::hasCorrector(p.manifest) ? 1 : 0)) + 18.f * float(more);
+        return 88.f + (plugins::confined(p) ? 24.f : 0.f) + 48.f * float(permBits(p.manifest.permissions).size() + p.manifest.fileActions.size() + (plugins::hasImePart(p.manifest) ? 1 : 0) + (plugins::hasCorrector(p.manifest) ? 1 : 0) + (plugins::hasSpatial(p.manifest) ? 1 : 0)) + 18.f * float(more);
     };
     float total = 0;
     for (const auto &p : pkgs_) total += rowH + (pkgConsent_ == p.manifest.id ? consentH(p) : 0.f);
@@ -371,7 +376,7 @@ void App::pkgList(float x, float &y, float w) {
         }
         for (uint32_t bit : permBits(m.permissions)) {
             glyph(ui_, "check_circle", cx + 28, py + 20, 20, P.primary);
-            label(ui_, plugins::permTitle(bit, m), {cx + 48, py + 2, cw - 64, 20}, type::bodyMedium, P.colorOnSurface);
+            label(ui_, plugins::permTitle(bit), {cx + 48, py + 2, cw - 64, 20}, type::bodyMedium, P.colorOnSurface);
             if (const auto reach = reachLines(bit, m); !reach.empty()) {  // each host on its own line: what is approved
                 for (size_t h = 0; h < reach.size(); ++h)
                     label(ui_, reach[h], {cx + 48, py + 22 + 18.f * float(h), cw - 64, 18}, type::bodySmall,
@@ -393,6 +398,12 @@ void App::pkgList(float x, float &y, float w) {
             label(ui_, sentence ? "Correct words by the sentence they are in" : "Correct the words you type", {cx + 48, py + 2, cw - 64, 20}, type::bodyMedium,
                   P.colorOnSurface);
             label(ui_, "Active while its language is selected", {cx + 48, py + 22, cw - 64, 18}, type::bodySmall, P.colorOnSurfaceVariant);
+            py += 48;
+        }
+        if (plugins::hasSpatial(m)) {
+            glyph(ui_, "volume_up", cx + 28, py + 20, 20, P.primary);
+            label(ui_, "Hear what your apps play, and change how it sounds", {cx + 48, py + 2, cw - 64, 20}, type::bodyMedium, P.colorOnSurface);
+            label(ui_, "Active while it is the engine chosen under Sound", {cx + 48, py + 22, cw - 64, 18}, type::bodySmall, P.colorOnSurfaceVariant);
             py += 48;
         }
         for (const auto &a : m.fileActions) {  // its helpers: entries in Files' menu
@@ -517,7 +528,7 @@ void App::pkgDetailPage(float x, float &y, float w) {
             if (i > 0) divider();
             const Box slot = listRow(ui_, "pkg/permrow/" + m.id + "/" + std::to_string(bits[i]), {x + 4, y + 4, w - 8, 56}, {
                 .icon = "verified_user",
-                .text = plugins::permTitle(bits[i], m),
+                .text = plugins::permTitle(bits[i]),
                 .supportingText = on ? netNote(bits[i]) : permLine(bits[i], m) + " · asked when you turn it on",
                 .trailingWidth = kSwitchW,
                 .flags = kNoHover,
@@ -635,10 +646,11 @@ void App::pkgDetailPage(float x, float &y, float w) {
         adds.push_back({"style/" + d.id, "toolbar", d.title, d.description.empty() ? "Bar style" : "Bar style · " + d.description,
                         inUse ? "In use" : "", on && !inUse ? "Use" : "", "pkg/style/" + sid});
     }
-    for (const auto &d : m.lockScreens) {
-        const bool inUse = plugins::lockChoice() == plugins::LockChoice{m.id, d.id};
-        adds.push_back({"lock/" + d.id, "lock_clock", d.title, d.description.empty() ? "Lock screen" : "Lock screen \u00b7 " + d.description,
-                        inUse ? "In use" : "", on && !inUse ? "Use" : "", "pkg/lock/" + m.id + "/" + d.id});
+    for (const auto &d : m.styles) {
+        const auto sid = stillwater::ui::style::packageId(m.id, d.id);
+        const bool inUse = stillwater::qs::textValue(stillwater::qs::shellConfPath(), "Style", "name") == sid;
+        adds.push_back({"look/" + d.id, "palette", d.title, d.description.empty() ? "Style" : "Style · " + d.description, inUse ? "In use" : "", on && !inUse ? "Use" : "",
+                        "pkg/look/" + sid});
     }
     for (const auto &d : m.barWidgets) {
         if (d.slot == "shortcut")  // a shortcut: in the control centre, and on the bar when pinned
@@ -682,6 +694,8 @@ void App::pkgDetailPage(float x, float &y, float w) {
                             on ? "Configure" : "", "pkg/open/ime"});
         }
     }
+    for (const auto &b : m.barStyles)
+        if (!b.hints.appIcons.empty()) adds.push_back({"icons/" + b.id, "apps", "App icons", "While its bar is in use; an app it has none for keeps its own", "", "", ""});
     if (!adds.empty()) {
         section("pkg/adds", "What it adds", x, y, w);
         card({x, y, w, 64.f * float(adds.size())});
@@ -735,7 +749,7 @@ void App::pkgDetailPage(float x, float &y, float w) {
         card({x, y, w, h});
         const float top = y;
         listRow(ui_, "pkg/state/" + m.id, {x + 4, y + 4, w - 8, 56}, {
-            .icon = s.state == "running" ? "play_circle" : s.state == "loading" ? "hourglass_top" : "stop_circle",
+            .icon = s.state == "running" ? "play_circle" : s.state == "asleep" ? "bedtime" : s.state == "loading" ? "hourglass_top" : "stop_circle",
             .text = pkgStateText(p),
             .supportingText = s.loadMs ? "Started in " + std::to_string(s.loadMs) + " ms" : "",
             .flags = kNoHover,
@@ -766,6 +780,8 @@ void App::pkgDetailPage(float x, float &y, float w) {
         }
         y += 16;
     }
+
+    pkgCredits(m, x, y, w);
 
     // A preinstalled one: never removed; its updates can be (back to the shipped version).
     if (p.preinstalled && !p.image.empty()) {
@@ -880,6 +896,49 @@ void App::pkgDownloads(const plugins::Manifest &m, float x, float &y, float w) {
     y += 8;
 }
 
+// Its licence, and whose work is in it.
+void App::pkgCredits(const plugins::Manifest &m, float x, float &y, float w) {
+    using stillwater::i18n::tr;
+    std::vector<plugins::CreditDecl> all;
+    if (!m.license.empty()) all.push_back({tr("settings.credits.itself", "The plugin itself"), m.author, m.license, m.licenseUrl, {}});
+    all.insert(all.end(), m.credits.begin(), m.credits.end());
+    if (all.empty()) return;
+    section("pkg/credits", tr("settings.credits.title", "Licences"), x, y, w);
+    card({x, y, w, 64.f * float(all.size())});
+    for (size_t i = 0; i < all.size(); ++i, y += 64) {
+        const auto &c = all[i];
+        const std::string at = "/" + m.id + "/" + std::to_string(i);
+        if (i > 0) fill(ui_, {x + 16, y, w - 32, 1}, 0, fade(ui_.pal().outlineVariant, 0.35f));
+        const PillSpec source{.text = tr("settings.downloads.source", "Project page"), .icon = "open_in_new", .variant = PillVariant::Text, .compact = true};
+        const PillSpec text{.text = tr("settings.credits.read", "Read licence"), .icon = "gavel", .variant = PillVariant::Text, .compact = true};
+        const float sw = c.source.empty() ? 0.f : pillWidth(ui_, source) + 4, tw = c.licenseUrl.empty() ? 0.f : pillWidth(ui_, text);
+        const Box slot = listRow(ui_, "pkg/creditrow" + at, {x + 4, y + 4, w - 8, 56}, {
+            .icon = "license",
+            .text = c.what,
+            .supportingText = c.license + (c.author.empty() ? "" : " \u00b7 " + c.author),
+            .trailingWidth = sw + tw,
+            .flags = kNoHover,
+        });
+        if (sw > 0) pillButton(ui_, "pkg/credit/source" + at, slot.right() - sw - tw, slot.cy() - pillHeight(source) / 2, source);
+        if (tw > 0) pillButton(ui_, "pkg/credit/license" + at, slot.right() - tw, slot.cy() - pillHeight(text) / 2, text);
+    }
+    y += 16;
+}
+
+bool App::pkgCreditEvent(const std::string &tail) {  // {source | license}/<id>/<which, as pkgCredits counts them>
+    const size_t a = tail.find('/'), b = tail.rfind('/');
+    const auto *p = a == std::string::npos || b == a ? nullptr : pkgFind(tail.substr(a + 1, b - a - 1));
+    if (!p || !p->error.empty()) return true;
+    const auto &m = p->manifest;
+    size_t i = size_t(std::atoi(tail.c_str() + b + 1));
+    const bool source = tail.compare(0, a, "source") == 0;
+    std::string url;
+    if (!m.license.empty() && i-- == 0) url = source ? std::string() : m.licenseUrl;
+    else if (i < m.credits.size()) url = source ? m.credits[i].source : m.credits[i].licenseUrl;
+    if (!url.empty()) openInBrowser(url);
+    return true;
+}
+
 bool App::pkgDownloadEvent(const std::string &what, const std::string &tail) {
     const auto slash = tail.find('/');
     const auto *p = slash == std::string::npos ? nullptr : pkgFind(tail.substr(0, slash));
@@ -967,33 +1026,12 @@ bool App::plugUi(const plugins::Package &p, const std::string &pageId, float x, 
 
 // ---- a plugin's schema page -----------------------------------------------------------------
 
-void App::pkgSchemaPage(float x, float &y, float w) {
+// Its settings, a row each by their kind, on a card.
+void App::pkgSettings(const plugins::Package &p, float x, float &y, float w) {
     const auto &P = ui_.pal();
-    const auto it = pkgPages_.find(page_->id);
-    if (it == pkgPages_.end()) return;
-    const auto &pkgId = it->second.pkg;
-    const auto *pp = pkgFind(pkgId);
-    if (!pp) return;
-    const auto &m = pp->manifest;
+    const auto &m = p.manifest;
+    const std::string &pkgId = m.id;
     const auto divider = [&] { fill(ui_, {x + 16, y, w - 32, 1}, 0, fade(P.outlineVariant, 0.35f)); };
-
-    section(page_->id, it->second.decl.title, x, y, w);
-    bool drawn = false;
-    if (it->second.decl.from != "schema") {
-        drawn = plugUi(*pkgFind(pkgId), it->second.decl.id, x, y, w);
-        if (!drawn) {
-            card({x, y, w, 64});
-            row("pkg/drawn", "Its own page didn't load: its settings are below", plugUiError_, "error", x, y, w);
-        }
-        y += 24;
-    }
-    const size_t rows = drawn ? 0 : m.settings.size();
-    if (m.settings.empty() && !drawn) {
-        card({x, y, w, 64});
-        row("pkg/nosettings", "Nothing to set", "This plugin has no settings", "tune", x, y, w);
-        y += 24;
-    }
-
     // Each row's height, so the card is drawn before its rows.
     const auto rowHeight = [&](const plugins::SettingDecl &d) -> float {
         switch (d.type) {
@@ -1005,12 +1043,10 @@ void App::pkgSchemaPage(float x, float &y, float w) {
         }
         return 56;
     };
-    if (rows) {
-        float total = 0;
-        for (const auto &d : m.settings) total += rowHeight(d);
-        card({x, y, w, total});
-    }
-    for (size_t i = 0; i < rows; ++i) {
+    float total = 0;
+    for (const auto &d : m.settings) total += rowHeight(d);
+    card({x, y, w, total});
+    for (size_t i = 0; i < m.settings.size(); ++i) {
         const auto &d = m.settings[i];
         const auto v = pkgValue(pkgId, d);
         if (!v) continue;
@@ -1093,6 +1129,33 @@ void App::pkgSchemaPage(float x, float &y, float w) {
         }
         y = top + h;
     }
+}
+
+void App::pkgSchemaPage(float x, float &y, float w) {
+    const auto &P = ui_.pal();
+    const auto it = pkgPages_.find(page_->id);
+    if (it == pkgPages_.end()) return;
+    const auto &pkgId = it->second.pkg;
+    const auto *pp = pkgFind(pkgId);
+    if (!pp) return;
+    const auto &m = pp->manifest;
+    section(page_->id, it->second.decl.title, x, y, w);
+    bool drawn = false;
+    if (it->second.decl.from != "schema") {
+        drawn = plugUi(*pkgFind(pkgId), it->second.decl.id, x, y, w);
+        if (!drawn) {
+            card({x, y, w, 64});
+            row("pkg/drawn", "Its own page didn't load: its settings are below", plugUiError_, "error", x, y, w);
+        }
+        y += 24;
+    }
+    if (m.settings.empty() && !drawn) {
+        card({x, y, w, 64});
+        row("pkg/nosettings", "Nothing to set", "This plugin has no settings", "tune", x, y, w);
+        y += 24;
+    }
+
+    if (!drawn && !m.settings.empty()) pkgSettings(*pp, x, y, w);
     y += 16;
 
     // Where it comes from, and the way back to its details.
@@ -1185,6 +1248,7 @@ void App::setBarPin(const std::string &id, bool pinned) {
 
 bool App::pkgEvent(const Event &e) {
     std::string tail;
+    if (e.under("pkg/credit/", &tail)) return pkgCreditEvent(tail);
     if (e.under("pkg/dl/", &tail)) {
         const auto slash = tail.find('/');
         return slash == std::string::npos || pkgDownloadEvent(tail.substr(0, slash), tail.substr(slash + 1));
@@ -1223,7 +1287,7 @@ bool App::pkgEvent(const Event &e) {
         }
         if (pkgEnabled_.enabled(tail)) pkgSetEnabled(tail, false, 0);
         else if (pkgConsent_ == tail) pkgConsent_.clear();
-        else if (p->manifest.permissions == 0 && !plugins::hasImePart(p->manifest) && !plugins::hasCorrector(p->manifest)) pkgSetEnabled(tail, true, 0);
+        else if (p->manifest.permissions == 0 && !plugins::hasImePart(p->manifest) && !plugins::hasCorrector(p->manifest) && !plugins::hasSpatial(p->manifest)) pkgSetEnabled(tail, true, 0);
         else pkgConsent_ = tail;  // what it asks for, first
         dirty_ = true;
         return true;
@@ -1279,10 +1343,8 @@ bool App::pkgEvent(const Event &e) {
         navigate(tail);
         return true;
     }
-    if (e.under("pkg/lock/", &tail)) {
-        if (readOnly_) notify({Notice::Info, "Read-only mode: the lock screen was not changed."});
-        else lockUse(tail);
-        dirty_ = true;
+    if (e.under("pkg/look/", &tail)) {
+        if (!readOnly_) styleAsk(tail);
         return true;
     }
     if (e.under("pkg/style/", &tail)) {

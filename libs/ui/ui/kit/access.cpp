@@ -25,8 +25,30 @@ void AccessLog::clear() {
     groups.clear();
     tips.clear();
     whole.clear();
+    names.clear();
     group = -1, quiet = 0, order = 0;
     heading = false;
+}
+
+int AccessLog::groupAt(const Rect &box) {
+    int top = group;
+    while (top >= 0 && groups[size_t(top)].parent >= 0 && !groups[size_t(groups[size_t(top)].parent)].area) top = groups[size_t(top)].parent;
+    if (top >= 0) {
+        const Group &g = groups[size_t(top)];
+        if (g.area || g.role == Role::Dialog || g.role == Role::Menu) return group;  // those lie over the window's parts
+    }
+    int in = -1;
+    for (size_t k = 0; k < groups.size() && in < 0; ++k)
+        if (groups[k].area && groups[k].box.holds(box.cx(), box.cy())) in = int(k);
+    if (group < 0) return in;
+    if (in < 0 || in > top) return group;
+    // Where most of it lies: a list's first row may be half under the title bar
+    Group &g = groups[size_t(top)];
+    auto n = std::find_if(g.lies.begin(), g.lies.end(), [&](const auto &l) { return l.first == in; });
+    if (n == g.lies.end()) n = g.lies.insert(n, {in, 0});
+    ++n->second;
+    g.parent = std::max_element(g.lies.begin(), g.lies.end(), [](const auto &a, const auto &b) { return a.second < b.second; })->first;
+    return group;
 }
 
 namespace {
@@ -163,6 +185,15 @@ std::vector<AccessNode> buildAccess(const AccessLog &log, float width, float hei
         if (i.said) return true;
         return !(i.flags & kNoHover) && i.box.w * i.box.h < backdrop && i.box.w > 0 && i.box.h > 0;
     };
+    // One group is in the other, or they are the same. Else one only lies over the other: a dialog, the terminal over a page.
+    const auto together = [&](int a, int b) {
+        const auto in = [&](int g, int of) {
+            for (; g >= 0; g = log.groups[size_t(g)].parent)
+                if (g == of) return true;
+            return of < 0;
+        };
+        return in(a, b) || in(b, a);
+    };
     // The smallest control that holds the point: one drawn before `order`, or with it (some draw
     // their text first), never an overlay for what lies under it, nor a bar for what scrolls below it
     // (that is clipped to another box).
@@ -171,7 +202,7 @@ std::vector<AccessNode> buildAccess(const AccessLog &log, float width, float hei
         float area = 0;
         for (size_t k = 0; k < items.size(); ++k) {
             const Item &i = items[k];
-            if ((i.order > order && (i.group != group || !same(i.clip, clip))) || !i.box.holds(x, y) || !control(i)) continue;
+            if ((i.order > order && (i.group != group || !same(i.clip, clip))) || !i.box.holds(x, y) || !control(i) || !together(i.group, group)) continue;
             const float a = i.box.w * i.box.h;
             if (best < 0 || a <= area) best = int(k), area = a;
         }
@@ -219,6 +250,7 @@ std::vector<AccessNode> buildAccess(const AccessLog &log, float width, float hei
         const auto box = [&](int r) -> const Rect & { return runs[size_t(r)].box; };
         for (const int r : loose) {
             const Rect &b = box(r);
+            if (!together(runs[size_t(r)].group, i.group)) continue;
             float s;
             if (b.right() <= i.box.x + 4 && std::fabs(b.cy() - i.box.cy()) < std::max(20.f, i.box.h / 2 + 4))
                 s = (i.box.x - b.right()) * 0.1f + std::fabs(b.cy() - i.box.cy()) + (b.cy() > i.box.cy() + 4 ? 12.f : 0.f);
@@ -253,6 +285,11 @@ std::vector<AccessNode> buildAccess(const AccessLog &log, float width, float hei
         Item &i = items[k];
         if (!control(i)) continue;
         Access &a = i.is;
+        if (const auto n = log.names.find(i.id); n != log.names.end()) {
+            if (!n->second.first.empty()) a.name = n->second.first;
+            if (!n->second.second.empty()) a.description = n->second.second;
+        }
+        const bool named = !a.name.empty();
         std::string tip;
         if (const auto t = log.tips.find(i.id); t != log.tips.end()) tip = t->second;
         const std::string tipTitle = tip.substr(0, tip.find('\n'));
@@ -268,7 +305,8 @@ std::vector<AccessNode> buildAccess(const AccessLog &log, float width, float hei
                 if (a.name.find(t) != std::string::npos || a.description.find(t) != std::string::npos) continue;
                 a.description += (a.description.empty() ? "" : ", ") + t;
             }
-        if (a.description.empty() && !tip.empty() && tip != a.name) {
+        // A switch that was named says its state: its tip only says what a press would do.
+        if (a.description.empty() && !tip.empty() && tip != a.name && !(named && a.role == Role::Toggle)) {
             a.description = tip;
             std::replace(a.description.begin(), a.description.end(), '\n', ' ');
         }
@@ -327,7 +365,7 @@ std::vector<AccessNode> buildAccess(const AccessLog &log, float width, float hei
         if (i.region && (i.flags & (kClick | kHold))) a.states |= kAccPressable;
         a.states |= hidden(i.box, i.clip, i.order, i.id);
         std::string key = a.key.empty() ? "h:" + i.id : "k:" + a.key;
-        outs.push_back({{std::move(key), -1, i.box.x, i.box.y, i.box.w, i.box.h, std::move(a), i.id}, i.group, i.order});
+        outs.push_back({{std::move(key), -1, i.box.x, i.box.y, i.box.w, i.box.h, std::move(a), i.id, i.clip.x, i.clip.y, i.clip.w, i.clip.h}, i.group, i.order});
     }
     std::map<std::string, int> seen;
     for (const int r : loose) {

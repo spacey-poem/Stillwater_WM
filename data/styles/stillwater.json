@@ -1,0 +1,42 @@
+{
+  "format": 1,
+  "name": "Stillwater",
+  "description": "The built-in look: a ripple from the pointer, round buttons.",
+  "states": { "hover": 0.08, "focus": 0.10, "press": 0.10, "drag": 0.16, "selected": 0.12 },
+  "hover": {
+    "effect": "ripple", "from": "pointer", "follow": true, "soft": 0, "spot": 0, "base": 0, "line": 0, "scale": 1,
+    "curve": "standard", "time": 1, "leave": "hole", "leave-curve": "standard", "leave-time": 1, "over": 1.15
+  },
+  "press": { "scale": 1, "curve": "quick", "time": 1 },
+  "select": { "effect": "ripple", "from": "pointer", "curve": "standard", "time": 1 },
+  "corners": { "button": "full", "icon-button": "full", "chip": 8, "segmented": "full", "tools": "full" },
+  "button": {
+    "filled": { "ground": "primary", "ink": "on-primary", "line": "none" },
+    "tonal": { "ground": "secondary-container", "ink": "on-secondary-container", "line": "none" },
+    "outlined": { "ground": "none", "ink": "primary", "line": "outline", "width": 1 },
+    "text": { "ground": "none", "ink": "primary", "line": "none" },
+    "elevated": { "ground": "surface-low", "ink": "primary", "line": "none" }
+  },
+  "icon-button": {
+    "standard": { "ground": "none", "ink": "on-surface-variant", "on": { "ground": "none", "ink": "primary" } },
+    "filled": { "ground": "primary", "ink": "on-primary", "off": { "ground": "surface-highest", "ink": "primary" } },
+    "tonal": { "ground": "secondary-container", "ink": "on-secondary-container", "off": { "ground": "surface-highest", "ink": "on-surface-variant" } },
+    "outlined": { "ground": "none", "ink": "on-surface-variant", "line": "outline-variant", "on": { "ground": "inverse-surface", "ink": "inverse-on-surface", "line": "none" } }
+  },
+  "chip": {
+    "off": { "ground": "none", "ink": "on-surface", "glyph": "primary", "wash": "on-surface-variant", "line": "outline-variant" },
+    "on": { "ground": "secondary-container", "ink": "on-secondary-container", "line": "none" }
+  },
+  "switch": {
+    "off": { "ground": "surface-highest", "ink": "outline", "line": "outline", "width": 2, "wash": "on-surface" },
+    "on": { "ground": "primary", "ink": "on-primary", "line": "primary", "width": 2, "wash": "primary" },
+    "handle": 14
+  },
+  "row": { "chosen": { "ground": "secondary-container", "ink": "on-secondary-container" } },
+  "menu": { "effect": "reveal", "scale": 0.85, "corner": "own", "open": { "curve": "hero", "time": 1 }, "close": { "curve": "hero", "time": 1 } },
+  "window-buttons": { "size": 28, "pitch": 36, "marks": "always", "shapes": "icons" },
+  "segmented": {
+    "row": { "ground": "surface-highest", "ink": "on-surface" },
+    "chosen": { "ground": "secondary-container", "ink": "on-secondary-container" }
+  }
+}

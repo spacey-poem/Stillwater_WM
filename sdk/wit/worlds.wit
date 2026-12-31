@@ -94,6 +94,17 @@ world corrector {
     export corrector-engine;
 }
 
+/// spatial.wasm: a spatial sound engine, run by stillwater-spatial, an instance a stream. It hears what every app plays, so it
+/// has no way out: no storage, and `settings.set` is refused.
+world spatial {
+    import host;
+    import settings;
+    import ears;
+
+    export plugin;
+    export spatial-engine;
+}
+
 /// files.wasm: run by stillwater-files-neo for external Files providers.
 world files-plugin {
     import host;
@@ -122,19 +133,4 @@ world files-archive {
 
     export plugin;
     export archive-provider;
-}
-
-/// lock.wasm: run by stillwater-lock-view while the screen is locked. No storage: nothing it learns there
-/// can stay.
-world lock {
-    import host;
-    import settings;
-    import theme;
-    import surface;
-    import draw;
-    import controls;
-    import system;
-
-    export plugin;
-    export lock-screen;
 }

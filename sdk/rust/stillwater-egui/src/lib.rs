@@ -124,6 +124,7 @@ pub struct Core<I> {
     events: Vec<Event>,
     textures: HashMap<TextureId, Texture<I>>,
     modifiers: Modifiers,
+    typed: Option<(Rect, bool)>,
 }
 
 impl<I> Core<I> {
@@ -156,7 +157,7 @@ impl<I> Core<I> {
             })
             .with_priority(FontPriority::Highest),
         );
-        Core { ctx, scale, events: Vec::new(), textures: HashMap::new(), modifiers: Modifiers::NONE }
+        Core { ctx, scale, events: Vec::new(), textures: HashMap::new(), modifiers: Modifiers::NONE, typed: None }
     }
 }
 
@@ -322,6 +323,11 @@ impl<I> Core<I> {
             ..Default::default()
         };
         let mut out = self.ctx.run_ui(input, ui);
+        self.typed = out.platform_output.ime.as_ref().map(|i| {
+            // (Its rect is as wide as the text only: the whole field's is its response's.)
+            let field = self.ctx.memory(|m| m.focused()).and_then(|id| self.ctx.read_response(id));
+            (field.map_or(i.rect, |f| f.rect.union(i.rect)), i.purpose == egui::IMEPurpose::Password)
+        });
         for (id, deltas) in std::mem::take(&mut out.textures_delta.set) {
             for d in deltas {
                 self.update(id, d);
@@ -371,6 +377,11 @@ impl<I> Core<I> {
             self.textures.remove(&id);
         }
         out.viewport_output.values().map(|v| v.repaint_delay).min().unwrap_or(Duration::MAX)
+    }
+
+    /// The text field that had the keyboard in the last paint, and whether it is a password's.
+    pub fn typed(&self) -> Option<(Rect, bool)> {
+        self.typed
     }
 
     fn flush<T: Target<Image = I>>(&mut self, to: &T, batch: &mut Vec<ClippedShape>, said: &mut Vec<Said>, scale: f32) {
@@ -470,7 +481,7 @@ macro_rules! __bridge {
             use std::collections::HashMap;
             use std::rc::Rc;
             use $crate::egui;
-            use $($p)+::{draw, host, input_types, surface, theme, types};
+            use $($p)+::{controls, draw, host, input_types, surface, theme, types};
 
             type Core = $crate::Core<draw::Image>;
 
@@ -629,6 +640,10 @@ macro_rules! __bridge {
                         host::now_ms() as f64 / 1000.0,
                         ui,
                     );
+                    // The on-screen keyboard comes for it, as for the host's own fields.
+                    if let Some((r, secret)) = self.core.borrow().typed() {
+                        controls::text_input(c, types::Rect { x: r.min.x, y: r.min.y, w: r.width(), h: r.height() }, secret);
+                    }
                     if wait.is_zero() {
                         self.host.request_frame();
                     } else if wait.as_secs() < 3600 {

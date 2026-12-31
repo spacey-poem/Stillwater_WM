@@ -610,7 +610,8 @@ void App::assignWorkspaces(float x, float &y, float w) {
                     const auto &win = wsRunningWindows_[i];
                     std::string sub = win.appId.empty() ? "(no app_id)" : win.appId;
                     if (!win.detail.empty()) sub += " · " + win.detail;
-                    if (win.fixed == stillwater::util::kGameWorkspace) sub += " · Game workspace";
+                    if (win.fixed == stillwater::util::kAgentWorkspace) sub += " · Agent's workspace";
+                    else if (win.fixed == stillwater::util::kGameWorkspace) sub += " · Game workspace";
                     else if (win.fixed >= 1) sub += " · Fixed #" + std::to_string(win.fixed);
                     else if (win.workspace >= 1) sub += " · WS " + std::to_string(win.workspace);
 

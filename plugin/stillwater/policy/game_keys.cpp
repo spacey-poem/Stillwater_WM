@@ -126,6 +126,17 @@ bool Interface::gameKeysOff() const {
     return !gameWhy_.empty() && (it == settings_.input.end() || it->second != "0");
 }
 
+// A monitor's refresh may vary with a game's frames (the core's vrr.rs): it asks which full-screen windows are games.
+void Interface::gameTell(const Window &w) {
+    if (!w.fullscreen()) return;
+    const bool game = !gamePlaceReason(w).empty();
+    if (auto [it, fresh] = gameTold_.try_emplace(w.id, game); !fresh) {
+        if (it->second == game) return;
+        it->second = game;
+    }
+    host.windowGame(w.id, game);
+}
+
 // After each window event: the focused window decides.
 void Interface::gameKeysCheck(uint32_t what, const Window &changed) {
     if (what == MS_REMOVED) {
@@ -133,6 +144,9 @@ void Interface::gameKeysCheck(uint32_t what, const Window &changed) {
         bool other = false;
         for (const auto &[id, w] : world.windows) other = other || (id != changed.id && w.pid == changed.pid);
         if (!other) gamePidWhy_.erase(changed.pid);
+        gameTold_.erase(changed.id);
+    } else {
+        gameTell(changed);
     }
     const Window *f = world.focused();
     const uint64_t id = f ? f->id : 0;
@@ -161,6 +175,7 @@ void Interface::gameKeysCommand(ms_handle conn, const std::string &cmd, std::ist
         else if (verb == "remove" && !app.empty()) gameApps_.erase(app), gameAppsSave();
         else if (verb == "reload") gameAppsLoad();
         gameWhy_ = "\x01";  // look again
+        for (const auto &[id, w] : world.windows) gameTell(w);
         // A window of the app just added goes to the game workspace now.
         if (verb == "add") gameCheckAll();
         if (const Window *f = world.focused()) gameKeysCheck(MS_CHANGED, *f);

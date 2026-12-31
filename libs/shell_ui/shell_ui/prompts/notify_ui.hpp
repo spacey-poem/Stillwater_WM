@@ -21,6 +21,7 @@
 #include "services/notify_store.hpp"
 #include "ui/bar_theme.hpp"
 #include "shell_ui/base/hero.hpp"
+#include "shell_ui/base/popout_keys.hpp"
 #include "ui/kit/ui.hpp"
 
 #include "include/core/SkImage.h"
@@ -142,9 +143,10 @@ public:
     void setHandler(std::function<void(const NotifyAction &)> h) { handler_ = std::move(h); }
 
     bool isOpen() const { return open_; }
-    void open(const hero::Launch &l);
+    void open(const hero::Launch &l, bool byKey = false);
     void close();
-    void toggle(const hero::Launch &l) { open_ ? close() : open(l); }
+    void toggle(const hero::Launch &l, bool byKey = false) { open_ ? close() : open(l, byKey); }
+    size_t count() const { return cards_.size(); }
     // The list changed (or the theme): what it shows, newest first.
     void setCards(std::vector<NoteCard> cards);
     void update(const NotifyConfig &cfg);
@@ -154,7 +156,9 @@ public:
     void pointer(double x, double y);
     bool button(uint32_t button, bool pressed);
     bool axis(double dy, int32_t v120y, uint32_t source);
-    bool key(uint32_t sym);
+    bool key(uint32_t sym, uint32_t mods = 0);
+    // The keyboard in it (base/popout_keys.hpp).
+    PopoutKeys &keys() { return keys_; }
     bool timer(ms_handle t);
     bool settled(ms_handle node);
     void paint(const ms_canvas_target &t);
@@ -164,6 +168,10 @@ private:
     void destroyNode();
     bool contains(double x, double y) const;
     void damage();
+    bool onEvent(const kit::Event &e);
+    void reveal(const kit::AccessNode &n);
+    std::optional<std::string> way(const kit::AccessNode &n, uint32_t sym) const;
+    size_t cardOf(const std::string &id) const;  // the card a control's on; cards_.size(): none
     void emit(const NotifyAction &a) { if (handler_) handler_(a); }
 
     const Host &host_;
@@ -171,6 +179,7 @@ private:
     NotifyConfig cfg_;
     hero::Sheet heroSheet_;
     kit::Ui ui_;
+    PopoutKeys keys_;
     NotifyImages images_;
     std::function<void(const NotifyAction &)> handler_;
     std::vector<NoteCard> cards_;

@@ -42,6 +42,7 @@
 #include "services/sni_watcher.hpp"
 #include "shell_ui/base/app_icons.hpp"
 #include "ui/bar_theme.hpp"
+#include "shell_ui/bar/bar_slide.hpp"
 #include "shell_ui/base/hero.hpp"
 #include "ui/motion.hpp"
 #include "ui/kit/state_glyph.hpp"
@@ -166,6 +167,7 @@ struct BarModel {
     bool fullscreenActive = false, maximizedActive = false, overview = false;
     bool timerRunning = false;  // a settings timer is counting down: a dot by the clock
     bool held = false;  // a sheet is out: the top bar stays
+    bool hanging = false;  // one that opens out of the bar, till it has gone back in (held: also the palette and the menu pill)
     // A plugin's bar that floats (bar::BarStyleSpec::floats, the person's choice): away until the pointer is at
     // its edge, or it is summoned: windows on the move (a swipe, Alt+Tab, a drag of anything, the overview).
     bool floats = false, summoned = false;
@@ -225,6 +227,10 @@ struct BarModel {
         return true;
     }
     std::string extOpen;  // the bar plugin's own popout is up: its button ("clock", "media"; the rest as statusOpen)
+    // Full UI mode's button before the home icon, key "arrange": how the workspace in view is arranged (a click: the
+    // other way). None: no button. `arrangeFixed`: one with no choice (the desktop, a maximized window's, the game's).
+    enum Arrange { None, Tiled, Floating } arrange = None;
+    bool arrangeFixed = false;
     bool operator==(const BarModel &) const = default;
 };
 
@@ -254,6 +260,9 @@ struct DockTile {
 // The start tile's glyph (the 9 dots turning into a close), shared by the top bar and the sidebar.
 sk_sp<skottie::Animation> appsCloseAnimation(ColorObserver &observer);
 
+// A bar the core slides back over a covering window (a plugin's) is there (to a pixel or two) by then.
+inline constexpr uint64_t kRevealMs = 360;
+
 // What the plugin's glue needs of a bar: the compact top bar and the sidebar's islands.
 class BarView {
 public:
@@ -262,6 +271,8 @@ public:
     void setTiles(std::function<void(const DockTile &)> f) { tiles_ = std::move(f); }
     virtual void update(const BarModel &model, const Theme &theme) = 0;
     virtual void tick() = 0;
+    // The grace before it slides away is over: true if `t` was its timer.
+    virtual bool graceOver(ms_handle) { return false; }
     virtual void pointer(double x, double y) = 0;
     virtual void button(bool pressed) = 0;
     virtual void paint(const ms_canvas_target &t) = 0;
@@ -269,6 +280,23 @@ public:
     virtual ms_handle stripCanvas() const { return 0; }  // a bar in two parts: its other one
     virtual uint32_t glass() const { return 0; }        // what shows behind it now (ms_material; tests)
     virtual bool away() const { return false; }          // past its edge: its icons are where nobody sees them
+    virtual bool out(const std::string & /*key*/) const { return true; }  // the part with that button is all there: a popout may come (hero::Gate)
+    // A bar that slides by its own frames (BarSlide): one step, before the sheets take theirs (Interface::onFrame);
+    // and how far off its place it is now (screen px). False: the core moves it, or it never goes.
+    virtual void slideFrame() {}
+    virtual bool slid(float & /*dx*/, float & /*dy*/) const { return false; }
+    // The edge (ms_side) a finger may draw it out of now, 0: none, or it is out. And such a finger: `phase` as
+    // ms_gesture_phase, `inward` px off the edge since the last. Drawn out it stays until something else is touched.
+    virtual uint32_t touchEdge() const { return 0; }
+    virtual void touchDrag(uint32_t /*phase*/, float /*inward*/) {}
+    // The button `key` as a popout opens out of it (no such button: only that it waits for the bar).
+    hero::Launch launch(const std::string &key) const {
+        hero::Launch l;
+        ms_rect r{};
+        if (!key.empty() && targetRect(key, r)) l.origin = r, l.hasOrigin = true, l.originRadius = targetRadius(key);
+        l.key = key;
+        return l;
+    }
     // Paints `node` if it is one of the bar's canvases (a bar in two parts has more than canvas()).
     virtual bool paintNode(ms_handle node, const ms_canvas_target &t) {
         if (!node || node != canvas()) return false;
@@ -328,6 +356,7 @@ public:
     void update(const BarModel &model, const Theme &theme) override;
     // The minute may have turned: damages the clock if it reads differently.
     void tick() override;
+    bool graceOver(ms_handle t) override;
     // The pointer (output-local logical px) and buttons, for hover and press.
     void pointer(double x, double y) override;
     void button(bool pressed) override;
@@ -335,7 +364,7 @@ public:
     ms_handle canvas() const override { return canvas_; }
     // Under the strip; its canvas what sheets emerge from while it shows.
     PopoutAnchor anchor(const char *kind, float height) const override;
-    bool settled(ms_handle node) override;
+    bool settled(ms_handle node) override { return canvas_ && node == canvas_; }
     // The target under the pointer ("" none), and whether the whole bar is
     // drawn here (then the canvas catches the pointer: the shell's bar under
     // it gets no input, and the plugin tells it what was clicked).
@@ -349,11 +378,15 @@ public:
     // The right edge (logical px) of the status icons; 0 with none.
     void updateReveal();
     bool revealed_ = true;
+    void show(bool on);
+    bool covered() const { return model_.fullscreenActive || model_.maximizedActive; }
+    BarSlide slide_;
+    float slidPx_ = 0;      // how far it is up past its place, as last sent
+    bool sliding_ = false;  // on its way (or under a finger): its glass is live until it is there
+    bool pinned_ = false;   // drawn out by a finger, or tapped: out until something else is touched
     double py_ = 1e9;
     uint64_t hideAt_ = 0;
-    // Sliding away over a covering window: stays live until the slide lands (settled), or by
-    // this time at the latest (no run when animations are off).
-    uint64_t liveUntil_ = 0;
+    ms_handle hideTimer_ = 0;
     float statusRight() const {
         float r = 0;
         for (const Target &t : layout_.targets)
@@ -362,6 +395,12 @@ public:
     }
     bool full() const override { return model_.full; }
     bool catchesInput() const override { return model_.catchInput && revealed_; }
+    bool away() const override { return canvas_ && !revealed_; }
+    bool out(const std::string &) const override { return !canvas_ || (revealed_ && !sliding_); }
+    void slideFrame() override;
+    bool slid(float &dx, float &dy) const override { return dx = 0, dy = -slidPx_, canvas_ != 0; }
+    uint32_t touchEdge() const override { return canvas_ && model_.catchInput && !revealed_ && !model_.fullscreenActive ? uint32_t(MS_SIDE_TOP) : 0; }
+    void touchDrag(uint32_t phase, float inward) override;
     // Milliseconds to the next minute (for the clock's timer).
     static uint32_t msToNextMinute();
 
@@ -388,7 +427,8 @@ private:
         std::string fadeKey;  // non-empty: the same shape from layout to layout (moves, stretches, fades)
         std::shared_ptr<const svc::SniPixmap> pixmap;
         bool over = false;    // drawn over the app icons (a window's dot, a minimized tile's ring)
-        kit::StateGlyph state = {};  // State: `color` is the ground behind it, `fadeKey` its target
+        kit::StateGlyph state = {};  // State: `color` is the ground behind it, `fadeKey` its target, `size` opacity (0 -> 1)
+        std::optional<Rgba> ink;     // State: optional body colour override
         bool operator==(const Prim &) const = default;
     };
     struct IconPlace {
@@ -399,7 +439,7 @@ private:
     };
     // Something the pointer can be over: a StateLayer's box.
     struct Target {
-        std::string key;  // "start", "pin:<app>", "home", "win:<id>", "min:<id>", "clock"
+        std::string key;  // "start", "pin:<app>", "arrange", "home", "win:<id>", "min:<id>", "clock"
         float x = 0, y = 0, w = 0, h = 0, radius = 0;
         Rgba wash;        // the state layer's colour
         float level = 0;  // the hover wash's alpha (0: Theme.stateHover)

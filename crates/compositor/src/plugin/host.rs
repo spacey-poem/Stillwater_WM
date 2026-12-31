@@ -170,6 +170,8 @@ pub fn vtable() -> MsHost {
         pointer_warp: h_pointer_warp,
         window_damage: h_window_damage,
         window_read: h_window_read,
+        window_read_open: h_window_read_open,
+        window_page_only: h_window_page_only,
         window_scroll: h_window_scroll,
         window_capture_hide: h_window_capture_hide,
         secure_input: h_secure_input,
@@ -204,6 +206,15 @@ pub fn vtable() -> MsHost {
         node_desk: h_node_desk,
         glass_from: h_glass_from,
         item_frame: h_item_frame,
+        place_share: h_place_share,
+        window_input: h_window_input,
+        node_glass: h_node_glass,
+        screen_inset: h_screen_inset,
+        node_fingers: h_node_fingers,
+        window_game: h_window_game,
+        window_popups_at: h_window_popups_at,
+        window_float_at: h_window_float_at,
+        touch_edges: h_touch_edges,
     }
 }
 
@@ -639,6 +650,11 @@ unsafe extern "C" fn h_item_frame(ctx: *mut c_void, surface: Handle, top: f32, t
     st(ctx).plugin_item_frame(surface, top, corners) as c_int
 }
 
+unsafe extern "C" fn h_place_share(ctx: *mut c_void, conn: Handle, slot: u32, item: Handle, part: *const MsFRect) {
+    let part = part.as_ref().map(|p| [p.x, p.y, p.w, p.h]).filter(|p| p.iter().all(|v| v.is_finite()));
+    st(ctx).plugin_place_share(conn, slot, item, part);
+}
+
 unsafe extern "C" fn h_blur_params(ctx: *mut c_void, p: *const MsBlurParams) {
     let Some(p) = p.as_ref() else { return };
     let s = st(ctx);
@@ -980,10 +996,7 @@ unsafe extern "C" fn h_pointer_node(ctx: *mut c_void) -> Handle {
 /// The plugin hides (or shows again) the pointer's picture; it keeps moving and clicking.
 unsafe extern "C" fn h_cursor_hide(ctx: *mut c_void, hidden: u32) {
     let s = st(ctx);
-    if s.cursor_hidden != (hidden != 0) {
-        s.cursor_hidden = hidden != 0;
-        s.needs_redraw = true;
-    }
+    s.cursor_hide(hidden != 0);
 }
 
 /// node_reveal_size: the size a node's reveal coordinates are in (<= 0: its rect's), so a
@@ -1206,6 +1219,27 @@ unsafe extern "C" fn h_node_bloom(ctx: *mut c_void, node: Handle, strength: f32,
     1
 }
 
+/// node_glass: a node's own glass (scene::NodeGlass), or the session's again.
+unsafe extern "C" fn h_node_glass(ctx: *mut c_void, node: Handle, p: *const MsGlassLook) -> c_int {
+    let s = st(ctx);
+    let new = p.as_ref().map(|p| {
+        // (Not a number: the plain one.)
+        let within = |v: f32, lo: f32, hi: f32, plain: f32| if v.is_finite() { v.clamp(lo, hi) } else { plain };
+        crate::scene::NodeGlass {
+            lens: (p.bend >= 0.0).then(|| [within(p.band, 0.0, 64.0, 0.0), within(p.bend, 0.0, 64.0, 0.0), within(p.curve, 1.0, 8.0, 1.0), within(p.split, 0.0, 1.0, 0.0)]),
+            light: within(p.light, 0.0, 4.0, 1.0),
+            blur: within(p.blur, 0.05, 1.0, 1.0),
+            brightness: within(p.brightness, 0.5, 1.5, 1.0),
+            saturation: within(p.saturation, 0.0, 3.0, 1.0),
+        }
+    });
+    let Some(n) = s.wm.nodes.get_mut(&node) else { return 0 };
+    let changed = n.glass != new;
+    n.glass = new;
+    asked(s, "node_glass", changed);
+    1
+}
+
 unsafe extern "C" fn h_node_set(ctx: *mut c_void, node: Handle, p: *const MsNode) -> c_int {
     use crate::scene::{Material, Space};
     let Some(p) = p.as_ref() else { return 0 };
@@ -1230,6 +1264,15 @@ unsafe extern "C" fn h_node_set(ctx: *mut c_void, node: Handle, p: *const MsNode
     }
     n.firm = p.firm != 0;
     let set = p.set;
+    // Into another space on its way: from where it is seen (Wm::keep_spot), as a window goes.
+    if set & (NODE_SET_RECT | NODE_SET_SPACE) == NODE_SET_RECT | NODE_SET_SPACE && !instant && n.placed && n.attach.is_none() {
+        let (from, mut r) = (n.space, n.rect);
+        s.wm.keep_spot(&mut r, from, Space::from_abi(p.space));
+        if let Some(n) = s.wm.nodes.get_mut(&node) {
+            n.rect = r;
+        }
+    }
+    let Some(n) = s.wm.nodes.get_mut(&node) else { return 0 };
     if set & NODE_SET_RECT != 0 {
         changed |= place_node(n, followed(n, at, rect_of(&p.rect)), instant, false);
         n.follows = n.follow_from.take().is_some() && grabbed;
@@ -1775,7 +1818,8 @@ unsafe extern "C" fn h_space_at(ctx: *mut c_void, x: f64, y: f64, space: *mut u3
     let z = s.wm.zoom().max(0.01);
     for ws in 0..s.wm.workspace_count() {
         let r = s.wm.to_screen(ws, [0.0, 0.0, w, h]);
-        let (px, py) = (x as f32, y as f32);
+        let (ox, oy) = s.wm.origin();
+        let (px, py) = (x as f32 + ox, y as f32 + oy);
         if px >= r[0] && py >= r[1] && px < r[0] + r[2] && py < r[1] + r[3] {
             if let Some(o) = space.as_mut() {
                 *o = ws as u32;
@@ -1824,6 +1868,12 @@ unsafe extern "C" fn h_input_config(ctx: *mut c_void, c: *const MsInputConfig) {
         sentence_gestures: c.sentence_gestures != 0,
         mouse_debounce_ms: c.mouse_debounce_ms.min(200),
         wheel_debounce_ms: c.wheel_debounce_ms.min(500),
+        pen: crate::pen::PenConfig {
+            button: crate::pen::Act::from(c.pen_button),
+            button2: crate::pen::Act::from(c.pen_button2),
+            eraser: crate::pen::Act::from(c.pen_eraser),
+            pressure: if c.pen_pressure.is_finite() { c.pen_pressure.clamp(-1.0, 1.0) } else { 0.0 },
+        },
     };
     s.apply_input_config();
 }
@@ -1923,7 +1973,7 @@ unsafe extern "C" fn h_pointer_warp(ctx: *mut c_void, x: f64, y: f64) -> c_int {
         if state.wm.locked || state.pointer.is_grabbed() {
             return;
         }
-        let Some(origin) = state.primary_output().map(|o| state.output_geometry(o).loc.to_f64()) else { return };
+        let origin = state.main_area().loc.to_f64();
         let to = state.clamp_to_outputs(origin + smithay::utils::Point::from((x, y)));
         state.warp_pointer(to);
         state.needs_redraw = true;
@@ -1953,7 +2003,7 @@ unsafe extern "C" fn h_window_read(ctx: *mut c_void, window: u64, scale: f64, rg
     if s.plugin.painting {
         return 0;
     }
-    let Some((px, pw, ph)) = s.probe_read(window, scale) else { return 0 };
+    let Some((px, pw, ph, _)) = s.probe_read(window, scale, false) else { return 0 };
     if let Some(w) = w.as_mut() {
         *w = pw;
     }
@@ -1967,9 +2017,32 @@ unsafe extern "C" fn h_window_read(ctx: *mut c_void, window: u64, scale: f64, rg
     1
 }
 
+/// window_read_open: the same with its pop-ups on it.
+unsafe extern "C" fn h_window_read_open(ctx: *mut c_void, window: u64, scale: f64, rgba: *mut u8, cap: usize, at: *mut MsRect) -> c_int {
+    let s = st(ctx);
+    if s.plugin.painting {
+        return 0;
+    }
+    let Some((px, w, h, loc)) = s.probe_read(window, scale, true) else { return 0 };
+    if let Some(at) = at.as_mut() {
+        *at = MsRect { x: loc.x, y: loc.y, w, h };
+    }
+    if rgba.is_null() || cap < px.len() {
+        return 0;
+    }
+    std::ptr::copy_nonoverlapping(px.as_ptr(), rgba, px.len());
+    1
+}
+
 /// window_scroll (window_probe.rs).
 unsafe extern "C" fn h_window_scroll(ctx: *mut c_void, window: u64, x: f64, y: f64, dx: f64, dy: f64, flags: u32) -> c_int {
-    st(ctx).probe_scroll(window, x, y, dx, dy, flags & super::abi::MS_SCROLL_END != 0, flags & super::abi::MS_SCROLL_HOLD != 0) as c_int
+    st(ctx).probe_scroll(window, x, y, dx, dy, flags & super::abi::MS_SCROLL_END != 0, flags & super::abi::MS_SCROLL_HOLD != 0, flags & super::abi::MS_SCROLL_APART != 0) as c_int
+}
+
+/// window_input (window_input.rs): pointer or key input for one window.
+unsafe extern "C" fn h_window_input(ctx: *mut c_void, window: u64, ev: *const MsWindowInput) -> c_int {
+    let Some(ev) = ev.as_ref() else { return 0 };
+    st(ctx).window_input(window, *ev) as c_int
 }
 
 /// window_popups_dismiss: xdg_popup.popup_done to each pop-up open on the window.
@@ -1987,6 +2060,11 @@ unsafe extern "C" fn h_dnd_active(ctx: *mut c_void) -> c_int {
 /// window_capture_hide: a window out of every screen capture (Wm::capture_hidden).
 unsafe extern "C" fn h_window_capture_hide(ctx: *mut c_void, window: u64, on: u32) -> c_int {
     st(ctx).plugin_window_capture_hide(window, on != 0) as c_int
+}
+
+/// window_page_only: its app draws itself as if full screen, in the box it has (Win::page_only).
+unsafe extern "C" fn h_window_page_only(ctx: *mut c_void, window: u64, on: u32) -> c_int {
+    st(ctx).wm.set_page_only(window, on != 0) as c_int
 }
 
 /// secure_input: input that is the overlay's alone (secure_input.rs).
@@ -2070,6 +2148,48 @@ unsafe extern "C" fn h_desk_remove(ctx: *mut c_void, uid: u32) -> c_int {
 
 unsafe extern "C" fn h_desk_say(ctx: *mut c_void, uid: u32, text: MsStr) -> c_int {
     st(ctx).desk_say(uid, text.string().into_bytes()) as c_int
+}
+
+unsafe extern "C" fn h_screen_inset(ctx: *mut c_void, top: i32, right: i32, bottom: i32, left: i32) {
+    st(ctx).osk_inset([top, right, bottom, left]);
+}
+
+unsafe extern "C" fn h_node_fingers(ctx: *mut c_void, node: Handle, on: u32) {
+    if let Some(n) = st(ctx).wm.nodes.get_mut(&node) {
+        n.fingers = on != 0;
+    }
+}
+
+/// window_game: what variable refresh goes by (Win::game).
+unsafe extern "C" fn h_window_game(ctx: *mut c_void, window: u64, on: u32) {
+    if let Some(w) = st(ctx).wm.wins.iter_mut().find(|w| w.id == window) {
+        w.game = on != 0;
+    }
+}
+
+/// window_popups_at: an X11 window's (Win::knows_place).
+unsafe extern "C" fn h_window_popups_at(ctx: *mut c_void, window: u64, on: u32, x: i32, y: i32) {
+    let s = st(ctx);
+    let Some(w) = s.wm.wins.iter_mut().find(|w| w.id == window) else { return };
+    w.knows_place = on != 0;
+    let origin = if on != 0 { (-x, -y).into() } else { smithay::utils::Point::default() };
+    let surface = w.toplevel().wl_surface().clone();
+    if smithay::desktop::popup_origin(&surface) != origin {
+        smithay::desktop::set_popup_origin(&surface, origin);
+        s.needs_redraw = true;
+    }
+}
+
+/// window_float_at: the corner of a window that floats, now or once it is shown.
+unsafe extern "C" fn h_window_float_at(ctx: *mut c_void, window: u64, x: i32, y: i32) {
+    let s = st(ctx);
+    s.wm.float_at(window, (x, y).into());
+    s.needs_redraw = true;
+}
+
+/// touch_edges: the edges a finger can draw something of the plugin's out of (touch.rs).
+unsafe extern "C" fn h_touch_edges(ctx: *mut c_void, sides: u32) {
+    st(ctx).asks.edges = sides;
 }
 
 unsafe extern "C" fn h_node_desk(ctx: *mut c_void, node: Handle, uid: u32) -> c_int {

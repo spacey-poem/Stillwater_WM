@@ -224,6 +224,7 @@ void App::bluetoothOverlay() {
     const auto &bt = status_.bluetooth;
     const bool isPairing = bt.pairingRequest.active;
     const bool isForget = !forgetPath_.empty();
+    if (!isPairing) pairAsked_.clear();
     if (!isPairing && !isForget) return;
 
     const Ui::Group told(ui_, "bt/dialog", kit::Role::Dialog);
@@ -238,7 +239,7 @@ void App::bluetoothOverlay() {
         const bool isInput = (req.kind == "pin" || req.kind == "passkey");
         const bool isDisplay = (req.kind == "display");
         const bool isConfirm = (req.kind == "confirm");
-        if (isInput && focus_ != 2) focus(2);
+        if (const std::string asked = req.kind + req.path; isInput && pairAsked_ != asked) pairAsked_ = asked, focus(2);
 
         const float dlgW = std::min(460.f, float(wl_.width) - 40.f);
         const float dlgH = isInput ? 240.f : (isDisplay || isConfirm) ? 220.f : 190.f;

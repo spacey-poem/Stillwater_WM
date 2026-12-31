@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Settings > Sound > Sound follows windows, and the media card's toggle, headless with a real Chrome playing on a PipeWire of the test's
-# own: a switch for speakers and one for headphones, the sliders and the app's switch pressed through the accessibility bus, each checked in the file and in what the
+# own: a switch for speakers and one for headphones, the engine's own page (its sliders), another engine, and the app's switch pressed through the accessibility bus, each checked in the file and in what the
 # speakers' program is told; the card's toggle by the pointer; Settings following it. Pictures in /tmp/msc-settings-spatial/.
 #   [DARK=1] scripts/probe/settings_spatial.sh [PLUGIN.so]
 set -uo pipefail
@@ -10,12 +10,15 @@ if [ -z "${MSC_BIN:-}" ]; then
     export STILLWATER_SPATIAL="$here/build/tools/spatial/stillwater-spatial"
     export MYSHELL_CORE_HEADLESS=1920x1080
     rig=$(mktemp -d /tmp/spatial-XXXX)
+    starter="$here/sdk/examples/spatial-starter/out/org.example.spatial-starter"
+    [ -d "$starter" ] || { echo "no $starter (its build.sh)" >&2; exit 1; }
     . "$here/scripts/probe/pipewire_rig.sh"
     trap 'kill "${rig_pids[@]}" 2>/dev/null; wait 2>/dev/null; rm -rf "$rig"' EXIT
 fi
 . "$here/scripts/probe/in_session.sh" "settings-spatial${SPLIT:+-split}" 80 true "$@"
 trap 'kill $(jobs -p) 2>/dev/null' EXIT
 export PYTHONDONTWRITEBYTECODE=1
+data="${XDG_DATA_HOME:-$HOME/.local/share}/stillwater/plugins"; mkdir -p "$data"; cp -r "$here/sdk/examples/spatial-starter/out/org.example.spatial-starter" "$data/"  # a third party's
 [ -n "${DARK:-}" ] && "$core" msg plugin dark on >/dev/null
 gdbus call --session -d org.a11y.Bus -o /org/a11y/bus -m org.a11y.Bus.GetAddress >/dev/null
 /usr/libexec/at-spi2-registryd >/dev/null 2>&1 &
@@ -39,20 +42,34 @@ time.sleep(4)
 sp.Popen([os.environ['SETTINGS'], '--page', 'sound/sound_windows'], stdout=open(run + '/settings.log', 'w'), stderr=sp.STDOUT)
 a = app('Settings'); get = lambda i: find(a, id=i)
 do = lambda i: Atspi.Action.do_action(get(i), 0)
+ENG = os.environ['XDG_CONFIG_HOME'] + '/stillwater/plugins/dev.stillwater.spatial.json'
+def eng():
+    try: return json.load(open(ENG))
+    except (OSError, ValueError): return {}
+def knob(k): return next((n for n, _ in walk(a) if rid(n).split('|')[-1] == k and Atspi.Accessible.get_value_iface(n)), None)
+turn = lambda k, v: Atspi.Value.set_current_value(knob(k), v / (20 if k == 'away' else 100))  # (a drawn slider is 0..1)
 SP, HP = 'sound/spatial/speakers', 'sound/spatial/headphones'
-until('the section is there: speakers on, headphones off as shipped', lambda: get(SP) and on(get(SP), S.CHECKED) and get(HP) and not on(get(HP), S.CHECKED) and get('sound/slider/spatial-strength') and not get('sound/slider/spatial-room'))
+until('the section is there: speakers on, headphones off as shipped', lambda: get(SP) and on(get(SP), S.CHECKED) and get(HP) and not on(get(HP), S.CHECKED) and get('sound/spatial/engine/inuse'))
+until('the engine\'s own page is under it', lambda: knob('strength') and knob('minimized'))
 shot('1-shipped'); open(run + '/tree.txt', 'w').write(dump(a))
 until('and the app is placed beside Settings', lambda: 'placed' in st() and (' at -1 0' in st() or ' at -1 -0' in st()))
 apps = lambda: [rid(n) for n, _ in walk(a) if rid(n).startswith('sound/spatial/app/')]
 until('the app that plays is listed, following', lambda: len(apps()) == 1 and on(get(apps()[0]), S.CHECKED))
 sw = apps()[0]; key = sw[len('sound/spatial/app/'):]
 shot('2-on')
-Atspi.Value.set_current_value(get('sound/slider/spatial-strength'), 50)
-until('strength 50: half way', lambda: file().get('strength') == '50' and re.search(r'at -1 0\.[45]', st()))
-Atspi.Value.set_current_value(get('sound/slider/spatial-away'), 12)
-until('quieter out of sight: 12 dB', lambda: file().get('away') == '12')
-Atspi.Value.set_current_value(get('sound/slider/spatial-strength'), 100)
-until('and full strength again', lambda: file().get('strength') == '100')
+turn('strength', 50); until('strength 50: the engine\'s own setting', lambda: eng().get('strength') == 50)
+turn('away', 12); until('quieter out of sight: 12 dB', lambda: eng().get('away') == 12)
+turn('height', 30); turn('minimized', 0); until('up and down, and minimized windows left as they are', lambda: eng().get('height') == 30 and eng().get('minimized') == 0); shot('2b-knobs')
+turn('strength', 100)
+until('ours is in use', lambda: 'engine=dev.stillwater.spatial ' in st())
+do('sound/spatial/engine/use/org.example.spatial-starter'); time.sleep(1); shot('2c-asked')
+until('another engine: what it hears is asked about first', lambda: get('pkg/consent/ok/org.example.spatial-starter') and 'org.example' not in st())
+yes = next((n for n, _ in walk(a) if rid(n).startswith('pkg/consent/ok/')), None); open(run + '/consent.txt', 'w').write(dump(a))
+if yes: Atspi.Action.do_action(yes, 0)
+until('allowed: it is in use', lambda: 'engine=org.example.spatial-starter' in st(), 8)
+sp.Popen([os.environ['SETTINGS'], '--page', 'sound/sound_windows']); time.sleep(1.5); a = app('Settings')
+until('its settings are drawn for it', lambda: any('tilt' in rid(n) for n, _ in walk(a))); shot('2d-other')
+do('sound/spatial/engine/use/dev.stillwater.spatial'); until('and ours again', lambda: file().get('engine') == 'dev.stillwater.spatial' and 'engine=dev.stillwater.spatial ' in st() and knob('strength'))
 do(sw)
 until('the app left out: in the file, let go', lambda: key in file().get('leftOut', '') and 'taken out' in st() and ' at ' not in st())
 until('and its switch is off', lambda: not on(get(sw), S.CHECKED))
@@ -76,10 +93,10 @@ try:
     was = file(); at(fx, fy, True); time.sleep(.4); print(('PASS' if file() == was else 'FAIL') + ' headphones, off there: the card has no toggle'); shot('6-card-phones')
     msg('pointer', '960', '20')
 except ValueError: print('FAIL the card is up', msg('plugin', 'skiabar', 'target', 'card:media'))
-do(HP); until('headphones on: in the file, a slider for the room, the app placed', lambda: file().get('headphones') == 'true' and get('sound/slider/spatial-room') and 'placed' in st())
+do(HP); until('headphones on: in the file, the app placed', lambda: file().get('headphones') == 'true' and 'placed' in st())
 shot('7-phones')
-Atspi.Value.set_current_value(get('sound/slider/spatial-room'), 20); until('the room: 20', lambda: file().get('room') == '20')
-do(HP); until('off again: let go, the slider gone', lambda: file().get('headphones') == 'false' and 'program=no' in st() and not get('sound/slider/spatial-room'))
-do(SP); until('speakers off too: no sliders', lambda: file().get('speakers') == 'false' and not get('sound/slider/spatial-strength')); shot('8-off')
+turn('room', 20); until('the room: 20', lambda: eng().get('room') == 20)
+do(HP); until('off again: let go', lambda: file().get('headphones') == 'false' and 'program=no' in st())
+do(SP); until('speakers off too: no engines, no sliders', lambda: file().get('speakers') == 'false' and not get('sound/spatial/engine/inuse') and not knob('strength')); shot('8-off')
 P
 echo finished

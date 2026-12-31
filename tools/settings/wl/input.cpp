@@ -68,6 +68,35 @@ void Input::capabilities(uint32_t caps) {
         if (cursor_) wp_cursor_shape_device_v1_destroy(cursor_);
         cursor_ = nullptr; wl_pointer_destroy(pointer_); pointer_ = nullptr; if (leave) leave();
     }
+    if ((caps & WL_SEAT_CAPABILITY_TOUCH) && !touch_) {
+        touch_ = wl_seat_get_touch(wl_.seat);
+        static const wl_touch_listener touchListener = {
+            [](void *p, wl_touch *, uint32_t serial, uint32_t, wl_surface *, int32_t id, wl_fixed_t x, wl_fixed_t y) {
+                auto &i = *static_cast<Input *>(p);
+                if (i.touchDown) i.touchDown(id, wl_fixed_to_double(x), wl_fixed_to_double(y), serial);
+            },
+            [](void *p, wl_touch *, uint32_t, uint32_t, int32_t id) {
+                auto &i = *static_cast<Input *>(p);
+                if (i.touchUp) i.touchUp(id);
+            },
+            [](void *p, wl_touch *, uint32_t, int32_t id, wl_fixed_t x, wl_fixed_t y) {
+                auto &i = *static_cast<Input *>(p);
+                if (i.touchMotion) i.touchMotion(id, wl_fixed_to_double(x), wl_fixed_to_double(y));
+            },
+            [](void *, wl_touch *) {},
+            [](void *p, wl_touch *) {
+                auto &i = *static_cast<Input *>(p);
+                if (i.touchCancel) i.touchCancel();
+            },
+            [](void *, wl_touch *, int32_t, wl_fixed_t, wl_fixed_t) {},
+            [](void *, wl_touch *, int32_t, wl_fixed_t) {},
+        };
+        wl_touch_add_listener(touch_, &touchListener, this);
+    } else if (!(caps & WL_SEAT_CAPABILITY_TOUCH) && touch_) {
+        wl_touch_release(touch_);
+        touch_ = nullptr;
+        if (touchCancel) touchCancel();
+    }
     if ((caps & WL_SEAT_CAPABILITY_KEYBOARD) && !keyboard_) {
         keyboard_ = wl_seat_get_keyboard(wl_.seat);
         static const wl_keyboard_listener listener = {
@@ -162,6 +191,7 @@ Input::~Input() {
     wl_.seatChanged = nullptr;
     if (text_) zwp_text_input_v3_destroy(text_);
     if (cursor_) wp_cursor_shape_device_v1_destroy(cursor_);
+    if (touch_) wl_touch_release(touch_);
     if (pointer_) wl_pointer_destroy(pointer_);
     if (keyboard_) wl_keyboard_destroy(keyboard_);
     if (compose_) xkb_compose_state_unref(compose_);

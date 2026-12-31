@@ -84,7 +84,7 @@ bool analyzeTypedWord(const char *original, bool sentenceStart, Suggestions *s);
 // hunspell knows is kept), words with a capital past the first letter
 // ("iPhone", "NASA", "McDonald" were typed that way on purpose), and — unless
 // it opens a sentence — a Capitalized word, which mid-sentence is far more
-// likely a name the dictionary doesn't know ("Akhil", "Denisov") than a
+// likely a name the dictionary doesn't know ("Denisov") than a
 // typo. Otherwise corrects the lowercased word and re-applies the typed
 // case pattern (lower, Title or UPPER). Same return contract as
 // correctWord().

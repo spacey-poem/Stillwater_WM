@@ -347,6 +347,8 @@ void WasmFilesPlugin::loadWasm() {
     cfg.memory_mib = pkg_.manifest.memoryMiB;
     cfg.deadline_ms = pkg_.manifest.callMs ? pkg_.manifest.callMs : 250;
 
+    // What the compile service made ahead: compiling it here costs time, and memory for as long as Files runs.
+    swr_set_compiled_dir(S("/var/cache/stillwater-wasm"));
     swr_buf err{};
     plugin_ = swr_plugin_load(&cfg, &host_, static_cast<draw::Owner *>(this), &err);
     if (!plugin_) {

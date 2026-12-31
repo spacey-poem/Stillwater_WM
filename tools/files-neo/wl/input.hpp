@@ -18,6 +18,10 @@ public:
     std::function<void(bool cancelled)> pinchEnd;
     std::function<void(uint32_t, uint32_t, const std::string &)> key;
     std::function<void(const std::string &, const std::string &, uint32_t, uint32_t)> edit;
+    std::function<void(int32_t id, double x, double y, uint32_t serial)> touchDown;
+    std::function<void(int32_t id, double x, double y)> touchMotion;
+    std::function<void(int32_t id)> touchUp;
+    std::function<void()> touchCancel;
     uint32_t mods() const { return mods_; }
     // The serial of the last key or button press: what wl_data_device_set_selection asks for
     uint32_t serial() const { return lastSerial_; }
@@ -35,6 +39,7 @@ private:
     void commitFocus();
     Display &wl_;
     wl_pointer *pointer_ = nullptr;
+    wl_touch *touch_ = nullptr;
     zwp_pointer_gesture_pinch_v1 *pinch_ = nullptr;
     wl_keyboard *keyboard_ = nullptr;
     wp_cursor_shape_device_v1 *cursor_ = nullptr;

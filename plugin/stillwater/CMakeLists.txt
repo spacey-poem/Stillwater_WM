@@ -42,13 +42,17 @@ add_library(stillwater-interface SHARED
     roles/launches.cpp
     roles/dialogs.cpp
     glue/x11_glue.cpp
+    roles/x11_places.cpp
     roles/fixed_workspaces.cpp
     roles/game_workspace.cpp
+    roles/agent_workspace.cpp
+    roles/solo_workspaces.cpp
     roles/extra_outputs.cpp
     roles/output_previews.cpp
     roles/output_workspaces.cpp
     roles/pip.cpp
     roles/float_containers.cpp
+    roles/floating.cpp
     roles/decoration.cpp
     roles/tile_drag.cpp
     roles/split_handles.cpp
@@ -77,11 +81,20 @@ add_library(stillwater-interface SHARED
     glue/brightness_glue.cpp
     parts/bar_part.cpp
     parts/clipboard_part.cpp
+    parts/file_watch.cpp
+    glue/housekeeping_glue.cpp
     parts/comeback.cpp
     parts/keep_apps.cpp
     parts/sound_places.cpp
     parts/spatial_part.cpp
     glue/spatial_glue.cpp
+    parts/shell_words.cpp
+    parts/speech_part.cpp
+    parts/osk_part.cpp
+    glue/osk_glue.cpp
+    glue/rotation_glue.cpp
+    glue/speech_glue.cpp
+    glue/web_agent_talk.cpp
     glue/comeback_glue.cpp
     parts/bar_right.cpp
     glue/control_glue.cpp
@@ -101,6 +114,9 @@ add_library(stillwater-interface SHARED
     glue/overlay_glue.cpp
     glue/cast_pick_glue.cpp
     glue/remote_desktop_glue.cpp
+    parts/web_agent.cpp
+    glue/web_agent_glue.cpp
+    glue/web_agent_windows.cpp
     glue/hung_glue.cpp
     glue/session_glue.cpp
     glue/desktop_glue.cpp
@@ -110,6 +126,9 @@ add_library(stillwater-interface SHARED
     styles/bar_style_registry.cpp
     glue/bar_style_glue.cpp
     glue/ext_glue.cpp
+    glue/package_style_glue.cpp
+    parts/icon_pack.cpp
+    glue/app_icons_glue.cpp
     glue/system_glue.cpp
     glue/bar_menu_glue.cpp
     # The lock PIN's file and PAM check, shared with myshell-lock.
@@ -120,6 +139,7 @@ target_include_directories(stillwater-interface PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}
     ${CMAKE_CURRENT_SOURCE_DIR}/../include
     ${CMAKE_CURRENT_SOURCE_DIR}/../../tools/lock
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../libs/spatial
 )
 
 # X11 windows' real processes (glue/x11_clients.cpp): libxcb, asked of xwayland-satellite's Xwayland.
@@ -138,6 +158,7 @@ target_link_libraries(stillwater-interface PRIVATE
     sw::util
     sw::services
     sw::display
+    sw::speech
     ${CMAKE_DL_LIBS}
     pam
 )
@@ -205,12 +226,26 @@ if(TARGET sw::shell_ui)
     target_include_directories(bar_right_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/../include)
     target_link_libraries(bar_right_test PRIVATE sw::shell_ui sw::services)
     set_target_properties(bar_right_test PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON)
+    add_executable(icon_pack_test EXCLUDE_FROM_ALL parts/icon_pack_test.cpp parts/icon_pack.cpp)
+    target_include_directories(icon_pack_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/../include)
+    target_link_libraries(icon_pack_test PRIVATE sw::shell_ui sw::services sw::plugins)
+    set_target_properties(icon_pack_test PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON)
+    add_executable(shell_words_test EXCLUDE_FROM_ALL parts/shell_words_test.cpp parts/shell_words.cpp)
+    target_include_directories(shell_words_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/../../libs/ui ${CMAKE_CURRENT_SOURCE_DIR}/../../libs/shell_ui)
+    target_link_libraries(shell_words_test PRIVATE sw::services)
+    set_target_properties(shell_words_test PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON)
     add_executable(comeback_test EXCLUDE_FROM_ALL parts/comeback_test.cpp parts/comeback.cpp)
     target_include_directories(comeback_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/../include)
     set_target_properties(comeback_test PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON)
+    add_executable(file_watch_test EXCLUDE_FROM_ALL parts/file_watch_test.cpp parts/file_watch.cpp)
+    target_include_directories(file_watch_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    set_target_properties(file_watch_test PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON)
     add_executable(keep_apps_test EXCLUDE_FROM_ALL parts/keep_apps_test.cpp parts/keep_apps.cpp)
     set_target_properties(keep_apps_test PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON)
+    add_executable(web_agent_test EXCLUDE_FROM_ALL parts/web_agent_test.cpp parts/web_agent.cpp)
+    target_include_directories(web_agent_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/../../libs/util)
+    set_target_properties(web_agent_test PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON)
     add_executable(sound_places_test EXCLUDE_FROM_ALL parts/sound_places_test.cpp parts/sound_places.cpp)
-    target_include_directories(sound_places_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../include)
+    target_include_directories(sound_places_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../include ${CMAKE_CURRENT_SOURCE_DIR}/../../libs/spatial)
     set_target_properties(sound_places_test PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON)
 endif()

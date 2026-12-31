@@ -88,10 +88,12 @@ public:
     void step(int dir);
     void firstFile(bool last);
     void toggleFullscreen();
+    void openInPip();
     void syncFullscreen(bool fs);
     // Where the file's tile is in the folder view (for the hero transition); false if not on screen.
     void setHeroRectCallback(std::function<bool(const std::string &, kit::Box &)> cb) { heroRectFn_ = std::move(cb); }
     void setFullscreenToggleCallback(std::function<void(bool)> cb) { onFullscreenToggle_ = std::move(cb); }
+    void setWindowState(bool maximized, bool focused) { winMaximized_ = maximized; winFocused_ = focused; }
     using IdleInhibitFn = std::function<void(bool)>;
     void setIdleInhibitCallback(IdleInhibitFn fn) { idleInhibitFn_ = std::move(fn); }
     void trashCurrent();
@@ -103,7 +105,9 @@ public:
     bool button(uint32_t b, bool down, uint32_t serial);
     bool scroll(double dx, double dy, int value120x, int value120y, uint32_t source, bool stop, bool ctrlHeld);
     void pinchBegin();
+    void pinchBeginAt(double x, double y);
     void pinchUpdate(double scale, double dx, double dy);
+    void pinchUpdateAt(double x, double y, double scale);
     void pinchEnd(bool cancelled);
     void zoomAt(float x, float y, float newScale);
 
@@ -167,6 +171,8 @@ private:
     bool heroSrcValid_ = false;
     std::function<bool(const std::string &, kit::Box &)> heroRectFn_;
     bool fullscreen_ = false;
+    bool winMaximized_ = false;
+    bool winFocused_ = true;
     bool videoFill_ = false;      // the video covers the stage (cropped) instead of fitting in it
     double videoSpeed_ = 1.0;     // 0.25x .. 4x (kept from video to video)
     bool speedMenuOpen_ = false;  // the speed pill's menu, above it
@@ -238,6 +244,10 @@ private:
     float pinchStartScale_ = 1.0f;
     float pinchStartPanX_ = 0.0f;
     float pinchStartPanY_ = 0.0f;
+    float pinchImgX_ = 0.0f;
+    float pinchImgY_ = 0.0f;
+    float pinchAnchorX_ = 0.0f;
+    float pinchAnchorY_ = 0.0f;
     int winW_ = 0, winH_ = 0;
 
     // OCR tool state

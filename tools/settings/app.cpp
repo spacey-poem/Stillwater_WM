@@ -152,6 +152,7 @@ private:
     App &app_;
 };
 App::App(const std::string &page, bool debug, bool readOnly) : egl_(wl_), input_(wl_), debug_(debug), readOnly_(readOnly) {
+    ui_.setSliderOrigins(true);
     if (const char *n = getenv("SETTINGS_RIM_BENCH")) benchCards_ = std::clamp(atoi(n), 0, 32);
     benchScroll_ = benchCards_ > 0 || getenv("SETTINGS_BENCH_SCROLL");
     caretFd_ = timerfd_create(CLOCK_MONOTONIC, TFD_CLOEXEC | TFD_NONBLOCK);
@@ -212,63 +213,33 @@ App::App(const std::string &page, bool debug, bool readOnly) : egl_(wl_), input_
         dirty_ = true;
     };
     input_.motion = [this](double x, double y) {
-        const double prevPx = px_;
-        px_ = x; py_ = y; dirty_ |= ui_.pointerMove(x, y);
-        const float guardW = std::max(kSidebarRail, sidebarW_);
-        if (sidebarSuppressHover_ && (prevPx >= guardW || px_ >= guardW || py_ < kTitlebarH || py_ >= wl_.height)) sidebarSuppressHover_ = false;
-        const bool hover = !sidebarOpen_ && !sidebarSuppressHover_ && px_ >= 0 && px_ < sidebarW_ && py_ >= kTitlebarH && py_ < wl_.height;
-        if (hover != sidebarHover_) { sidebarHover_ = hover; dirty_ = true; }
-        const auto e = ui_.drag();
-        std::string tail;
-        if (e.is("scrollbar")) {
-            const float thumb = std::max(32.f, e.h * e.h / std::max(e.h, contentH_));
-            scrollTarget_ = std::clamp((e.y - thumb / 2) / std::max(1.f, e.h - thumb) * maxScroll_, 0.f, maxScroll_);
-            ui_.snap("scroll", scrollTarget_); dirty_ = true; lastScroll_ = monoMs();
-        } else if (term_ && ui_.pressed("term/grid")) {
-            term_->drag(float(x) - termGrid_.x, float(y) - termGrid_.y);
-            dirty_ = true;
-        } else if (activePlugin_ && activePlugin_->handleSliderDrag(e.id, e.ratio())) {
-            pluginDragId_ = e.id;
-            dirty_ = true;
-        } else if (e.under("appear/slider/", &tail)) {
-            appearDragKey_ = tail;
-            updateAppearSliderDraft(tail, kit::sliderValue(e, appearSliderRange(tail)));
-            dirty_ = true;
-        } else if (e.under("cursor/slider/", &tail)) {
-            cursorDragKey_ = tail;
-            updateCursorSliderDraft(tail, kit::sliderValue(e, cursorSliderRange(tail)));
-            dirty_ = true;
-        } else if (e.under("win/slider/", &tail)) {
-            winDragKey_ = tail;
-            updateWinSliderDraft(tail, kit::sliderValue(e, winSliderRange(tail)));
-            pushWindowsToCompositor();
-            dirty_ = true;
-        } else if (e.under("display/slider/", &tail)) {
-            displayDragKey_ = tail;
-            updateDisplaySliderDraft(tail, kit::sliderValue(e, displaySliderRange(tail)));
-            if (tail != "scale" && tail.rfind("bright/", 0) != 0) pushDisplayToCompositor();
-            dirty_ = true;
-        } else if (e.under("desktop/slider/", &tail)) {
-            desktopSlider(tail, e);
-        } else if (plugUi_ && plugUi_->event(e)) {
-        } else if (pkgSlider(e, false)) {
-        } else if (e.under("ptr/slider/", &tail)) {
-            dragPointerSlider(tail, e);
-        } else if (e.under("battery/energy/slider/", &tail) && tail.find("/tick/") == std::string::npos) {
-            dragEnergySlider(tail, e, false);
-        } else if (activePlugin_ && activePlugin_->handleSliderDrag(e.id, e.ratio())) {
-            pluginDragId_ = e.id;
-            dirty_ = true;
-        }
-        cursor();
+        onMotion(x, y, true);
     };
     input_.leave = [this] {
         ui_.pointerLeave(); sidebarSuppressHover_ = false;
         if (sidebarHover_) sidebarHover_ = false;
         dirty_ = true;
     };
-    input_.button = [this](uint32_t b, bool down, uint32_t serial) { onButton(b, down, serial); };
+    input_.button = [this](uint32_t b, bool down, uint32_t serial) {
+        if (Ui::setTouchOnly(false)) dirty_ = true;
+        if (down) nav_->pointer();
+        onButton(b, down, serial);
+    };
     input_.scroll = [this](double p, int v, uint32_t src, bool stop) { scroll(p, v, src, stop); };
+    input_.touchDown = [this](int32_t id, double x, double y, uint32_t serial) {
+        if (Ui::setTouchOnly(true)) dirty_ = true;
+        if (sidebarHover_) { sidebarHover_ = false; dirty_ = true; }
+        applyTouch(touchHand_.down(id, x, y, monoMs(), serial, touchGrabAt(x, y)));
+    };
+    input_.touchMotion = [this](int32_t id, double x, double y) {
+        applyTouch(touchHand_.motion(id, x, y, monoMs()));
+    };
+    input_.touchUp = [this](int32_t id) {
+        applyTouch(touchHand_.up(id, monoMs()));
+    };
+    input_.touchCancel = [this] {
+        applyTouch(touchHand_.cancel());
+    };
     input_.key = [this](uint32_t sym, uint32_t mods, const std::string &s) { key(sym, mods, s); };
     input_.edit = [this](const std::string &s, const std::string &pre, uint32_t before, uint32_t after) {
         if (!focus_ && plugUi_ && plugUi_->typing()) { plugUi_->ime(s, pre, before, after); return; }
@@ -326,7 +297,9 @@ int App::run() {
         if (now >= nextTheme_) {
             nextTheme_ = now + 2000; const auto stamp = stillwater::ui::themeStamp();
             if (page_->id == "ime" && ime_.refresh()) dirty_ = true;
-            if (page_->id == "keys") refreshShortcuts(), refreshPointerPrefs();
+            if (page_->id == "keys" || page_->id == "accessibility") refreshShortcuts(), refreshPointerPrefs();
+            if (page_->id == "accessibility")  // Super+Alt+S turns the reader on too
+                if (auto c = stillwater::speech::load(); c.reader != speech_.cfg.reader) speech_.cfg = c, dirty_ = true;
             if (page_->id == "capture") refreshCapture();  // shares start and stop
             if (page_->id == "permissions") refreshPermissions();  // new answers come in
             pkgRefresh(false);  // plugins turned on or off, installed, their status and settings files
@@ -334,16 +307,18 @@ int App::run() {
     if (page_->id == "desktop") trayStore_.load();
     if (page_->id == "notifications" && notifyStore_.reloadIfChanged()) dirty_ = true;
             if (page_->id == "app_menus") refreshRunningWindows();  // apps open and close
+            if (page_->id == "agent") agentPastRefresh();
+            if (page_->id == "appearance" && styleRefresh()) dirty_ = true;  // a style written, changed
             if (page_->id == "sound" && spatial_.there && soundDragId_.empty()) refreshSpatial();  // what plays, or the media card's toggle
     if (page_->id == "assign_workspaces") refreshWorkspaceAssignments();  // Desktop > Tray icons: edited by hand or by another Settings
-            if (page_->id == "pointer") refreshPointerPrefs();  // the Qt page or another client changed them  // the daemon, the shell or a browser changed a list
+            if (page_->id == "pointer" || page_->id == "desktop") refreshPointerPrefs();  // the Qt page or another client changed them  // the daemon, the shell or a browser changed a list
             if (stamp != themeStamp_) {
                 themeStamp_ = stamp; stillwater::ui::Theme t; stillwater::ui::loadTheme(t); theme_ = t;
                 if (appearDragKey_.empty()) { appearSaved_ = appearCfg_ = readAppearanceConfig(); syncAppearanceHsv(); }
                 dirty_ = true;
             }
         }
-        if (page_->id == "display" && now >= nextBrightness_ && displayDragKey_.empty()) refreshBrightness(false);
+        if (page_->id == "display" && now >= nextBrightness_ && displayDragKey_.empty()) refreshBrightness(false), refreshRotation();
         if (page_->id == "wifi" && now >= nextWifi_) { send({Command::WifiList, {}, {}, 0, true}); nextWifi_ = now + 90000; }
         if (page_->id == "bluetooth" && now >= nextBtPing_) {
             send({Command::BtScan, {}, {}, 0, true});
@@ -360,6 +335,7 @@ int App::run() {
             dirty_ = true;
         }
         if (lastScroll_ && now >= lastScroll_ + 800) { dirty_ = true; lastScroll_ = 0; }
+        if (touchHand_.active()) applyTouch(touchHand_.tick(now));
         if (dirty_ && wl_.configured && wl_.ready) paint();
         access_->window("Settings", wl_.width, wl_.height, wl_.activated);
         while (wl_display_prepare_read(wl_.display) != 0) if (wl_display_dispatch_pending(wl_.display) < 0) return 1;
@@ -385,6 +361,7 @@ int App::run() {
         if (blurTraceAt_) deadline = std::min(deadline, blurTraceAt_);
         if (fpPamPid_ > 0 && fpPamFd_ < 0) deadline = std::min(deadline, monoMs() + 250);  // no pidfd: waitpid
         if (lastScroll_) deadline = std::min(deadline, lastScroll_ + 800);
+        if (const uint64_t t = touchHand_.nextMs(); t && t < deadline) deadline = t;
         if (const uint64_t r = settingsd_.nextRetryMs()) deadline = std::min(deadline, r);
         const auto beforePoll = monoMs();
         const int wait = int(std::min(uint64_t(2000), deadline > beforePoll ? deadline - beforePoll : 0));
@@ -421,6 +398,8 @@ int App::run() {
                 drainWallpaperThumbs();
                 drainMapTiles();
                 pkgFetched();
+                agentDone();
+                speechDone();
             }
         }
         if (fds[15].revents & POLLIN && localCleanup_) {
@@ -476,7 +455,8 @@ void App::paint() {
     auto *c = frameDamage_.begin(wl_.width, wl_.height, wl_.scale);
     ui_.begin(c, egl_.gpu(), theme_, now, radiusLg, wl_.width, wl_.height);
     ui_.setPixelScale(float(wl_.scale));  // the frame records in logical px; snaps aim at device px
-    const bool shadeShown = sidebarOpen_ || sidebarHover_ || focus_ == 1;
+    nav_->sync();
+    const bool shadeShown = sidebarOpen_ || sidebarHover_ || focus_ == 1 || nav_->in("sidebar");
     contentLeft_ = ui_.ease("sidebar/content", sidebarOpen_ ? kSidebarFull : kSidebarRail, "emphasized", true);
     sidebarW_ = ui_.ease("sidebar/width", shadeShown ? kSidebarFull : kSidebarRail, "emphasized", true);
     bottom_ = ui_.ease("notice/bottom", notices_.targetBottomMargin(float(wl_.height), noticeTrayHeight()), "emphasized", true);
@@ -507,6 +487,7 @@ void App::paint() {
     if (page_ && page_->id == "bluetooth") bluetoothOverlay();
     if (page_ && page_->id == "keys") keysOverlay();
     ui_.end();
+    wl_.touch(ui_);
     access_->painted(ui_.moving() || plugUiFrame_, now);
     dirty_ = ui_.moving() || benchScroll_ || plugUiFrame_;
     plugUiFrame_ = false;
@@ -529,6 +510,7 @@ void App::paint() {
         }
     }
     syncText(); cursor();
+    nav_->painted();
     if (benchScroll_) benchReport(threadMs() - cpu0, wallMs() - wall0);
 }
 // Another launch of Settings (single_instance.cpp): its page here, this window raised.
@@ -596,6 +578,8 @@ void App::navigate(const std::string &target, bool record) {
     }
     if (page_ && std::string(page_->id) == "display") {
         refreshBrightness(true);
+        refreshPointerPrefs();
+        rotation_ = fetchWmRotation();
         monitors_ = fetchWmMonitors();
         if (!monitors_.empty()) {
             const bool found = std::any_of(monitors_.begin(), monitors_.end(), [&](const MonitorInfo &m) { return m.name == selectedMonitor_; });
@@ -613,12 +597,16 @@ void App::navigate(const std::string &target, bool record) {
         lockQueried_ = false; gdmConfirm_ = false; lockNote_.clear();
         fpQueried_ = false; fpPicking_ = false; fpConfirm_.clear(); fpMsg_.clear(); fpEnrolling_.clear();
     }
-    if (page_->id == "pointer") refreshPointerPrefs();
+    if (page_->id == "pointer" || page_->id == "desktop") refreshPointerPrefs();
     if (page_->id == "keys") refreshShortcuts(), refreshPointerPrefs();
     if (page_->id == "desktop") trayStore_.load();
     if (page_->id == "notifications" && notifyStore_.reloadIfChanged()) dirty_ = true;
     if (page_->id == "assign_workspaces") refreshWorkspaceAssignments();
     if (page_->id == "app_menus") refreshRunningWindows();
+    if (page_->id == "agent") agentShown();
+    if (page_->id == "accessibility") refreshShortcuts(), refreshPointerPrefs(), speechShown();
+    if (page_->id == "speech") speechShown();
+    else agentKey_.clear(monoMs());
     if (page_->id == "sound") refreshSpatial();
     if (page_->id == "signin") signin_ = {}, lockQueried_ = false, gdmConfirm_ = false;
     if (page_->id == "capture") refreshCapture(), captureNote_.clear();
@@ -629,6 +617,7 @@ void App::navigate(const std::string &target, bool record) {
     netCfgPath_.clear(); netCfgDevicePath_.clear(); netCfgError_.clear(); netForgetConfirm_.clear(); netFieldKey_.clear();
     if (focus_ >= 2) focus(0);
     scrollTarget_ = scrollValue_ = maxScroll_ = contentH_ = 0; velocity_ = 0; ui_.snap("scroll", 0);
+    if (nav_) nav_->restart("content");
     if (record) {
         if (!history_.empty()) history_.resize(historyIndex_ + 1);
         if (history_.empty() || history_.back() != target) history_.push_back(target);
@@ -682,6 +671,132 @@ void App::cursor() {
         else if (!ui_.over().empty() && ui_.hovered(ui_.over()) && !ui_.over("scrollbar")) shape = WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_POINTER;
     }
     input_.cursor(shape);
+}
+void App::onMotion(double x, double y, bool fromPointer) {
+    if (fromPointer && Ui::setTouchOnly(false)) dirty_ = true;
+    const double prevPx = px_;
+    px_ = x; py_ = y; dirty_ |= ui_.pointerMove(x, y);
+    if (fromPointer) {
+        const float guardW = std::max(kSidebarRail, sidebarW_);
+        if (sidebarSuppressHover_ && (prevPx >= guardW || px_ >= guardW || py_ < kTitlebarH || py_ >= wl_.height)) sidebarSuppressHover_ = false;
+        const bool hover = !sidebarOpen_ && !sidebarSuppressHover_ && px_ >= 0 && px_ < sidebarW_ && py_ >= kTitlebarH && py_ < wl_.height;
+        if (hover != sidebarHover_) { sidebarHover_ = hover; dirty_ = true; }
+    }
+    const auto e = ui_.drag();
+    std::string tail;
+    if (e.is("scrollbar")) {
+        const float thumb = std::max(32.f, e.h * e.h / std::max(e.h, contentH_));
+        scrollTarget_ = std::clamp((e.y - thumb / 2) / std::max(1.f, e.h - thumb) * maxScroll_, 0.f, maxScroll_);
+        ui_.snap("scroll", scrollTarget_); dirty_ = true; lastScroll_ = monoMs();
+    } else if (term_ && ui_.pressed("term/grid")) {
+        term_->drag(float(x) - termGrid_.x, float(y) - termGrid_.y);
+        dirty_ = true;
+    } else if (activePlugin_ && activePlugin_->handleSliderDrag(e.id, e.ratio())) {
+        pluginDragId_ = e.id;
+        dirty_ = true;
+    } else if (e.under("appear/slider/", &tail)) {
+        appearDragKey_ = tail;
+        updateAppearSliderDraft(tail, kit::sliderValue(e, appearSliderRange(tail)));
+        dirty_ = true;
+    } else if (e.under("cursor/slider/", &tail)) {
+        cursorDragKey_ = tail;
+        updateCursorSliderDraft(tail, kit::sliderValue(e, cursorSliderRange(tail)));
+        dirty_ = true;
+    } else if (e.under("win/slider/", &tail)) {
+        winDragKey_ = tail;
+        updateWinSliderDraft(tail, kit::sliderValue(e, winSliderRange(tail)));
+        pushWindowsToCompositor();
+        dirty_ = true;
+    } else if (e.under("display/slider/", &tail)) {
+        displayDragKey_ = tail;
+        updateDisplaySliderDraft(tail, kit::sliderValue(e, displaySliderRange(tail)));
+        if (tail != "scale" && tail.rfind("bright/", 0) != 0) pushDisplayToCompositor();
+        dirty_ = true;
+    } else if (e.under("desktop/slider/", &tail)) {
+        desktopSlider(tail, e);
+    } else if (plugUi_ && plugUi_->event(e)) {
+    } else if (pkgSlider(e, false)) {
+    } else if (e.under("ptr/slider/", &tail)) {
+        dragPointerSlider(tail, e);
+    } else if (e.under("battery/energy/slider/", &tail) && tail.find("/tick/") == std::string::npos) {
+        dragEnergySlider(tail, e, false);
+    }
+    if (fromPointer) cursor();
+}
+kit::TouchHand::Grab App::touchGrabAt(double x, double y) const {
+    auto &ui = const_cast<kit::Ui &>(ui_);
+    ui.pointerMove(x, y);
+    const bool isTitle = ui.over("titlebar") || ui.over("side/drag");
+    const auto kind = ui.touchGrabAt(x, y, 0);
+    ui.pointerLeave();
+    if (isTitle) return kit::TouchHand::Grab::TitleBar;
+    if (kind == Ui::TouchArea::Sideways) return kit::TouchHand::Grab::Sideways;
+    if (kind == Ui::TouchArea::Any) return kit::TouchHand::Grab::Any;
+    return kit::TouchHand::Grab::No;
+}
+void App::applyTouch(const kit::TouchHand::Out &actions) {
+    for (const auto &a : actions) {
+        switch (a.kind) {
+        case kit::TouchHand::Action::Tap:
+            px_ = a.x; py_ = a.y;
+            ui_.pointerMove(a.x, a.y);
+            onButton(Ui::kLeftButton, true, a.serial);
+            onButton(Ui::kLeftButton, false, a.serial);
+            ui_.pointerLeave();
+            break;
+        case kit::TouchHand::Action::RightClick:
+            px_ = a.x; py_ = a.y;
+            ui_.pointerMove(a.x, a.y);
+            onButton(Ui::kRightButton, true, a.serial);
+            onButton(Ui::kRightButton, false, a.serial);
+            ui_.pointerLeave();
+            break;
+        case kit::TouchHand::Action::DragStart:
+            if (a.titleBar) {
+                touchDragging_ = false;
+                wl_.move(a.serial);
+            } else {
+                touchDragging_ = true;
+                px_ = a.fromX; py_ = a.fromY;
+                ui_.pointerMove(a.fromX, a.fromY);
+                onButton(Ui::kLeftButton, true, a.serial);
+                onMotion(a.x, a.y, false);
+            }
+            break;
+        case kit::TouchHand::Action::DragMove:
+            if (touchDragging_) onMotion(a.x, a.y, false);
+            break;
+        case kit::TouchHand::Action::DragEnd:
+            if (touchDragging_) {
+                touchDragging_ = false;
+                if (a.cancelled) {
+                    ui_.cancelPress();
+                } else {
+                    onMotion(a.x, a.y, false);
+                    onButton(Ui::kLeftButton, false, 0);
+                }
+                ui_.pointerLeave();
+                dirty_ = true;
+            }
+            break;
+        case kit::TouchHand::Action::Scroll:
+            px_ = a.x; py_ = a.y;
+            ui_.pointerMove(a.x, a.y);
+            scroll(a.dy, 0, WL_POINTER_AXIS_SOURCE_FINGER, false);
+            samples_.clear();  // TouchHand drives the fling glide
+            ui_.pointerLeave();
+            break;
+        case kit::TouchHand::Action::ScrollStop:
+            samples_.clear();
+            lastScroll_ = monoMs();
+            dirty_ = true;
+            break;
+        case kit::TouchHand::Action::PinchBegin:
+        case kit::TouchHand::Action::PinchUpdate:
+        case kit::TouchHand::Action::PinchEnd:
+            break;
+        }
+    }
 }
 void App::onButton(uint32_t b, bool down, uint32_t serial) {
     dirty_ = true;
@@ -752,6 +867,7 @@ void App::onButton(uint32_t b, bool down, uint32_t serial) {
         } else if (e.under("desktop/slider/", &tail) && tail.find("/tick/") == std::string::npos) {
             desktopSlider(tail, e);
         } else if (soundSlider(e, false)) {
+        } else if (speechSlider(e, false)) {
         } else pkgSlider(e, false);
     } else {
         std::string tail;
@@ -763,6 +879,8 @@ void App::onButton(uint32_t b, bool down, uint32_t serial) {
         } else if (e.kind == Event::Release && e.under("cursor/slider/", &tail)) {
             commitCursorSlider(tail, kit::sliderValue(e, cursorSliderRange(tail)));
             cursorDragKey_.clear();
+        } else if (e.kind == Event::Release && e.under("win/btn/")) {
+            windowButtonsEvent(e);
         } else if (e.kind == Event::Release && e.under("win/slider/", &tail)) {
             commitWinSlider(tail, kit::sliderValue(e, winSliderRange(tail)));
             winDragKey_.clear();
@@ -780,6 +898,7 @@ void App::onButton(uint32_t b, bool down, uint32_t serial) {
         } else if (e.kind == Event::Release && e.under("desktop/slider/", &tail)) {
             desktopDragKey_.clear();
         } else if (e.kind == Event::Release && soundSlider(e, true)) {
+        } else if (e.kind == Event::Release && speechSlider(e, true)) {
         } else if (e.kind == Event::Release && pkgSlider(e, true)) {
         } else {
             soundDragId_.clear();
@@ -1006,6 +1125,7 @@ void App::event(const Event &e) {
         }
     } else if (e.under("timer/", &tail)) {
         openTimerEditor(tail);
+    } else if (styleEvent(e)) {
     } else if (lockEvent(e)) {
     } else if (cursorEvent(e)) {
     } else if (languageEvent(e)) {
@@ -1032,15 +1152,21 @@ void App::event(const Event &e) {
     } else if (e.under("appear/seed/", &tail)) {
         appearCfg_.seedFromWallpaper = false;
         appearCfg_.seedColor = tail;
+        appearCfg_.colorOverridesLight.clear();
+        appearCfg_.colorOverridesDark.clear();
         syncAppearanceHsv();
         saveAppearanceNow();
     } else if (e.under("appear/variant/", &tail)) {
         appearCfg_.paletteVariant = std::clamp(std::atoi(tail.c_str()), 0, 4);
+        appearCfg_.colorOverridesLight.clear();
+        appearCfg_.colorOverridesDark.clear();
         syncAppearanceHsv();
         saveAppearanceNow();
     } else if (e.is("appear/seedWall")) {
         if (!appearCfg_.wallpaperSeedColor.empty()) {
             appearCfg_.seedFromWallpaper = !appearCfg_.seedFromWallpaper;
+            appearCfg_.colorOverridesLight.clear();
+            appearCfg_.colorOverridesDark.clear();
             syncAppearanceHsv();
             saveAppearanceNow();
         }
@@ -1152,6 +1278,7 @@ void App::event(const Event &e) {
                 dirty_ = true;
             }
         } catch (...) {}
+    } else if (windowButtonsEvent(e)) {
     } else if (e.under("win/slider/", &tail)) {
         if (const size_t tk = tail.find("/tick/"); tk != std::string::npos) {
             char *end = nullptr;
@@ -1268,6 +1395,7 @@ void App::event(const Event &e) {
             saveDisplayNow();
             pushDisplayToCompositor();
         }
+    } else if (rotationEvent(e.id)) {
     } else if (e.is("display/adaptiveBrightness") || e.is("display/adaptiveBrightness/sw")) {
         if (adaptiveBrightness_ >= 0 && sendWmAdaptiveBrightness(adaptiveBrightness_ == 0)) adaptiveBrightness_ = adaptiveBrightness_ == 0 ? 1 : 0;
         refreshBrightness(false);
@@ -1299,6 +1427,43 @@ void App::event(const Event &e) {
         }
     } else if (e.under("display/monitor/", &tail)) {
         selectedMonitor_ = tail;
+    } else if (e.under("display/virtualPreset/", &tail)) {
+        virtualPreset_ = tail;
+    } else if (e.under("display/virtualHz/", &tail)) {
+        const int hz = std::atoi(tail.c_str());
+        if (hz >= 1000 && hz <= 240000) virtualRefreshMhz_ = hz;
+    } else if (e.is("display/addVirtual")) {
+        int vw = 1920, vh = 1080;
+        std::sscanf(virtualPreset_.c_str(), "%dx%d", &vw, &vh);
+        std::vector<std::string> before;
+        for (const auto &m : monitors_) before.push_back(m.name);
+        std::string err;
+        if (sendWmCreateVirtualOutput(vw, vh, virtualRefreshMhz_, 0.f, {}, &err)) {
+            monitors_ = fetchWmMonitors();
+            std::string added;
+            for (const auto &m : monitors_) {
+                if (std::find(before.begin(), before.end(), m.name) == before.end()) {
+                    added = m.name;
+                    break;
+                }
+            }
+            if (!added.empty()) selectedMonitor_ = added;
+            notify({Notice::Info, added.empty() ? "Added virtual screen." : ("Added virtual screen " + added + ".")});
+        } else {
+            monitors_ = fetchWmMonitors();
+            notify({Notice::Error, err.empty() ? "Could not create virtual screen." : err});
+        }
+    } else if (e.under("display/removeVirtual/", &tail)) {
+        std::string err;
+        if (sendWmRemoveVirtualOutput(tail, &err)) {
+            monitors_ = fetchWmMonitors();
+            const bool stillThere = std::any_of(monitors_.begin(), monitors_.end(), [&](const MonitorInfo &m) { return m.name == selectedMonitor_; });
+            if (!stillThere) selectedMonitor_ = monitors_.empty() ? std::string() : monitors_.front().name;
+            notify({Notice::Info, "Removed virtual screen " + tail + "."});
+        } else {
+            monitors_ = fetchWmMonitors();
+            notify({Notice::Error, err.empty() ? ("Could not remove virtual screen " + tail + ".") : err});
+        }
     } else if (e.is("display/makeMain")) {
         if (!selectedMonitor_.empty() && sendWmMonitorPrimary(selectedMonitor_)) monitors_ = fetchWmMonitors();
     } else if (e.under("display/maxWindows/", &tail)) {
@@ -1307,6 +1472,16 @@ void App::event(const Event &e) {
         if (!selectedMonitor_.empty() && sendWmMonitorWorkspace(selectedMonitor_, std::atoi(tail.c_str()))) monitors_ = fetchWmMonitors();
     } else if (e.under("display/orient/", &tail)) {
         if (!selectedMonitor_.empty() && sendWmMonitorTransform(selectedMonitor_, tail)) {
+            monitors_ = fetchWmMonitors();
+        }
+    } else if (e.under("display/vrr/", &tail)) {
+        if (const MonitorInfo *m = activeMonitor()) {
+            sendWmMonitorVrr(m->name, tail);
+            monitors_ = fetchWmMonitors();
+        }
+    } else if (e.under("display/tearing/", &tail)) {
+        if (const MonitorInfo *m = activeMonitor()) {
+            sendWmMonitorTearing(m->name, tail);
             monitors_ = fetchWmMonitors();
         }
     } else if (e.under("display/res/", &tail)) {
@@ -1346,6 +1521,9 @@ void App::event(const Event &e) {
         }
     } else if (soundEvent(e)) {
     } else if (appMenusEvent(e)) {
+    } else if (speechEvent(e)) {
+    } else if (accessibilityEvent(e)) {
+    } else if (agentEvent(e)) {
     } else if (signinEvent(e)) {
     } else if (assignWorkspacesEvent(e)) {
     }
@@ -1353,6 +1531,7 @@ void App::event(const Event &e) {
 }
 void App::focus(int value) {
     if (focus_ != value) preedit_.clear();
+    if (value && nav_) nav_->typing();
     focus_ = value; timer(caretFd_, focus_ ? 500 : 0, bool(focus_)); syncText(); dirty_ = true;
 }
 kit::LineEdit &App::editFor(int f) {
@@ -1375,12 +1554,19 @@ kit::LineEdit &App::editFor(int f) {
     case 17: return stSearch_;
     case 18: return cleanupCmdEdit_;
     case 19: return snEdit_;
+    case 20: return agentUrl_;
+    case 21: return agentModel_;
+    case 22: return agentKey_;
+    case 26: return agentName_;
+    case 23: return speechEngine_;
+    case 24: return speechModel_;
+    case 25: return speechLanguage_;
     default: return query_;
     }
 }
 void App::syncText() {
     auto &e = editFor(focus_);
-    const kit::Box field = focus_ == 3 ? appIdBox_ : focus_ == 4 ? imeSearchBox_ : focus_ == 6 ? keyCmdBox_ : focus_ == 7 ? calendarNameBox_ : focus_ == 8 ? calendarUrlBox_ : focus_ == 9 ? lockPinBox_ : focus_ == 10 ? lockPwBox_ : focus_ == 11 ? pkgEditBox_ : focus_ == 12 ? wsAssignAppBox_ : focus_ == 13 ? wsAssignTitleBox_ : focus_ == 14 ? captureBox_ : focus_ == 15 ? tzSearchBox_ : focus_ == 16 ? netFieldBoxes_[netFieldKey_] : focus_ == 17 ? stSearchBox_ : focus_ == 18 ? cleanupCmdBox_ : focus_ == 19 ? snEditBox_ : imeAddBox_;
+    const kit::Box field = focus_ == 3 ? appIdBox_ : focus_ == 4 ? imeSearchBox_ : focus_ == 6 ? keyCmdBox_ : focus_ == 7 ? calendarNameBox_ : focus_ == 8 ? calendarUrlBox_ : focus_ == 9 ? lockPinBox_ : focus_ == 10 ? lockPwBox_ : focus_ == 11 ? pkgEditBox_ : focus_ == 12 ? wsAssignAppBox_ : focus_ == 13 ? wsAssignTitleBox_ : focus_ == 14 ? captureBox_ : focus_ == 15 ? tzSearchBox_ : focus_ == 16 ? netFieldBoxes_[netFieldKey_] : focus_ == 17 ? stSearchBox_ : focus_ == 18 ? cleanupCmdBox_ : focus_ == 19 ? snEditBox_ : focus_ == 20 ? agentUrlBox_ : focus_ == 21 ? agentModelBox_ : focus_ == 22 ? agentKeyBox_ : focus_ == 26 ? agentNameBox_ : focus_ == 23 ? speechEngineBox_ : focus_ == 24 ? speechModelBox_ : focus_ == 25 ? speechLanguageBox_ : imeAddBox_;
     const int ax = focus_ == 2 ? int(passwordBox_.x + 12) : focus_ >= 9 ? int(field.x + 12) : focus_ >= 3 ? int(field.x + 40) : 52;
     const int ay = focus_ == 2 ? int(passwordBox_.y + 4) : focus_ >= 3 ? int(field.y + 4) : 80;
     if (focus_ == 11) pkgTextCommit();  // a plugin's text setting is stored as it is typed
@@ -1389,9 +1575,11 @@ void App::syncText() {
         input_.textFocus(true, false, ts.surrounding, ts.cursor, int(ts.caret.x), int(ts.caret.y));
         return;
     }
-    input_.textFocus(focus_ != 0, focus_ == 2, focus_ == 2 ? "" : e.text, focus_ == 2 ? 0 : e.cursor, ax, ay);
+    const bool secret = focus_ == 2 || focus_ == 9 || focus_ == 10 || focus_ == 22;  // no input method is told these
+    input_.textFocus(focus_ != 0, secret, secret ? "" : e.text, secret ? 0 : e.cursor, ax, ay);
 }
 void App::key(uint32_t sym, uint32_t mods, const std::string &utf8) {
+    if (nav_->key(sym, mods, utf8)) return;
     if (termKey(sym, mods, utf8)) return;
     if (!focus_ && plugUi_ && plugUi_->typing()) {
         if (!plugUi_->key(sym, mods, utf8) && sym == XKB_KEY_Escape) plugUi_->stopTyping();
@@ -1425,6 +1613,8 @@ void App::key(uint32_t sym, uint32_t mods, const std::string &utf8) {
         else if (focus_ == 14) { captureEdit_.clear(monoMs()); focus(0); }
         else if (focus_ == 19) netEdit("", "");
         else if (focus_ == 15) { tzSearch_.clear(monoMs()); focus(0); }
+        else if (focus_ >= 23 && focus_ <= 25) focus(0);
+        else if ((focus_ >= 20 && focus_ <= 22) || focus_ == 26) { if (focus_ == 22) agentKey_.clear(monoMs()); focus(0); }
         else if (focus_ == 16) { netFieldCommit(); focus(0); }
         else if (focus_ == 17) { stSearch_.clear(monoMs()); focus(0); }
         else if (focus_ == 18) { settingsd_.cleanupDo("agent " + settingsd_.cleanup().selectedAgent + " " + cleanupCmdEdit_.text, "Disk cleanup"); focus(0); }
@@ -1437,6 +1627,10 @@ void App::key(uint32_t sym, uint32_t mods, const std::string &utf8) {
         scrollTarget_ = std::clamp(scrollTarget_ + (sym == XKB_KEY_Page_Down ? page : -page), 0.f, maxScroll_);
         velocity_ = 0; lastScroll_ = monoMs(); dirty_ = true; return;
     }
+    if (!focus_ && (sym == XKB_KEY_Up || sym == XKB_KEY_Down)) {  // no control is left that way (nav_)
+        scrollTarget_ = std::clamp(scrollTarget_ + (sym == XKB_KEY_Down ? 80.f : -80.f), 0.f, maxScroll_);
+        velocity_ = 0; lastScroll_ = monoMs(); dirty_ = true; return;
+    }
     if (focus_ == 1 && (sym == XKB_KEY_Up || sym == XKB_KEY_Down)) {
         const auto results = filter(query_.text);
         if (!results.empty()) searchIndex_ = std::clamp(searchIndex_ + (sym == XKB_KEY_Down ? 1 : -1), 0, int(results.size()) - 1);
@@ -1445,7 +1639,7 @@ void App::key(uint32_t sym, uint32_t mods, const std::string &utf8) {
     if (sym == XKB_KEY_Return || sym == XKB_KEY_KP_Enter) {
         if (!forgetPath_.empty()) { event({Event::Click, "bt/forget/confirm"}); return; }
         if (status_.bluetooth.pairingRequest.active) {
-            if (focus_ == 2) event({Event::Click, "bt/dialog/pair/ok"});
+            if (focus_ == 2 || pairingTypes()) event({Event::Click, "bt/dialog/pair/ok"});
             else event({Event::Click, "bt/dialog/pair/confirm"});
             return;
         }
@@ -1459,12 +1653,18 @@ void App::key(uint32_t sym, uint32_t mods, const std::string &utf8) {
         else if (focus_ == 12 || focus_ == 13) event({Event::Click, "assign/add"});
         else if (focus_ == 14) event({Event::Click, "capture/add"});
         else if (focus_ == 19) netEditSave();
+        else if ((focus_ >= 20 && focus_ <= 22) || focus_ == 26) event({Event::Click, "agent/save"});
+        else if (focus_ >= 23 && focus_ <= 25) event({Event::Click, "speech/save"});
         else if (focus_ == 16) event({Event::Click, "net/cfg/save"});
         else if (focus_ == 4) {}
         else { const auto results = filter(query_.text); if (!results.empty()) { const auto *p = results[size_t(std::clamp(searchIndex_, 0, int(results.size()) - 1))]; const auto s = sectionFor(*p, query_.text); navigate(p->id + (s.empty() ? "" : "#" + s)); } }
         return;
     }
-    if (!focus_ && !(mods & (MS_MOD_CTRL | MS_MOD_ALT | MS_MOD_LOGO)) && !utf8.empty() && static_cast<unsigned char>(utf8[0]) >= 32) focus(1);
+    if (!focus_ && !(mods & (MS_MOD_CTRL | MS_MOD_ALT | MS_MOD_LOGO)) && !utf8.empty() && static_cast<unsigned char>(utf8[0]) >= 32) {
+        const bool dialog = !navRules().scope.empty();
+        if (!dialog) focus(1);
+        else if (pairingTypes()) focus(2);  // never to the search behind it
+    }
     if (!focus_) return;
     auto &e = editFor(focus_);
     const auto old = e.text;

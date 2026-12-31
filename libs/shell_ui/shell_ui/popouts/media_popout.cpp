@@ -4,6 +4,7 @@
 #include "ui/draw_util.hpp"
 #include "ui/kit/controls.hpp"
 #include "ui/kit/paint.hpp"
+#include "ui/kit/state_glyph.hpp"
 #include "ui/skia_gpu.hpp"
 
 #include "include/core/SkCanvas.h"
@@ -552,17 +553,21 @@ void MediaPopout::drawCard(int index, float x, float y, float w) {
                                                                              : clamp01(float(positionOf(p, now) / p.lengthSec));
             text(ui_, clockSpan(shown * p.lengthSec), rowB.x, midBaseline(ui_, timeF, rowB.y, rowB.h), timeF, P.colorOnSurfaceVariant);
         }
-        IconButtonSpec nav;
-        nav.size = 32;
-        nav.iconSize = 22;
-        nav.zoomHover = true;
-        nav.iconColor = P.colorOnSurface;
-        nav.icon = "skip_previous";
-        nav.enabled = p.canPrevious;
-        iconButton(ui_, k + "prev", prevX, rowB.cy() - 16, nav);
-        nav.icon = "skip_next";
-        nav.enabled = p.canNext;
-        iconButton(ui_, k + "next", nextX, rowB.cy() - 16, nav);
+        Layer navLayer;
+        navLayer.zoomHover = true;
+        navLayer.enabled = p.canPrevious;
+        navLayer.flags = p.canPrevious ? kClick : 0;
+        const Box prevBox{prevX, rowB.cy() - 16, 32, 32};
+        stateLayer(ui_, k + "prev", prevBox, 16, P.colorOnSurface, navLayer);
+        drawStateGlyph(ui_, k + "prev", prevBox.inset(5),
+                       {StateGlyph::Previous, 0, positionOf(p, now) > 3.0 ? "restart" : "", false, 0},
+                       P.surfaceContainerLow, p.canPrevious ? 1.f : 0.38f);
+        navLayer.enabled = p.canNext;
+        navLayer.flags = p.canNext ? kClick : 0;
+        const Box nextBox{nextX, rowB.cy() - 16, 32, 32};
+        stateLayer(ui_, k + "next", nextBox, 16, P.colorOnSurface, navLayer);
+        drawStateGlyph(ui_, k + "next", nextBox.inset(5), {StateGlyph::Next, 0, "", false, 0},
+                       P.surfaceContainerLow, p.canNext ? 1.f : 0.38f);
         // What plays next (the player's TrackList): a click plays it.
         if (!p.upNext.empty()) {
             const float uy = y + kFullH;

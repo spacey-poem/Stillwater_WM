@@ -551,6 +551,9 @@ void Interface::overviewRing() {
 // row, up and down for a column) and settles when they lift. Over the dock
 // in the overview it's the dock's.
 bool Interface::onAxis(double dx, double dy, int32_t v120x, int32_t v120y, uint32_t source) {
+#ifdef MYSHELL_HAVE_SKIA
+    if (osk_.scroll(pointerX_, pointerY_, dy != 0 ? dy : (v120y ? -double(v120y) * 0.4 : 0.0))) return true;
+#endif
     if (overlayAxis(dy, v120y, source)) return true;
     if (shotAxis(dx, dy, v120x, v120y, source)) return true;
     if (notifyAxis(dy, v120y, source)) return true;

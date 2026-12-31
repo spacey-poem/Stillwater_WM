@@ -12,6 +12,7 @@
 #include "util/json.hpp"
 
 #include <algorithm>
+#include <cstdlib>
 #include <ctime>
 #include <filesystem>
 #include <fstream>
@@ -73,7 +74,8 @@ void Interface::onSocketOpen(ms_handle listener, ms_handle conn, uint32_t pid, s
     c.peerPid = tag.empty() ? pid : 0;
     c.uid = host.pidUid(pid);
     // After a reload the tag carries the HELLO, the media key claim and
-    // the capabilities ("<role, - before HELLO> <pid> [media] [input] [exe|argv <path>]").
+    // the capabilities ("<role, - before HELLO> <pid> [uid:N] [media] [input] [exe|argv <path>]").
+    // (The account too: who connected may be gone by now, as the lock's parent is, and then nobody can say whose it was.)
     if (!tag.empty()) {
         std::istringstream t{std::string(tag)};
         std::string word;
@@ -85,7 +87,8 @@ void Interface::onSocketOpen(ms_handle listener, ms_handle conn, uint32_t pid, s
                 std::getline(t >> std::ws, c.exe);
                 break;
             }
-            if (word == "media") mediaKeyOwner_ = conn;
+            if (word.rfind("uid:", 0) == 0) c.uid = uint32_t(std::strtoul(word.c_str() + 4, nullptr, 10));
+            else if (word == "media") mediaKeyOwner_ = conn;
             else if (word == "input") c.compositorInput = true;
         }
     }
@@ -96,13 +99,15 @@ void Interface::onSocketOpen(ms_handle listener, ms_handle conn, uint32_t pid, s
     if (c.role == "agent") agentHello(conn, true);  // replayed after a reload
     if (c.role == "lock") awaySync();
     if (c.role == "spatial") spatial_.hello(conn, c.exe, c.exeVerified);
+    speech_.hello(conn, c.role, c.exe, c.exeVerified);
     // What it was allowed went with the old version: its sessions end, and ask again.
     if (c.role == "remote" && !tag.empty()) reply(conn, "EVENT:REMOTE_ENDED 0");
+    if (c.role == "web-agent" && !tag.empty()) reply(conn, "EVENT:WEB_AGENT_ENDED reload");
 }
 
 void Interface::tagClient(ms_handle conn) {
     const Client &c = clients_[conn];
-    host.setSocketTag(conn, (c.role.empty() ? std::string("-") : c.role) + " " + std::to_string(c.pid) + (conn == mediaKeyOwner_ ? " media" : "") +
+    host.setSocketTag(conn, (c.role.empty() ? std::string("-") : c.role) + " " + std::to_string(c.pid) + " uid:" + std::to_string(c.uid) + (conn == mediaKeyOwner_ ? " media" : "") +
                                 (c.compositorInput ? " input" : "") + (c.exe.empty() ? std::string() : (c.exeVerified ? " exe " : " argv ") + c.exe));
 }
 
@@ -117,6 +122,7 @@ void Interface::onSocketClosed(ms_handle conn) {
         return;
     }
     spatial_.closed(conn);
+    speech_.closed(conn);
     agentGone(conn);  // an account's agent: its mirror goes with it
     internalMenuClientGone(conn);
     const bool tookInput = clients_.count(conn) && (clients_[conn].compositorInput || clients_[conn].role == "shell");
@@ -126,6 +132,7 @@ void Interface::onSocketClosed(ms_handle conn) {
     overlayClientGone(conn);  // its overlays close with it
     castConnClosed(conn);     // a share picker it asked for goes too
     remoteEndAll(conn);       // and the remote desktop sessions it ran
+    if (webAgent_ && webAgentConn() == conn) webAgentEnd("", true);
     if (tookInput) skiaBarSync();  // the bar takes the pointer back (no shell: it is the bar)
     if (lumWatchers_.erase(conn)) updateLuminanceWatch();
     if (conn == mediaKeyOwner_) mediaKeyOwner_ = 0;
@@ -177,12 +184,16 @@ void Interface::onSocketLine(ms_handle conn, std::string_view line) {
     if (agentCommand(conn, cmd, args)) return;
     if (internalMenuCommand(conn, cmd, args)) return;
     if (spatial_.said(conn, cmd, args)) return;
+    if (speech_.said(conn, cmd, args)) return;
     if (remoteCommand(conn, cmd, args)) return;  // glue/remote_desktop_glue.cpp (it checks onScreen itself)
+    if (webAgentCommand(conn, cmd, args)) return;  // glue/web_agent_glue.cpp (likewise)
     // The lock belongs to the compositor's account, whoever is on screen behind it.
     const bool lockControl = lockClient(conn) &&
-                             (cmd == "POWER" || cmd == "SCREEN_OFF" || cmd == "SCREEN_ON" || cmd == "GET_LOCK_MEDIA" || cmd == "LOCK_MEDIA" || cmd == "LOCK_APPS");
+                             (cmd == "POWER" || cmd == "SCREEN_OFF" || cmd == "SCREEN_ON" || cmd == "GET_LOCK_MEDIA" || cmd == "LOCK_MEDIA" || cmd == "LOCK_APPS" ||
+                              cmd == "LOCK_SAYS" || cmd == "LOCK_READER");
     if (!onScreen(conn) && cmd != "HELLO" && cmd != "PONG" && cmd != "LOCK" && cmd != "LIST_USERS" && cmd != "SWITCH_READY" && !lockControl) return;
     handleCommand(conn, cmd, args);
+    if (cmd.rfind("GET_", 0) != 0 && cmd != "PONG") houseSoon(1000);  // a setting the looks go by, perhaps
 }
 
 // Three layouts on the core: the islands ("sidebar"), the compact top bar
@@ -266,8 +277,10 @@ void Interface::handleCommand(ms_handle conn, const std::string &cmd, std::istri
         if (role == "shell") skiaBarSync();  // the bar leaves the pointer to it until SHELL_CAPS says otherwise
         if (role == "agent") agentHello(conn, false);
         if (role == "spatial") spatial_.hello(conn, c.exe, c.exeVerified);
+        speech_.hello(conn, role, c.exe, c.exeVerified);
         if (role == "lock") {
             if (!deskShown_) reply(conn, "EVENT:ON_SCREEN 0");
+            if (speech_.reader()) reply(conn, "EVENT:READER on");
             awaySync();
         }
         // The lock this plugin started (its exec'd pid connected): its account tiles may switch.
@@ -383,7 +396,7 @@ void Interface::handleCommand(ms_handle conn, const std::string &cmd, std::istri
         uint32_t ws = 0;
         // Never workspace 0, the home workspace (the original's
         // moveWindowToWorkspace).
-        if (args >> ws && ws >= 1) host.moveToWorkspace(w, ws);
+        if (args >> ws && ws >= 1 && !agentBars(w, ws)) host.moveToWorkspace(w, ws);
     } else if (cmd == "SHOW_FIXED_WORKSPACE") {
         // SHOW_FIXED_WORKSPACE <1-10>: Super+N (roles/fixed_workspaces.cpp).
         uint32_t n = 0;
@@ -466,10 +479,33 @@ void Interface::handleCommand(ms_handle conn, const std::string &cmd, std::istri
         }
         reply(conn, s);
     } else if (cmd == "SET_MONITOR_MODE" || cmd == "SET_MONITOR_TRANSFORM" || cmd == "SET_MONITOR_SCALE" || cmd == "SET_MONITOR_COLOR" ||
-               cmd == "SET_MONITOR_POSITION" || cmd == "SET_MONITOR_PRIMARY" || cmd == "SET_MONITOR_MAX_WINDOWS") {
+               cmd == "SET_MONITOR_POSITION" || cmd == "SET_MONITOR_PRIMARY" || cmd == "SET_MONITOR_MAX_WINDOWS" ||
+               cmd == "SET_MONITOR_VRR" || cmd == "SET_MONITOR_TEARING" || cmd == "CREATE_VIRTUAL_OUTPUT" ||
+               cmd == "REMOVE_VIRTUAL_OUTPUT") {
         std::ostringstream j;
         bool ok = false;
-        if (cmd == "SET_MONITOR_MODE") {
+        if (cmd == "CREATE_VIRTUAL_OUTPUT") {
+            // CREATE_VIRTUAL_OUTPUT <width> <height> [refresh_mhz] [scale] [name]
+            int w = 0, h = 0, refresh = 0;
+            double scale = 0.0;
+            std::string name;
+            if (args >> w >> h) {
+                if (args >> refresh) {
+                    if (args >> scale) args >> name;
+                }
+                j << R"({"type":"create_virtual_output","width":)" << w << R"(,"height":)" << h << R"(,"refresh_mhz":)" << refresh;
+                if (scale > 0.0) j << R"(,"scale":)" << scale;
+                if (!name.empty()) j << R"(,"name":)" << stillwater::json::quote(name);
+                j << "}";
+                ok = true;
+            }
+        } else if (cmd == "REMOVE_VIRTUAL_OUTPUT") {
+            std::string name;
+            if (args >> name) {
+                j << R"({"type":"remove_virtual_output","name":)" << stillwater::json::quote(name) << "}";
+                ok = true;
+            }
+        } else if (cmd == "SET_MONITOR_MODE") {
             std::string name;
             int w = 0, h = 0, refresh = 0;
             if (args >> name >> w >> h) {
@@ -484,6 +520,7 @@ void Interface::handleCommand(ms_handle conn, const std::string &cmd, std::istri
                 j << R"({"type":"set_monitor_transform","name":)" << stillwater::json::quote(name)
                   << R"(,"transform":)" << stillwater::json::quote(transform) << "}";
                 ok = true;
+                rotationSaid(name);
             }
         } else if (cmd == "SET_MONITOR_SCALE") {
             std::string name;
@@ -514,6 +551,13 @@ void Interface::handleCommand(ms_handle conn, const std::string &cmd, std::istri
             if (args >> name >> n) {
                 j << R"({"type":"set_monitor_max_windows","name":)" << stillwater::json::quote(name) << R"(,"max_windows":)" << std::clamp(n, 0, 16)
                   << "}";
+                ok = true;
+            }
+        } else if (cmd == "SET_MONITOR_VRR" || cmd == "SET_MONITOR_TEARING") {
+            // Variable refresh: off | games | always; tearing: never | asked | games (the core's vrr.rs, tear.rs).
+            std::string name, mode;
+            if (args >> name >> mode) {
+                j << (cmd == "SET_MONITOR_VRR" ? R"({"type":"set_monitor_vrr","name":)" : R"({"type":"set_monitor_tearing","name":)") << stillwater::json::quote(name) << R"(,"mode":)" << stillwater::json::quote(mode) << "}";
                 ok = true;
             }
         } else if (cmd == "SET_MONITOR_COLOR") {
@@ -622,7 +666,10 @@ void Interface::handleCommand(ms_handle conn, const std::string &cmd, std::istri
         // <id> [right|left]; "builtin": the built-in as it was before a plugin's
         std::string id, edge;
         args >> id >> edge;
-        if (setBarStyle(id, edge)) pendingBarStyle_.clear();
+        if (const std::string was = barStyleId(); setBarStyle(id, edge)) {
+            pendingBarStyle_.clear();
+            if (id != was && onScreen(conn)) packageStyleForBar(id);
+        }
         else if (id.rfind("ext-", 0) == 0) {
             // A package just installed and not loaded yet: its style when it comes.
             pendingBarStyle_ = id;
@@ -752,10 +799,13 @@ void Interface::handleCommand(ms_handle conn, const std::string &cmd, std::istri
     } else if (cmd == "SET_INPUT") {
         std::string key, value;
         if (args >> key >> value && settings_.input.count(key)) {
-            settings_.input[key] = value;
+            const std::string was = std::exchange(settings_.input[key], value);
             saveInput();
             pushInput();
             if (key == "float_containers") skiaBarSync();
+            if (key == "floating_windows" && was != value) freeModeChanged();
+            if (key == "floating_windows" || key == "floating_start" || key.rfind("osk_", 0) == 0) skiaBarSync();
+            if (key.rfind("rotate_", 0) == 0) rotationSync();
             if (key == "game_workspace") {
                 gameWhy_ = "\x01";  // game mode looked at again
                 if (const Window *f = world.focused()) gameKeysCheck(MS_CHANGED, *f);
@@ -774,6 +824,10 @@ void Interface::handleCommand(ms_handle conn, const std::string &cmd, std::istri
         std::string rest;
         std::getline(args >> std::ws, rest);
         if (lockClient(conn)) lockControlCommand(conn, cmd, rest);
+    } else if (cmd == "LOCK_SAYS" || cmd == "LOCK_READER") {
+        std::string rest;
+        std::getline(args >> std::ws, rest);
+        lockSpeech(conn, cmd, rest);
     } else if (cmd == "GET_AUTOLOGIN" || cmd == "SET_AUTOLOGIN" || cmd == "RETURN_TO_GDM" || cmd == "POWER") {
         std::string rest;
         std::getline(args >> std::ws, rest);
@@ -847,6 +901,9 @@ void Interface::handleCommand(ms_handle conn, const std::string &cmd, std::istri
     } else if (cmd == "SCROLL") {
         double px = 0;
         if (args >> px) scrollBy(px);
+
+    } else if (cmd == "GET_ROTATION" || cmd == "ROTATION_UPRIGHT") {
+        rotationCommand(conn, cmd);
 
     // ---- every monitor's brightness (glue/brightness_glue.cpp) ----
     } else if (cmd == "GET_BRIGHTNESS") {
@@ -967,6 +1024,10 @@ void Interface::handleCommand(ms_handle conn, const std::string &cmd, std::istri
         overlayCommand(conn, cmd, args);  // ui/overlay_glue.cpp
     } else if (cmd == "GET_CAPTURE" || cmd == "SET_CAPTURE_APPS" || cmd == "STOP_SHARING") {
         captureCommand(conn, cmd, args);  // glue/cast_pick_glue.cpp
+    } else if (cmd == "STYLE_ASK") {
+        std::string id;
+        args >> id;
+        packageStyleAsk(conn, id);  // glue/package_style_glue.cpp
     } else if (cmd == "CAST_PICK") {
         std::string rest;
         std::getline(args, rest);

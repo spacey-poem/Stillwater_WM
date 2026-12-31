@@ -57,6 +57,7 @@ Display::Display() {
             else BIND(decorations, zxdg_decoration_manager_v1, 1);
             else BIND(texts, zwp_text_input_manager_v3, 1);
             else BIND(idle, zwp_idle_inhibit_manager_v1, 1);
+            else if (stillwater::ui::kit::TouchAreas::bind(d.touch, r, name, iface)) {}
             else if (!std::strcmp(iface, "ext_background_effect_manager_v1") && !d.effects) {
                 d.effects = static_cast<ext_background_effect_manager_v1 *>(
                     wl_registry_bind(r, name, &ext_background_effect_manager_v1_interface, 1));
@@ -212,6 +213,54 @@ void Display::capabilities(uint32_t caps) {
         pointer_ = nullptr;
         if (pointerWin_ && leave) leave(pointerWin_);
         pointerWin_ = nullptr;
+    }
+    if (wantTouch_ && (caps & WL_SEAT_CAPABILITY_TOUCH) && !touch_) {
+        touch_ = wl_seat_get_touch(seat);
+        static const wl_touch_listener touchListener = {
+            [](void *p, wl_touch *, uint32_t serial, uint32_t, wl_surface *s, int32_t id, wl_fixed_t x, wl_fixed_t y) {
+                auto &d = *static_cast<Display *>(p);
+                Window *w = d.find(s);
+                if (!w) return;
+                d.touchWins_[id] = w;
+                if (d.touchDown) d.touchDown(w, id, wl_fixed_to_double(x), wl_fixed_to_double(y), serial);
+            },
+            [](void *p, wl_touch *, uint32_t, uint32_t, int32_t id) {
+                auto &d = *static_cast<Display *>(p);
+                auto it = d.touchWins_.find(id);
+                if (it == d.touchWins_.end()) return;
+                Window *w = it->second;
+                d.touchWins_.erase(it);
+                if (d.touchUp) d.touchUp(w, id);
+            },
+            [](void *p, wl_touch *, uint32_t, int32_t id, wl_fixed_t x, wl_fixed_t y) {
+                auto &d = *static_cast<Display *>(p);
+                auto it = d.touchWins_.find(id);
+                if (it == d.touchWins_.end()) return;
+                if (d.touchMotion) d.touchMotion(it->second, id, wl_fixed_to_double(x), wl_fixed_to_double(y));
+            },
+            [](void *, wl_touch *) {},
+            [](void *p, wl_touch *) {
+                auto &d = *static_cast<Display *>(p);
+                std::vector<Window *> wins;
+                for (auto &[_, w] : d.touchWins_)
+                    if (std::find(wins.begin(), wins.end(), w) == wins.end()) wins.push_back(w);
+                d.touchWins_.clear();
+                if (d.touchCancel)
+                    for (Window *w : wins) d.touchCancel(w);
+            },
+            [](void *, wl_touch *, int32_t, wl_fixed_t, wl_fixed_t) {},
+            [](void *, wl_touch *, int32_t, wl_fixed_t) {},
+        };
+        wl_touch_add_listener(touch_, &touchListener, this);
+    } else if (!(caps & WL_SEAT_CAPABILITY_TOUCH) && touch_) {
+        wl_touch_release(touch_);
+        touch_ = nullptr;
+        std::vector<Window *> wins;
+        for (auto &[_, w] : touchWins_)
+            if (std::find(wins.begin(), wins.end(), w) == wins.end()) wins.push_back(w);
+        touchWins_.clear();
+        if (touchCancel)
+            for (Window *w : wins) touchCancel(w);
     }
     if ((caps & WL_SEAT_CAPABILITY_KEYBOARD) && !keyboard_) {
         keyboard_ = wl_seat_get_keyboard(seat);
@@ -384,6 +433,11 @@ stillwater::ui::Gpu &Display::gpu() {
     return *gpu_;
 }
 
+void Display::enableTouch() {
+    wantTouch_ = true;
+    if (seat) capabilities(seatCaps_);
+}
+
 void Display::setUiFamily(const std::string &family) {
     family_ = family;
     if (gpu_) gpu_->setUiFamily(family);
@@ -401,8 +455,10 @@ Display::~Display() {
     if (text_) zwp_text_input_v3_destroy(text_);
     if (texts) zwp_text_input_manager_v3_destroy(texts);
     if (effects) ext_background_effect_manager_v1_destroy(effects);
+    if (touch) stillwater_touch_v1_destroy(touch);
     if (idle) zwp_idle_inhibit_manager_v1_destroy(idle);
     if (pointer_) wl_pointer_destroy(pointer_);
+    if (touch_) wl_touch_release(touch_);
     if (keyboard_) wl_keyboard_destroy(keyboard_);
     if (compose_) xkb_compose_state_unref(compose_);
     if (composeTable_) xkb_compose_table_unref(composeTable_);
@@ -547,6 +603,19 @@ SkCanvas *Window::record() {
     return c;
 }
 
+// The callback of the next commit: ready() says no until it has come.
+void Window::askFrame() {
+    framePending = true;
+    frame_ = wl_surface_frame(surface);
+    static const wl_callback_listener listener = {[](void *p, wl_callback *cb, uint32_t) {
+        auto &w = *static_cast<Window *>(p);
+        wl_callback_destroy(cb);
+        w.frame_ = nullptr;
+        w.framePending = false;
+    }};
+    wl_callback_add_listener(frame_, &listener, this);
+}
+
 bool Window::present(const std::function<void(SkSurface *)> &onSurface) {
     using clock = std::chrono::steady_clock;
     const auto ms = [](clock::time_point a, clock::time_point b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
@@ -556,13 +625,19 @@ bool Window::present(const std::function<void(SkSurface *)> &onSurface) {
     const SkRegion &repaint = damage_.end(bufferAge());
     const auto t1 = clock::now();
     if (repaint.isEmpty()) {
-        if (commitOwed_) wl_surface_commit(surface);
-        commitOwed_ = false;
         timespec ts{};
         clock_gettime(CLOCK_MONOTONIC, &ts);
-        restUntil = uint64_t(ts.tv_sec) * 1000 + uint64_t(ts.tv_nsec / 1000000) + 16;
+        const uint64_t now = uint64_t(ts.tv_sec) * 1000 + uint64_t(ts.tv_nsec / 1000000);
+        empties_ = now < restUntil + 150 ? empties_ + 1 : 1;
+        // Many in a row: a callback after all, which doesn't come while the window is hidden, so nor does the next frame.
+        const bool ask = nothingNew() && !framePending;
+        if (ask) askFrame();
+        if (commitOwed_ || ask) wl_surface_commit(surface);
+        commitOwed_ = false;
+        restUntil = now + 16;
         return false;
     }
+    empties_ = 0;
     std::vector<int> rects;
     damage_.paint(s, rects);
     d_.gpu().end(s);
@@ -573,15 +648,7 @@ bool Window::present(const std::function<void(SkSurface *)> &onSurface) {
         std::fprintf(stderr, "stillwater-app: damage %ld of %ld px in %zu rects\n", area, long(bw_) * bh_, rects.size() / 4);
     }
     commitOwed_ = false;
-    framePending = true;
-    frame_ = wl_surface_frame(surface);
-    static const wl_callback_listener listener = {[](void *p, wl_callback *cb, uint32_t) {
-        auto &w = *static_cast<Window *>(p);
-        wl_callback_destroy(cb);
-        w.frame_ = nullptr;
-        w.framePending = false;
-    }};
-    wl_callback_add_listener(frame_, &listener, this);
+    askFrame();
     const bool wrongSize = resized_ && !stillwater::ui::kit::backHasSize(d_.egl, es_, bw_, bh_);
     const bool ok = d_.swapWithDamage && !rects.empty()
                         ? d_.swapWithDamage(d_.egl, es_, rects.data(), EGLint(rects.size() / 4))
@@ -653,6 +720,10 @@ void Window::setRegions(bool glass, Box opaque) {
     }
 }
 
+void Window::touch(std::vector<stillwater::ui::kit::Ui::TouchArea> areas) {
+    touchAreas_.update(d_.touch, d_.compositor, surface, std::move(areas));
+}
+
 void Window::setTitle(const std::string &title) { xdg_toplevel_set_title(top_, title.c_str()); }
 
 void Window::setParent(const Window *parent) { xdg_toplevel_set_parent(top_, parent ? parent->top_ : nullptr); }
@@ -674,6 +745,7 @@ Window::~Window() {
     if (frame_) wl_callback_destroy(frame_);
     if (decoration_) zxdg_toplevel_decoration_v1_destroy(decoration_);
     if (effect_) ext_background_effect_surface_v1_destroy(effect_);
+    touchAreas_.end();
     if (awake_) zwp_idle_inhibitor_v1_destroy(awake_);
     if (fractional_) wp_fractional_scale_v1_destroy(fractional_);
     if (viewport_) wp_viewport_destroy(viewport_);

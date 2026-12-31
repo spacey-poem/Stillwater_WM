@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # An update under a running session, headless: the session starts with an older plugin runtime (a copy of
 # libstillwater_wasm.so whose canvas.draw-mesh has another name), so Tidebar can't load: Settings > Desktop
-# still lists its bar and says so. Then the runtime file is replaced, as install.sh does (by rename), and
+# still lists its bar and says so, once it was chosen. Then the runtime file is replaced, as install.sh does (by rename), and
 # the interface layer reloads: Tidebar runs with no new session, and Settings offers Use. Last, Tidebar
 # without what it asks for: the Plugins page says it waits. PASS/FAIL lines and pictures in /tmp/msc-rtupdate/.
 #   scripts/probe/plugin_runtime_update.sh [PLUGIN.so]
@@ -34,7 +34,8 @@ shut() { kill \$sp 2>/dev/null; wait \$sp 2>/dev/null; sleep 0.6; }
 mkdir -p "\$HOME/.local/share/stillwater/plugins"
 cp -r "$tidebar" "\$HOME/.local/share/stillwater/plugins/"
 for i in \$(seq 40); do q pkg list 2>/dev/null | grep -q tidebar && break; sleep 0.5; done
-q pkg enable dev.example.tidebar >/dev/null; sleep 1.5
+q pkg enable dev.example.tidebar >/dev/null; sleep 1
+q barstyle ext-dev-example-tidebar-tide >/dev/null; sleep 2  # (not loaded, so not known to be too new, until it is chosen)
 has "the older runtime refuses it, in words" 'made for a newer Stillwater' "\$(q pkg log dev.example.tidebar)"
 has "no style of it" '^0\$' "\$(q barstyle list | grep -c tidebar)"
 settings desktop#pluginbars; shot 1-refused; shut

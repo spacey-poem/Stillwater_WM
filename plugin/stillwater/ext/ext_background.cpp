@@ -47,6 +47,7 @@ bool Background::due(const Job &j, uint64_t now) const {
 
 void Background::sync(const std::vector<Want> &wants) {
     const uint64_t now = env_.nowMs();
+    changed_ = false;
     for (auto it = jobs_.begin(); it != jobs_.end();) {
         Job &j = it->second;
         const auto w = std::find_if(wants.begin(), wants.end(), [&](const Want &x) { return x.id == it->first; });
@@ -73,8 +74,18 @@ void Background::sync(const std::vector<Want> &wants) {
         j.startedMs = now;
         ++j.runs;
         if (!j.process) j.dueMs = now + kMaxDelayMs;
+        changed_ = true;  // the next one that is due
         return;
     }
+}
+
+bool Background::waiting() const {
+    const uint64_t now = env_.nowMs();
+    if (changed_ || (!jobs_.empty() && now - bornMs_ < kSettleMs + 1500)) return true;
+    return std::any_of(jobs_.begin(), jobs_.end(), [&](const auto &p) {
+        const Job &j = p.second;
+        return !j.process && !j.done && j.dueMs <= now + 10000 && (j.want.always || j.dueMs > now);
+    });
 }
 
 void Background::opened(ms_handle process, const std::string &id) {
@@ -88,6 +99,7 @@ bool Background::exited(ms_handle process, int32_t status) {
     if (it == jobs_.end()) return false;
     Job &j = it->second;
     const uint64_t now = env_.nowMs();
+    changed_ = true;
     j.process = 0;
     j.lastStatus = status;
     if (j.leaving) return jobs_.erase(it), true;

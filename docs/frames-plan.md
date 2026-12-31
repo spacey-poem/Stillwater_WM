@@ -1,6 +1,6 @@
 # Frames: full screen, variable refresh, tearing (the plan)
 
-Written 2026-12-24. **Where it stands:** stage 1 is built (2026-12-24); the rest isn't.
+Written 2026-12-24. **Where it stands:** stages 1 to 3 are built; variable refresh (3) hasn't met a monitor that can do it yet. Tearing (4) isn't built.
 
 **The goal.** A frame reaches the monitor when it is ready, by the shortest way there is. Everything the core draws keeps
 moving at the right speed whatever the monitor's rate is doing.
@@ -26,7 +26,7 @@ anyway, and each scroll, swipe and popout would show a cut across it. Variable r
   and layouts the monitor could take (there is one feedback for all, about drawing)
 - **Which monitor a program asks to be full screen on is ignored** (`fullscreen_request` in `handlers.rs`)
 - **smithay** can detect and switch variable refresh (`vrr_supported`, `use_vrr`) and skip frames that only move the pointer
-  (`SKIP_CURSOR_ONLY_UPDATES`). The core calls none of it. Our copy (0.7.0) has no tearing: neither the protocol (`wp_tearing_control_v1`) nor flips that don't wait (stage 4)
+  (`SKIP_CURSOR_ONLY_UPDATES`). The core calls none of it. Release 0.7.0 has no tearing: neither the protocol (`wp_tearing_control_v1`) nor flips that don't wait (stage 4)
 
 ### Where a fixed rate was assumed (before stage 1)
 
@@ -89,13 +89,17 @@ Test: `scripts/probe/full_screen.sh`. Whether a frame really goes direct only sh
 **May not work everywhere:** a game drawn by one graphics card with the monitor on the other needs a copy between them, unless the second can show
 the first one's memory. On the machine this is written on the monitor is on the AMD one.
 
-### Stage 3: variable refresh
+### Stage 3: variable refresh (built 2026-12-30, untried on a real monitor)
 A choice for each monitor that can do it (Settings > Display): **Off** (as shipped), **In games**, **Always**.
 
-- **In games:** on while a game has the focus in full screen there
+- **In games:** on while a game covers the monitor (stage 2), focused or not, and 2 s after, so a look at the desktop switches nothing. What a game is, the interface says (ABI `window_game`, by `gamePlaceReason`)
 - **Always:** the desktop too. Where something moves, frames come at the highest rate as before; at rest the monitor may slow down
-- In a game, the game's frames set the pace: the pointer alone makes none, and what we draw over it waits for its next frame, 50 ms at most
+- In a game, the game's frames set the pace: the pointer alone makes none, and what we draw over it waits for its next frame, 50 ms at most. A game that draws less often than that holds nobody up
 - Over HDMI switching needs a full mode change (smithay says so), so the screen may go dark for a moment: switched only on entering and leaving
+- A monitor that says it can and then doesn't take it (asked, or three frames failed right after) is left at its fixed rate and Settings says so, until it is chosen again or plugged in again
+
+The rules are in `crates/compositor/src/vrr.rs`, a pure state (`Vrr`) with tests. `msg outputs` says what a monitor can and whether it is on (`vrr_*`), `msg stats` the time between two
+pictures of a covered monitor (`shown_ms_min`, `shown_ms`, `shown_ms_max`). Test: `scripts/probe/vrr.sh`, on a made-up monitor (`MYSHELL_CORE_HEADLESS_VRR=yes|switch|refuse`).
 
 **Experimental until somebody with such a monitor has tried it.** The monitor here has a range of 50 to 75 Hz but doesn't say it can vary.
 
@@ -103,25 +107,24 @@ A choice for each monitor that can do it (Settings > Display): **Off** (as shipp
 |---|---|
 | when it is on and off, what `use_vrr` is asked, a monitor that can't, one that refuses, the timing (simulated) | flicker, the dark moment, how smooth it is, what each driver does below the lowest rate |
 
-### Stage 4: tearing
-For the lowest delay, in direct full screen only. The protocol, so a game can ask, and a choice in Settings: **Never** / **If the game asks** (as shipped) / **Always in games**.
+### Stage 4: tearing (built 2026-12-30, untried on a real monitor)
+For the lowest delay, in full screen only and with nothing over the window. A choice for each monitor (Settings > Display): **Never** / **If the game asks** (as shipped;
+`wp_tearing_control_v1`) / **In games** (whether they ask or not). The rules are in `crates/compositor/src/tear.rs`.
 
-**smithay's own work on it.** It isn't missing for a reason of principle: two people of the project have had it in open pull requests since February 2024
-([#1335](https://github.com/Smithay/smithay/pull/1335), now [#1948](https://github.com/Smithay/smithay/pull/1948); the protocol is
-[#1325](https://github.com/Smithay/smithay/pull/1325)). What held it up: a flip that doesn't wait may change nothing but the picture on the main plane, and the kernel
-refused it with a fence or a damage list along; some chips refuse some memory layouts; and each compositor wants to decide by itself when to tear. People
-report #1948 working on AMD and NVIDIA. So: take #1948 and #1325 into our copy rather than write our own, listed in `MYSHELL-PATCHES.md`, so that
-they can go again once smithay has them. To take care of:
+smithay's own work, open there since February 2024, is in our copy: flips that don't wait ([#1948](https://github.com/Smithay/smithay/pull/1948)) and the protocol
+([#1325](https://github.com/Smithay/smithay/pull/1325)); `vendor/smithay/MYSHELL-PATCHES.md` says what we changed in it. They can go again once smithay has them.
 
-- the first such frame is an ordinary flip without a damage list; after it only the picture changes
-- refused by the driver: the same frame goes as an ordinary flip, and tearing stays off for that window
-- the pointer moving on its own plane counts as another change
-- programs must not be told "draw on" the moment a frame is out, or one that doesn't limit itself spins (seen in a fork of niri)
+- The first such picture is an ordinary flip without a damage list; after it only the picture changes. Kernels before 6.14 count a damage list as a change
+- Refused by the driver (some memory layouts): that picture goes as an ordinary flip, and no other is tried until the buffers' size or layout changes
+- The pointer keeps its own plane. A picture that moves it as well is an ordinary flip, so a game with a pointer that is seen tears only while that rests. One that
+  hides it (most that need this) always does
+- Programs are told "draw on" at the monitor's rate as ever: one that waits to be told gets no faster, one that doesn't runs past it
+- What isn't the game's own waits for its next picture, as with variable refresh
+- With variable refresh on as well: inside the monitor's range pictures come as they are ready and whole; only one that is sooner than the monitor can tears
 
-**Done when** a game that turns vertical sync off runs past the monitor's rate without the core holding it, and the desktop never tears.
-Any monitor shows this, so it can be tested here.
+`msg outputs`: `tearing_support`, `tearing`, `tearing_on`; `msg stats`: `torn`. Test: `scripts/probe/tear.sh`, on a made-up monitor (`MYSHELL_CORE_HEADLESS_TEAR=1`).
 
-With variable refresh on as well: inside the monitor's range frames come as they are ready; above it this choice decides.
+- [ ] On the real screen, any monitor: a game with vertical sync off runs past the monitor's rate (`torn` in `msg stats` counts), and the desktop never tears
 
 ## 3. Decisions
 

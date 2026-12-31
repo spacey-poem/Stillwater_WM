@@ -55,7 +55,8 @@ hasnt "a hidden control stays out" "this restore" "Restore  \(button"
 hasnt "the page's content stays out" "this page only" "Page only button"
 has "a menu's shortcut, no prefix" "ctrl+shift+n" "Ctrl\+Shift\+N"
 has "the same, with spaces and the prefix" "this ctrl shift n" "Ctrl\+Shift\+N"
-hasnt "words don't bring This App in" "reload" "-- This App"
+has "its name, no prefix" "reload" "Reload  \("
+hasnt "never from the middle of a word" "eload" "Reload  \("
 H
 cat >"$tmp/gtk.sh" <<H
 . $tmp/lib.sh

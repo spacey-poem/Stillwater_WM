@@ -57,24 +57,65 @@ int main() {
     web[2].title = "Inbox", web[0].title = "Mira Vale - YouTube Music";
     check("by the artist when no window has the title", all({item(0)}, {ferry}) == V{11});
 
+    // Picture-in-picture: window 20, the browser's, of nobody knows which page.
+    web[0].title = "Night Ferry | YouTube Music";
+    web.push_back({20, 500, "w.scope", false, false, "Picture in picture"});
+    web.back().pip = true;
+    auto pip = [&](std::vector<Item> v, std::vector<Player> p, bool settled = true) {
+        std::vector<Item *> i;
+        for (Item &x : v) i.push_back(&x);
+        matchAll(i, web, p, settled);
+        return v;
+    };
+    auto in = [&](Item x, uint64_t p) { return x.hadPip = p, x; };
+    check("picture-in-picture: the only stream is its, without a word from a player", all({item(0)}, {}, false) == V{20});
+    check("and the page's before is remembered", pip({item(11)}, {})[0].match.page == 11);
+    check("two play: the one of the page the player names", all({item(11), item(12)}, {harbour}) == (V{11, 20}));
+    check("not before it has settled, but looked at again", all({item(11), item(12)}, {harbour}, false) == (V{11, 12}) && !pip({item(11), item(12)}, {harbour}, false)[0].match.among.empty());
+    check("two play, one nobody knows: that one", all({item(11), item(0)}, {}) == (V{11, 20}));
+    check("two pages known, no player: neither is moved", all({item(11), item(12)}, {}) == (V{11, 12}));
+    check("one it has stays its, and another that starts isn't", all({in(item(11), 20), item(12)}, {harbour}) == (V{20, 12}));
+    check("paused in it: its still", all({in(item(11, true), 20)}, {}) == V{20});
+    check("another program's sound isn't its", all({{{600, "", {}}, 0, 0, {}}}, {}) == V{14});
+    web.push_back({21, 500, "w.scope", false, false, "Picture-in-Picture"}), web.back().pip = true;
+    check("a second one: the stream the first hasn't", all({in(item(11), 20), item(12)}, {}) == (V{20, 21}));
+    web.pop_back(), web.pop_back();
+    check("closed: its page's again", all({in(item(11), 20)}, {}) == V{11});
+    web = {{11, 500, "w.scope", false, false, "Tab"}, {20, 500, "w.scope", false, false, "Picture-in-Picture"}}, web[1].pip = true;
+    check("one window and its picture: the picture's", all({item(11)}, {}) == V{20});
+
+    // As the core draws it (spatial/where.hpp).
+    ms_place page{2, 1, 1'000'000'000, {100, 0, 200, 100}, {1000, 0, 0, 0}}, p{};
+    check("a slot is read whole", spatial::read(page, p) && p.rect[0] == 100 && p.speed[0] == 1000);
+    spatial::goOn(p, 1'000'000'000, 1'050'000'000);
+    check("on as it goes, to when it is heard", std::fabs(p.rect[0] - 150) < .01f);
+    spatial::read(page, p), spatial::goOn(p, 1'000'000'000, 3'000'000'000);
+    check("not far ahead", std::fabs(p.rect[0] - 180) < .01f);
+    spatial::read(page, p), spatial::goOn(p, 1'100'000'000, 1'150'000'000);
+    check("no frame for a while: it stands", p.rect[0] == 100);
+    page.seq = 3;
+    check("being written: not taken", !spatial::read(page, p));
+    page.seq = 4, page.on = 0;
+    check("empty: not taken", !spatial::read(page, p));
+
     const ms_rect area{8, 8, 1904, 1000};
     auto at = [&](ms_rect r, bool strip = true) { return place(r, area, 1920, 1080, strip); };
-    auto is = [](Place p, float l, float r, float q) { return std::fabs(p.left - l) < .02f && std::fabs(p.right - r) < .02f && std::fabs(p.quieter - q) < .1f; };
+    auto is = [](Place p, float l, float r, float q) { return std::fabs(p.left - l) < .02f && std::fabs(p.right - r) < .02f && std::fabs(p.away - q) < .02f; };
     check("a window filling the tiles: exactly as it was", at(area) == Place{});
-    check("and so with a frame of its own", at({11, 11, 1898, 994}) == Place{});
-    check("full screen: exactly as it was", at({0, 0, 1920, 1080}) == Place{});
+    check("and so with a frame of its own", is(at({11, 11, 1898, 994}), -1, 1, 0));
+    check("full screen: exactly as it was", is(at({0, 0, 1920, 1080}), -1.01f, 1.01f, 0));
     check("the left half", is(at({8, 8, 948, 1000}), -1, 0, 0));
     check("the right half", is(at({964, 8, 948, 1000}), 0, 1, 0));
     check("a small one in the middle", is(at({860, 400, 200, 200}), -.105f, .105f, 0));
-    check("a screen to the right", is(at({1928, 8, 1904, 1000}), 1, 1, 6));
-    check("a screen down: quieter, no side", is(at({8, 1088, 1904, 1000}), -1, 1, 6));
+    check("a screen to the right", is(at({1928, 8, 1904, 1000}), 1.01f, 3.02f, 1));
+    check("a screen down: away, no side", is(at({8, 1088, 1904, 1000}), -1, 1, 1));
     check("zoomed out, in the middle: its picture's width", is(at({480, 270, 960, 540}), -.504f, .504f, 0));
-    check("zoomed out, the next one half in view", is(at({1500, 270, 840, 540}), .567f, 1, 3));
-    check("half way out", is(at({968, 8, 1904, 1000}), .008f, 1, 3));
-    check("far away: no quieter than 12 dB", at({19200, 8, 1904, 1000}).quieter == 12.f);
-    check("half the strength: half way there", is(tuned({0, 1, 6}, 50, 6), -.5f, 1, 6));
-    check("no strength, nothing for being away: as it was", tuned({1, 1, 12}, 0, 0) == Place{-1, 1, 0, true});
-    check("another monitor: the side only", is(at({1920, 0, 1280, 800}, false), 1, 1, 0));
+    check("zoomed out, the next one half in view", is(at({1500, 270, 840, 540}), .567f, 1.45f, .5f));
+    check("half way out", is(at({968, 8, 1904, 1000}), .008f, 2.01f, .5f));
+    check("two screens further", is(at({5768, 8, 1904, 1000}), 5.05f, 7.05f, 3));
+    const Place up = at({8, 8, 1904, 500}), down = at({8, 508, 1904, 500});
+    check("the upper half, the lower", std::fabs(up.top - 1) < .01f && std::fabs(up.bottom) < .01f && std::fabs(down.top) < .01f && std::fabs(down.bottom + 1) < .01f);
+    check("another monitor: the side only", is(at({1920, 0, 1280, 800}, false), 1.01f, 2.35f, 0));
     check("nothing to go by: as it was", at({}) == Place{} && place(area, {}, 1920, 1080, true) == Place{});
     std::printf("%s\n", fails ? "FAILED" : "all good");
     return fails != 0;

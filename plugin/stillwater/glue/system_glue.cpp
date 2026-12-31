@@ -154,7 +154,7 @@ std::vector<ext::SystemItem> Interface::extSystemRead(const std::string &part) {
             if (const svc::AppEntry *a = cat->findLoose(id)) running.insert(a);
         for (const svc::AppEntry &a : cat->apps) {
             const auto n = cat->counts.find(a.id);
-            Fields f = {{"name", cut(a.name)}, {"generic", cut(a.genericName)}, {"comment", cut(a.comment)}, {"icon", a.hasIcon ? "app:" + a.key() : std::string()},
+            Fields f = {{"name", cut(a.name)}, {"generic", cut(a.genericName)}, {"comment", cut(a.comment)}, {"icon", "app:" + a.key()},
                         {"running", yes(running.count(&a))}, {"launches", std::to_string(n == cat->counts.end() ? 0 : n->second)}};
             if (const auto s = std::find(cat->shown.begin(), cat->shown.end(), a.id); s != cat->shown.end()) {
                 const size_t i = size_t(s - cat->shown.begin());
@@ -183,7 +183,7 @@ std::vector<ext::SystemItem> Interface::extSystemRead(const std::string &part) {
             if (cat) a = cat->findLoose(!n.desktopEntry.empty() ? n.desktopEntry : n.appName);
             Fields f = {{"app", cut(a ? a->name : n.appName)}, {"title", cut(n.summary)}, {"body", cut(svc::NotifyStore::plainBody(n.body), 1024)}, {"time", svc::NotifyStore::timeOf(it.timestamp)},
                         {"day", dayOf(it.timestamp)}, {"unread", yes(it.unread)}, {"urgency", n.urgency == 2 ? "critical" : n.urgency == 0 ? "low" : "normal"},
-                        {"icon", a && a->hasIcon ? "app:" + a->key() : std::string()}, {"image", it.imageFile.empty() ? std::string() : sysId("image " + it.imageFile + std::to_string(it.timestamp))}};
+                        {"icon", a ? "app:" + a->key() : std::string()}, {"image", it.imageFile.empty() ? std::string() : sysId("image " + it.imageFile + std::to_string(it.timestamp))}};
             int k = 0;
             for (const svc::NoteAction &x : n.actions) {
                 if (x.key == "default") f.push_back({"opens", "true"});
@@ -356,7 +356,15 @@ bool Interface::barPluginPopout(const std::string &key, bool pressed) {
     else if (key == "clock") kind = "calendar";
     else if (key == "start") kind = "launcher";
     static const std::set<std::string> tabs = {"", "overview", "audio", "wifi", "bluetooth", "battery", "tailscale"};
-    return tabs.count(tab) && barPluginOpen(kind, tab, key, pressed);
+    // By its key, on a bar with no control button: out of the first status icon there is.
+    std::string from = key;
+    if (ms_rect r{}; key == "square" && skiaBar_ && !skiaBar_->targetRect(key, r))
+        for (const char *k : {"status:audio", "status:wifi", "status:battery", "status:bluetooth"})
+            if (skiaBar_->targetRect(k, r)) {
+                from = k;
+                break;
+            }
+    return tabs.count(tab) && barPluginOpen(kind, tab, from, pressed);
 }
 
 }  // namespace stillwater::iface

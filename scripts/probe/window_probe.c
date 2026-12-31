@@ -41,7 +41,7 @@ static void ping(void *d, struct xdg_wm_base *b, uint32_t serial) { xdg_wm_base_
 static const struct xdg_wm_base_listener wm_l = {ping};
 static void surface_configure(void *d, struct xdg_surface *s, uint32_t serial) {
     xdg_surface_ack_configure(s, serial);
-    configured = 1;
+    *(int *)d = 1;  // that window's own
 }
 static const struct xdg_surface_listener surf_l = {surface_configure};
 static void tl_configure(void *d, struct xdg_toplevel *t, int32_t w, int32_t h, struct wl_array *s) {
@@ -98,7 +98,7 @@ int main(int argc, char **argv) {
     xdg_wm_base_add_listener(wm, &wm_l, NULL);
     struct wl_surface *s = wl_compositor_create_surface(comp);
     struct xdg_surface *xs = xdg_wm_base_get_xdg_surface(wm, s);
-    xdg_surface_add_listener(xs, &surf_l, NULL);
+    xdg_surface_add_listener(xs, &surf_l, &configured);
     struct xdg_toplevel *tl = xdg_surface_get_toplevel(xs);
     xdg_toplevel_add_listener(tl, &tl_l, NULL);
     const char *app = getenv("PROBE_APP_ID");
@@ -113,6 +113,10 @@ int main(int argc, char **argv) {
         const char *menuSvc = getenv("PROBE_MENU_SERVICE");
         org_kde_kwin_appmenu_set_address(m, menuSvc && *menuSvc ? menuSvc : ":1.42", "/MenuBar/1");
     }
+    // PROBE_OPENS=max|full: asks to be maximized or full screen before it is shown.
+    const char *opens = getenv("PROBE_OPENS");
+    if (opens && !strcmp(opens, "max")) xdg_toplevel_set_maximized(tl);
+    if (opens && !strcmp(opens, "full")) xdg_toplevel_set_fullscreen(tl, NULL);
     // PROBE_FIXED: a fixed-size window (min = max = 400x300: an installer, a splash).
     const int fixed = getenv("PROBE_FIXED") != NULL;
     if (fixed) {
@@ -132,16 +136,16 @@ int main(int argc, char **argv) {
     // dialog) under that app id, opened 3 s in.
     if (const char *child = getenv("PROBE_CHILD_APP_ID"); child && *child) {
         sleep(3);
-        configured = 0;
+        static int childConfigured;
         struct wl_surface *cs = wl_compositor_create_surface(comp);
         struct xdg_surface *cxs = xdg_wm_base_get_xdg_surface(wm, cs);
-        xdg_surface_add_listener(cxs, &surf_l, NULL);
+        xdg_surface_add_listener(cxs, &surf_l, &childConfigured);
         struct xdg_toplevel *ctl = xdg_surface_get_toplevel(cxs);
         xdg_toplevel_add_listener(ctl, &tl_l, NULL);
         xdg_toplevel_set_app_id(ctl, child);
         xdg_toplevel_set_parent(ctl, tl);
         wl_surface_commit(cs);
-        while (!configured) wl_display_dispatch(dpy);
+        while (!childConfigured) wl_display_dispatch(dpy);
         wl_surface_attach(cs, buffer(200, 150), 0, 0);
         wl_surface_commit(cs);
     }

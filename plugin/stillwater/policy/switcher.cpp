@@ -158,6 +158,7 @@ void Interface::switcherSelect(int index) {
 void Interface::switcherCommit() {
     if (!switcher_.active) return;
     const uint64_t picked = switcher_.list[switcher_.index];
+    switcherTook_ = picked;
     switcher_ = Switcher{};
     // The pick becomes most recent now that the order is unfrozen.
     switcherPromote(picked);
@@ -169,6 +170,7 @@ void Interface::switcherCommit() {
 void Interface::switcherCancel() {
     if (!switcher_.active) return;
     const uint64_t origin = switcher_.origin;
+    switcherTook_ = origin;
     switcher_ = Switcher{};
     if (origin && world.windows.count(origin)) host.activate(origin);
     switcherUiHide();

@@ -14,12 +14,10 @@
 //    has gone (the original's restoreMinimizedWindow), else as a new one;
 //  - workspace 0 never holds a tiled window: one that lands there (a move
 //    to it, a restore) is placed as a new one;
-//  - each workspace tiles its windows in lanes (roles/lanes.hpp); fullscreen fills the
-//    output; maximized is the original's pseudo-fullscreen: the window alone
-//    on its own workspace (pushed out of a shared one into a new one right
-//    after, its tile remembered), covering the screen, the camera going
-//    there; unmaximized it goes back into that tile if the workspace is
-//    still there with room (the camera following), else stays, tiled alone; floating and minimized windows
+//  - each workspace tiles its windows in lanes (roles/lanes.hpp); a maximized
+//    or full-screen window covers the screen, alone on a workspace near the
+//    strip's end, the camera going there and back with it
+//    (roles/solo_workspaces.cpp); floating and minimized windows
 //    are out of the tiling (floating ones keep the core's placement);
 //  - a window tiled while mapped never turns floating: only dialogs and
 //    fixed-size windows float, from the start.
@@ -38,7 +36,6 @@ namespace stillwater::iface {
 
 namespace {
 constexpr int kMargin = 5;  // between the tiles and the usable area's edge
-constexpr uint32_t kFollowNewMs = 150;  // before the view goes to a new window's workspace (placeNewWindow)
 }  // namespace
 
 // A window a plugin's rule or call floated stays out (glue/ext_glue.cpp), floating or not yet.
@@ -78,6 +75,9 @@ void Interface::tilingWindow(uint32_t what, const Window &w) {
         maximized_.erase(w.id);
         maximizeOrigins_.erase(w.id);
         restorePoints_.erase(w.id);
+        soloMoves_.erase(w.id);
+        freeRects_.erase(w.id);
+        freeNatural_.erase(w.id);
     }
     else if (w.mapped() && tiles(w)) tiledMapped_.insert(w.id);
     dialogNote(what, w);  // a dialog's owner (roles/dialogs.cpp); a moved window's dialogs follow
@@ -104,17 +104,16 @@ void Interface::tilingWindow(uint32_t what, const Window &w) {
             if (w.minimized() && was > 0) {
                 // Its way back: where it was in the tree, and the tree as
                 // it leaves it (the original's WorkspaceRestorePoint).
-                RestorePoint p;
-                p.ws = was;
-                p.fixed = fixedOf(was);
-                p.alone = tiles_[was].count() == 1;
-                tiles_[was].remove(w.id, &p.before);
-                p.generation = tiles_[was].generation();
+                const RestorePoint p = leaveTiles(was, w.id);
                 restorePoints_[w.id] = p;
             }
             tiles_[was].remove(w.id);
             layoutWorkspace(was);
             if (w.parent) tiledMapped_.erase(w.id);  // a dialog now: it may float
+        }
+        if (!w.minimized()) {
+            freeRects_.erase(w.id);
+            freeNatural_.erase(w.id);
         }
         // Floated with its launch card still out: the card goes (else it
         // lands the window back in the tile it left).
@@ -130,7 +129,7 @@ void Interface::tilingWindow(uint32_t what, const Window &w) {
             host.item(w.surface, Item().reset(MS_ITEM_RECT | MS_ITEM_CONFIGURE));
         return;
     }
-    if (maximizeChanged(w)) return;
+    if (soloChanged(w)) return;
     // Back from the tray, or on workspace 0 (the home workspace never
     // tiles anything): placed by its restore point, else as a new window.
     if (w.mapped() && (w.workspace == 0 || (was == kNoWorkspace && restorePoints_.count(w.id)))) {
@@ -148,14 +147,17 @@ void Interface::tilingWindow(uint32_t what, const Window &w) {
         }
         tileTree(w.workspace).addWindow(w.id);
     }
-    if (!w.appId.empty() && !wsAssignedChecked_.count(w.id)) {
+    if (!w.appId.empty() && !wsAssignedChecked_.count(w.id) && !agentBars(w.id)) {
         wsAssignedChecked_.insert(w.id);
         if (gameTakes(w)) {
             if (tiledWorkspaceOf(w.id) != fixedIndex(kGameFixed)) gameMoveIn(w, tiledWorkspaceOf(w.id) == world.workspaces.active);
             return;
         }
         if (const auto *rule = matchWorkspaceAssignment(w)) {
-            if (!(rule->firstOnly && hasOtherAssignedMatch(*rule, w.id))) {
+            const bool holds = !(rule->firstOnly && hasOtherAssignedMatch(*rule, w.id));
+            if (holds && isSolo(tiledWorkspaceOf(w.id))) {  // its number once it is an ordinary window
+                soloOrigin(w.id, fixedIndex(rule->workspace), rule->workspace);
+            } else if (holds) {
                 if (const OutputInfo *o = fixedMonitor(rule->workspace); o && moveToOutput(w.id, o->id)) return;
                 const uint32_t cur = tiledWorkspaceOf(w.id);
                 const uint32_t at = ensureFixed(rule->workspace);
@@ -175,52 +177,13 @@ void Interface::tilingWindow(uint32_t what, const Window &w) {
             }
         }
     }
-    layoutWorkspace(w.workspace);
-}
-
-// Maximized or not since the last event: the window's workspace changes
-// as the original's setWindowMaximized. True when it has been placed.
-bool Interface::maximizeChanged(const Window &w) {
-    const bool was = maximized_.count(w.id) > 0;
-    if (!w.mapped() || was == w.maximized()) return false;
-    const uint32_t ws = tiledWorkspaceOf(w.id);
-    if (w.maximized()) {
-        maximized_.insert(w.id);
-        maximizeOrigins_.erase(w.id);
-        if (ws == kNoWorkspace) return false;
-        if (ws == 0 || tiles_[ws].count() > 1) {
-            // Out of a shared workspace into its own, right after; its tile
-            // there remembered.
-            if (ws > 0) {
-                RestorePoint p;
-                p.ws = ws;
-                tiles_[ws].remove(w.id, &p.before);
-                p.generation = tiles_[ws].generation();
-                maximizeOrigins_[w.id] = p;
-                layoutWorkspace(ws);
-            }
-            insertWorkspaceWithWindow(ws == 0 ? 1 : ws + 1, w.id);
-            return true;
-        }
-        layoutWorkspace(ws);
-        host.activateWorkspace(ws);
-        return true;
+    // Put on another workspace by hand (or an older version left it there).
+    if (w.mapped() && covers(w) && !isSolo(tiledWorkspaceOf(w.id)) && !(gameTakes(w) && w.workspace == fixedIndex(kGameFixed)) && !agentBars(w.id)) {
+        soloMoveIn(w, w.focused() || w.workspace == world.workspaces.active);
+        return;
     }
-    maximized_.erase(w.id);
-    auto o = maximizeOrigins_.find(w.id);
-    if (o == maximizeOrigins_.end() || ws == kNoWorkspace) return false;
-    const RestorePoint p = o->second;
-    maximizeOrigins_.erase(o);
-    // Back into its very tile (the original's restoreWindowToWorkspace):
-    // that workspace still there, untouched since, with room, and this
-    // one holding nothing else. Else it stays, tiled alone.
-    if (p.ws == ws || tiles_[ws].count() != 1 || !restoreExact(w.id, p)) return false;
-    tiles_[ws].remove(w.id);
-    layoutWorkspace(ws);
-    host.moveToWorkspace(w.id, p.ws);
-    layoutWorkspace(p.ws, w.id);
-    host.activateWorkspace(p.ws);
-    return true;
+    if (freeNatural_.count(w.id) && w.mapped()) freeSyncNatural(w);
+    layoutWorkspace(w.workspace);
 }
 
 // Back from the tray (the original's restoreMinimizedWindow): into its
@@ -228,8 +191,26 @@ bool Interface::maximizeChanged(const Window &w) {
 // if that's still there and empty, else a new one where it was; otherwise
 // placed as a new window.
 void Interface::placeRestored(const Window &w) {
+    if (agentRestored(w)) return;
     uint32_t target = kNoWorkspace;
-    const uint32_t count = world.workspaces.count;
+    // Maximized or full screen: back among those (on the workspace it left, if the view is still on it).
+    if (covers(w) && !gameTakes(w) && !agentBars(w.id)) {
+        if (auto it = restorePoints_.find(w.id); it != restorePoints_.end()) {
+            const RestorePoint p = it->second;
+            restorePoints_.erase(it);
+            if (!p.gone && isSolo(p.ws) && tiles_[p.ws].empty()) target = p.ws;
+            else if (!p.gone && !isSolo(p.ws) && !maximizeOrigins_.count(w.id)) maximizeOrigins_[w.id] = p;  // it became so in the tray
+        }
+        if (target == kNoWorkspace) target = insertSolo();
+        if (target != kNoWorkspace) {
+            tileTree(target).addWindow(w.id);
+            maximized_.insert(w.id);
+        }
+    } else if (maximizeOrigins_.count(w.id)) {  // no more so since: where it was before
+        restorePoints_.erase(w.id);
+        target = soloBack(w.id);
+    }
+    const uint32_t count = wsCount();
     if (auto it = restorePoints_.find(w.id); it != restorePoints_.end()) {
         const RestorePoint p = it->second;
         restorePoints_.erase(it);
@@ -251,22 +232,18 @@ void Interface::placeRestored(const Window &w) {
                 tileTree(at).addWindow(w.id);
                 target = at;
             }
-        } else if (p.together && p.ws >= 1 && p.ws < count && roomOn(p.ws, w.id)) {
+        } else if ((p.together || (!p.gone && floatsOn(p.ws))) && p.ws >= 1 && p.ws < count && roomOn(p.ws, w.id)) {
             tileTree(p.ws).addWindow(w.id);
             target = p.ws;
-        } else if (p.alone && !p.gone && p.ws >= 1 && p.ws < count && tiles_[p.ws].empty()) {
+        } else if (p.alone && !p.gone && p.ws >= 1 && p.ws < count && !isSolo(p.ws) && tiles_[p.ws].empty()) {
             tileTree(p.ws).addWindow(w.id);
             target = p.ws;  // its workspace, kept (it stayed on screen)
         } else if (uint32_t at = p.ws; p.gone && p.ws >= 1 && p.ws <= count && insertWorkspace(at)) {
             // Its workspace gone: a new one in its place (before the fixed
             // ones). The others that were there come back into it, not each
             // to one of their own.
-            for (auto &[id, o] : restorePoints_)
-                if (o.gone && !o.fixed && o.ws == p.ws + 1) {  // shifted along by the insert
-                    o.ws = at;
-                    o.gone = false;
-                    o.together = true;
-                }
+            tiles_[at].setFloats(p.floats && freeMode());
+            rejoin(w.id, p, at);
             tileTree(at).addWindow(w.id);
             target = at;
         }
@@ -277,7 +254,9 @@ void Interface::placeRestored(const Window &w) {
         // it (past a fixed one: at the dynamic ones' end).
         const uint32_t active = world.workspaces.active;
         uint32_t at = active + 1;
-        if (active >= 1 && active < count && roomOn(active, w.id) &&
+        bool inserted = false;
+        if (xFloats(w)) target = xWorkspace(w, active, inserted);
+        else if (active >= 1 && active < count && roomOn(active, w.id) &&
             !reservedAgainst(active, assignedFixedOf(w)))
             target = active;
         else if (insertWorkspace(at)) target = at;
@@ -300,7 +279,7 @@ void Interface::placeRestored(const Window &w) {
 // it on along; a removal of `at` marks its own gone (a new one goes in
 // there) and moves those after it back.
 void Interface::shiftRestorePoints(uint32_t at, bool inserted) {
-    for (auto *points : {&restorePoints_, &maximizeOrigins_})
+    for (auto *points : {&restorePoints_, &maximizeOrigins_, &agentFrom_})
     for (auto &[id, p] : *points) {
         if (inserted) {
             if (p.ws >= at) ++p.ws;
@@ -321,6 +300,7 @@ void Interface::placeNewWindow(const Window &w) {
     const LaunchMatch launch = takeLaunch(w);
     const Placement placement = launch.placement;
     bool quiet = launch.quiet;
+    if (agentPlaceNew(w, quiet)) return;
     // A game: the game workspace, alone there but for its own process's windows (roles/game_workspace.cpp).
     if (gameTakes(w)) {
         wsAssignedChecked_.insert(w.id);
@@ -391,15 +371,39 @@ void Interface::placeNewWindow(const Window &w) {
         if (reservedAgainst(ws, assignedFixed)) return true;
         return placement == Placement::New || !roomOn(ws, w.id);
     };
+    // Maximized or full screen from the start: among those, to come back to where it would have opened.
+    if (covers(w)) {
+        const uint32_t home = target;
+        const bool room = home != 0 && (joined || !full(home)) && (!xFloats(w) || floatsOn(home));
+        if (const uint32_t at = insertSolo(); at != kNoWorkspace) {
+            if (room) soloOrigin(w.id, home, fixedOf(home));
+            maximized_.insert(w.id);
+            tileTree(at).addWindow(w.id);
+            soloSend(w, at);
+            // One that joins its launch's first window in view is seen too.
+            if (!quiet || (joined && !launch.quiet && home == world.workspaces.active)) {
+                if (const ms_handle t = host.timerStart(kFollowNewMs, false)) followNew_[t] = w.id;
+                else host.activateWorkspace(at);
+            }
+            layoutWorkspace(at, w.id);
+            scheduleCleanup();
+            return;
+        }
+    }
     bool inserted = false;
+    const bool x11 = !joined && !assignedFixed && !ruled && placement != Placement::New && xFloats(w);  // floats somewhere (roles/x11_places.cpp)
     // The active workspace's index once any insert is in (one before it moves it along).
     uint32_t activeNow = world.workspaces.active;
-    if (target == 0 || (!joined && full(target))) {
+    if (x11) {
+        target = xWorkspace(w, target, inserted);
+        if (inserted && target <= activeNow) ++activeNow;
+    } else if (target == 0 || (!joined && full(target))) {
         // A fresh workspace right after (the desktop's, or the full one's;
         // past a fixed one: after the dynamic ones).
         if (uint32_t at = target + 1; insertWorkspace(at)) {
             target = at, inserted = true;
             if (at <= activeNow) ++activeNow;
+            if (xFloats(w)) tiles_[at].setFloats(true);
         } else if (target == 0 && count > 1) target = 1;
     }
     tileTree(target).addWindow(w.id);
@@ -442,6 +446,7 @@ ms_rect Interface::tileArea() const {
 }
 
 TileRects Interface::tileRects(const TileTree &t) const {
+    if (t.floats()) return tileArea().w > 0 ? freeRectsOf(t) : TileRects{};
     const tiling::Space s = mainSpace();
     return s.area.w > 0 ? t.lanes().layout(s) : TileRects{};
 }
@@ -450,7 +455,7 @@ TileRects Interface::tileRects(const TileTree &t) const {
 std::vector<tiling::Handle> Interface::tileHandles(uint32_t ws) const {
     auto t = tiles_.find(ws);
     const tiling::Space s = mainSpace();
-    if (t == tiles_.end() || s.area.w <= 0) return {};
+    if (t == tiles_.end() || s.area.w <= 0 || t->second.floats()) return {};
     return t->second.lanes().handles(s);
 }
 
@@ -461,6 +466,7 @@ void Interface::layoutWorkspace(uint32_t ws, uint64_t moved) {
     // lays everything out.
     const ms_rect area = tileArea();
     if (area.w <= 0) return;
+    if (t->second.floats()) freePlace(t->second);
     for (auto &[id, r] : tileRects(t->second)) {
         auto wit = world.windows.find(id);
         if (wit == world.windows.end()) continue;  // a reload's replay still arriving
@@ -476,9 +482,15 @@ void Interface::layoutWorkspace(uint32_t ws, uint64_t moved) {
         // layoutBoxes_ and lands there.
         if (splashFollow(id, box)) continue;  // growing out of its launch card (window_motion.cpp)
         if (restoreFollow(id, box)) continue;  // coming out of the bar (window_motion.cpp)
+        if (soloFollow(id, box)) continue;  // on its way with the camera (solo_workspaces.cpp)
         if (inMotion(id)) continue;
+        if (id == freeGrab_.win) {  // in the hand
+            freeApply(w, freeRects_[id]);
+            continue;
+        }
         Item item;
-        item.rect(box.x, box.y, box.w, box.h).configure(box.w, box.h);
+        const bool natural = t->second.floats() && freeNatural_.count(id) && !w.fullscreen() && !w.maximized() && id != freeGrab_.win;
+        item.rect(box.x, box.y, box.w, box.h).configure(natural ? 0 : box.w, natural ? 0 : box.h);
         if (layoutInstant_) item.instant();
         host.item(w.surface, item);
     }
@@ -506,6 +518,9 @@ void Interface::saveTiles(std::ostream &o) const {
         t.save(o);
         o << '\n';
     }
+    for (auto &[ws, t] : tiles_)
+        if (t.floats()) o << "free-ws\t" << ws << '\n';
+    for (auto &[id, r] : freeRects_) o << "free\t" << id << ' ' << r.x << ' ' << r.y << ' ' << r.w << ' ' << r.h << '\n';
     // The ways back (minimized, maximized out of a shared workspace) and
     // the tray tiles they fly from: lost, a reload would restore every
     // window as a new one.
@@ -513,6 +528,11 @@ void Interface::saveTiles(std::ostream &o) const {
         o << kind << '\t' << id << ' ' << p.ws << ' ' << p.alone << ' ' << p.gone << ' ' << p.together << ' ' << p.generation << ' '
           << "0 0 " << p.fixed;  // (the dwindle tree's path once: its split's axis, its length)
         if (!p.before.empty()) o << std::setprecision(12), p.before[0].save(o);
+        if (!p.with.empty()) {
+            o << " W " << p.with.size();
+            for (uint64_t w : p.with) o << ' ' << w;
+        }
+        if (p.floats) o << " F";
         o << '\n';
     };
     for (auto &[id, p] : restorePoints_) point("restore", id, p);
@@ -551,8 +571,15 @@ void Interface::loadRestorePoint(const std::string &kind, std::istream &line) {
         if (!(line >> b)) return;
     }
     if (!(line >> p.fixed)) p.fixed = 0;  // a stash from before the fixed workspaces
-    Lanes before;
-    if (char k = 0; line >> k && k == 'N' && before.load(line)) p.before = {before};
+    for (char k = 0; line >> k;) {
+        Lanes before;
+        size_t others = 0;
+        if (k == 'N' && before.load(line)) p.before = {before};
+        else if (k == 'W' && line >> others && others <= 256)
+            for (uint64_t w; others && line >> w; --others) p.with.push_back(w);
+        else if (k == 'F') p.floats = true;
+        else break;
+    }
     (kind == "restore" ? restorePoints_ : maximizeOrigins_)[id] = p;
 }
 
@@ -563,7 +590,9 @@ namespace stillwater::iface {
 // A new dynamic workspace: never among the fixed ones (roles/fixed_workspaces.cpp).
 bool Interface::insertWorkspace(uint32_t &at) {
     at = std::min(at, firstFixed());
-    return insertWorkspaceAt(at);
+    if (!insertWorkspaceAt(at)) return false;
+    if (startsFloating()) tiles_[at].setFloats(true);
+    return true;
 }
 
 // A new empty workspace at `at`, the plugin's trees moved along with the core's.
@@ -614,7 +643,16 @@ void Interface::cleanupWorkspaces() {
             // Gone once the camera has left it: it moves now (the camera
             // callback that says so comes a frame later).
             stripMovedItself_ = true;
-            host.activateWorkspace(ws - 1);
+            // To the window used last, as Alt+Tab has it: the first of them on the strip (not on another monitor, minimized
+            // or in a PiP). None: what is beside it.
+            uint32_t to = ws - 1;
+            for (uint64_t id : focusOrder_)
+                if (auto w = world.windows.find(id); w != world.windows.end())
+                    if (const uint32_t at = stripWorkspaceOf(w->second, wsCount() == world.workspaces.count); at != kNoWorkspace && at != ws) {
+                        to = at;
+                        break;
+                    }
+            host.activateWorkspace(to);
             cameraMoving_ = true;
             continue;
         }
@@ -628,6 +666,8 @@ void Interface::cleanupWorkspaces() {
         host.workspaceRemove(ws);
         fixedRemoved(ws);
         workspaceUidsSplice(ws, false);
+        // The core's camera moves with those after it (Wm::remove_workspace), as in insertWorkspaceAt().
+        if (cameraPos_ > static_cast<float>(ws) + 0.5f) cameraPos_ -= 1.f;
         std::map<uint32_t, TileTree> moved;
         for (auto &[k, t] : tiles_)
             if (k != ws) moved[k > ws ? k - 1 : k] = std::move(t);
@@ -651,7 +691,7 @@ bool Interface::cleanupTimer(ms_handle t) {
 // workspace at that position (an overview drop between workspaces).
 void Interface::insertWorkspaceWithWindow(uint32_t at, uint64_t id) {
     auto it = world.windows.find(id);
-    if (it == world.windows.end() || at == 0 || !insertWorkspace(at)) return;  // past the dynamic ones: at their end
+    if (it == world.windows.end() || at == 0 || agentBars(id) || !insertWorkspace(at)) return;  // past the dynamic ones: at their end
     const uint32_t was = tiledWorkspaceOf(id);
     if (was != kNoWorkspace) {
         tiles_[was].remove(id);

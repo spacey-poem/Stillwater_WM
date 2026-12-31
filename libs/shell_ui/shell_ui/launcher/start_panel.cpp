@@ -314,6 +314,7 @@ void StartPanel::typeText(const std::string &t) {
 void StartPanel::open() {
     if (open_) return;
     open_ = true;
+    fieldPresses_ = 0;
     if (closeTimer_) host_.timerCancel(closeTimer_);
     closeTimer_ = 0;
     edit_.clear(host_.timeMs());
@@ -531,6 +532,10 @@ bool StartPanel::contains(double x, double y) const {
 
 // The pointer moving over a cell moves the selection there (LauncherRow.pointerMoved).
 void StartPanel::pointerSelects() {
+    if (Ui::touchOnly()) {
+        lastOver_.clear();
+        return;
+    }
     const std::string over = ui_.over();
     if (over == lastOver_ || !menuArea_.empty()) return;
     lastOver_ = over;
@@ -559,6 +564,7 @@ bool StartPanel::button(uint32_t button, bool pressed) {
             closeMenu();
             if (button != Ui::kRightButton) return true;
         }
+        if (fieldBox_.contains(float(px_ - left()), float(py_ - topY()))) ++fieldPresses_;
         onEvent(ui_.press(button));
         if (holdTimer_) host_.timerCancel(holdTimer_), holdTimer_ = 0;
         if (ui_.holdPending()) holdTimer_ = host_.timerStart(kHoldMs, false);
@@ -730,16 +736,16 @@ void StartPanel::drawMenu() {
     const bool open = !menuArea_.empty();
     if (!open && menuItems_.empty()) return;
     // As the desktop's menu: a box out of the point clicked, back into it.
-    const float t = ui_.easeHero("menu", open ? 1.f : 0.f);
+    const float t = menuProgress(ui_, "menu", open), corner = menuCorner(ui_, 14);
     if (!open && t <= 0.002f) {
         menuItems_.clear();
         return;
     }
     const Palette &P = ui_.pal();
     const Box b = menuBox_;
-    const auto motion = beginMenuMotion(ui_, MenuMotion::Reveal, b, 14.f, {menuFromX_, menuFromY_}, t, true, true);
-    if (open) ui_.hit("menu", b, 14, kClick | kRightClick | kNoHover);  // nothing under it is clicked
-    rect(ui_, b, 14, P.surfaceContainer, 1, P.outlineVariant);
+    const auto motion = beginMenuMotion(ui_, b, corner, {menuFromX_, menuFromY_}, t, true, true);
+    if (open) ui_.hit("menu", b, corner, kClick | kRightClick | kNoHover);  // nothing under it is clicked
+    rect(ui_, b, corner, P.surfaceContainer, 1, P.outlineVariant);
     {
         Ui::Scope rows(ui_, {b.x, b.y + kMenuPad, b.w, b.h - 2 * kMenuPad}, 0, -menuScroll_, false);
         float y = b.y + kMenuPad;
@@ -775,7 +781,7 @@ void StartPanel::drawCell(const std::string &area, int idx, Box cb) {
     const std::string id = (grid ? "gc:" : "pc:") + std::to_string(idx), pinId = (grid ? "gp:" : "pp:") + std::to_string(idx);
     const bool selected = grid ? selected_ == idx + (mode() == "search" ? 1 : 0) : pinnedSelected_ == idx && mode() == "pinned";
     const bool menuHere = !menuArea_.empty() && menuApp_ == a->id;
-    const bool over = menuHere || (menuArea_.empty() && (ui_.over(id) || ui_.over(pinId)));
+    const bool over = menuHere || (!Ui::touchOnly() && menuArea_.empty() && (ui_.over(id) || ui_.over(pinId)));
     const bool pinned = started(*a);
     const Slot kind = grid || !cfg_.catalog ? Slot::Pinned : cfg_.catalog->slotOf(a->id);
     const bool picked = kind == Slot::Auto || kind == Slot::New;
@@ -926,6 +932,7 @@ void StartPanel::drawFooter() {
     // The search field: a hint until typed into.
     const bool typed = !edit_.text.empty();
     const Box f{8, y0 + (kFooterH - 36) / 2, kW - 8 - 12 - 8 - bw, 36};
+    fieldBox_ = f;
     const Rgba searchBg = typed ? P.surfaceContainerLow : (isSidebar ? alpha(P.surfaceContainerHigh, 0.35f) : transparent());
     const float borderW = typed ? 2.f : (isSidebar ? 1.f : 0.f);
     const Rgba borderCol = typed ? P.primary : (isSidebar ? alpha(P.outlineVariant, 0.35f) : P.primary);

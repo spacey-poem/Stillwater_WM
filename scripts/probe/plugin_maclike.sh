@@ -155,11 +155,13 @@ pkill -P $$ zenity; sleep 0.8  # (Settings with the screen to itself)
 click $(at home); sleep 0.6; $settings --page "desktop#pluginbars" >/dev/null 2>&1 & sleep 4; move 800 420; shot settings
 swell() { t | grep -oE 'swell=[0-9.]+'; }; saved() { cat "$XDG_CONFIG_HOME/stillwater/plugins/$id.json" 2>/dev/null; }
 click ${SLIDER:-438 787}; sleep 1.2; has "Magnification at its start: the icons stand still" 'swell=0.0[01]' "$(swell)"; click 1114 ${SLIDER_Y:-787}; sleep 1.2; has "and at its end: twice the size" 'swell=(1.00|0.9[0-9])' "$(swell)"; echo "$(saved)"; shot settings-magnified
-click ${SWITCH:-1090 843}; sleep 1.8; has "Settings' switch makes it float" 'floats' "$(dock)"; shot settings-on; has "it is written down" ' float$' "$(cat "$XDG_CONFIG_HOME/stillwater/shell_layout.conf")"
-click ${SWITCH:-1090 843}; sleep 1.2; has "and back" '^fixed$' "$(dock)"
+kept() { cat "$XDG_CONFIG_HOME/stillwater/plugins/dev.example.maclike.json" 2>/dev/null; }
+click ${GLASS:-1090 843}; sleep 1; has "Glass menus off" '"glass-menus": ?false' "$(kept)"; shot settings-glass-off; click ${GLASS:-1090 843}; sleep 1; has "and on" '"glass-menus": ?true' "$(kept)"
+click ${SWITCH:-1090 907}; sleep 1.8; has "Settings' switch makes it float" 'floats' "$(dock)"; shot settings-on; has "it is written down" ' float$' "$(cat "$XDG_CONFIG_HOME/stillwater/shell_layout.conf")"
+click ${SWITCH:-1090 907}; sleep 1.2; has "and back" '^fixed$' "$(dock)"
 line() { cat "$XDG_CONFIG_HOME/stillwater/shell_layout.conf"; }
-click ${SWITCH2:-1090 907}; sleep 1; has "the second switch: windows shrink to their icon" ' shrink$' "$(line)"; shot settings-shrink
-click ${SWITCH2:-1090 907}; sleep 1; has "and as the bar draws them again" '^[^s]*$' "$(line | grep -o ' shrink' || echo off)"
+click ${SWITCH2:-1090 971}; sleep 1; has "the second switch: windows shrink to their icon" ' shrink$' "$(line)"; shot settings-shrink
+click ${SWITCH2:-1090 971}; sleep 1; has "and as the bar draws them again" '^[^s]*$' "$(line | grep -o ' shrink' || echo off)"
 EOF
 cat >"$seed/dock.sh" <<'EOF'
 glass() { q barstyle | grep -oE 'glass [a-z]+'; }

@@ -47,7 +47,7 @@ std::string icon(const Manifest &m, const std::string &dir) {
     if (i.empty() && !m.barWidgets.empty()) i = pick(m.barWidgets.front().icon);
     if (i.empty() && !m.desktopWidgets.empty()) i = pick(m.desktopWidgets.front().icon);
     if (!i.empty()) return i;
-    return !m.languages.empty() ? "translate" : !m.barStyles.empty() ? "toolbar" : !m.lockScreens.empty() ? "lock_clock" : "extension";
+    return !m.languages.empty() ? "translate" : !m.barStyles.empty() ? "toolbar" : "extension";
 }
 
 namespace {

@@ -4,7 +4,8 @@
 // An icon is the theme's SVG, parsed once with Skia's svg module and rasterized at the size it is
 // drawn at, rounded up to a power of two (32..512 device px): a zoom stays crisp, a frame costs
 // one image draw. A PNG (or an SVG Skia can't read) comes from the core's rasterizer
-// (host.iconRgba) at 128 px. A key with no icon draws application-x-executable.
+// (host.iconRgba) at 128 px. An app with no icon, or one that can't be read, is its letter on a tile (kit::letterIcon),
+// never a picture that says something is broken.
 //
 // The effects are subtle on purpose: nothing overshoots.
 //   spawn     scale 0.8 -> 1, fades in, blur 4 -> 0 px, then one soft sheen sweeps across
@@ -33,7 +34,7 @@ namespace stillwater::ui {
 class AppIcons {
 public:
     using IconPath = std::function<std::string(const std::string &)>;
-    AppIcons(const Host &host, IconPath path);
+    AppIcons(const Host &host, Gpu &gpu, IconPath path);
     ~AppIcons();
 
     // How an icon is drawn this frame.
@@ -47,7 +48,7 @@ public:
 
     // A new frame: how many icons may be loaded in it (the rest wait for the next).
     void frame(int budget) { budget_ = budget; }
-    // `key`'s icon (or the fallback) drawn into `r` (the canvas's current coordinates). False when
+    // `key`'s icon (or its letter) drawn into `r` (the canvas's current coordinates). False when
     // it isn't loaded yet: ask again next frame (the caller wakes its Ui).
     bool draw(kit::Ui &ui, const std::string &key, const SkRect &r, const Fx &fx);
     // A picture of `key` about `px` device px wide (null until loaded), for code that draws it itself.
@@ -60,6 +61,7 @@ private:
     sk_sp<SkImage> raster(Entry &e, int px);
 
     const Host &host_;
+    Gpu &gpu_;
     IconPath path_;
     std::map<std::string, std::unique_ptr<Entry>> entries_;
     std::set<std::string> reported_;

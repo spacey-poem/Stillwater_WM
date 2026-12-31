@@ -8,7 +8,12 @@
 #include <string_view>
 #include <vector>
 
+struct sd_bus;
+
 namespace stillwater::svc::atspi {
+
+// The accessibility bus, for a thread of one's own (atspi_reader.cpp); null: there is none.
+sd_bus *openBus();
 
 struct Action {
     std::string name, keys;  // as GetActions gives them; the name may be translated

@@ -13,7 +13,7 @@ void useCompiled();
 std::string requestCompiled(const std::string &wasmPath);
 // The same on a thread of its own, saying nothing.
 void requestCompiledLater(const std::string &wasmPath);
-// `stillwater-app --precompile`: every enabled package's app or lock part that isn't compiled yet. The
+// `stillwater-app --precompile`: every part of every enabled package that isn't compiled yet. The
 // interface layer runs it at sign-in and when packages change, so an app's first start (and the first
 // after an update of the runtime) is quick too.
 int precompileEnabled();

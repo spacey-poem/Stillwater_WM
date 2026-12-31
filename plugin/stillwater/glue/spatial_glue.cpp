@@ -1,10 +1,13 @@
 // Where windows are, for the part that has their sound follow them (parts/spatial_part.*).
-// What the person chose is [Spatial] in TelemetryService.conf: speakers (on as shipped), headphones (off), strength, away, room, leftOut (app ids). It is written here
+// What the person chose is [Spatial] in TelemetryService.conf: speakers (on as shipped), headphones (off), engine (a package), leftOut (app ids);
+// how it sounds is the engine's own to set (its page in Settings > Sound, plugins/<package>.json). It is written here
 // only: by Settings > Sound (GET_SPATIAL, SET_SPATIAL, SPATIAL_APP), the media card's toggle and `msg plugin spatial [[speakers|headphones] on|off]`.
 #include "interface.hpp"
 #ifdef MYSHELL_HAVE_SKIA
+#include "shell_ui/base/carry_icon.hpp"
 #include "shell_ui/popouts/media_popout.hpp"
 #endif
+#include "plugins/package.hpp"
 #include "util/json.hpp"
 #include "util/qsettings_ini.hpp"
 
@@ -27,21 +30,56 @@ SpatialPart::Needs Interface::spatialNeeds() {
     n.windows = [this] {
         std::vector<sound::Win> out;
         for (const auto &[id, w] : world.windows)
-            if (w.mapped() && pidUsable(w.pid)) out.push_back({id, w.pid, {}, w.parent != 0 || ridesOwner(id), !gamePlaceReason(w).empty(), w.title, w.appId});
+            if (w.mapped() && pidUsable(w.pid)) {
+                const bool pip = browserPip(w);
+                out.push_back({id, w.pid, {}, !pip && (w.parent != 0 || ridesOwner(id)), !pip && !gamePlaceReason(w).empty(), w.title, w.appId, pip});
+            }
         return out;
     };
     n.place = [this](uint64_t id) -> std::optional<sound::Place> {
         const auto it = world.windows.find(id);
-        if (it == world.windows.end() || !it->second.mapped() || it->second.minimized()) return std::nullopt;
+        if (it == world.windows.end() || !it->second.mapped()) return std::nullopt;
+        if (it->second.minimized()) return sound::Place{.minimized = true};
         const Window &w = it->second;
         const int W = world.output.rect.w, H = world.output.rect.h;
         const ms_rect area = tileArea();
+        if (drag_.phase == Drag::Dragging && drag_.win == id) {  // the card in the hand
+            constexpr int kCard = 128;
+            return sound::place({int(pointerX_) - kCard / 2, int(pointerY_) - kCard / 2, kCard, kCard}, area, W, H, false);
+        }
         if (const OutputInfo *o = w.output ? world.extraOutput(w.output) : nullptr)
             return sound::place({o->rect.x + w.rect.x, o->rect.y + w.rect.y, w.rect.w, w.rect.h}, area, W, H, false);
         if (pips_.count(id)) return sound::place(pipRectNow(w), area, W, H, true);  // on the screen itself: the video player, floating windows
         return sound::place(onScreen(w.workspace, w.rect), area, W, H, true);
     };
+    n.live = [this](uint64_t id) { return spatialLive(id); };
+    n.screen = [this] {
+        const ms_rect area = tileArea(), out = world.output.rect;
+        return spatial::Screen{float(area.x), float(area.y), float(area.w), float(area.h), float(out.w), float(out.h)};
+    };
     return n;
+}
+
+// What of a window is on the screen: carried, the box closing to the card it becomes, and that card until it has landed.
+std::optional<SpatialPart::Live> Interface::spatialLive(uint64_t id) const {
+    const auto it = world.windows.find(id);
+    if (it == world.windows.end() || pipFolded_.count(id)) return std::nullopt;  // (folded: the overview, it is a dot)
+    if (drag_.win == id && (drag_.phase == Drag::Dragging || (drag_.phase == Drag::Landing && !drag_.hero.heroing))) {
+        ms_frect box{}, pic{};
+#ifdef MYSHELL_HAVE_SKIA
+        if (drag_.carry && drag_.icon && carry_ && carry_->heroNow(drag_.icon, box, pic)) return SpatialPart::Live{drag_.icon, box, false};
+#endif
+        if (drag_.card) return SpatialPart::Live{drag_.card, std::nullopt, false};
+    }
+    return SpatialPart::Live{it->second.surface, std::nullopt, !it->second.output};
+}
+
+// After every hook: the sound goes over to what a drag shows now.
+void Interface::spatialDrag() {
+    const SpatialDrag now{drag_.win, int(drag_.phase), drag_.icon, drag_.card, drag_.hero.heroing, drag_.pickT};
+    if (now == spatialDrag_) return;
+    spatialDrag_ = now;
+    spatial_.viewMoved();
 }
 
 // A player's window: its process's, among several (a browser's web apps) the one whose title has what it plays, by the same rule as
@@ -51,7 +89,7 @@ uint64_t Interface::playerWindow(uint32_t pid, const std::string &title, const s
     std::vector<sound::Win> wins;
     std::vector<uint64_t> among;
     for (const auto &[id, w] : world.windows)
-        if (w.mapped() && w.pid == pid && !w.parent && !ridesOwner(id)) wins.push_back({id, pid, {}, false, false, w.title}), among.push_back(id);
+        if (w.mapped() && w.pid == pid && !w.parent && !ridesOwner(id) && !browserPip(w)) wins.push_back({id, pid, {}, false, false, w.title}), among.push_back(id);
     if (among.size() == 1) return among[0];
     const uint64_t one = sound::titled(wins, among, title, artist);
     return one || sure || among.empty() ? one : among[0];
@@ -60,13 +98,16 @@ uint64_t Interface::playerWindow(uint32_t pid, const std::string &title, const s
 void Interface::spatialPrefsLoad() {
     const std::string conf = qs::shellConfPath();
     auto get = [&](const char *key) { return qs::rawValue(conf, "Spatial", key).value_or(""); };
-    auto num = [&](const char *key, int none, int most) {
-        const std::string v = get(key);
-        return v.empty() ? none : std::clamp(std::atoi(v.c_str()), 0, most);
-    };
     SpatialPart::Prefs p;
-    p.speakers = get("speakers") != "false", p.headphones = get("headphones") == "true", p.room = num("room", p.room, 100);
-    p.strength = num("strength", p.strength, 100), p.away = num("away", p.away, 20);
+    p.speakers = get("speakers") != "false", p.headphones = get("headphones") == "true";
+    if (const std::string e = get("engine"); plugins::validPackageId(e)) p.engine = e;
+    // Before the engines were plugins these were ours: once, to the one that comes with us.
+    const std::string own = plugins::settingsPath("dev.stillwater.spatial");
+    if (std::string had; !(get("strength") + get("away") + get("room")).empty() && !plugins::readFile(own, had)) {
+        for (const auto &[key, most] : {std::pair{"strength", 100}, {"away", 20}, {"room", 100}})
+            if (const std::string v = get(key); !v.empty()) had += (had.empty() ? "{\"" : ", \"") + std::string(key) + "\": " + std::to_string(std::clamp(std::atoi(v.c_str()), 0, most));
+        plugins::writeFileAtomic(own, had + "}\n");
+    }
     for (const std::string &app : qs::parseList(get("leftOut")))
         if (!app.empty()) p.out.insert(app);
     if (p == spatial_.prefs()) return;
@@ -112,17 +153,16 @@ void Interface::spatialPlayerToggle(const std::string &bus) {
 
 #endif
 
-// GET_SPATIAL | SET_SPATIAL speakers|headphones|strength|away|room <number> | SPATIAL_APP 0|1 <app id>: each answered with
-// EVENT:SPATIAL_INFO {speakers, headphones, strength, away, room, installed, onHeadphones, follows, fault, apps: [{id, name, note, out, playing}]}
+// GET_SPATIAL | SET_SPATIAL speakers|headphones 0|1 | SET_SPATIAL engine <package> | SPATIAL_APP 0|1 <app id>: each answered with
+// EVENT:SPATIAL_INFO {speakers, headphones, engine, engineNow, engineNote, installed, onHeadphones, follows, fault, apps: [{id, name, note, out, playing}]}
 // (onHeadphones: they are in use; follows: on what is in use; fault: why not on headphones)
 bool Interface::spatialSettings(ms_handle conn, const std::string &cmd, std::istringstream &args) {
     if (cmd == "SET_SPATIAL") {
         std::string key;
-        int v = 0;
+        std::string v;
         if (!(args >> key >> v)) return true;
-        if (key == "speakers" || key == "headphones") spatialSave(key, v ? "true" : "false");
-        else if (key == "strength" || key == "room") spatialSave(key, std::to_string(std::clamp(v, 0, 100)));
-        else if (key == "away") spatialSave(key, std::to_string(std::clamp(v, 0, 20)));
+        if (key == "speakers" || key == "headphones") spatialSave(key, v == "1" ? "true" : "false");
+        else if (key == "engine" && plugins::validPackageId(v)) spatialSave(key, v);
     } else if (cmd == "SPATIAL_APP") {
         int follows = 0;
         std::string app;
@@ -132,8 +172,8 @@ bool Interface::spatialSettings(ms_handle conn, const std::string &cmd, std::ist
     }
     const SpatialPart::Prefs &p = spatial_.prefs();
     std::ostringstream o;
-    o << "EVENT:SPATIAL_INFO {\"speakers\":" << (p.speakers ? "true" : "false") << ",\"headphones\":" << (p.headphones ? "true" : "false") << ",\"room\":" << p.room << ",\"follows\":" << (spatial_.follows() ? "true" : "false")
-      << ",\"fault\":" << json::quote(spatial_.fault()) << ",\"strength\":" << p.strength << ",\"away\":" << p.away << ",\"installed\":" << (spatial_.installed() ? "true" : "false")
+    o << "EVENT:SPATIAL_INFO {\"speakers\":" << (p.speakers ? "true" : "false") << ",\"headphones\":" << (p.headphones ? "true" : "false") << ",\"follows\":" << (spatial_.follows() ? "true" : "false")
+      << ",\"fault\":" << json::quote(spatial_.fault()) << ",\"engine\":" << json::quote(p.engine.empty() ? "dev.stillwater.spatial" : p.engine) << ",\"engineNow\":" << json::quote(spatial_.engine()) << ",\"engineNote\":" << json::quote(spatial_.engineNote()) << ",\"installed\":" << (spatial_.installed() ? "true" : "false")
       << ",\"onHeadphones\":" << (spatial_.headphones() ? "true" : "false") << ",\"apps\":[";
     std::set<std::string> out = p.out;
     bool first = true;

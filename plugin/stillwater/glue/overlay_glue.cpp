@@ -95,7 +95,7 @@ void Interface::overlayStop() {
 void Interface::overlaySync(const ui::Theme &theme, double scale) {
     if (!overlay_) return;
     ui::OverlayConfig c;
-    c.theme = theme;
+    c.theme = theme.plain();
     c.screenWidth = world.output.rect.w, c.screenHeight = world.output.rect.h;
     c.scale = scale;
     c.z = heights_.zFor(3.f) + 0.2f;  // over the banners: it covers everything

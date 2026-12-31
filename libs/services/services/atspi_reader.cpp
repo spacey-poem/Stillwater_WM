@@ -93,6 +93,10 @@ sd_bus *openA11yBus() {
     return bus;
 }
 
+}  // namespace
+sd_bus *atspi::openBus() { return openA11yBus(); }
+namespace {
+
 uint32_t pidOfBus(sd_bus *bus, const std::string &name) {
     if (name.empty()) return 0;
     sd_bus_error err = SD_BUS_ERROR_NULL;

@@ -135,7 +135,7 @@ system-wide folders above (`libs/plugins/plugins/image.*`):
 - **It is the person's own:** it starts disabled like any of theirs, and Settings > Plugins asks for
   its permissions before it runs. Its apps join this session's app list only (`zmyshell_apps_v1`;
   no `.desktop` file is written, so GNOME and other desktops don't list them).
-- **Live:** the interface layer looks at both folders each second: an image added and enabled loads,
+- **Live:** the interface layer watches both folders: an image added and enabled loads,
   a replaced one reloads from its new view (stash kept), a removed one unloads. Settings refreshes
   its list the same way.
 - **Installing** puts the file in its folder, nothing more:
@@ -241,6 +241,7 @@ Android's split: what is part of the system and what merely comes with it.
     "desktopWidgets": [
       { "id": "today", "title": "Today's sessions", "cells": [3, 2], "minCells": [2, 2] }
     ],
+    "styles": [ { "id": "slim", "title": "Slim", "file": "assets/slim.json" } ],
     "barStyles": [
       { "id": "slim", "title": "Slim", "description": "A thin top line",
         "edge": "top", "frame": "island", "horizontalWorkspaces": true, "thickness": 24 }
@@ -267,6 +268,10 @@ Android's split: what is part of the system and what merely comes with it.
   "limits": { "memoryMiB": 64 }
 }
 ```
+
+Whose work it is: `"license": { "name": "MIT", "url": "https://..." }` for the package itself, and `credits` for what others made in it (16 at most):
+`{ "what": "App icons", "author": "...", "license": { "name": "GPL-3.0", "url": "https://..." }, "source": "https://..." }`. Addresses are https only.
+The package's page in Settings has them on its *Licences* card, with buttons to the project and to the licence; nothing checks them.
 
 An app with a palette group (the scratchpad, `packages/scratchpad/manifest.json`; a package can
 also be only an app, with no shell.wasm):
@@ -299,7 +304,8 @@ also be only an app, with no shell.wasm):
   `$XDG_STATE_HOME/stillwater/app-places.conf` (`plugins::placesPath()`), for any widget-like app.
   A remembered box is clamped onto the screen; the opener is used when there is none.
 - `contributes.palette` (needs `parts.shell`): the package's group in the command palette, its title
-  and the abbreviation that scopes the palette to it. See "Command palette".
+  and the abbreviation that scopes the palette to it. See "Command palette". Typed without it, the group's rows are
+  one step further ("5 more in ...") while an app, a window or the front app's menus have the words.
 - `enabledByDefault` (system packages only, those under `/usr/local/share` or `/usr/share` or
   `$STILLWATER_SYSTEM_PLUGINS` in a developer build): enabled with its permissions granted the first time it is seen
   (`EnabledList::adoptDefaults`; plugins.json keeps a `seen` list, so disabling it sticks).
@@ -334,7 +340,7 @@ also be only an app, with no shell.wasm):
 by the icon of the first thing it contributes. `preview` is its square picture: a larger look at what it is, or at what it
 makes the desktop look like. It is not an image but a few shapes, drawn by the host in the person's theme, so it changes
 with their colours, light or dark, and with how round their windows are. Settings shows it (Plugins, a plugin's page, the
-bar styles, the lock screens), and the installer. A package without one gets its icon on a square of the theme.
+bar styles), and the installer. A package without one gets its icon on a square of the theme.
 
 ```json
 "icon": "dock_to_bottom",
@@ -440,6 +446,10 @@ layout, text and animation.
   timer, so a still picture costs nothing. Not there: the clipboard, IME composition, paint callbacks, cursor shapes.
 - **Pointer events**: a popout hears enter, motion, leave and scroll, as an app's window does (`Popout::tell`,
   `Popout::axis` in ext_popout.cpp), and motion outside it while a button pressed on it is held. The wheel over a popout is the popout's.
+- **The on-screen keyboard** comes by itself when a text field in a popout is pressed with a finger. The host's fields are known to it. One the plugin
+  draws is pixels until it says, in each paint, that it has the keyboard and where it is: `controls.text-input(c, r, secret)` (control op 26; heeded in
+  popouts, `draw::typed`). The egui bridge says it for every egui field, a password's as secret (no key looks pressed). No IME comes with it.
+  Test: `ONLY=popouts scripts/probe/osk.sh`.
 - **Colours**: a blinded plugin's reference colours are matched per vertex, so half-transparent ones (a premultiplied
   library's faded edges) may miss. A confined package has the real theme and no such trouble.
 - **Cost**: shell parts run on the compositor's thread, frames at most every 16 ms.
@@ -497,6 +507,29 @@ As built (phase 4, `plugin/stillwater/ext/ext_bar.{hpp,cpp}`):
   When the plugin runs again, its bar comes back. A style chosen while its plugin is away also stays
   the choice.
 
+### Styles
+
+A package can bring styles for the kit's controls (docs/styles.md: how buttons, switches and rows look, and where the windows' buttons are):
+
+```json
+"contributes": {
+  "styles": [ { "id": "mac-like", "title": "Mac-like", "file": "assets/styles/mac-like.json" } ],
+  "barStyles": [ { "id": "dock", "style": "mac-like", ... } ]
+}
+```
+
+- `file`: a `.json` under `assets/`, 64 KiB at most; 8 styles at most. `stillwater-pkg pack` refuses a package with one that isn't a style, `info` lists
+  them. A package may be nothing but styles. It is data the system checks, told nothing: no permission.
+- `barStyles[].style`: the one that goes with that bar.
+- **The person decides.** The installer's review names it. It is offered as the bar is chosen (the installer's "Use this bar", Settings), by the
+  installer's "Use this style" for a package without a bar, and in Settings > Theme > Style: each time the system's own card asks, and only a click on
+  "Use it" there puts it on. The package has no way to: no import does it, and `STYLE_ASK <id>` on myshell-wm.sock only asks.
+- **After a yes** the checked file is copied to `~/.local/state/stillwater/package-styles/ext-<package>_<style>.json`; the kit reads only that. An update
+  of the package updates it without asking again (but for `window-buttons`, set only by a yes). Turned off or removed, the built-in style is back within
+  seconds, and the windows' buttons where they were.
+
+Code: `StyleDecl` in package.hpp, `glue/package_style_glue.cpp`. Test: `scripts/probe/plugin_style.sh`.
+
 ### Sealed bars
 
 A third party's bar can't learn whose desktop it is on. Every bar style from a package that isn't
@@ -541,6 +574,32 @@ the system's is **sealed**; a system package's is when its manifest says `"seale
   `sealed`, `thickness`, `min`, `max`, `package`, `packageName`. Probe: `scripts/probe/settings_plugin_bars.sh`.
 - Sample: `sdk/examples/sealed-bar` (Tideline, `dev.example.tideline`); its `spy` command reports what
   it can learn. Probe: `scripts/probe/plugin_sealed_bar.sh`.
+
+#### App icons
+
+A bar may bring its own pictures for the apps: `"sealed": { "appIcons": "assets/icons/apps.json" }`, or `{ "file": ..., "setting": "app-icons" }`
+with a yes-or-no setting of the package's that turns them off. While that bar is in use the whole shell shows them: the bar, the launcher, the
+switcher, a window on its way into the dock. The system's icon theme and the apps' own lists aren't touched, and another bar has none of them.
+
+```json
+{ "format": 1,
+  "tile": { "corner": 0.225, "margin": 0.055, "icon": 0.68, "light": "#fafafa", "dark": "#333336" },
+  "icons": { "firefox.svg": ["firefox", "org.mozilla.firefox"] } }
+```
+
+`icons`: a picture beside the list (SVG or PNG, 1 MiB at most) and the names it stands for, in any case: an app's id, or the `Icon=` of its desktop
+entry. No set has every app, so there is never a gap nor a broken picture. In this order:
+
+1. the pack's picture; one that is missing, can't be read or shows nothing counts as not there;
+2. with `tile`, the app's own icon on a tile like the others: `corner` of the tile's side, `margin` round it, `icon` how large it is on it, `light` the
+   ground, `dark` for an icon that is light itself. One that is a tile already is only cut to the same shape. Kept in `~/.cache/stillwater/app-icons`;
+3. the app's own icon as it is;
+4. its first letter on a coloured tile, also in what a plugin draws with `draw-icon("app:...")`.
+
+A list with a mistake in it: the apps keep their own, and the log says why. Cards that ask something show the app's own icon always. Other people's
+drawings have their own licence: name it in `credits` (manifest.json, above) and put its text beside them. Mac-like's are the MacTahoe theme's
+(GPL-3.0), taken over by `packages/maclike/icons.py`. Code: `parts/icon_pack.*`, `glue/app_icons_glue.cpp`. Tests: `icon_pack_test`,
+`scripts/probe/plugin_maclike_icons.sh`.
 
 #### Laid-out bars
 
@@ -849,6 +908,12 @@ same mesh `draw-window` was given. Nothing for the bar to do; what else it draws
   changes when it lands; let the mesh reach a pixel or two past the outline, with no soft edge of its own. All else is drawn above
   both. The plugin declares a shape; what is behind it it never sees. (Two canvases: `Flying::body` holds `inside`, the flight's
   own `over`.)
+- **Glass of your own making**: `popout-look(bar, look, tint)` says what the bar's own popouts, launcher and menus are made of at rest
+  (say it as the bar is painted and when it changes; it goes for the next one that opens; none: the theme's): the lens along the edge, how far it parts
+  the colours, the light on the edge, less blur, brightness and saturation, and how much of the card's colour lies over it. `flight-look(bar, look)` says
+  another for this paint of one on its way: a thick clear drop that settles, say; end on the one at rest. The host clamps every value, so text stays
+  readable, and draws it: no shader of a plugin's ever runs, and nothing behind it is seen. Mac-like does both, with a switch on its page
+  (`packages/maclike/src/flight.rs`). Test: `scripts/probe/menu_glass.sh`.
 - **Popouts, the launcher and menus too**: `"popoutMotion": {"open": 400, "close": 340}` (120-900 ms; with `drawsContent`, no
   permission of its own). While one comes out of its button or goes back, `flying` answers with an empty `app-id`; `minimizing`
   is closing, `window-rect` the card, `tile` the button, and `draw-window` draws the card's live picture. The card takes the pointer and keys
@@ -960,15 +1025,21 @@ by a key that account can read. An app's own storage is no place for one either:
   one process per request on `/run/stillwater-wasm.sock`, as the account `stillwater-wasm`. It takes wasm, never compiled
   code, and writes `/var/cache/stillwater-wasm/<SHA-256 of the engine and the wasm>.cwasm`, so it doesn't matter who
   asks. The compiling is done by a child under a seccomp list; the parent works out the name, so wasm that took over the
-  compiler could only spoil its own entry. Limits: 32 MiB of wasm, 60 s, 512 MiB for the folder.
-- **Reading** (`swr_set_compiled_dir`, stillwater-app only): the folder and the file must belong to one account that
+  compiler could only spoil its own entry. Limits: 32 MiB of wasm, 60 s, 2 GiB for the folder (the least recently used go first).
+- **Reading** (`swr_set_compiled_dir`: stillwater-app, the lock's view, autocorrect, Files, Settings, and the interface where it is
+  a process of its own): the folder and the file must belong to one account that
   isn't this one, writable by it alone. A missing, damaged or foreign entry means compiling in memory, as without the
   service.
 - **When:** the interface layer runs `stillwater-app --precompile` at the start and when a plugin is enabled or updated.
-  An app that found nothing compiled asks for the next time.
-- **Shell parts** (bar, popouts, palette groups) don't use the folder: the compositor loads no native code from a
-  cache. They compile in memory at the session's start, and on a background thread (`swr_precompile`) when a plugin is
-  enabled or updated later. `pkg enable` over the IPC waits for it.
+  It asks for every part of every enabled package. An app that found nothing compiled asks for the next time.
+- **Shell parts** (bar, popouts, palette groups) come from the folder too, as the interface is the person's own process. With
+  `interface=core` they don't: the compositor loads no native code from a cache. What isn't there (the first start after an
+  update) is compiled in memory on a background thread (`swr_precompile`); `pkg enable` over the IPC waits for it.
+- **Memory:** compiling two egui bars (4 MB of wasm each) leaves some 440 MB of freed memory in the C library's heaps. So the
+  runtime gives it back after each compile (`compile_here`), which still leaves about 150 MB: the folder is what saves it.
+- **Bars not in use sleep:** a package with bars and commands alone (no widgets, events, rules, palette, feeds or permission
+  that reaches out) is known to the registry, but its code is loaded only once one of its bars is chosen or a command is run
+  (`Host::Impl::sleeps`, `wake`), and dropped 10 s after its bar went out of use, its stash kept. `msg plugin pkg list`: "asleep".
 
 Measured on a Ryzen 7 4800H: compiling takes 17-28 ms for a shell part, 89 ms for Music, 295 ms for Image Edit; loading
 them compiled ahead takes 1.8 ms (Music) and 3.4 ms (Image Edit). `system/wasm-compiler/test.sh` (no root: a user
@@ -1018,7 +1089,7 @@ copies instead. The harness (`tests/harness.c`) checks:
       A plugin's effective permissions are what its manifest asks for ∩ what was granted.
     - Settings are `<config>/stillwater/plugins/<id>.json`. Data is `<data>/stillwater/plugin-data/<id>`.
   - `ext/ext_host.cpp`: loading; the callbacks that don't draw; wm-events; rules; commands; `msg plugin pkg`.
-    - The enabled list and the settings files are polled once a second. An edit made elsewhere is a
+    - The enabled list and the settings files are watched. An edit made elsewhere is a
       `setting-changed`; a change of grants reloads the plugin.
     - **No reentrancy:** a plugin is never called while one of its own calls is running. Work that would
       call back in (refresh-face, a popout's close) goes on a zero-delay timer.
@@ -1303,7 +1374,7 @@ names each server as an endpoint:
 
 Built so far: step 1 below (the two classes, `desktop.read`, the Private label), with the bar as its first user
 ("Confined bars" above), packages' feeds, and the other observing scopes with `system.act` ("Bars that draw their
-popouts"). The lock screen: "Lock screens", below.
+popouts").
 
 - `classConflict(manifest)` (libs/plugins/plugins/package.cpp) names both sides of a refused manifest. `discover()`
   makes it the package's error, so nothing runs it; `image::pack`, `claim` and `install` refuse it.
@@ -1313,11 +1384,11 @@ popouts"). The lock screen: "Lock screens", below.
 
 | | Connected | Confined |
 |---|---|---|
-| For example | Watchlist, music, cloud storage, a weather widget | bars, docks, lock screens, window switchers, tilers |
+| For example | Watchlist, music, cloud storage, a weather widget | bars, docks, window switchers, tilers |
 | Parts | any | shell only |
 | May have | network, files, mounts, media playback, notifications, launches, links | the observing scopes, `wm.manage`, `wm.rules` |
 | Sees the desktop | never | what its scopes name |
-| Adds to the shell | bar buttons, palette entries, widgets | bars, lock screens and other surfaces |
+| Adds to the shell | bar buttons, palette entries, widgets | bars and other surfaces |
 | Feeds | publishes | reads |
 | Runs in the background | its app part, with `background` | no app part |
 
@@ -1333,7 +1404,7 @@ popouts"). The lock screen: "Lock screens", below.
 
 ### Observing scopes
 
-Separate, so that a lock screen showing the weather needn't know window titles:
+Separate, so that a bar showing the weather needn't know window titles:
 
 | Scope | Gives |
 |---|---|
@@ -1413,80 +1484,12 @@ pattern can be seen by others.
   (`extSystemParts`/`extSystemAct` in glue/system_glue.cpp; told again from `timersChanged`.) A laid-out bar also gets the desktop's
   Home as an app slot with no window (`Cell::home`, `WasmBarView::homeTile`).
 - **Window management** (`wm.manage`, `wm.rules`) stays callable, as a tiler can't wait for a click each time. Closing
-  windows stays in it on purpose, for confined packages too: a lock screen may have to close apps. It is a request, which the
+  windows stays in it on purpose, for confined packages too. It is a request, which the
   program may answer with "save?".
 
 ### Lock screens
 
-A package with a `lock` part draws the whole lock screen. The first is Backlit clock (`packages/backlit`,
-`dev.stillwater.backlit`), preinstalled and off until allowed.
-
-Where Stillwater is the login screen too (docs/split-plan.md, section 16), a person's lock screen is also what they see before they sign in: the same
-part, in a process that can open no file but the package, its settings and the system's, and nothing else at all. It is told the same, less what is of a
-session: no media, no open apps, never the typed text. An image over 20 MB isn't taken along (the built-in one is shown).
-
-```json
-"parts": {"lock": "lock.wasm"},
-"permissions": ["desktop.read", "apps.control", "media.read", "system.read", "system.control"],
-"contributes": {"lockScreens": [{"id": "backlit", "title": "Backlit clock", "description": "..."}]}
-```
-
-**Class.** A lock part makes a package confined whatever it asks for. It excludes every way out and every other part
-(`plugins::classConflict`): a shell or app part of the same package could carry off what the lock part saw.
-
-**World** `lock` (`sdk/wit/lock.wit`): one `screen` resource per monitor, shaped as a popout is (`frame`, `paint`, `pointer`,
-`key`), so `sdk/rust/stillwater-egui` works unchanged. No storage, and `settings.set` and `open-url` are refused, in the
-runtime and in the host. What it logs is dropped; a crash is reported without its words. So nothing typed reaches a file
-another program can read.
-
-**Who does what.** The lock (`tools/lock`) keeps the password, checks it, unlocks, and owns the opening and closing.
-Typing the password and Enter unlocks whatever the plugin draws. The plugin gets no typed key: only the menus' (arrows,
-Enter, Escape, when the lock had no use for them).
-
-It reads with `system.read`:
-
-| Part | What | Needs |
-|---|---|---|
-| `lock` | one item: `phase` (idle, checking, wrong, open, unlocking), `length`, `presses`, `tries`, `message`, `pin`, `caps`, `finger`, `face`, `can-switch`, `armed`, `glow-1..3`; `text`, the typed text, only while the eye shows it | |
-| `accounts` | who can sign in | |
-| `players`, `up-next` | the one player that plays, or was paused from the lock, and its queue | `media.read` |
-| `battery` | charge, charging | `system.read` |
-| `open-apps` | the item `all` with the count; the apps by name only in the phase `open` | `desktop.read` |
-
-It acts with `system.act`, each time as the answer to a click or a key (`plugins::lockActionAllowed`):
-
-| Action | Needs |
-|---|---|
-| `reveal`, `submit`, `clear`, `pick-account`, `use-pin` | |
-| `play-pause`, `next`, `previous`, `seek`, `play-item` | `media.read`, `system.control` |
-| `suspend`, `screen-off`, `restart`, `shut-down`, `switch-user` (only with the flag `can-switch`: there is a login screen to go to, or, on it, the page with everybody) | `system.control` |
-| `show-apps`, `unlock` | `desktop.read` |
-| `close-app`, `close-all` | `desktop.read`, `apps.control` |
-
-- `restart`, `shut-down` and closing happen on the second act within 4 s. The lock counts, and says which waits in `armed`.
-- Closing is a request: an app with unsaved work stays open, and stays counted.
-- `show-apps` asks for the password (or finger or face), then the phase is `open`: the names, and `unlock`. That does
-  nothing in any other phase. After 60 s without input, a sleep or a clock change it locks again.
-
-**Process.** The lock starts `stillwater-lock-view` (`tools/lock-view`, protocol.md there) with one socketpair and nothing else
-of its own. It is non-dumpable, takes the checked bytes of a signed package, and hands frames over as sealed memfds. The lock checks each one's
-size and seals. Horizon, the built-in look, stands in:
-
-- until the first frame, if that takes over 0.7 s, so locking never waits longer;
-- for good once the view crashes, hangs for 250 ms in a call, is slow for long or sends a bad frame; what was typed is kept;
-- after Escape is held for 3 s, for a plugin that works but can't be used;
-- always on the shared sign-in screen (`--greeter`) and account switches, as the choice is one account's.
-
-A frame carries the minute it was painted in. If that is over (after a sleep), a plain clock shows until the next one.
-
-**The choice** is `~/.config/stillwater/lock_screen.conf` (`screen=<package>/<id>`): Settings > Lock screen > Look, the plugin's
-page, or the installer's "Use this lock screen". Horizon is no `screen=`.
-
-Not there yet: connectivity (network, weather), to come from a connected package through feeds.
-
-Test: `scripts/probe/plugin_lock.sh`. A build of Backlit with `FEATURES=faults` crashes, hangs, is slow or tries every way
-out; never package that one. Developer builds take `STILLWATER_LOCK_VIEW` (the program), `STILLWATER_LOCK_VIEW_LOG`,
-`STILLWATER_LOCK_VIEW_PROFILE` and `STILLWATER_LOCK_TEST_PASSWORD` (stands in for PAM).
+They were plugins once and are themes now: a JSON file, no code (docs/lock-themes.md). A package with `parts.lock` is refused.
 
 ### What is left
 
@@ -1510,10 +1513,38 @@ So the promise is "no way to send data by itself", not "cannot leak".
    Settings and `Instance`; `desktop.read`; the Private label. The bar is its first user.
 2. Feeds: `publishes`, `feeds.read`, the weather schema, app parts in the background (done); then `system.read` and `media.read` (done).
 3. Acts as the answer to input (done: `system.act`), with the host's own card where something is lost.
-4. The lock screen (done: "Lock screens", above).
+4. The lock screen: done, then taken out again; a theme now ("Lock screens", above).
 
 Tests: manifests of both classes and every refused mix in `plugin_package_test`; a hostile confined package that tries
 each way out, as `scripts/probe/plugin_layout_bar.sh` does with Driftdock's `exits`.
+
+## Spatial sound engines
+
+What makes an app's sound come from its window (Settings > Sound > Sound follows windows) is a package with `parts.spatial` (`sdk/wit/spatial.wit`, world `spatial`). The one
+that comes with us, `packages/spatial` (`dev.stillwater.spatial`), is made of nothing another can't use. The person picks one under **Sound engine**.
+
+```json
+"parts": { "spatial": "spatial.wasm", "settings": "settings.wasm" },
+"settings": [ { "key": "height", "type": "integer", "default": 70, "min": 0, "max": 100, "title": "Up and down", "unit": "%" } ],
+"contributes": { "spatial": { "settingsPage": "main" } }
+```
+
+- `start({rate, output, most})`: once for each app that plays, each with an instance and memory of its own, not on the sound thread (15 s at most). `output` is `speakers` or
+  `headphones`; going from one to the other is another instance, faded over. It says how many samples late its sound is, or an error (the person sees it, and the app is heard as it is).
+  Only here may it ask `ears.at(azimuth, elevation)`: the installed measured ears (HRTF), at the rate in use, elevation too.
+- `process(place, left, right)`: on the sound thread, up to 1024 samples. `place` is the window's sides in screens (-1..1 is the screen, `top` 1, `bottom` -1), where it will be when this is
+  *heard*; `away`, how far out of sight; `minimized`. A window that fills the screen, and one that is minimized with that setting at its end, should be left exactly as it is: minimizing is how
+  people get at an app's own sound.
+- **Settings are the engine's.** The manifest's `settings`, drawn by Settings, or by its own page (`settingsPage`, a page of its `settings` part: "Drawn settings"), right under the list of
+  engines. A change is there at once (`setting-changed`). What isn't sound stays Settings': which output, which engine, which apps.
+- **It hears everything that plays**, so it is confined like an input method: no permissions, no part but `spatial` and `settings`, no storage, no network, files, clocks or stash; the consent card says so.
+- **When it fails**: a trap, 30 ms for one block, or over 60 % of the time a block lasts, again and again, and it is out; the built-in engine does it, and without that plain panning
+  (`tools/spatial/pan.hpp`). Settings says why. It is tried three times, and again after a minute, an update or being chosen anew.
+- The host: `tools/spatial/engine.*` (loads, watches packages and settings on a thread of its own, hands ready engines to the sound thread), `swr_spatial_*` in `swr.h`. What takes a stream over, follows
+  the window and lets go is the program's, never an engine's.
+- To start from: `sdk/examples/spatial-starter`; in the SDK also `examples/spatial`, the built-in one's source. `stillwater-spatial --check PACKAGE_DIR` measures one (sides, height, loudness, clicks,
+  delay, cost; what it says of a screen filled is the rule above), `--render PACKAGE_DIR speakers|headphones IN.wav OUT.wav [L R T B [AWAY]] [minimized] [key=value...]` is for listening.
+  Tests: `scripts/probe/spatial_program.sh` (`ONLY=engine`), `spatial.sh`, `settings_spatial.sh`.
 
 ## Files providers
 
@@ -1595,6 +1626,14 @@ a slow or busy app stalls only itself, and the interface layer's thread never wa
   core's drags, `tools/app-host/dnd.cpp` over wl_data_device. A drag held over a bar button opens its
   popout. Desktop cards, Settings pages and plugin bars have none. Both calls need a host with them
   (control ops 20 and 21). Test: `scripts/probe/drag_drop.sh`.
+- **Keyboard and screen readers:** `tools/app-host/reach.*` puts the kit's `KeyNav` and `AccessWindow` over every window of
+  the process: the app's, the host's own (pickers, the address card) and the installer. The host's controls and
+  frame are in it by themselves; what an app draws itself by `controls.region`, `begin-group`/`end-group` and `name-control`
+  (control ops 22 to 25; sdk/docs/apps.md "Keyboard and screen readers" is the authors' side). A region is hit only
+  while the window is read or gone through by keyboard, and its press goes to the app's `pointer`; the frame's parts
+  are areas (`Ui::area`): what lies in one and is in no group belongs to it. A made press never moves or resizes the
+  window, and no window is destroyed inside one (`App::reaching`). Plugins' bars, popouts
+  and cards have no keyboard way in yet. Test: `scripts/probe/plugin_a11y.sh` (Music).
 - **Lifetime:** the process ends when its last window closes or it calls `quit`. One process per app:
   a second start hands its args to the running one (`activate` again) over
   `$XDG_RUNTIME_DIR/stillwater/app-<package id>.sock`.
@@ -1635,8 +1674,10 @@ a slow or busy app stalls only itself, and the interface layer's thread never wa
     left and right panes stand between them in the shelf material (the surface colour at the
     theme's shelf opacity). A 1 px seam marks each piece off from the content and from the pieces
     beside it. `"sheet"`: all of it glass (a top bar over shelf). With blur off every piece is
-    opaque and still apart.
-  - **Manifest:** `{ "top": true, "left": { "width": 220, "folded": false, "pages": [ { "id",
+    opaque and still apart. `"split": true`: the left pane goes up to the window's top, its header in
+    its own material, and the bar is over the content alone (as in Files and Settings); folded to a
+    rail, the bar runs over it again.
+  - **Manifest:** `{ "top": true, "split": false, "left": { "width": 220, "folded": false, "pages": [ { "id",
     "title", "icon" } ] }, "right": { "width": 260 }, "bottom": { "height": 88 } }` (an object has a
     top bar unless `"top": false`), or a shorthand: `"none"` (the default: the app draws it all),
     `"sheet"`, `"titlebar"` (top), `"sidebar"` (top, left), `"sidebar-bottom"` (top, left, bottom).
@@ -1644,8 +1685,8 @@ a slow or busy app stalls only itself, and the interface layer's thread never wa
     without the glass (the window's opaque region takes it in); the top bar stays glass.
     `"left": { "width": 52, "fold": false }` is a tool strip: no fold button, never a rail, 48 px
     wide and up (its pages, if any, are icons with tooltips to their right). Image Edit uses both.
-  - **Chrome:** the title (the page's, or `frame.set-title`), minimize / maximize / close (a popout:
-    close only), the left pane's fold button (a 68 px rail, its pages as icons with tooltips) and its
+  - **Chrome:** the title (the page's, or `frame.set-title`), minimize / maximize / close at the left or the
+    right end or some at each, as `Theme::windowButtons` says (a popout: close only), the left pane's fold button (a 68 px rail, its pages as icons with tooltips) and its
     pages: a click shows one and calls the window's `control("frame.page", edited(id))`;
     `frame.page`, `frame.set-page`. A press on the header row that no control took moves the
     window; a double click maximizes it. Narrow, the right pane goes first, then the left folds.
@@ -1878,8 +1919,9 @@ gone; no online sync). A preinstalled package ("Preinstalled packages"), enabled
 
 ## The music player (packages/music)
 
-`dev.stillwater.music`, a system package, off by default (Settings > Plugins; it asks for `files`
-and `media` and suggests `~/Music`). Build `packages/music/build.sh` (also packs `Music.swapp`).
+`dev.stillwater.music`, a preinstalled package (`$PREFIX/share/stillwater/preinstalled/`), enabled by
+default (Settings > Plugins; it asks for `files` and `media` and suggests `~/Music`). Build
+`packages/music/build.sh` (also packs `Music.swapp`).
 
 - **Library** (`app/src/library.rs`): tracks from the scan, albums keyed by album + album artist
   (else album + folder; several artists without an album artist = "Various artists"), artists,
@@ -2028,7 +2070,7 @@ Same manifest, with `"parts": { "client": "bin/..." }`.
 6b. **Access** ("Access" above): folders with a host picker (done, for apps); next network limited
    to listed hosts, playback as a host service, then a player app that uses them.
 6c. **Connected and confined packages** ("Connected and confined packages" above; the classes are done): seeing the desktop and having
-   a way out exclude each other; feeds, host-owned actions, lock screens (done).
+   a way out exclude each other; feeds, host-owned actions (done).
 7. **SDK redo**: WIT plus guest helpers for C, C++ and Rust, templates per contribution, `sw-plugin new | build | validate | run | pack | install`,
    docs per interface, an ABI compatibility check in CI.
 8. **Later**: files providers, out-of-process slots, hardening (consent prompt per permission,

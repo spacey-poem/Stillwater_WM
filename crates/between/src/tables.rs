@@ -8,6 +8,10 @@ mod own {
         use wayland_client::protocol::__interfaces::*;
         wayland_scanner::generate_interfaces!("../../protocols/ext-background-effect-v1.xml");
     }
+    pub mod touch {
+        use wayland_client::protocol::__interfaces::*;
+        wayland_scanner::generate_interfaces!("../../protocols/stillwater-touch-v1.xml");
+    }
     pub mod appmenu {
         use wayland_client::protocol::__interfaces::*;
         wayland_scanner::generate_interfaces!("../../protocols/kde-appmenu.xml");
@@ -49,10 +53,12 @@ pub fn global(name: &str) -> Option<&'static Interface> {
         &wp::relative_pointer::zv1::client::__interfaces::ZWP_RELATIVE_POINTER_MANAGER_V1_INTERFACE,
         &wp::primary_selection::zv1::client::__interfaces::ZWP_PRIMARY_SELECTION_DEVICE_MANAGER_V1_INTERFACE,
         &wp::text_input::zv3::client::__interfaces::ZWP_TEXT_INPUT_MANAGER_V3_INTERFACE,
+        &wp::tablet::zv2::client::__interfaces::ZWP_TABLET_MANAGER_V2_INTERFACE,
         &wp::content_type::v1::client::__interfaces::WP_CONTENT_TYPE_MANAGER_V1_INTERFACE,
         &wp::tearing_control::v1::client::__interfaces::WP_TEARING_CONTROL_MANAGER_V1_INTERFACE,
         &wp::alpha_modifier::v1::client::__interfaces::WP_ALPHA_MODIFIER_V1_INTERFACE,
         &own::effect::EXT_BACKGROUND_EFFECT_MANAGER_V1_INTERFACE,
+        &own::touch::STILLWATER_TOUCH_V1_INTERFACE,
         &own::appmenu::ORG_KDE_KWIN_APPMENU_MANAGER_INTERFACE,
     ];
     all.iter().copied().find(|i| i.name == name)

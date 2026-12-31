@@ -88,6 +88,7 @@ bool App::captureEvent(const Event &e) {
         auto c = parseCaptureState(askCapture("SET_CAPTURE_APPS add " + path));
         if (c.error == "not-a-program") captureNote_ = "No program at " + path + " (give the full path of an executable file).";
         else if (c.error == "bad-path") captureNote_ = "Give the program's full path, starting with /.";
+        else if (c.error == "locked") captureNote_ = "The list is encrypted and still locked: sign in with your password, or run stillwater-storage unlock.";
         else if (!c.error.empty()) captureNote_ = "The compositor didn't take it (" + c.error + ").";
         else if (c.reached && std::find(c.apps.begin(), c.apps.end(), path) != c.apps.end()) {
             captureNote_.clear();

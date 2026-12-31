@@ -1,5 +1,7 @@
-// A window's stereo between two speakers. x: -1 the left speaker, 1 the right one; the screen's width is all of it.
+// A window's stereo between two speakers, for when no engine does it (engine.hpp). x: -1 the left speaker, 1 the right one; the screen's width is all of it.
 #pragma once
+
+#include "spatial/where.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -21,6 +23,16 @@ inline Gains gainsFor(float left, float right, float quieter) {
     const float level = std::pow(10.f, -std::max(0.f, quieter) / 20) / most;
     g.ll *= level, g.lr *= level, g.rl *= level, g.rr *= level;
     return g;
+}
+
+// The ends of a window's stereo, and dB quieter: 6 a screen away, 12 at most. A frame of a few px from the edge is at the edge.
+struct Sides {
+    float left = -1, right = 1, quieter = 0;
+};
+inline Sides sidesOf(const Place &p) {
+    auto edge = [](float v) { return v < -.98f ? -1.f : v > .98f ? 1.f : v; };
+    if (p.plain || p.minimized) return {-1, 1, 6 * std::clamp(p.away, 0.f, 2.f)};
+    return {edge(p.left), edge(p.right), 6 * std::clamp(p.away, 0.f, 2.f)};
 }
 
 }  // namespace spatial

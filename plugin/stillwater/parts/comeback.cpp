@@ -61,6 +61,12 @@ bool Comeback::line(const std::string &kind, std::istream &in) {
         uint64_t id = 0;
         ms_rect r{};
         if (in >> id >> r.x >> r.y >> r.w >> r.h) floats[id] = r;
+    } else if (kind == "free-ws") {
+        if (uint32_t ws = 0; floating.size() < 256 && in >> ws) floating.insert(ws);
+    } else if (kind == "free") {
+        uint64_t id = 0;
+        ms_rect r{};
+        if (frees.size() < 1024 && in >> id >> r.x >> r.y >> r.w >> r.h && r.w > 0 && r.h > 0 && r.w < 1 << 16 && r.h < 1 << 16) frees[id] = r;
     } else if (kind == "on-top") {
         uint64_t id = 0;
         bool put = false;

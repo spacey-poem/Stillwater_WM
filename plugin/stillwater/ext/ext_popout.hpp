@@ -43,6 +43,10 @@ public:
     // `still`: there at once (the menu of the title beside).
     void open(const ui::PopoutFrame &cfg, const ui::hero::Launch &l, bool hidden = false, bool still = false);
     void landed();
+    void dress(const std::optional<PopoutLook> &look) { look_ = look; }  // before open()
+    const std::optional<PopoutLook> &look() const { return look_; }
+    // Of glass of its own: also where cards are opaque, but not where glass is off.
+    bool dressed() const { return look_ && cfg_.theme.glass; }
     // An app's menu taking the place of the one of the title beside it (or changing its size): its glass moves from where
     // that was to its own box, one's content fading into the other's. `ms` 0: at once.
     struct Glide {
@@ -64,8 +68,12 @@ public:
     // The plugin is gone: nothing of it is touched again.
     void orphan();
     void update(const ui::PopoutFrame &cfg);
+    // The room for it changed (the on-screen keyboard, a monitor turned): by its button again, where that is now.
+    void again(const ui::hero::Launch &l);
     void setGlass(uint32_t material);
     uint32_t glass() const { return material_; }
+    // The text field in it that has the keyboard (for the on-screen keyboard).
+    plugins::draw::Typed typed() const { return open_ && surface_ ? plugins::draw::typed(*surface_) : plugins::draw::Typed{}; }
     void resize(float width, float height);  // it stays at the bar
     // bar-layout.fit-popout: a bar's own popout as large as what is in it, once no call runs (fit()).
     bool wantSize(const Surface &s, float width, float height);
@@ -88,6 +96,7 @@ public:
 
 private:
     ms_rect place();  // w_, h_ and where that goes
+    void put(const ms_rect &r);
     void destroyNode();
     void dropSurface();
     void damage();  // the plugin draws it again
@@ -125,6 +134,7 @@ private:
     sk_sp<SkPicture> picture_;
     bool stale_ = true;
     uint32_t material_ = MS_MATERIAL_NONE;
+    std::optional<PopoutLook> look_;
     float x_ = 0, y_ = 0, w_ = 360, h_ = 440;
     double px_ = -1e4, py_ = -1e4;
     bool inside_ = false;  // the plugin was told the pointer is over it

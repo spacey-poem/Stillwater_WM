@@ -25,7 +25,7 @@ type Rect = Rectangle<i32, Physical>;
 /// A live blur captures at this fraction of the output's resolution.
 const CAPTURE_FACTOR: f64 = 0.4;
 /// The slidebox's: the near desktop picture's.
-const WINDOW_FACTOR: f64 = 0.5;
+pub const WINDOW_FACTOR: f64 = 0.5;
 /// Largest sigma (texels) blurred at one level; above it the source is
 /// halved first (each halving halves the sigma).
 const GAUSS_MAX_SIGMA: f32 = 8.0;
@@ -198,26 +198,29 @@ pub fn capture(renderer: &mut GlesRenderer, target: &mut GlesTexture, region: Re
 /// The top-left `src_used` of `texture` drawn over the top-left `used` of
 /// `target` (cleared first), through `program` if given, else plain
 /// (linear filtered: a halving averages 2x2).
+/// `within`: only that part of `target`, the rest of it kept.
 fn draw_part(renderer: &mut GlesRenderer, target: &mut GlesTexture, used: Size<i32, Buffer>, texture: &GlesTexture, src_used: Size<i32, Buffer>,
-             program: Option<&GlesTexProgram>, uniforms: &[Uniform<'_>]) -> bool {
+             program: Option<&GlesTexProgram>, uniforms: &[Uniform<'_>], within: Option<Rect>) -> bool {
     let src = Rectangle::<f64, Buffer>::from_size((src_used.w as f64, src_used.h as f64).into());
     let target_size = phys(target.size());
     let Ok(mut fb) = renderer.bind(target) else { return false };
     let Ok(mut frame) = renderer.render(&mut fb, target_size, Transform::Normal) else { return false };
     let dst = Rect::from_size(phys(used));
-    let ok = frame.clear(Color32F::TRANSPARENT, &[dst]).is_ok()
-        && frame.render_texture_from_to(texture, src, dst, &[dst], &[], Transform::Normal, 1.0, program, uniforms).is_ok();
+    let part = within.map_or(Some(dst), |w| w.intersection(dst));
+    let Some(part) = part else { return frame.finish().is_ok() };
+    let ok = frame.clear(Color32F::TRANSPARENT, &[part]).is_ok()
+        && frame.render_texture_from_to(texture, src, dst, &[part], &[], Transform::Normal, 1.0, program, uniforms).is_ok();
     frame.finish().is_ok() && ok
 }
 
 /// All of `from` over all of `to`, half its size.
 pub fn halve(renderer: &mut GlesRenderer, from: &GlesTexture, to: &mut GlesTexture) -> bool {
     let size = to.size();
-    draw_part(renderer, to, size, from, from.size(), None, &[])
+    draw_part(renderer, to, size, from, from.size(), None, &[], None)
 }
 
 /// One gaussian pass along `dir` (1, 0 or 0, 1) over the used part.
-fn gauss_pass(renderer: &mut GlesRenderer, shaders: &Shaders, target: &mut GlesTexture, texture: &GlesTexture, used: Size<i32, Buffer>, dir: (f32, f32), sigma: f32) -> bool {
+fn gauss_pass(renderer: &mut GlesRenderer, shaders: &Shaders, target: &mut GlesTexture, texture: &GlesTexture, used: Size<i32, Buffer>, dir: (f32, f32), sigma: f32, within: Option<Rect>) -> bool {
     let ts = texture.size();
     let (tw, th) = (ts.w.max(1) as f32, ts.h.max(1) as f32);
     let uniforms = [
@@ -225,7 +228,7 @@ fn gauss_pass(renderer: &mut GlesRenderer, shaders: &Shaders, target: &mut GlesT
         Uniform::new("sigma", sigma),
         Uniform::new("uv_max", [(used.w as f32 - 0.5) / tw, (used.h as f32 - 0.5) / th]),
     ];
-    draw_part(renderer, target, used, texture, used, Some(&shaders.gauss), &uniforms)
+    draw_part(renderer, target, used, texture, used, Some(&shaders.gauss), &uniforms, within)
 }
 
 /// Blurs the top-left `used` of `src` into the same part of `out` with the
@@ -235,14 +238,60 @@ fn gauss_pass(renderer: &mut GlesRenderer, shaders: &Shaders, target: &mut GlesT
 /// whole texture (kept while `used` changes inside it).
 #[allow(clippy::too_many_arguments)]
 fn blur(renderer: &mut GlesRenderer, shaders: &Shaders, src: &GlesTexture, used: Size<i32, Buffer>, chain: &mut Vec<GlesTexture>, out: &mut GlesTexture, passes: u32, radius: f32, pool: &mut TexturePool) -> bool {
-    let mut t = blur_trace::scope("blur", String::new);
-    t.rect(Rect::from_size((used.w, used.h).into()));
-    let mut s = (radius * (1u32 << passes.clamp(1, 6)) as f32 * 0.25).max(0.1);
-    let mut levels = 0usize;
-    while s > GAUSS_MAX_SIGMA && levels < 6 {
+    blur_within(renderer, shaders, src, used, chain, out, passes, radius, pool, None)
+}
+
+/// How often a blur of `sigma` texels halves its source first.
+fn halvings_for(sigma: f32) -> usize {
+    let (mut s, mut n) = (sigma, 0);
+    while s > GAUSS_MAX_SIGMA && n < 6 {
         s *= 0.5;
-        levels += 1;
+        n += 1;
     }
+    n
+}
+
+/// What a change inside `part` (texels) alters of each picture on the way: the halvings, the pass
+/// across, the pass down, and the blur itself. The rest of each still holds from the last time.
+#[derive(Debug, PartialEq)]
+struct Reach {
+    halved: Vec<Rect>,
+    across: Rect,
+    down: Rect,
+    out: Rect,
+}
+
+fn reach_of(part: Rect, levels: usize, sigma: f32) -> Reach {
+    let grow = |r: Rect, x: i32, y: i32| Rect::new((r.loc.x - x, r.loc.y - y).into(), (r.size.w + 2 * x, r.size.h + 2 * y).into());
+    // One halving further down, a texel out for the filter.
+    let halve = |r: Rect| {
+        let (x0, y0) = (r.loc.x.div_euclid(2) - 1, r.loc.y.div_euclid(2) - 1);
+        let (x1, y1) = ((r.loc.x + r.size.w + 1).div_euclid(2) + 1, (r.loc.y + r.size.h + 1).div_euclid(2) + 1);
+        Rect::new((x0, y0).into(), (x1 - x0, y1 - y0).into())
+    };
+    let mut halved: Vec<Rect> = Vec::new();
+    let mut r = part;
+    for _ in 0..levels {
+        r = halve(r);
+        halved.push(r);
+    }
+    let k = (3.0 * sigma).ceil() as i32 + 2; // the kernel's (gauss_src)
+    let across = grow(r, k, 0);
+    let down = grow(across, 0, k);
+    let f = 1i32 << levels;
+    let up = Rect::new((down.loc.x * f, down.loc.y * f).into(), (down.size.w * f, down.size.h * f).into());
+    let out = if levels == 0 { down } else { grow(up, f, f) };
+    Reach { halved, across, down, out }
+}
+
+/// `blur`, of what a change inside `part` (texels) of `src` alters only; None: all of it.
+#[allow(clippy::too_many_arguments)]
+fn blur_within(renderer: &mut GlesRenderer, shaders: &Shaders, src: &GlesTexture, used: Size<i32, Buffer>, chain: &mut Vec<GlesTexture>, out: &mut GlesTexture, passes: u32, radius: f32, pool: &mut TexturePool, part: Option<Rect>) -> bool {
+    let mut t = blur_trace::scope("blur", String::new);
+    let mut part = part;
+    let whole_sigma = (radius * (1u32 << passes.clamp(1, 6)) as f32 * 0.25).max(0.1);
+    let levels = halvings_for(whole_sigma);
+    let s = whole_sigma / (1u32 << levels) as f32;
     let mut tex_sizes = halvings(src.size(), levels);
     let work_tex = tex_sizes.last().copied().unwrap_or(src.size());
     tex_sizes.extend([work_tex, work_tex]);
@@ -254,27 +303,32 @@ fn blur(renderer: &mut GlesRenderer, shaders: &Shaders, src: &GlesTexture, used:
             let Some(t) = pool.acquire(renderer, *sz) else { return false };
             chain.push(t);
         }
+        part = None; // (nothing in them yet)
     }
+    let reach = part.map(|p| reach_of(p, levels, s));
+    let whole = Rect::from_size((used.w, used.h).into());
+    t.rect(reach.as_ref().and_then(|r| r.out.intersection(whole)).unwrap_or(whole));
     let sizes = halvings(used, levels);
     let work = sizes.last().copied().unwrap_or(used);
     let ok = (|| {
         for i in 0..levels {
             let (lo, hi) = chain.split_at_mut(i);
             let (from, from_used) = if i == 0 { (src, used) } else { (&lo[i - 1], sizes[i - 1]) };
-            if !draw_part(renderer, &mut hi[0], sizes[i], from, from_used, None, &[]) {
+            if !draw_part(renderer, &mut hi[0], sizes[i], from, from_used, None, &[], reach.as_ref().map(|r| r.halved[i])) {
                 return false;
             }
         }
         let (lo, hi) = chain.split_at_mut(levels);
         let (h_tex, v_tex) = hi.split_at_mut(1);
         let input: &GlesTexture = if levels == 0 { src } else { &lo[levels - 1] };
-        if !gauss_pass(renderer, shaders, &mut h_tex[0], input, work, (1.0, 0.0), s) {
+        if !gauss_pass(renderer, shaders, &mut h_tex[0], input, work, (1.0, 0.0), s, reach.as_ref().map(|r| r.across)) {
             return false;
         }
         if levels == 0 {
-            return gauss_pass(renderer, shaders, out, &h_tex[0], work, (0.0, 1.0), s);
+            return gauss_pass(renderer, shaders, out, &h_tex[0], work, (0.0, 1.0), s, reach.as_ref().map(|r| r.down));
         }
-        gauss_pass(renderer, shaders, &mut v_tex[0], &h_tex[0], work, (0.0, 1.0), s) && draw_part(renderer, out, used, &v_tex[0], work, None, &[])
+        gauss_pass(renderer, shaders, &mut v_tex[0], &h_tex[0], work, (0.0, 1.0), s, reach.as_ref().map(|r| r.down))
+            && draw_part(renderer, out, used, &v_tex[0], work, None, &[], reach.as_ref().map(|r| r.out))
     })();
     t.outcome(if ok { "done" } else { "failed" });
     ok
@@ -283,7 +337,7 @@ fn blur(renderer: &mut GlesRenderer, shaders: &Shaders, src: &GlesTexture, used:
 /// `src` whole drawn over `dst` whole (at 2:1 each pixel averages 2x2).
 fn downsample(renderer: &mut GlesRenderer, src: &GlesTexture, dst: &mut GlesTexture) -> bool {
     let (ss, ds) = (src.size(), dst.size());
-    draw_part(renderer, dst, ds, src, ss, None, &[])
+    draw_part(renderer, dst, ds, src, ss, None, &[], None)
 }
 
 /// Copies the one-pixel border of `src` into `dst` (same size): the desktop
@@ -570,11 +624,38 @@ pub struct WindowPicture {
     pub serial: u64,
     /// Its elements come blurred: laid together, no blur pass.
     plain: bool,
+    /// A change is blurred where it reaches, not the whole picture.
+    parts: bool,
+    /// What the last redo changed of it (texels); None: all of it.
+    changed: Option<Rect>,
 }
 
 impl WindowPicture {
     pub fn plain() -> Self {
         WindowPicture { plain: true, ..Default::default() }
+    }
+
+    /// One of a stack of windows (stack.rs): often redone a little at a time.
+    pub fn in_parts() -> Self {
+        WindowPicture { parts: true, ..Default::default() }
+    }
+
+    /// The picture, and the camera-space rect it covers.
+    pub fn whole(&self) -> Option<(&GlesTexture, Rect)> {
+        self.out.as_ref().filter(|_| self.valid).map(|t| (t, self.coverage))
+    }
+
+    /// See `changed`.
+    pub fn changed(&self) -> Option<Rect> {
+        self.changed
+    }
+
+    /// Gives its textures back.
+    pub fn recycle(&mut self, pool: &mut TexturePool) {
+        for t in self.capture.take().into_iter().chain(self.out.take()).chain(self.chain.drain(..)) {
+            pool.release(t);
+        }
+        self.invalidate();
     }
 
     /// Brings it up to date: `elements` its layer (bottom first), `damage`
@@ -660,7 +741,20 @@ impl WindowPicture {
             let parts: Option<Vec<Rect>> = rects.map(|r| r.iter().filter_map(to_tex).collect());
             let (cap, out) = (self.capture.as_mut()?, self.out.as_mut()?);
             capture(renderer, cap, Rect::new(c.loc + o, c.size), WINDOW_FACTOR, elements, scale, parts.as_deref())?;
-            if !self.plain && !blur(renderer, shaders, cap, size, &mut self.chain, out, passes.max(1), radius, pool) {
+            let part = parts.as_deref().filter(|_| self.parts).and_then(|p| {
+                let (first, rest) = p.split_first()?;
+                Some(rest.iter().fold(*first, |a, b| a.merge(*b)))
+            });
+            // (Damage that falls on no texel of it: nothing to blur.)
+            if self.parts && parts.as_ref().is_some_and(|p| p.is_empty()) {
+                return Some(false);
+            }
+            self.changed = part.map(|p| {
+                let s = (radius * (1u32 << passes.clamp(1, 6)) as f32 * 0.25).max(0.1);
+                let levels = halvings_for(s);
+                reach_of(p, levels, s / (1u32 << levels) as f32).out
+            });
+            if !self.plain && !blur_within(renderer, shaders, cap, size, &mut self.chain, out, passes.max(1), radius, pool, part) {
                 self.valid = false;
                 return None;
             }
@@ -686,5 +780,39 @@ impl WindowPicture {
     pub fn invalidate(&mut self) {
         self.valid = false;
         self.pending_damage.clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rect(x: i32, y: i32, w: i32, h: i32) -> Rect {
+        Rect::new((x, y).into(), (w, h).into())
+    }
+
+    #[test]
+    fn a_change_reaches_as_far_as_the_blur() {
+        // No halving: the kernel across, then down too.
+        let r = reach_of(rect(100, 50, 10, 10), 0, 4.0);
+        assert_eq!((r.across, r.down), (rect(86, 50, 38, 10), rect(86, 36, 38, 38)));
+        assert_eq!(r.out, r.down);
+        // Halved once: worked out in half texels, back up a texel wider.
+        let r = reach_of(rect(100, 50, 10, 10), 1, 4.0);
+        assert_eq!(r.halved, vec![rect(49, 24, 7, 7)]);
+        assert_eq!(r.down, rect(35, 10, 35, 35));
+        assert_eq!(r.out, rect(68, 18, 74, 74));
+        // What it is worked out from is always in what was altered.
+        for levels in 0..4 {
+            let r = reach_of(rect(-3, 7, 1, 1), levels, 8.0);
+            assert!(r.out.contains_rect(rect(-3, 7, 1, 1)), "{r:?}");
+        }
+    }
+
+    #[test]
+    fn a_wide_blur_is_halved_first() {
+        assert_eq!(halvings_for(8.0), 0);
+        assert_eq!(halvings_for(8.1), 1);
+        assert_eq!(halvings_for(40.0), 3);
     }
 }

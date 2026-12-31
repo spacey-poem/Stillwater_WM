@@ -14,6 +14,12 @@ namespace stillwater::ui::kit {
 // util/icon_theme_spec.hpp bundledSvg), an absolute path, or a name in the system's icon themes.
 sk_sp<SkImage> iconImage(const std::string &name, int targetSize = 64);
 
+// Read and nothing to see (an SVG with a part the reader doesn't know): as good as no picture.
+bool blankIcon(const sk_sp<SkImage> &img);
+
+// What stands for an app without an icon: the first letter of its name (or of its id's last part) on a rounded tile, its colour by the name.
+sk_sp<SkImage> letterIcon(Gpu &gpu, const std::string &appId, int px);
+
 // The file of an icon in the system's icon themes (an absolute path: itself), or "" if there is none.
 std::string iconPath(const std::string &name);
 

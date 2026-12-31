@@ -398,12 +398,6 @@ swr_status swr_window_new(swr_plugin *p, swr_str window_id, swr_cookie surface, 
     return fwd_(p, window_id, surface, out);
 }
 
-swr_status swr_screen_new(swr_plugin *p, swr_str screen_id, swr_cookie surface, swr_obj *out) {
-    static const auto fwd_ = fn<decltype(&swr_screen_new)>("swr_screen_new");
-    if (!fwd_) return SWR_DEAD;
-    return fwd_(p, screen_id, surface, out);
-}
-
 swr_status swr_window_close_requested(swr_plugin *p, swr_obj window, int32_t *close) {
     static const auto fwd_ = fn<decltype(&swr_window_close_requested)>("swr_window_close_requested");
     if (!fwd_) return SWR_DEAD;
@@ -596,5 +590,23 @@ swr_status swr_archive_inspect(swr_plugin *p, uint32_t handle,
     static const auto fwd_ = fn<decltype(&swr_archive_inspect)>("swr_archive_inspect");
     if (!fwd_) return SWR_DEAD;
     return fwd_(p, handle, cb, ud, err);
+}
+
+swr_status swr_spatial_start(swr_plugin *p, uint32_t rate, uint32_t output, uint32_t most, uint32_t deadline_ms, uint32_t *latency, swr_buf *err) {
+    static const auto fwd_ = fn<decltype(&swr_spatial_start)>("swr_spatial_start");
+    if (!fwd_) return SWR_BAD_ARG;
+    return fwd_(p, rate, output, most, deadline_ms, latency, err);
+}
+
+swr_status swr_spatial_process(swr_plugin *p, const swr_spatial_place *at, const float *left, const float *right, float *out_left, float *out_right, uint32_t n, uint32_t deadline_ms) {
+    static const auto fwd_ = fn<decltype(&swr_spatial_process)>("swr_spatial_process");
+    if (!fwd_) return SWR_BAD_ARG;
+    return fwd_(p, at, left, right, out_left, out_right, n, deadline_ms);
+}
+
+swr_status swr_spatial_reset(swr_plugin *p) {
+    static const auto fwd_ = fn<decltype(&swr_spatial_reset)>("swr_spatial_reset");
+    if (!fwd_) return SWR_BAD_ARG;
+    return fwd_(p);
 }
 }  // extern "C"

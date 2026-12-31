@@ -98,6 +98,12 @@ int main() {
         CHECK(m[m.arrow(m.findId("page/child/1"), 1, 0, false)].id == "page/child/2");
         CHECK(m.roves(m.findId("page/child/1")) && !m.roves(m.findId("page/a")) && m.arrow(m.findId("page/a"), 0, 1, false) < 0);
         CHECK(m[m.nearest("page", 60, 95)].id == "page/child/3");
+        // Past a stop's end the arrows go on to what lies that way; what floats over a page that scrolls hides nothing of it
+        CHECK(m[m.beyond(m.findId("page/a"), 0, 1)].id == "page/child/0" && m[m.beyond(m.findId("page/b"), 0, 1)].id == "page/vol");
+        CHECK(m.beyond(m.findId("page/a"), 0, -1) < 0);
+        FocusMap::Rules r = kRules;
+        r.under = {"page"};
+        CHECK(m.findId("page/under") < 0 && FocusMap(w.n, r).findId("page/under") >= 0);
     }
     {   // A dialog holds the keyboard, by place whatever was drawn first; without it, it isn't there
         Win w = window();
@@ -122,6 +128,16 @@ int main() {
         CHECK(FocusMap(w.n, r).entry() == 2 && FocusMap(w.n, r).entry(true) == 2);
         w.n[2].is.states &= ~uint32_t(kAccChecked);
         CHECK(FocusMap(w.n, r).entry() == 1);
+    }
+    {   // Its row has gone: the nearest of the same list, not what else is near
+        Win w;
+        const int g = w.group("folder", Role::Panel), l = w.group("songs", Role::List, g);
+        w.add("play", g, 0, 90, 40, 40);
+        w.add("song/4", l, 0, 200, 300, 40, Role::ListItem);
+        w.add("song/5", l, 0, 240, 300, 40, Role::ListItem);
+        const FocusMap m(w.n, kRules);
+        CHECK(m[m.nearest("folder", 20, 100, "songs/*")].id == "song/4");
+        CHECK(m[m.nearest("folder", 20, 100, "gone")].id == "play" && m[m.nearest("folder", 20, 100)].id == "play");
     }
     CHECK(FocusMap({}, kRules).tab(-1, 1, "folder", {}) < 0);
     std::printf(failed ? "%d failed\n" : "ok\n", failed);

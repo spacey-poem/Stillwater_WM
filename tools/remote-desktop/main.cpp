@@ -15,7 +15,10 @@
 // and hands its streams back.
 //
 // Only xdg-desktop-portal may call (the owner of org.freedesktop.portal.Desktop): it is who says
-// which app asks. Every session is asked about; nothing persists (no restore token is given).
+// which app asks. When the app asks to persist (persist_mode >= 1) and the person clicks
+// "Allow & remember", Start returns restore_data so xdg-desktop-portal issues a restore_token.
+// On subsequent sessions, SelectDevices passes restore_data back and the compositor may approve
+// both the share pick and control without showing either card again.
 //
 // Not here: ConnectToEIS (libei's own socket, the portal's version 2) and touch; input comes
 // through the Notify* methods.
@@ -45,6 +48,7 @@ constexpr const char *kSession = "org.freedesktop.impl.portal.Session";
 constexpr const char *kRequest = "org.freedesktop.impl.portal.Request";
 constexpr const char *kFrontend = "org.freedesktop.portal.Desktop";
 constexpr uint32_t kKeyboard = 1, kPointer = 2;
+constexpr uint32_t kRestoreVersion = 1;
 enum Response : uint32_t { kSuccess = 0, kCancelled = 1, kFailed = 2 };
 constexpr uint64_t kCastTimeoutUs = 10 * 1000000ull;
 
@@ -57,6 +61,13 @@ struct Session {
     uint32_t sid = 0;
     std::string path, app;
     uint32_t devices = kKeyboard | kPointer;
+    uint32_t persistMode = 0;  // 0 none, 1 while running, 2 permanently
+    bool hasRestore = false;
+    bool restoreSent = false;
+    bool remember = false;
+    uint32_t restoreDevices = 0;
+    uint32_t restoreKind = 0;  // 0 none, 1 output, 2 window
+    std::string restoreTarget;
     enum { Created, Asking, Starting, Running } state = Created;
     bool cast = false;  // xdg-desktop-portal-wlr has a session of this handle
     std::vector<Stream> streams;
@@ -114,7 +125,7 @@ void wmGone() {
     g_wmIn.clear();
     std::vector<std::string> all;
     for (const auto &[path, s] : g_sessions)
-        if (s->state != Session::Created) all.push_back(path);
+        if (s->state != Session::Created || s->restoreSent) all.push_back(path);
     for (const std::string &p : all) endSession(p, true);
 }
 
@@ -135,17 +146,34 @@ void wmLine(const std::string &line) {
     if (what == "REMOTE_ENDED" && sid == 0) {
         std::vector<std::string> all;
         for (const auto &[path, s] : g_sessions)
-            if (s->state != Session::Created) all.push_back(path);
+            if (s->state != Session::Created || s->restoreSent) all.push_back(path);
         for (const std::string &p : all) endSession(p, true);
         return;
     }
     Session *s = bySid(sid);
     if (!s) return;
     if (what == "REMOTE_ALLOWED" && s->state == Session::Asking) {
+        // EVENT:REMOTE_ALLOWED <sid> [<remember:0|1> <source_kind:0|1|2> [source_target...]]
+        const char *p = line.c_str();
+        int n = 0;
+        if (std::sscanf(p, "EVENT:%*31s %*u%n", &n) == 0 && n > 0) {
+            p += n;
+            unsigned rem = 0, kind = 0;
+            int m = 0;
+            if (std::sscanf(p, " %u %u%n", &rem, &kind, &m) == 2) {
+                s->remember = rem != 0;
+                s->restoreKind = kind;
+                s->restoreTarget.clear();
+                p += m;
+                while (*p == ' ') ++p;
+                if (*p) s->restoreTarget = p;
+            }
+        }
         startAllowed(*s);
     } else if (what == "REMOTE_DENIED" && s->state == Session::Asking) {
         logLine(line.substr(6));
         s->state = Session::Created;
+        s->restoreSent = false;
         answerStart(*s, kCancelled);  // the portal closes the session of a Start that failed
     } else if (what == "REMOTE_ENDED") {
         endSession(std::string(s->path), true);
@@ -283,7 +311,7 @@ void endSession(const std::string &path, bool tell) {
     std::unique_ptr<Session> s = std::move(it->second);
     g_sessions.erase(it);
     if (s->start) answerStart(*s, kFailed);
-    if (s->state != Session::Created) wmSend("REMOTE_END " + std::to_string(s->sid));
+    if (s->state != Session::Created || s->restoreSent) wmSend("REMOTE_END " + std::to_string(s->sid));
     if (tell) sd_bus_emit_signal(g_bus, path.c_str(), kSession, "Closed", "");
     if (s->cast) {
         s->castClosed = sd_bus_slot_unref(s->castClosed);
@@ -367,6 +395,61 @@ void startAllowed(Session &s) {
     answerStart(s, kSuccess);
 }
 
+// restore_data: (suv), vendor "stillwater", version 1, data a{sv}.
+int readRestoreData(sd_bus_message *m, bool &valid, uint32_t &devices, uint32_t &kind, std::string &target) {
+    valid = false;
+    devices = 0;
+    kind = 0;
+    target.clear();
+    int r = sd_bus_message_enter_container(m, 'v', "(suv)");
+    if (r < 0) return r;
+    if ((r = sd_bus_message_enter_container(m, 'r', "suv")) < 0) return r;
+    const char *vendor = nullptr;
+    uint32_t version = 0;
+    if ((r = sd_bus_message_read(m, "su", &vendor, &version)) < 0) return r;
+    const char *vtype = nullptr;
+    if ((r = sd_bus_message_peek_type(m, nullptr, &vtype)) < 0) return r;
+    if (vendor && std::strcmp(vendor, "stillwater") == 0 && version == kRestoreVersion && vtype && std::strcmp(vtype, "a{sv}") == 0) {
+        if ((r = sd_bus_message_enter_container(m, 'v', "a{sv}")) < 0) return r;
+        r = eachOption(m, [&](const std::string &key, const std::string &type) {
+            if (key == "devices" && type == "u") return sd_bus_message_read(m, "v", "u", &devices) > 0;
+            if (key == "source_kind" && type == "u") return sd_bus_message_read(m, "v", "u", &kind) > 0;
+            if (key == "source_target" && type == "s") {
+                const char *t = nullptr;
+                if (sd_bus_message_read(m, "v", "s", &t) <= 0) return false;
+                if (t) target = t;
+                return true;
+            }
+            return false;
+        });
+        if (r < 0) return r;
+        if ((r = sd_bus_message_exit_container(m)) < 0) return r;
+        devices &= kKeyboard | kPointer;
+        if (kind > 2) kind = 0;
+        if (kind == 0) target.clear();
+        if (devices != 0) valid = true;
+    } else {
+        if ((r = sd_bus_message_skip(m, "v")) < 0) return r;
+    }
+    if ((r = sd_bus_message_exit_container(m)) < 0) return r;
+    return sd_bus_message_exit_container(m);
+}
+
+std::string sanitizeWord(const std::string &in) {
+    std::string out = in;
+    for (char &c : out)
+        if (static_cast<unsigned char>(c) <= ' ' || c == 0x7f) c = '_';
+    return out.empty() ? "-" : out;
+}
+
+std::string sanitizeTarget(const std::string &in) {
+    std::string out = in;
+    for (char &c : out)
+        if (static_cast<unsigned char>(c) < ' ' || c == 0x7f) c = ' ';
+    while (!out.empty() && out.back() == ' ') out.pop_back();
+    return out;
+}
+
 void answerStart(Session &s, uint32_t response, bool streams) {
     if (!s.start) return;
     sd_bus_message *r = nullptr;
@@ -391,6 +474,25 @@ void answerStart(Session &s, uint32_t response, bool streams) {
                     sd_bus_message_close_container(r);
                     sd_bus_message_close_container(r);
                 }
+                sd_bus_message_close_container(r);
+                sd_bus_message_close_container(r);
+                sd_bus_message_close_container(r);
+            }
+            if (s.remember && s.persistMode >= 1) {
+                sd_bus_message_open_container(r, 'e', "sv");
+                sd_bus_message_append(r, "s", "restore_data");
+                sd_bus_message_open_container(r, 'v', "(suv)");
+                sd_bus_message_open_container(r, 'r', "suv");
+                sd_bus_message_append(r, "su", "stillwater", kRestoreVersion);
+                sd_bus_message_open_container(r, 'v', "a{sv}");
+                sd_bus_message_open_container(r, 'a', "{sv}");
+                sd_bus_message_append(r, "{sv}", "devices", "u", s.devices);
+                if (streams && !s.streams.empty() && s.restoreKind && !s.restoreTarget.empty()) {
+                    sd_bus_message_append(r, "{sv}", "source_kind", "u", s.restoreKind);
+                    sd_bus_message_append(r, "{sv}", "source_target", "s", s.restoreTarget.c_str());
+                }
+                sd_bus_message_close_container(r);
+                sd_bus_message_close_container(r);
                 sd_bus_message_close_container(r);
                 sd_bus_message_close_container(r);
                 sd_bus_message_close_container(r);
@@ -440,13 +542,34 @@ int selectDevices(sd_bus_message *m, void *, sd_bus_error *e) {
     Session *s = find(path);
     if (!s || s->state != Session::Created) return respond(m, kFailed);
     uint32_t types = kKeyboard | kPointer;
+    uint32_t persistMode = 0;
+    bool hasRestore = false;
+    uint32_t restoreDevices = 0, restoreKind = 0;
+    std::string restoreTarget;
     r = eachOption(m, [&](const std::string &key, const std::string &type) {
-        return key == "types" && type == "u" && sd_bus_message_read(m, "v", "u", &types) > 0;
+        if (key == "types" && type == "u") return sd_bus_message_read(m, "v", "u", &types) > 0;
+        if (key == "persist_mode" && type == "u") return sd_bus_message_read(m, "v", "u", &persistMode) > 0;
+        if (key == "restore_data" && type == "(suv)") return readRestoreData(m, hasRestore, restoreDevices, restoreKind, restoreTarget) >= 0;
+        return false;
     });
     if (r < 0) return r;
     types &= kKeyboard | kPointer;
     if (!types) return respond(m, kFailed);
     s->devices = types;
+    s->persistMode = persistMode > 2 ? 2 : persistMode;
+    s->hasRestore = hasRestore;
+    s->restoreDevices = restoreDevices;
+    s->restoreKind = restoreKind;
+    s->restoreTarget = sanitizeTarget(restoreTarget);
+    if (app && *app) s->app = app;
+    // Notify the compositor before returning so a following ScreenCast.SelectSources on the
+    // same combined session can auto-pick and grant the remembered target without prompting.
+    if (s->hasRestore && (s->devices & ~s->restoreDevices) == 0 && wmConnect()) {
+        std::string line = "REMOTE_RESTORE " + std::to_string(s->sid) + " " + std::to_string(s->devices) + " " +
+                           std::to_string(s->persistMode) + " " + std::to_string(s->restoreKind) + " " + sanitizeWord(s->app);
+        if (!s->restoreTarget.empty()) line += " " + s->restoreTarget;
+        s->restoreSent = wmSend(line);
+    }
     return respond(m, kSuccess);
 }
 
@@ -458,15 +581,14 @@ int startSession(sd_bus_message *m, void *, sd_bus_error *e) {
     if (r < 0) return r;
     Session *s = find(path);
     if (!s || s->state != Session::Created) return respond(m, kFailed);
-    // One word, whatever it holds: it goes on a line.
-    s->app = app;
-    std::string word = s->app;
-    for (char &c : word)
-        if (static_cast<unsigned char>(c) <= ' ' || c == 0x7f) c = '_';
+    s->app = app ? app : "";
+    const std::string word = sanitizeWord(s->app);
     s->state = Session::Asking;
-    if (!wmConnect() || !wmSend("REMOTE_ASK " + std::to_string(s->sid) + " " + std::to_string(s->devices) + " " + (word.empty() ? "-" : word))) {
+    if (!wmConnect() || !wmSend("REMOTE_ASK " + std::to_string(s->sid) + " " + std::to_string(s->devices) + " " + word + " " +
+                                std::to_string(s->persistMode))) {
         logLine("no compositor at " + socketPath());
         s->state = Session::Created;
+        s->restoreSent = false;
         return respond(m, kFailed);
     }
     s->request = handle;

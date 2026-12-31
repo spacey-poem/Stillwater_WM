@@ -15,6 +15,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <set>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -28,6 +29,7 @@ struct PaletteEntry {
     std::string id, text, desc, icon, action;
     bool compact = false;
     std::u32string foldText, foldDesc;  // lower-cased code points, for the matcher
+    std::vector<bool> starts;           // which of foldText's begin a word ("LibreOffice": two)
 };
 
 struct PaletteProvider {
@@ -115,6 +117,12 @@ public:
     const PaletteRow *row(int i) const { return i >= 0 && i < int(filtered_.size()) ? &filtered_[size_t(i)] : nullptr; }
     std::vector<PaletteChip> availableGroups() const;
     void setGroupFilter(const std::string &title);
+    // With no prefix typed only the everyday things are listed: apps, open windows, browser tabs and the front app's
+    // menus. The rest is a row that says where there is more, and comes by itself when nothing everyday has the words.
+    bool isEveryday(int row) const;
+    void setWide(bool on);  // that row, chosen: all of it, until the box is empty
+    // The window in front, as its row's id: no use switching to it, so not in the empty box.
+    void setFront(const std::string &item) { front_ = item; }
     bool prefixScoped() const { return prefixScoped_; }
 
     std::vector<std::string> treePath() const;
@@ -124,12 +132,16 @@ public:
     void resetTree();
     const std::string &scope() const { return scope_; }
     std::string scopeFor(std::string_view word) const;
+    // The open level takes a sentence, not a filter: its one entry is a query row.
+    bool levelAsks() const;
     void setScope(const std::string &group);
 
     const PaletteGroup *group(const std::string &title) const;
     // A third-party plugin's group (docs/plugins.md, palette.wit): its title and the word that scopes
     // the palette to it ("" none). Kept across the shell's meta line; removeGroup takes it away.
-    void addGroup(const std::string &title, const std::string &abbr);
+    // `own`: found by its word only, and never in Recent.
+    void addGroup(const std::string &title, const std::string &abbr, bool own = false);
+    void addWord(const std::string &word, const std::string &group);  // another word for it
     void removeGroup(const std::string &title);
     // The system's group titles and typed words (every one a plugin didn't add): plugins keep off.
     std::vector<std::string> systemTitles() const;
@@ -154,6 +166,8 @@ private:
     };
 
     void update(std::string_view query);
+    void everyday(const std::u32string &query, const std::string &category);
+    void emptyBox();
     void applyGroupFilter();
     void finish();
     void validateTree();
@@ -168,9 +182,12 @@ private:
     std::string metaRaw_, recentRaw_;
 
     std::vector<Level> tree_;
-    std::string scope_, lastQuery_, groupFilter_;
+    std::string scope_, lastQuery_, groupFilter_, front_;
+    bool wide_ = false;
     bool prefixScoped_ = false;
     std::vector<PaletteRow> scored_, filtered_;
+    std::set<std::string> ownGroups_;           // addGroup's `own`
+    std::map<std::string, std::string> words_;  // addWord's
     std::deque<PaletteEntry> synth_;  // rows made by the search (query rows, categories, deep tree rows)
     uint64_t revision_ = 0, identity_ = 0;
 };

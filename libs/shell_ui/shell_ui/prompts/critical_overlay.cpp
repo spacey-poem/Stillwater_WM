@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <cmath>
 #include <sstream>
+#include <utility>
 
 namespace stillwater::ui {
 
@@ -98,6 +99,11 @@ CriticalOverlay::Id CriticalOverlay::focused() const {
     return f ? f->id : 0;
 }
 
+const OverlayContent *CriticalOverlay::focusedContent() const {
+    const Entry *f = focusEntry();
+    return f ? f->content : nullptr;
+}
+
 size_t CriticalOverlay::hiddenCount() const {
     return size_t(std::count_if(stack_.begin(), stack_.end(), [](const Entry &e) { return e.hidden; }));
 }
@@ -155,6 +161,16 @@ void CriticalOverlay::relayout(Id, bool instant) { layout(instant); }
 
 void CriticalOverlay::damage(Id id) {
     if (Entry *e = find(id)) damageEntry(*e);
+}
+
+void CriticalOverlay::focus(Id id) {
+    const Entry *e = find(id);
+    if (modalUp() || focus_ == id || (id && (!e || e->hidden))) return;
+    const Id was = std::exchange(focus_, id);
+    secure();
+    if (was) damage(was);
+    if (id) damage(id);
+    wantTick();
 }
 
 void CriticalOverlay::damageEntry(Entry &e) {
@@ -471,6 +487,7 @@ bool CriticalOverlay::button(uint32_t button, bool pressed) {
     const Event ev = e->ui->release(button);
     if (e->ui->takeDirty()) damageEntry(*e);
     if (ev.kind != Event::Click) return true;
+    if (ev.is("field")) ++e->content->fieldPresses;
     // The click may close this card (or open another): act on copies, after the release.
     OverlayContent *c = e->content;
     const Id id = e->id;
@@ -506,6 +523,7 @@ bool CriticalOverlay::key(uint32_t sym, uint32_t mods) {
     const Entry *f = focusEntry();
     if (!f) return modalUp();
     OverlayContent *c = f->content;
+    if (!f->modal && c->lets(sym, mods)) return false;
     const Id id = f->id;
     prepare(*find(id));
     c->key(sym, mods);
@@ -819,6 +837,28 @@ void NoticeContent::key(uint32_t sym, uint32_t mods) {
         return;
     }
     field_.key(sym, mods, state.now);
+}
+
+// Whose card it is comes first: a program's may look like the system's own.
+CardWords NoticeContent::words() const {
+    CardWords w;
+    const auto add = addSentence;
+    if (!spec_.requester.empty()) w.what = "Asked for by " + spec_.requester + (spec_.password ? ", not the system" : "");
+    add(w.what, spec_.title);
+    add(w.what, spec_.body);
+    if (!spec_.buttons.empty()) add(w.once, "Enter: " + spec_.buttons.back().second);
+    add(w.once, "Escape: close");
+    if (deadline_ > state.now && state.now) add(w.once, "It closes in " + std::to_string((deadline_ - state.now + 999) / 1000) + " seconds");
+    if (cursor_ >= 0 && size_t(cursor_) < spec_.items.size()) {
+        const NoticeItem &i = spec_.items[size_t(cursor_)];
+        w.at = i.text + (i.subtitle.empty() ? "" : ", " + i.subtitle);
+        if (spec_.multi) w.at += checked_[size_t(cursor_)] ? ", ticked" : ", not ticked";
+        w.at += ", " + std::to_string(cursor_ + 1) + " of " + std::to_string(spec_.items.size());
+    } else if (!spec_.items.empty()) {
+        w.at = std::to_string(spec_.items.size()) + (spec_.items.size() == 1 ? " entry" : " entries");
+    }
+    if (spec_.input && cursor_ < 0) add(w.at, spec_.password ? "Password" : spec_.placeholder.empty() ? "Text field" : spec_.placeholder + ", text field");
+    return w;
 }
 
 bool NoticeContent::axis(double dy) {

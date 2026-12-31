@@ -1,4 +1,5 @@
 add_library(sw_services STATIC
+    services/accelerometer.cpp
     services/app_menu.cpp
     services/app_menu_config.cpp
     services/app_menu_gen.cpp
@@ -156,6 +157,16 @@ if(BUILD_TESTING OR MYSHELL_TESTS)
     target_include_directories(tray_store_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
     set_target_properties(tray_store_test PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON)
     add_test(NAME tray_store COMMAND tray_store_test)
+
+    add_executable(accelerometer_test tests/accelerometer_test.cpp services/accelerometer.cpp)
+    target_include_directories(accelerometer_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    target_link_libraries(accelerometer_test PRIVATE pthread)
+    if(SDBUS_FOUND)
+        target_link_libraries(accelerometer_test PRIVATE PkgConfig::SDBUS)
+        target_compile_definitions(accelerometer_test PRIVATE MYSHELL_HAVE_SDBUS)
+    endif()
+    set_target_properties(accelerometer_test PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON)
+    add_test(NAME accelerometer COMMAND accelerometer_test)
 
     if(SDBUS_FOUND)
         add_executable(polkit_agent_test

@@ -498,8 +498,12 @@ static void picksUndo(void *d, struct zmyshell_autocorrect_v1 *p) {
     (void)d; (void)p;
     if (g.onUndo) g.onUndo();
 }
+static void picksCommitText(void *d, struct zmyshell_autocorrect_v1 *p, const char *text) {
+    (void)d; (void)p;
+    if (g.onCommitText && text && text[0]) g.onCommitText(text);
+}
 static const struct zmyshell_autocorrect_v1_listener kPicksListener = {
-    .pick = picksPick, .dismiss = picksDismiss, .undo = picksUndo,
+    .pick = picksPick, .dismiss = picksDismiss, .undo = picksUndo, .commit_text = picksCommitText,
 };
 
 // public -------------------------------------------------------------------

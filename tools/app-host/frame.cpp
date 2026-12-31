@@ -19,7 +19,6 @@ using stillwater::ui::Rgba;
 
 namespace {
 
-constexpr float kButton = 36;      // the header's buttons
 constexpr float kRowH = 40, kRowStep = 44;
 constexpr uint64_t kDoubleClickMs = 400;
 
@@ -128,10 +127,19 @@ void Frame::layout(Ui &ui, float W, float H, const Look &look) {
     // The header row's free part: between the title and the buttons.
     const std::string shown = title_.empty() ? (pageDecl(page_) ? pageDecl(page_)->title : look.title) : title_;
     const Font f = d_.left ? type::titleLarge : type::titleMedium;
-    titleX_ = d_.left ? L_ + 20 : (look.appIcon.empty() ? 16.f : 44.f);
+    const auto &th = ui.theme();
+    const float lead = windowButtonsEnd(th, true, popout_), trail = windowButtonsEnd(th, false, popout_);
+    if (d_.left && d_.leftFold) {
+        slots_ = barSlots(th, W, L_, (L_ - kRail) / std::max(1.f, d_.leftWidth - kRail), true, popout_);
+        titleX_ = slots_.mainX + 6;
+    } else {
+        slots_ = {};
+        titleX_ = d_.left ? L_ + 20 : (look.appIcon.empty() ? 16.f : 44.f);
+        if (lead > 0) titleX_ = std::max(titleX_, lead + (d_.left || look.appIcon.empty() ? 12 : 42));
+    }
     shownTitle_ = shown;
-    const float buttonsLeft = W - 40 - kButton * (popout_ ? 0 : 2);
-    const float titleMax = std::max(0.f, std::min((W - L_) * 0.45f, buttonsLeft - 8 - titleX_));
+    const float buttonsLeft = W - (trail > 0 ? trail : 4);
+    const float titleMax = std::max(0.f, std::min((W - titleX_) * 0.45f, buttonsLeft - 8 - titleX_));
     titleW_ = std::min(textWidth(ui, shown, f), titleMax);
     const float freeX = titleX_ + titleW_ + 16;
     headerFree_ = {freeX, 0, std::max(0.f, buttonsLeft - 8 - freeX), kHeader};
@@ -153,6 +161,22 @@ std::optional<Box> Frame::area(std::string_view name) const {
     return std::nullopt;
 }
 
+void Frame::tellAreas(Ui &ui) const {
+    // The header row is one part, whichever pieces it runs over
+    const auto below = [](Box b) { const float y = std::max(b.y, kHeader); return Box{b.x, y, b.w, std::max(0.f, b.y + b.h - y)}; };
+    ui.area("frame/top", "Title bar", {0, 0, W_, kHeader});
+    if (d_.left) ui.area("frame/left", "Side pane", below(left_));
+    ui.area("frame/content", "Content", content_);
+    if (R_ > 0.5f) ui.area("frame/right", "Right pane", below(right_));
+    if (d_.bottom) ui.area("frame/bottom", "Bottom bar", bottom_);
+}
+
+// A page in the left pane.
+static void describePage(Ui &ui, const std::string &id, const Box &b, const std::string &title, bool shown) {
+    if (ui.access())
+        ui.describe(id, b, {.role = Role::ListItem, .name = title, .states = kAccSelectable | accIf(shown, kAccSelected)});
+}
+
 Box Frame::opaque() const { return d_.sheet ? Box{} : opaque_; }
 
 // The header row (the top bar, or the content's top row and the panes' beside it).
@@ -161,9 +185,9 @@ bool Frame::movesAt(float x, float y) const { return y >= 0 && y < kHeader && x 
 void Frame::paintBack(Ui &ui, const Look &look) {
     const Palette &P = ui.pal();
     const float shelfA = ui.theme().sheetOpacity >= 0 ? ui.theme().sheetOpacity : 0.5f;
-    const Rgba bar = fade(P.windowBar, look.glass ? 0.65f : 1.f);
+    const Rgba bar = barMaterial(ui, look.focused, look.glass ? 0.65f : 1.f);
     const Rgba shelf = fade(P.surface, look.glass ? shelfA : 1.f);
-    const Rgba seam = fade(P.outlineVariant, look.glass ? 0.5f : 0.8f);
+    const Rgba seam = fade(P.outlineVariant, look.glass ? 0.45f : 0.8f);
     const Rgba solid = fade(P.windowBar, 1.f);  // an opaque pane: the bar's material without the glass
     const float W = W_, H = H_;
     if (d_.sheet) {
@@ -175,13 +199,14 @@ void Frame::paintBack(Ui &ui, const Look &look) {
     fill(ui, back_, 0, P.windowBody);
     if (d_.left) fill(ui, left_, 0, d_.leftOpaque ? solid : shelf);
     if (R_ > 0.5f) fill(ui, right_, 0, d_.rightOpaque ? solid : shelf);
-    if (d_.top) fill(ui, top_, 0, bar);
+    if (d_.top)
+        barGround(ui, {.W = W, .contentLeft = L_, .docked = (L_ - kRail) / std::max(1.f, d_.leftWidth - kRail), .split = d_.split,
+                       .bar = bar, .side = shelf, .seam = barSeam(ui, look.glass ? 0.45f : 0.8f)});
     if (d_.bottom) fill(ui, bottom_, 0, bar);
     // The seams: each piece marked off from the content and from the pieces beside it.
     const float sideH = (H - bottom_.h) - sideTop_;
     if (d_.left) fill(ui, {L_ - 1, sideTop_, 1, sideH}, 0, seam);
     if (R_ > 0.5f) fill(ui, {W - R_, sideTop_, 1, sideH}, 0, seam);
-    if (d_.top) fill(ui, {0, kHeader - 1, W, 1}, 0, seam);
     if (d_.bottom) fill(ui, {0, bottom_.y, W, 1}, 0, seam);
 }
 
@@ -203,17 +228,20 @@ void Frame::paintChrome(Ui &ui, const Look &look) {
             centerFill(ui, id + "#sel", b, sel, P.secondaryContainer, r);
             stateLayer(ui, id, b, r, P.colorOnSurface, {.zoomHover = true});
             ui.tip(id, pg.title, Ui::TipSide::Right);
+            describePage(ui, id, b, pg.title, sel);
             glyph(ui, pg.icon, b.cx(), b.cy(), 20, sel ? P.colorOnSecondaryContainer : P.colorOnSurfaceVariant, sel ? 1.f : 0.f);
             y += s + 4;
         }
     } else if (d_.left) {
         const float openT = std::clamp((L_ - kRail) / std::max(1.f, d_.leftWidth - kRail), 0.f, 1.f);
-        iconButton(ui, "frame/fold", 16, 8,
-                   {.icon = (folded_ || narrow_) ? "left_panel_open" : "left_panel_close", .size = kButton, .zoomHover = true,
+        iconButton(ui, "frame/fold", slots_.toggleX, kToolY,
+                   {.icon = (folded_ || narrow_) ? "left_panel_open" : "left_panel_close", .size = kTool, .zoomHover = true,
                     .enabled = !narrow_, .tip = (folded_ || narrow_) ? "Open the side pane" : "Fold the side pane"});
-        if (openT > 0.02f && !look.appTitle.empty()) {
-            Ui::Scope clip(ui, {58, 0, std::max(0.f, L_ - 66), kHeader});
-            label(ui, look.appTitle, {60, 0, d_.leftWidth - 68, kHeader}, type::titleMedium, fade(on, openT));
+        if (openT > 0.02f && !look.appTitle.empty() && slots_.titleW > 20) {
+            const bool icon = slots_.titleIcon && !look.appIcon.empty();
+            if (icon) glyph(ui, look.appIcon, 24, kHeader / 2, 20, fade(P.primary, openT));
+            const float x = icon || !slots_.titleIcon ? slots_.titleX : 20;
+            label(ui, look.appTitle, {x, 0, slots_.titleX + slots_.titleW - x, kHeader}, type::titleMedium, fade(on, openT));
         }
         const float itemW = L_ - 24;
         float y = sideTop_ + (d_.top ? 8.f : kHeader + 4);
@@ -223,20 +251,21 @@ void Frame::paintChrome(Ui &ui, const Look &look) {
             const std::string id = "frame/page/" + pg.id;
             // The theme's radius (not a pill); the selection fills from the click and empties the same way.
             const float r = ui.shapeRadius(kRowH);
-            centerFill(ui, id + "#sel", b, sel, P.secondaryContainer, r);
+            centerFill(ui, id + "#sel", b, sel, quietSelection(P), r);
             stateLayer(ui, id, b, r, P.colorOnSurface, {.zoomHover = true});
             if (openT < 0.5f) ui.tip(id, pg.title);
-            const Rgba ic = sel ? P.colorOnSecondaryContainer : P.colorOnSurfaceVariant;
+            describePage(ui, id, b, pg.title, sel);
+            const Rgba ic = sel ? P.primary : P.colorOnSurfaceVariant;
             glyph(ui, pg.icon, 12 + 22, y + kRowH / 2, 20, ic, sel ? 1.f : 0.f);
             if (openT > 0.02f) {
                 Ui::Scope clip(ui, b);
                 label(ui, pg.title, {56, y, d_.leftWidth - 80, kRowH}, type::labelLarge,
-                      fade(sel ? P.colorOnSecondaryContainer : P.colorOnSurface, openT));
+                      fade(P.colorOnSurface, openT));
             }
             y += kRowStep;
         }
     } else if (!look.appIcon.empty()) {
-        glyph(ui, look.appIcon, 26, kHeader / 2, 20, fade(P.primary, look.focused ? 1.f : 0.7f));
+        glyph(ui, look.appIcon, titleX_ - 18, kHeader / 2, 20, fade(P.primary, look.focused ? 1.f : 0.7f));
     }
 
     // The title.
@@ -245,15 +274,8 @@ void Frame::paintChrome(Ui &ui, const Look &look) {
         text(ui, elided(ui, shownTitle_, f, titleW_ + 1), titleX_, midBaseline(ui, f, 0, kHeader), f, on);
     }
 
-    // The window buttons.
-    const float W = W_;
-    if (!popout_) {
-        iconButton(ui, "frame/min", W - 112, 8, {.icon = "remove", .size = kButton, .zoomHover = true, .tip = "Minimize"});
-        iconButton(ui, "frame/max", W - 76, 8,
-                   {.icon = look.maximized ? "filter_none" : "crop_square", .size = kButton, .zoomHover = true,
-                    .tip = look.maximized ? "Restore" : "Maximize"});
-    }
-    iconButton(ui, "frame/close", W - 40, 8, {.icon = "close", .size = kButton, .zoomHover = true, .tip = "Close"});
+    windowButtons(ui, W_, {.minimize = "frame/min", .maximize = "frame/max", .close = "frame/close", .maximized = look.maximized,
+                           .focused = look.focused, .closeOnly = popout_});
 }
 
 Frame::Act Frame::event(const Event &e, uint64_t) {

@@ -364,8 +364,10 @@ void cbIcon(void *ctx, swr_cookie c, swr_str nameS, swr_rect r, int32_t hasTint,
     std::string path;
     if (name.rfind("app:", 0) == 0) path = inst.appIconPath(name.substr(4));
     else if (name.rfind("assets/", 0) == 0) path = assetPath(inst, name);
-    if (!path.empty()) {
-        sk_sp<SkImage> img = kit::iconImage(path, px);
+    const bool app = name.rfind("app:", 0) == 0;
+    if (!path.empty() || app) {
+        sk_sp<SkImage> img = path.empty() ? nullptr : kit::iconImage(path, px);
+        if (!img && app) img = kit::letterIcon(cv->ui->gpu(), name.substr(4), px <= 32 ? 32 : px <= 64 ? 64 : px <= 128 ? 128 : 256);  // never a gap
         if (!img) return;
         SkPaint p;
         p.setAntiAlias(true);
@@ -373,8 +375,8 @@ void cbIcon(void *ctx, swr_cookie c, swr_str nameS, swr_rect r, int32_t hasTint,
         cv->c->drawImageRect(img, skr(r), SkSamplingOptions(SkFilterMode::kLinear, SkMipmapMode::kLinear), &p);
         return;
     }
-    if (name.rfind("app:", 0) == 0 || name.rfind("assets/", 0) == 0 || !plugins::validLocalId(name)) return;
-    const ui::Rgba col = hasTint ? rgba(tone(ctx, c, tint)) : kit::Palette::from(inst.theme()).colorOnSurface;
+    if (name.rfind("assets/", 0) == 0 || !plugins::validLocalId(name)) return;
+    const ui::Rgba col = hasTint ? rgba(tone(ctx, c, tint)) : cv->ui->pal().colorOnSurface;
     kit::glyph(*cv->ui, name, r.x + r.w / 2, r.y + r.h / 2, std::min(r.w, r.h), col);
 }
 
@@ -1044,6 +1046,51 @@ int32_t cbControlEx(void *ctx, const swr_control_call *call) {
         out(cv->surface->dropId == cid ? 1.f : 0.f);
         return 0;
     }
+    case SWR_CONTROL_REGION: {
+        if (!hasId || !ui.access()) return hasId ? 0 : -1;  // nobody asks: the plugin's drawing is all there is to it
+        static constexpr kit::Role kRoles[] = {kit::Role::Button, kit::Role::Link, kit::Role::ListItem, kit::Role::Tab,
+                                               kit::Role::Toggle, kit::Role::MenuItem, kit::Role::Heading};
+        const uint32_t kind = k.flags & 0xff;
+        if (kind >= std::size(kRoles)) return -1;
+        kit::Access a;
+        a.role = kRoles[kind];
+        a.name = str(k.title);
+        a.description = str(k.subtitle);
+        const bool on = k.flags & SWR_REGION_SELECTED, enabled = !(k.flags & SWR_REGION_DISABLED);
+        a.states = kit::accIf(!enabled, kit::kAccDisabled) | kit::accIf(k.flags & SWR_REGION_OPENS_MENU, kit::kAccPopup);
+        if (a.role == kit::Role::Toggle) a.states |= kit::kAccCheckable | kit::accIf(on, kit::kAccChecked);
+        else if (on) a.states |= kit::kAccSelectable | kit::kAccSelected;
+        if (k.flags & SWR_REGION_HAS_MENU) a.actions |= kit::kAccMenu;
+        AtBase at(*cv);
+        if (enabled && a.role != kit::Role::Heading) {
+            note(*cv, cid, Surface::Control::Region).box = b;
+            // Its press and release reach the plugin as the surface's own do
+            ui.hit(kid, b, 0, kit::kClick | kit::kDrag | kit::kRightClick | kit::kNoHover);
+        }
+        ui.describe(kid, b, std::move(a));
+        return 0;
+    }
+    case SWR_CONTROL_GROUP: {
+        if (!hasId || cv->groups.size() >= 16) return -1;
+        static constexpr kit::Role kRoles[] = {kit::Role::Panel, kit::Role::ToolBar, kit::Role::List, kit::Role::Menu, kit::Role::Dialog};
+        if (k.flags >= std::size(kRoles)) return -1;
+        const kit::Role role = kRoles[k.flags];
+        const std::string key = "app/" + cid;
+        cv->groups.push_back(std::make_unique<kit::Ui::Group>(ui, key.c_str(), role, str(k.title)));
+        if (role == kit::Role::Menu || role == kit::Role::Dialog) cv->surface->scope = key, cv->surface->scopeIsMenu = role == kit::Role::Menu;
+        return 0;
+    }
+    case SWR_CONTROL_GROUP_END:
+        if (cv->groups.empty()) return -1;
+        cv->groups.pop_back();
+        return 0;
+    case SWR_CONTROL_NAME:
+        if (!hasId) return -1;
+        ui.call(kid, str(k.title), str(k.subtitle));
+        return 0;
+    case SWR_CONTROL_TEXT_INPUT:
+        cv->surface->ownField = {true, (k.flags & 1) != 0, b};
+        return 0;
     default:
         return -1;
     }
@@ -1988,10 +2035,14 @@ bool paintSurface(Surface &s, kit::Ui &ui, const kit::Box &box) {
         o.call("frame", [&] { return swr_obj_frame(o.p, s.obj, now); });
     }
     s.controls.clear();
+    s.ownField = {};
+    s.scope.clear();
+    s.scopeIsMenu = false;
     s.pendingScrollTiles.clear();
     o.painting = &cv;
     const swr_status st = o.call("paint", [&] { return swr_obj_paint(o.p, s.obj, reinterpret_cast<swr_cookie>(&cv)); });
     o.painting = nullptr;
+    while (!cv.groups.empty()) cv.groups.pop_back();  // left open: the innermost first
     c->restoreToCount(count);
     return st == SWR_OK;
 }
@@ -2172,6 +2223,11 @@ bool surfaceEvent(Surface &s, const kit::Event &e) {
     if (!o.alive() || !s.obj) return true;
     std::string id = e.id.substr(prefix.size());
     const swr_mouse_button button = e.button == kit::Ui::kRightButton ? SWR_BUTTON_RIGHT : e.button == 0x112 ? SWR_BUTTON_MIDDLE : SWR_BUTTON_LEFT;
+    if (e.kind == kit::Event::Press || e.kind == kit::Event::Click) {  // (most controls hear of a click only)
+        const auto on = s.controls.find(id);
+        const kit::Box at = on == s.controls.end() ? kit::Box{} : on->second.box;
+        s.pressX = at.x + e.x, s.pressY = at.y + e.y, s.pressAt = std::max<uint64_t>(1, o.nowMs());
+    }
     if (id.empty()) {
         // The surface itself: a press and its release, where they were (the hit is the whole surface).
         if (e.kind != kit::Event::Press && e.kind != kit::Event::Release) return true;
@@ -2247,6 +2303,16 @@ bool surfaceEvent(Surface &s, const kit::Event &e) {
         v.kind = SWR_CONTROL_CLICKED;  // let go where it was pressed: a click
         break;
     case Surface::Control::DropText: return true;
+    case Surface::Control::Region: {
+        if (e.kind != kit::Event::Press && e.kind != kit::Event::Release) return true;
+        if (e.kind == kit::Event::Press) setFocus(s, {});
+        swr_pointer_event pe{};
+        pe.kind = e.kind == kit::Event::Press ? SWR_POINTER_PRESS : SWR_POINTER_RELEASE;
+        pe.pos = {ctl.box.x + e.x, ctl.box.y + e.y};
+        pe.button = button;
+        o.call("pointer", [&] { return swr_obj_pointer(o.p, s.obj, &pe, nullptr); });
+        return true;
+    }
     case Surface::Control::Segmented:
         if (e.kind != kit::Event::Click || sub.empty()) return true;
         v.kind = SWR_CONTROL_EDITED;
@@ -2402,6 +2468,44 @@ bool surfaceKey(Surface &s, uint32_t sym, uint32_t mods, const std::string &text
     int32_t handled = 0;
     o.call("key", [&] { return swr_obj_key(o.p, s.obj, &ke, &handled); });
     return handled != 0;
+}
+
+bool typing(const Surface &s, bool *area) {
+    if (s.focusedField.empty() || !s.controls.count(s.focusedField)) return false;
+    if (area) *area = s.areas.count(s.focusedField) > 0;
+    return true;
+}
+
+Typed typed(Surface &s) {
+    constexpr float kNear = 12;  // a fingertip beside the text still means it (a pill round it)
+    const uint64_t now = s.pressAt ? s.owner->nowMs() : 0;
+    const bool ours = typing(s);
+    if (!ours && !s.ownField.on) {
+        s.fieldPresses = 0;
+        if (now > s.pressAt + 1000) s.pressAt = 0;  // (a plugin's own takes the keyboard a frame or two after the press)
+        return {};
+    }
+    const kit::Box b = ours ? s.controls[s.focusedField].box : s.ownField.box;
+    if (s.pressAt) {
+        const bool on = s.pressX >= b.x - kNear && s.pressX < b.right() + kNear && s.pressY >= b.y - kNear && s.pressY < b.bottom() + kNear;
+        if (on) ++s.fieldPresses;
+        if (on || now > s.pressAt + 1000) s.pressAt = 0;
+    }
+    return {true, !ours && s.ownField.secret, s.fieldPresses};
+}
+
+void stopTyping(Surface &s) { setFocus(s, {}); }
+
+void selectField(Surface &s) {
+    if (const auto e = s.edits.find(s.focusedField); e != s.edits.end() && !e->second.text.empty()) e->second.all = true;
+}
+
+bool ownDrawing(const Surface &s, const std::string &id) {
+    const std::string prefix = s.prefix();
+    if (id.compare(0, prefix.size(), prefix) != 0) return false;
+    if (id.size() == prefix.size()) return true;
+    const auto k = s.controls.find(id.substr(prefix.size()));
+    return k != s.controls.end() && k->second.kind == Surface::Control::Region;
 }
 
 bool surfaceScroll(Surface &s, float x, float y, float dy) {

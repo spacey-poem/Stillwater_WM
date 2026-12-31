@@ -93,6 +93,60 @@ void fuse(Spec &s, const BarEdge &b) {
 
 Sheet::Sheet(const Host &host) : host_(host) { sheets().push_back(this); }
 
+// ---- the bar first ------------------------------------------------------------------------------
+
+namespace {
+Gate &gate() {
+    static Gate g;
+    return g;
+}
+}  // namespace
+
+void setGate(Gate g) { gate() = std::move(g); }
+
+bool gated(const std::string &key, uint64_t sinceMs, uint64_t nowMs) {
+    return !key.empty() && gate().out && nowMs < sinceMs + 1200 && !gate().out(key);
+}
+
+void gateReady() {
+    if (gate().ready) gate().ready();
+}
+
+bool parked(ms_handle canvas) {
+    return canvas && std::any_of(sheets().begin(), sheets().end(), [&](const Sheet *s) { return s->waiting_ && s->canvas_ == canvas; });
+}
+
+// Nothing of it: a box of no size.
+void Sheet::park() {
+    ms_freveal rv{};
+    rv.curve = MS_CURVE_INSTANT;
+    ms_foutline o{};
+    host_.itemRevealF(canvas_, &rv, &o);
+    host_.nodeFusedEdges(canvas_, nullptr, 0);
+}
+
+void Sheet::begin() {
+    waiting_ = 0;
+    state_ = Idle;
+    host_.itemReveal(canvas_, nullptr);
+    Launch l = launch_;
+    l.key.clear();
+    open(canvas_, Spec(spec_), l);
+}
+
+bool Sheet::canRide() const {
+    float dx = 0, dy = 0;
+    return !spec_.item && !spec_.inPlace && !spec_.water.on && host_.canNodeRevealSize() && (emerging() || breaking()) && gate().slid && gate().slid(dx, dy) &&
+           gate().out && !gate().out(std::string());
+}
+
+emerge::V2 Sheet::ride() const {
+    float dx = 0, dy = 0;
+    // (A bar that never comes: not longer than one that is waited for.)
+    if (!rides_ || !gate().slid || host_.timeMs() > rideTill_ || !gate().slid(dx, dy)) return {0.f, 0.f};
+    return {dx, dy};
+}
+
 Sheet::~Sheet() {
     if (water_ && canvas_ && water()) water()->stop(canvas_);
     barClear();
@@ -103,6 +157,9 @@ Sheet::~Sheet() {
 void Sheet::reset() {
     if (water_ && canvas_ && water()) water()->stop(canvas_);
     water_ = false;
+    waiting_ = 0;
+    rides_ = false;
+    shutUnseen_ = false;
     barClear();
     state_ = Idle;
     emerge_ = false;
@@ -160,7 +217,8 @@ void Sheet::emergeApply() {
     const float ny = zooms_ ? pv.y + (float(pn.y) - pv.y) * z : float(pn.y);
     if (zooms_) {
         Node n;
-        n.rectF(nx, ny, std::max(1.f, pn.w * z), std::max(1.f, pn.h * z)).instant();
+        rode_ = ride();
+        n.rectF(nx + rode_.x, ny + rode_.y, std::max(1.f, pn.w * z), std::max(1.f, pn.h * z)).instant();
         host_.nodeSet(canvas_, n);
     }
     if (!f.hasBox) {
@@ -317,7 +375,8 @@ void Sheet::breakApply() {
     // unzoomed.
     const float k = spec_.item ? 1.f : z;
     if (!spec_.item) {
-        host_.nodeSet(canvas_, Node().rectF(nx, ny, iw, ih).instant());
+        rode_ = ride();
+        host_.nodeSet(canvas_, Node().rectF(nx + rode_.x, ny + rode_.y, iw, ih).instant());
     } else {
         Item it;
         // Nothing of a window shows while the drop is still in the bar (its first frame comes
@@ -426,7 +485,8 @@ void Sheet::breakIcon(const emerge::Field *f, float, float) {
         host_.nodeSet(spec_.icon, Node().opacity(0.f).instant());
         return;
     }
-    const emerge::Rect b = edge_.toScreen(f->box);
+    emerge::Rect b = edge_.toScreen(f->box);
+    b.x += rode_.x, b.y += rode_.y;
     const float px = std::min(max, 0.62f * std::min(b.w, b.h));
     const float t = std::clamp((brk_.size() - 0.12f) / 0.22f, 0.f, 1.f);
     const float a = 1.f - t * t * (3.f - 2.f * t);
@@ -476,7 +536,13 @@ bool Sheet::breakFrame(uint64_t nowUs) {
     using Ph = emerge::Breakout::Phase;
     if (brk_.phase() == Ph::Landed) {
         lastUs_ = 0;
-        if (!breakRested_) breakRest(), breakRested_ = true;
+        const emerge::V2 off = ride();
+        if (!breakRested_ || off.x != rode_.x || off.y != rode_.y) breakRest(), breakRested_ = true;
+        if (off.x != 0.f || off.y != 0.f) {
+            host_.frameRequest();
+            return false;
+        }
+        rides_ = false;
         if (state_ == Opening && !breakReported_) {
             breakReported_ = true;
             openLanded_ = true;
@@ -499,6 +565,11 @@ bool Sheet::breakFrame(uint64_t nowUs) {
 }
 
 bool Sheet::frame(uint64_t nowUs) {
+    if (shutUnseen_) {
+        shutUnseen_ = false;
+        return state_ == Closing;
+    }
+    if (waiting_) return false;
     if (water_ && state_ != Idle && canvas_) {
         if (waterReported_) return false;
         const int st = water() ? water()->state(canvas_) : -1;
@@ -515,11 +586,13 @@ bool Sheet::frame(uint64_t nowUs) {
     bubble_.step(dt);
     boxH_.step(dt, 300.f, 1.f);
     emergeApply();
-    if (bubble_.moving() || !boxH_.atRest()) {
+    const bool riding = state_ == Opening && (rode_.x != 0.f || rode_.y != 0.f);
+    if (bubble_.moving() || !boxH_.atRest() || riding) {
         host_.frameRequest();
         return false;
     }
     lastUs_ = 0;
+    rides_ = false;
     if (state_ == Opening) {
         if (openLanded_) return false;
         openLanded_ = true;
@@ -528,22 +601,35 @@ bool Sheet::frame(uint64_t nowUs) {
     return true;  // shut
 }
 
-std::vector<ms_handle> frameAll(uint64_t nowUs) {
-    // STILLWATER_SHEET_SLOW=N: the sheets' own springs N times slower (tests film them).
+double slowdown() {
     static const double slow = [] {
         const char *v = std::getenv("STILLWATER_SHEET_SLOW");
         const double k = v ? std::atof(v) : 1.0;
         return k >= 1.0 ? k : 1.0;
     }();
+    return slow;
+}
+
+std::vector<ms_handle> frameAll(uint64_t nowUs) {
+    const double slow = slowdown();
     if (slow > 1.0) {
         static uint64_t first = nowUs;
         nowUs = first + uint64_t(double(nowUs - first) / slow);
     }
     if (Water *w = water()) w->step(nowUs);
+    const auto due = [](const Sheet *s) { return s->waiting_ && !gated(s->launch_.key, s->waiting_, s->host_.timeMs()); };
+    if (std::any_of(sheets().begin(), sheets().end(), due)) {
+        gateReady();
+        const std::vector<Sheet *> now = sheets();
+        for (Sheet *s : now)
+            if (due(s)) s->begin();
+    }
     std::vector<ms_handle> rest;
     const std::vector<Sheet *> all = sheets();
-    for (Sheet *s : all)
+    for (Sheet *s : all) {
+        if (s->waiting_) s->host_.frameRequest();
         if (s->frame(nowUs)) rest.push_back(s->canvas_);
+    }
     return rest;
 }
 
@@ -680,7 +766,8 @@ void Sheet::zoom(float progress, bool instant) {
     px = std::clamp(px, 0.f, float(p.w));
     py = std::clamp(py, 0.f, float(p.h));
     const float z = 0.85f + 0.15f * std::clamp(progress, 0.f, 1.f);
-    const float x = p.x + px * (1.f - z), y = p.y + py * (1.f - z);
+    if (instant) rode_ = ride();
+    const float x = p.x + px * (1.f - z) + (instant ? rode_.x : 0.f), y = p.y + py * (1.f - z) + (instant ? rode_.y : 0.f);
     Node n;
     n.rectF(x, y, std::max(1.f, p.w * z), std::max(1.f, p.h * z));
     if (instant) n.instant();
@@ -715,7 +802,8 @@ bool Sheet::waterStart(bool open) {
 
 bool Sheet::open(ms_handle canvas, const Spec &spec, const Launch &launch) {
     if (!canvas || !host_.canRevealOutline()) return false;
-    const bool fresh = state_ == Idle || canvas != canvas_;
+    const bool fresh = state_ == Idle || canvas != canvas_ || shutUnseen_;
+    shutUnseen_ = false;
     canvas_ = canvas;
     const ms_rect prevOrigin = spec_.origin;
     spec_ = spec;
@@ -738,6 +826,15 @@ bool Sheet::open(ms_handle canvas, const Spec &spec, const Launch &launch) {
     openLanded_ = false;
     progress_ = 1.f;
     scrubbing_ = false;
+    if (!waiting_ && canRide()) rides_ = true, rideTill_ = host_.timeMs() + uint64_t(1500 * slowdown());
+    if (waiting_ || (!rides_ && fresh && !launch.hasTaken && gated(launch.key, host_.timeMs(), host_.timeMs()))) {
+        if (!waiting_) waiting_ = std::max<uint64_t>(1, host_.timeMs());
+        launch_ = launch;
+        emerge_ = break_ = water_ = false;
+        park();
+        host_.frameRequest();
+        return true;
+    }
     if (spec_.water.on) {
         if (waterStart(true)) {
             host_.frameRequest();
@@ -799,6 +896,12 @@ void Sheet::close() {
     progress_ = 0.f;
     scrubbing_ = false;
     closeAt_ = int64_t(host_.timeMs());
+    if (waiting_) {  // never seen: shut with the next frame
+        waiting_ = 0;
+        shutUnseen_ = true;
+        host_.frameRequest();
+        return;
+    }
     if (water_) {
         // Back under: the clock run back (no stage any more: shut at once, frame() tells it).
         if (water()) water()->run(canvas_, spec_, false);
@@ -835,6 +938,10 @@ void Sheet::retarget(const ms_rect &origin) {
 }
 
 bool Sheet::breakClose(ms_handle canvas, const Spec &spec) {
+    if (waiting_ && canvas == canvas_) {
+        close();
+        return true;
+    }
     if (spec.water.on) {
         // Beside the islands: back under the water where it is (the run in flight turns round).
         if (state_ != Idle && water_ && canvas == canvas_) {
@@ -863,6 +970,7 @@ bool Sheet::breakClose(ms_handle canvas, const Spec &spec) {
         close();
         return state_ == Closing;
     }
+    rides_ = false;
     const ms_rect origin = spec.origin.w > 0 ? spec.origin : spec_.origin;
     const float originRadius = spec.origin.w > 0 ? spec.originRadius : spec_.originRadius;
     canvas_ = canvas;
@@ -891,6 +999,8 @@ bool Sheet::breakClose(ms_handle canvas, const Spec &spec) {
 
 void Sheet::scrub(float progress) {
     if (state_ != Opening || water_) return;
+    if (waiting_) begin();
+    if (water_) return;
     progress_ = std::clamp(progress, 0.f, 1.f);
     scrubbing_ = true;
     if (break_) {
@@ -911,7 +1021,7 @@ void Sheet::scrub(float progress) {
 }
 
 void Sheet::settleOpen() {
-    if (state_ == Opening) {
+    if (state_ == Opening && !waiting_) {
         progress_ = 1.f;
         scrubbing_ = false;
         if (water_) {
@@ -939,6 +1049,7 @@ void Sheet::settleOpen() {
 void Sheet::setBoxHeight(float h) {
     if (state_ != Opening) return;
     spec_.boxH = h;
+    if (waiting_) return;
     if (water_) {
         place(1.f, false);  // (a new height springs, as it did)
         if (water()) water()->update(canvas_, spec_);
@@ -960,6 +1071,7 @@ void Sheet::setBoxHeight(float h) {
 
 void Sheet::setFill(const float fill[4]) {
     std::copy(fill, fill + 4, spec_.fill);
+    if (waiting_ || shutUnseen_) return;
     if (water_) {
         waterRest();
         if (water()) water()->update(canvas_, spec_);
@@ -986,6 +1098,7 @@ void Sheet::replace(ms_handle canvas, const Spec &spec) {
     spec_.origin = origin;
     spec_.originRadius = originRadius;
     if (boxH > 0) spec_.boxH = boxH;
+    if (waiting_) return park();
     if (water_) {
         // Laid out anew: the run goes on at the new card (a new canvas: shown as it is).
         if (water() && spec_.water.on && canvas == prevCanvas) water()->update(canvas_, spec_), waterRest();
@@ -1018,6 +1131,7 @@ void Sheet::replace(ms_handle canvas, const Spec &spec) {
 }
 
 void Sheet::adopt(ms_handle canvas, const Spec &spec) {
+    waiting_ = 0;
     canvas_ = canvas;
     spec_ = spec;
     from_ = fromBox();

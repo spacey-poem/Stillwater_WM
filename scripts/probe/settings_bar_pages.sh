@@ -40,15 +40,16 @@ EOS
 cat >"$seed/maclike.sh" <<'EOS'
 id=dev.example.maclike style=ext-dev-example-maclike-dock
 add $id; sleep 1; open; shot 1-builtin
-click ${USE:-1060 250}; has "Use puts it in force" "$style" "$(now)"; sleep 1.5; shot 2-page
+click ${USE:-1060 250}; has "Use puts it in force" "$style" "$(now)"; sleep 1.5
+"$MSC_BIN" msg key 0xff1b >/dev/null; sleep 0.8; shot 2-page  # its style is asked about, over everything: no
 h() { line | grep -oE 'height=[0-9]+'; }
 swell() { q pkg run $id/state | grep -oE 'swell=[0-9.]+'; }
 click ${SIZE:-1040 707}; has "the size slider: the bar's height" 'height=[0-9]+' "$(h)"
 click ${MAG0:-438 787}; sleep 0.8; has "magnification off" 'swell=0.0[01]' "$(swell)"
 click ${MAG1:-1114 787}; sleep 0.8; has "and all of it" 'swell=(1.00|0.9[0-9])' "$(swell)"; has "kept" 'magnification' "$(saved)"; shot 3-large
-click ${HIDE:-1090 843}; sleep 0.8; has "hide until needed" ' float' "$(line)"; shot 4-hidden
-click ${SHRINK:-1090 907}; has "shrink to the icon" ' shrink' "$(line)"
-click ${HIDE:-1090 843}; has "and out again" '^no$' "$(line | grep -q ' float' && echo yes || echo no)"
+click ${HIDE:-1090 907}; sleep 0.8; has "hide until needed" ' float' "$(line)"; shot 4-hidden
+click ${SHRINK:-1090 971}; has "shrink to the icon" ' shrink' "$(line)"
+click ${HIDE:-1090 907}; has "and out again" '^no$' "$(line | grep -q ' float' && echo yes || echo no)"
 click ${BUILTIN:-1088 199}; has "back to the built-in, as it was" '^\* islands' "$(now)"; has "on its edge" ' islands right( shrink)?$' "$(line)"; shot 5-back
 has "its page never failed" '^0$' "$(grep -c 'its settings page' $run/settings.log)"
 EOS

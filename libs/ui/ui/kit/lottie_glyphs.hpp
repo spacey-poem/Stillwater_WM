@@ -36,8 +36,10 @@ extern const std::size_t kFolderOpenLen;
 
 // The glyphs that show a state (ui/kit/state_glyph.hpp), from the glyph tool: lottie_state_glyphs.cpp.
 extern const char kAudioJson[], kBatteryJson[], kNetworkJson[], kNotificationJson[], kClipboardJson[], kDesktopJson[],
-    kBluetoothJson[], kDayNightJson[], kLockJson[], kPowerJson[], kSwitchUserJson[];
-extern const std::size_t kAudioLen, kBatteryLen, kNetworkLen, kNotificationLen, kClipboardLen, kDesktopLen, kBluetoothLen, kDayNightLen, kLockLen, kPowerLen, kSwitchUserLen;
+    kBluetoothJson[], kDayNightJson[], kLockJson[], kPowerJson[], kSwitchUserJson[], kTileFloatJson[], kPreviousJson[], kNextJson[],
+    kSettingsJson[], kMoreJson[], kAppsCloseStateJson[], kAgentJson[];
+extern const std::size_t kAudioLen, kBatteryLen, kNetworkLen, kNotificationLen, kClipboardLen, kDesktopLen, kBluetoothLen, kDayNightLen, kLockLen, kPowerLen, kSwitchUserLen, kTileFloatLen, kPreviousLen, kNextLen,
+    kSettingsLen, kMoreLen, kAppsCloseStateLen, kAgentLen;
 
 inline const Glyph kGlyphs[] = {
     {"Gear", kGearJson, kGearLen},

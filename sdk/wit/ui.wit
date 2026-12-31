@@ -501,6 +501,42 @@ interface controls {
     /// Text dropped on `r` is `edited(text)`. True while a drag is over it: draw that it takes it.
     drop-text: func(c: borrow<canvas>, id: string, r: rect) -> bool;
 
+    // ---- For the keyboard and for who has the window read aloud (docs: "Keyboard and screen readers"). The
+    // controls above are known to the host. What a plugin draws and hit-tests itself isn't, until it says so
+    // here, in the same paint. All of it draws nothing, and costs next to nothing while nobody uses it.
+
+    enum region-kind { button, link, row, tab, toggle, menu-item, heading }
+    record region-spec {
+        kind: region-kind,
+        /// What it is called: a song's title. "" for the text drawn in it.
+        name: string,
+        /// What more there is to say: its artist, its length.
+        description: string,
+        /// The one shown or playing; a toggle: on.
+        selected: bool,
+        enabled: bool,
+        /// A click opens a menu.
+        opens-menu: bool,
+        /// A right click does.
+        has-menu: bool,
+    }
+    /// What the plugin drew at `r`. Tab and the arrows reach it, and Enter comes as a press and a release of
+    /// the pointer in its middle, the menu key as a right press: the plugin's own hit test does the rest.
+    /// `id`: the same from paint to paint, a row's index in its whole list (not its place on the screen).
+    region: func(c: borrow<canvas>, id: string, r: rect, spec: region-spec);
+    /// What is drawn until `end-group` belongs together. A toolbar or a list is one stop of Tab, the arrows
+    /// go on inside. While a menu or a dialog is drawn nothing outside it is reached.
+    enum group-kind { panel, toolbar, %list, menu, dialog }
+    begin-group: func(c: borrow<canvas>, id: string, kind: group-kind, name: string);
+    end-group: func(c: borrow<canvas>);
+    /// What one of the host's controls is called where nothing drawn says it (a slider, an icon), and what
+    /// more it says ("on", "0:42 of 3:10"). "": as before.
+    name-control: func(c: borrow<canvas>, id: string, name: string, says: string);
+    /// A text field the plugin draws itself has the keyboard: where it is. Say so in each paint while it has.
+    /// In a popout the on-screen keyboard then comes when it is pressed with a finger, as for the host's own
+    /// fields, which need none of this. `secret`: a password's (no key looks pressed). It draws nothing.
+    text-input: func(c: borrow<canvas>, r: rect, secret: bool);
+
     /// How `ease` moves: the theme's curves; `snap` jumps (a wheel's scroll).
     enum curve { standard, quick, emphasized, fade, snap }
     /// A value easing to `target` under `key` (what QML's Behaviors do): the first call starts at the

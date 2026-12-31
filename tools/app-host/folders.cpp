@@ -826,6 +826,7 @@ void FolderPicker::paint() {
 
     // Where we are, and up.
     kit::iconButton(ui_, "pick/up", kPad - 4, 100, {.icon = "arrow_upward", .size = 40, .enabled = dir_ != "/"});
+    ui_.call("pick/up", "The folder above");
     kit::label(ui_, tilde(dir_), {kPad + 44, 100, W - 2 * kPad - 44, 40}, kit::type::titleSmall, P.colorOnSurface);
 
     // Its subfolders.
@@ -866,6 +867,7 @@ void FolderPicker::paint() {
     kit::pillButton(ui_, "pick/cancel", W - kPad - cw - 8 - xw, by, cancel);
 
     ui_.end();
+    wl_->touch(ui_.touchAreas());
     wl_->present();
     if (ui_.moving()) dirty_ = true;
 }

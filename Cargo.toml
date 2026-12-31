@@ -1,13 +1,13 @@
 [workspace]
 resolver = "2"
-members = ["crates/common", "crates/between", "crates/capture", "crates/compositor", "crates/pictures", "crates/plugin-runtime"]
+members = ["crates/common", "crates/between", "crates/capture", "crates/compositor", "crates/lock-view", "crates/pictures", "crates/plugin-runtime"]
 # The plugin runtime (wasmtime) builds on its own: cargo build --release -p stillwater-wasm
-default-members = ["crates/common", "crates/between", "crates/capture", "crates/compositor", "crates/pictures"]
+default-members = ["crates/common", "crates/between", "crates/capture", "crates/compositor", "crates/lock-view", "crates/pictures"]
 # The runtime test's plugin builds for wasm32 on its own (crates/plugin-runtime/tests/run.sh).
 exclude = ["crates/plugin-runtime/tests/guest"]
 
 [workspace.package]
-version = "0.3.0"
+version = "1.0.0"
 edition = "2021"
 license = "MIT"
 rust-version = "1.85"
@@ -28,6 +28,8 @@ debug = 1
 [profile.release.package.stillwater-capture]
 overflow-checks = true
 [profile.release.package.stillwater-pictures]
+overflow-checks = true
+[profile.release.package.stillwater-lock-view]
 overflow-checks = true
 
 # Release builds for distribution (CI: cargo build --profile dist; binaries in target/dist/).

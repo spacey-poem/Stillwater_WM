@@ -19,17 +19,9 @@ namespace fs = std::filesystem;
 std::string placeOf(const std::string &name) {
     if (name == "theme") return ".config/stillwater/app_theme.json";
     if (name == "conf") return ".config/MyShell/TelemetryService.conf";
-    if (name == "lock") return ".config/stillwater/lock_screen.conf";
-    if (name == "plugins") return ".config/stillwater/plugins.json";
     if (name == "dark") return ".dark";
-    if (name == "package.swplugin") return "Plugins/look.swplugin";
-    if (name == "package.swapp") return "Applications/look.swapp";
-    if (name.rfind("settings:", 0) == 0) {
-        const std::string id = name.substr(9);
-        const auto fine = [](char c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '-' || c == '_'; };
-        if (id.empty() || id.size() > 128 || id[0] == '.' || !std::all_of(id.begin(), id.end(), fine)) return {};
-        return ".config/stillwater/plugins/" + id + ".json";
-    }
+    if (name == "input") return ".config/stillwater/input.conf";
+    if (name == "lock-theme") return ".config/stillwater/lock_theme.json";
     return {};
 }
 
@@ -48,7 +40,7 @@ bool unpack(const std::string &all, Parts &out) {
     size_t at = std::string(kFirst).size();
     for (;;) {
         const size_t end = all.find('\n', at);
-        if (end == std::string::npos || end - at > 200 || list.size() > 16) return false;
+        if (end == std::string::npos || end - at > 200 || list.size() > 8) return false;
         const std::string line = all.substr(at, end - at);
         at = end + 1;
         if (line.empty()) break;
@@ -60,7 +52,7 @@ bool unpack(const std::string &all, Parts &out) {
             n = n * 10 + size_t(line[i] - '0');
         }
         const std::string name = line.substr(0, gap);
-        if (placeOf(name).empty() || (n > kMostText && name.rfind("package.", 0) != 0)) return false;
+        if (placeOf(name).empty() || n > kMostText) return false;
         for (const auto &l : list)
             if (l.first == name) return false;
         list.emplace_back(name, n);
@@ -90,8 +82,6 @@ bool layOut(const std::string &file, const std::string &home, int &dark) {
     fs::remove_all(home, ec);
     fs::create_directories(fs::path(home).parent_path(), ec);
     if (::mkdir(home.c_str(), 0700) != 0) return false;
-    // (The one place whoever draws from it may write.)
-    ::mkdir((home + "/.cache").c_str(), 0700);
     for (const auto &[name, bytes] : parts) {
         if (name == "dark") {
             dark = bytes == "1" ? 1 : bytes == "0" ? 0 : -1;

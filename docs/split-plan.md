@@ -253,8 +253,7 @@ Ticked off here as they are solved. "Where" is the code that has to change, or t
 | 67 | USB disks asked for a password: without a seat udisks asks polkit for its `...-other-seat` actions | same evening | **Fixed, not yet seen on hardware** (the disks were still mounted from before): `myshell-polkit-rules` takes them as the plain ones, for who is on screen only. Test: `system/userswitch/tests/polkit.sh` |
 | 68 | The login screen, which takes everybody's password, reads a file each person's interface wrote (their theme) with our own C++ readers | `tools/lock` `wearLook`, `util/login_look.*` | accepted: text of a limited size, parts by fixed names only, never read in the core; the package runs in the shut-off view. A reader's bug would still be one before sign-in |
 | 69 | A disk one person mounted stays mounted after they sign out, and is theirs: the next one can't open it (as with GDM) | udisks | open |
-| 70 | `plugin_lock.sh`'s `install` part fails where Backlit is preinstalled at the same version: the installer refuses it, as it should | the probe | open: the test's |
-| 71 | Somebody who isn't signed in has the built-in lock screen in their colours on their card, also when theirs is a plugin's: a view for each card would be a process for each | `tools/lock/main.cpp`, `miniFor` | accepted |
+| 71 | (Done) Somebody who isn't signed in has their own lock screen on their card, small: themes are data, so one program draws them all | `crates/lock-view` | done |
 | 72 | A desktop left unlocked shows on its card to whoever stands there, windows hidden from captures too. They could open it as well: unlocked is unlocked, and the idle lock goes on | `desk_pictures.rs` | as decided |
 | 73 | Behind the page an app gets frame callbacks four times a second, behind somebody's desktop none: a video there stands still in its window (its sound goes, as root moves the sound card) | `desk_pictures.rs` | accepted |
 | 74 | A sign-in whose interface never came up is followed by one in the old way. Without the old way nothing is left to fall back on: windows would open and tile, with no bar, launcher or shortcuts | `data/stillwater-session` (the mark), `relay.cpp` | open: stage 8, step 1 |
@@ -543,15 +542,13 @@ old. This way:
 **Before somebody has signed in** the login screen is the same lock screen program as after, run by the core's account (`stillwater-lock
 --greeter`, as now), given that person's theme. Nothing else is supplied, and there is no second login screen to write:
 
-- **What is handed over:** the person's theme settings and which lock screen they chose (`lock_screen.conf`). The built-in one (Horizon, C++)
-  draws itself from the theme alone. Their interface sends both over the connection it has with the core, at sign-in and on a change; the
-  core keeps the last ones in its own folder (`/var/lib/stillwater-display/people/<uid>`), limited in size, used for nobody else
-- **A lock screen from a plugin runs here too**, as it does today: in `stillwater-lock-view`, a process of its own, never in the core or the lock. The
-  lock keeps the password; a view that crashes, hangs or is late gives way to Horizon
-- **Its package** lies in the person's home, which the core's account can't read: the interface hands over the package as an open file, and
-  the core keeps a copy beside the theme, checked as at an install. One that is preinstalled is only named
-- **One thing to add:** before sign-in the view runs as the core's account, so what holds it must not be the WASM sandbox alone: it is
-  also shut off by the kernel (no files, no network, no other programs: Landlock and seccomp) before it loads the plugin
+- **What is handed over:** the person's theme settings, their clock, and the lock screen theme they chose, itself (one JSON file, docs/lock-themes.md). Their
+  interface sends it over the connection it has with the core, at sign-in and on a change; the core keeps the last one in its own folder
+  (`/var/lib/stillwater-display/people/<uid>`), limited in size, used for nobody else
+- **No code of anybody's runs here.** A theme is numbers, colours and a few words. `stillwater-lock-view` (ours, Rust) draws it, in a process that has
+  given up files, network and other programs (Landlock and seccomp) before it reads the first word. The lock keeps the password; a drawing program
+  that crashes or hangs gives way to a plain screen of the lock's own and is started again
+- No wallpaper yet: a theme can't have a picture. When one can, a smaller copy goes the same way
 - Somebody who has never signed in gets the look as shipped
 
 **Once signed in**, the lock screen is a process of the person's own, as today, and the core only shows it.
@@ -575,15 +572,14 @@ Order of work, each step tested before the next:
    drawing. A crash of one isn't noticed by the other. (`crates/compositor/src/desks.rs`, `relay.cpp`; test: the `people` part of
    `scripts/probe/display.sh`. Nothing in the interface leads there yet: `msg plugin show NAME|login`, as the core's account)
 2. [x] Switching by name from the lock screen, without pictures: lock, password, devices and sound moved, programs still holding a camera ended
-   (problems 3, 4, 6). "Switch user" is a button of the lock screen, an action for plugins' (`switch-user`), in the palette's Session group and on the power menu; Backlit clock has it beside its power button. The login
+   (problems 3, 4, 6). "Switch user" is a button of the lock screen, in the palette's Session group and on the power menu. The login
    screen asks nothing of somebody signed in: their own lock does, or their desktop is open. Test: the `switch` part of `display.sh`,
    `person_lights.sh`, `system/userswitch/tests/daemon.sh`. On hardware: to do
 3. [x] Each person's theme and choice of lock screen handed over and kept, and the login screen started with them. `glue/login_look_glue.cpp` makes one
    file of it (`util/login_look.hpp`) in sealed memory; the relay keeps it unread in `/var/lib/stillwater-display/people/<uid>` (`keepLook`); the lock lays it out as
-   a small home folder and takes it for its account's (`wearLook`), so everything that reads a setting reads theirs. A plugin's lock screen
-   runs with that as `$HOME`, after `tools/lock-view/confine.cpp` (Landlock, seccomp) has shut it off. Tests: the `looks` part of `display.sh`,
-   `login_look_test`, `confine_test`
-   - [x] The people page. The login screen draws it (`drawPage` in `tools/lock/main.cpp`, `--people`): everybody's card, those who aren't in as their
+   a small home folder and takes it for its account's (`wearLook`), so everything that reads a setting reads theirs. Lock screens
+   were plugins then; they are themes since (`crates/lock-view`). Tests: the `looks` part of `display.sh`, `login_look_test`
+   - [x] The people page. The login screen has it drawn (`draw_page` in `crates/lock-view/src/screen.rs`, `--people`): everybody's card, those who aren't in as their
      login screen, small. For the others it tells its relay where the cards are (`PICTURES`), which puts a node there that shows a desk
      (`ms_host.node_desk`), and the core draws that desk into it (`crates/compositor/src/desk_pictures.rs`): composed as for the screen, so a locked one is
      its lock and nothing else. Only the core's own desk can have such a node. The login screen's process gets none of it, nor can it ask what is on it

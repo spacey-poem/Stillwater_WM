@@ -21,6 +21,21 @@ pub(crate) struct TextInput {
     active_text_input_id: Option<ObjectId>,
     /// MyShell: what the input method was last sent (None after enable).
     last_sent: Option<SentState>,
+    /// MyShell: how often a field was enabled, an enabled one again too.
+    enables: u32,
+}
+
+/// MyShell: the text field that has the keyboard (TextInputHandle::field()).
+#[derive(Debug, Clone)]
+pub struct TextField {
+    /// The surface with the keyboard.
+    pub surface: WlSurface,
+    /// Another number each time a field is enabled, this one again too.
+    pub enables: u32,
+    /// What is written in it, once the client has said.
+    pub content_type: Option<(ContentHint, ContentPurpose)>,
+    /// Its cursor, in the surface's coordinates, once the client has said.
+    pub cursor: Option<Rectangle<i32, Logical>>,
 }
 
 impl TextInput {
@@ -94,6 +109,7 @@ impl TextInputHandle {
             serial: 0,
             pending_state: Default::default(),
             current: Default::default(),
+            cursor: None,
         });
     }
 
@@ -180,6 +196,15 @@ impl TextInputHandle {
         inner.with_active_text_input(|ti, surface, _| {
             f(ti, surface);
         });
+    }
+
+    /// MyShell: the field that is active now.
+    pub fn field(&self) -> Option<TextField> {
+        let inner = self.inner.lock().unwrap();
+        let active = inner.active_text_input_id.as_ref()?;
+        let surface = inner.focus.as_ref().filter(|s| s.is_alive() && s.id().same_client_as(active))?;
+        let i = inner.instances.iter().find(|i| &i.instance.id() == active)?;
+        Some(TextField { surface: surface.clone(), enables: inner.enables, content_type: i.current.content_type, cursor: i.cursor })
     }
 
     /// MyShell: the active text-input's current surrounding text `(text, cursor, anchor)`.
@@ -347,6 +372,10 @@ fn handle_request<D>(
                         .unwrap();
                     if new_state.enable == Some(true) {
                         instance.current = SentState::default();
+                        instance.cursor = None;
+                    }
+                    if new_state.cursor_rectangle.is_some() {
+                        instance.cursor = new_state.cursor_rectangle;
                     }
                     if let Some(surrounding) = new_state.surrounding_text.take() {
                         instance.current.surrounding_text = Some(surrounding);
@@ -369,6 +398,7 @@ fn handle_request<D>(
                     Some(true) => {
                         *active_text_input_id = Some(resource.id());
                         guard.last_sent = None;
+                        guard.enables = guard.enables.wrapping_add(1);
                         // Drop the guard before calling to other subsystem.
                         drop(guard);
                         data.input_method_handle.activate_input_method(state, &focus);
@@ -480,6 +510,8 @@ struct Instance {
     pending_state: TextInputState,
     /// MyShell: the state as of the last commit.
     current: SentState,
+    /// MyShell: where its cursor is, as last said.
+    cursor: Option<Rectangle<i32, Logical>>,
 }
 
 /// MyShell: what the input method is told on `done`.

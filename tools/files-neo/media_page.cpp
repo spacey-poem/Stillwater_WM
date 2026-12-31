@@ -426,7 +426,7 @@ void App::mediaPreview(const FileItem *f, const doc::Info &info, bool have, kit:
         c->restore();
         // The viewer grows from here (full screen) and goes back to it
         if (live && front && du.turns % 2 == 0) heroRects_[f->path] = Box{cx - dw / 2.f, cy - dh / 2.f, dw, dh};
-        if (live) ui_.hit(pre + "page/media/stage", st, 0.f, kClick | kDrag);
+        if (live) ui_.hit(pre + "page/media/stage", st, 0.f, kClick | kDrag | kGrab);
         if (info.picture.animated && live) {
             const std::string t = "Moves: the viewer plays it";
             const float tw = textWidth(ui_, t, type::labelMedium) + 24.f;

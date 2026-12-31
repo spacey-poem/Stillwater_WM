@@ -102,6 +102,7 @@ bool Interface::heartbeatTimer(ms_handle t) {
     }
     // A hung window gone fullscreen, or gone: its card follows (cheap when nothing hangs).
     if (!hungCards_.empty() || std::any_of(hangs_.begin(), hangs_.end(), [](const auto &h) { return h.second.hung; })) hungCardsSync();
+    quiet_ = true;
     return true;
 }
 

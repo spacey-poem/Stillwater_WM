@@ -14,11 +14,12 @@
 
 namespace stillwater::look {
 
-constexpr size_t kMost = 24u << 20;         // the whole
-constexpr size_t kMostText = 512 * 1024;    // any part but a package
+constexpr size_t kMost = 2u << 20;          // the whole (relay.cpp has the same)
+constexpr size_t kMostText = 512 * 1024;    // any part
 
-// "theme" app_theme.json; "conf" what the theme and the clock read of TelemetryService.conf; "dark" 0 or 1; and for a plugin's lock
-// screen: "lock" lock_screen.conf, "plugins" plugins.json, "settings:<package>" its settings, "package.swplugin" / "package.swapp" its image.
+// "theme" app_theme.json; "conf" what the theme and the clock read of TelemetryService.conf; "dark" 0 or 1; "lock-theme" the
+// theme file of their lock screen (util/lock_theme.hpp), if it isn't the built-in one; "input" the on-screen keyboard's lines of
+// input.conf.
 using Parts = std::vector<std::pair<std::string, std::string>>;
 
 std::string pack(const Parts &parts);

@@ -225,7 +225,7 @@ void Interface::captureJob(const std::string &line, std::initializer_list<int> f
     };
     capture::Fd sock;
     pid_t pid = -1;
-    const std::string err = capture::start(sock, pid, line.rfind("ocr ", 0) == 0);
+    const std::string err = capture::start(sock, pid, line.rfind("ocr ", 0) == 0 || line.rfind("look ", 0) == 0);
     if (!err.empty()) return refuse(err);
     if (!capture::say(sock, line, files)) return captureGone_.push_back({pid, nowMs()}), refuse("its program doesn't listen");
     j.watch = host.fdWatch(sock.fd);

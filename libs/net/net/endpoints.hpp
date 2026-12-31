@@ -23,6 +23,7 @@ inline constexpr Endpoint kEndpoints[] = {
     {"calendar.feeds", "Calendars", "The calendars you added", "*", true, ""},
     {"media.art", "Album covers", "The cover of what is playing", "*", true, ""},
     {"media.storyboards", "Video previews", "The small pictures over a video's seek bar", "*", true, ""},
+    {"agent.model", "The agent's model", "The server you chose in Settings > Automation > Agent; not Claude, which its own command reaches", "*", true, ""},
     {"lan.find", "Finding devices", "Lists the servers on your network when you pick one for an app", "", true, ""},
 };
 

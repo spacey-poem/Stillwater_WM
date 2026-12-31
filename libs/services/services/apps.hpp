@@ -39,6 +39,7 @@ struct AppEntry {
     bool hasIcon = true;    // an icon was found for it (its lookup is done: iconPathFor answers at once)
     bool gameStore = false; // Categories= has PackageManager too (Lutris...): a launcher, not a game
     bool shells = false;    // Categories= has TerminalEmulator or IDE: what runs in it may be meant to outlive its window
+    std::string categories; // Categories= as it stands, ";" before and after
     // The shell's icon key (the id without ".desktop").
     std::string key() const { return id.size() > 8 && id.compare(id.size() - 8, 8, ".desktop") == 0 ? id.substr(0, id.size() - 8) : id; }
 };
@@ -88,6 +89,8 @@ public:
 
     // Starts a rescan if a folder or the settings changed since the last one.
     void poll();
+    bool scanning() const { return running_; }
+    std::vector<std::string> folders() const;  // those poll() goes by
     // The scan's apps and the session's own (util/session_apps.hpp: plugin apps, never on disk).
     std::shared_ptr<const AppCatalog> get() const;
     uint64_t version() const;

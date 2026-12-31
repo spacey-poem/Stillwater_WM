@@ -367,6 +367,15 @@ void Interface::privacyRebuild() {
         u.since = r.since;
         raw.push_back(std::move(u));
     }
+    if (webAgentLive()) {  // glue/web_agent_glue.cpp
+        svc::PrivacyUse u;
+        u.kind = "screen";
+        u.source = "portal";
+        u.appNameHint = "AI agent";
+        u.device = (webAgentRests() ? "waits for a reply: " : "reads and uses its window: ") + webAgentTask();
+        u.since = webAgentSince();
+        raw.push_back(std::move(u));
+    }
     std::map<std::string, svc::PrivacyEntry> entries;
     for (const svc::PrivacyUse &u : raw) {
         svc::PrivacyEntry e;

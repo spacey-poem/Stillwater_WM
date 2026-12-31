@@ -36,13 +36,13 @@ namespace stillwater::ui {
 namespace {
 // TopBar.qml's compact measures (logical px).
 constexpr float kBarHeight = 34, kCell = 30, kPad = 2, kIcon = 22;
+constexpr float kAwayPx = kBarHeight + 8;  // past the edge, its shadow too
+constexpr double kFarOut = -1e4;            // where the pointer is once the last finger lifted
 constexpr float kGroupGap = 6, kCellGap = 2, kTileGap = 4, kSeparator = 2;
 constexpr float kDividerWidth = 2 * kGroupGap + kSeparator;
 // A numbered workspace's number in its well (BarGroup::fixed): its column and size.
 constexpr float kFixedLead = 11, kFixedFont = 10;
 constexpr float kCellY = (kBarHeight - kCell) / 2;
-// Theme.qml's state layer opacities.
-constexpr float kStateHover = 0.08f, kStatePressed = 0.10f;
 
 // Skottie Lottie JSON: 8-tooth settings gear vector animation rotating 90 deg over frames 0..60.
 
@@ -64,12 +64,13 @@ sk_sp<skottie::Animation> appsCloseAnimation(ColorObserver &observer) {
     return observer.makeAnimation(kAppsCloseLottieJson, sizeof(kAppsCloseLottieJson) - 1);
 }
 
-TopBar::TopBar(const Host &host, Gpu &gpu, AppIcons::IconPath iconPath) : host_(host), gpu_(gpu), icons_(host, std::move(iconPath)) {
+TopBar::TopBar(const Host &host, Gpu &gpu, AppIcons::IconPath iconPath) : host_(host), gpu_(gpu), icons_(host, gpu, std::move(iconPath)) {
     appsCloseObserver_ = std::make_unique<ColorObserver>();
     appsCloseAnim_ = appsCloseObserver_->makeAnimation(kAppsCloseLottieJson, sizeof(kAppsCloseLottieJson) - 1);
 }
 
 TopBar::~TopBar() {
+    if (hideTimer_) host_.timerCancel(hideTimer_);
     if (canvas_) {
         gpu_.forget(canvas_);
         host_.nodeDestroy(canvas_);
@@ -103,12 +104,6 @@ void TopBar::adopt(std::string_view stash) {
     material_ = 0;
 }
 
-bool TopBar::settled(ms_handle node) {
-    if (!canvas_ || node != canvas_) return false;
-    if (liveUntil_ && !revealed_) liveUntil_ = 0, applyMaterial();
-    return true;
-}
-
 uint32_t TopBar::targetMaterial() const {
     if (!hero::translucentBar(theme_)) return MS_MATERIAL_NONE;
     // Live with a sheet out (the sheet is live glass and the bar is one surface with it), and
@@ -116,7 +111,7 @@ uint32_t TopBar::targetMaterial() const {
     // away lands.
     if (model_.held) return MS_MATERIAL_LIVE;
     const bool cover = model_.fullscreenActive || model_.maximizedActive;
-    if (cover) return revealed_ || liveUntil_ ? MS_MATERIAL_LIVE : MS_MATERIAL_DESKTOP;
+    if (cover) return revealed_ || sliding_ ? MS_MATERIAL_LIVE : MS_MATERIAL_DESKTOP;
     // A window moved up under the strip (a floating one) is behind it too: the rule every bar
     // style and popout shares (hero::backdropMaterial). Zoomed out the cached picture stays exact
     // (the core reads it back through the camera).
@@ -272,18 +267,19 @@ TopBar::Layout TopBar::layOut(const BarModel &m) const {
     // The start tile: a tonal tile with the first four quick-access apps in
     // a 2x2 (QuickPreviewTile.qml), the apps glyph while there are none.
     rect(x, kCellY, kCell, kCell, cellR, secCont);
-    // The start tile (launcher): 9-dot glyph morphing into X (Close) with 90 deg rotation.
+    // The start tile (launcher): AppsClose glyph (charge/fire on hover+click, direct on gesture/shortcut).
+    constexpr float kStartPx = 20;
+    const bool startHeld = m.startProgress >= 0.f;
     Prim startIcon;
-    startIcon.kind = Prim::Lottie;
-    startIcon.x = x, startIcon.y = kCellY, startIcon.w = kCell, startIcon.h = kCell;
-    startIcon.color = onSecCont;
-    startIcon.text = "apps_close";
-    // Held by a gesture it follows the finger (weight 1: held); let go, it eases on from there to
-    // where the gesture ends (the same ease key throughout, so it never snaps).
-    startIcon.rotation = (m.startProgress >= 0.f) ? m.startProgress : (m.startOpen ? 1.0f : 0.0f);
-    startIcon.fadeKey = "start_apps_close";
-    startIcon.weight = m.startProgress >= 0.f ? 1 : 0;
-    startIcon.size = 20;
+    startIcon.kind = Prim::State;
+    startIcon.x = x + (kCell - kStartPx) / 2, startIcon.y = kCellY + (kCell - kStartPx) / 2, startIcon.w = startIcon.h = kStartPx;
+    startIcon.color = secCont;
+    startIcon.ink = onSecCont;
+    startIcon.state = {kit::StateGlyph::AppsClose, (startHeld ? m.startProgress : (m.startOpen ? 1.f : 0.f)) * 100.f,
+                       startHeld ? "dirDown direct" : "dirDown", false, 0};
+    startIcon.fadeKey = "start";
+    startIcon.size = 1.f;
+    startIcon.over = true;  // drawn after stateLayer so ui_.hovered("start") is current
     L.left.push_back(startIcon);
     target("start", x, onSecCont);
     x += kCell + kGroupGap;
@@ -297,6 +293,21 @@ TopBar::Layout TopBar::layOut(const BarModel &m) const {
     if (!m.pins.empty()) {
         rect(x + kGroupGap, kCellY + (kCell - (kIcon - 4)) / 2, kSeparator, kIcon - 4, kSeparator / 2, t.role("outlineVariant"));
         x += kDividerWidth;
+    }
+
+    // Full UI mode: the workspace in view, tiled or floating.
+    if (m.arrange) {
+        constexpr float kArrangePx = 22;
+        Prim p;
+        p.kind = Prim::State;
+        p.x = x + (kCell - kArrangePx) / 2, p.y = (kBarHeight - kArrangePx) / 2, p.w = p.h = kArrangePx;
+        p.state = {kit::StateGlyph::TileFloat, m.arrange == BarModel::Floating ? 100.f : 0.f,
+                   kit::tileFloatOn(t.windowButtons, m.width, m.height), false, 0};
+        p.fadeKey = "arrange", p.color = card, p.size = m.arrangeFixed ? 0.38f : 1.f;
+        p.over = true;  // drawn after stateLayer so ui_.hovered("arrange") is current
+        L.left.push_back(p);
+        if (!m.arrangeFixed) target("arrange", x, onSurface);
+        x += kCell;
     }
 
     // Home: the desktop's tile, on the active well while it's up.
@@ -330,10 +341,10 @@ TopBar::Layout TopBar::layOut(const BarModel &m) const {
         const bool welled = !g.active && (several || g.fixed);
         const Rgba ground = g.active ? activeWell : welled ? tint(card, neutralWell) : card;
         if (g.active || welled) rect(x, kCellY, width, kCell, cellR, ground, "well:" + std::to_string(g.uid));
-        if (g.fixed == stillwater::util::kGameWorkspace) {
-            // The game workspace: a gamepad where a number would be.
+        if (g.fixed >= stillwater::util::kGameWorkspace) {
+            // The game workspace: a gamepad where a number would be; the agent's: its icon.
             const float box = n > 0 ? lead : kCell, size = n > 0 ? kFixedLead : 14.f;
-            glyph("sports_esports", x + (box - size) / 2 + (n > 0 ? 1.f : 0.f), kCellY + (kCell - size) / 2, size, size, 1.f, 600,
+            glyph(g.fixed == stillwater::util::kAgentWorkspace ? "smart_toy" : "sports_esports", x + (box - size) / 2 + (n > 0 ? 1.f : 0.f), kCellY + (kCell - size) / 2, size, size, 1.f, 600,
                   g.active ? t.role("colorOnPrimaryContainer") : t.role("colorOnSurfaceVariant"));
         } else if (g.fixed) {
             const std::string num = std::to_string(g.fixed);
@@ -460,13 +471,17 @@ TopBar::Layout TopBar::layOut(const BarModel &m) const {
         qx += kCell + kCellGap;
     }
     if (m.moreOpen) well(qx, kCell, activeWell);
-    glyphAt("more_horiz", qx, kCellY, kCell, 20, m.moreOpen ? onSurface : quiet);
+    stateAt({kit::StateGlyph::More, m.moreOpen ? 100.f : 0.f, "dirDown", false, 0}, qx + kCell / 2, "more", m.moreOpen ? activeWell : card);
     L.targets.push_back({"more", qx, kCellY, kCell, kCell, cellR, onSurface});
     const Rgba groupGround = tint(card, neutralWell);
     well(groupX, inGroup, neutralWell);
     if (m.bellOpen) well(bellX, kCell, activeWell);
     if (m.bellOff) glyphAt("notifications_off", bellX, kCellY, kCell, 20, m.bellOpen ? onSurface : quiet);
-    else stateAt(m.bell, bellX + kCell / 2, "bell", m.bellOpen ? activeWell : card);
+    else {
+        kit::StateGlyph bg = m.bell;
+        bg.on = bg.on.empty() ? "dirDown" : bg.on + " dirDown";
+        stateAt(bg, bellX + kCell / 2, "bell", m.bellOpen ? activeWell : card);
+    }
     L.targets.push_back({"bell", bellX, kCellY, kCell, kCell, cellR, onSurface});
     float inX = groupX;
     // The glyph's Text box (the badges sit on its corners): an em wide, the
@@ -569,7 +584,7 @@ TopBar::Layout TopBar::layOut(const BarModel &m) const {
     // The control menu's own button, at the group's end.
     const bool lit = m.controlLit();
     if (lit) well(inX, kCell, activeWell);
-    glyphAt("tune", inX, kCellY, kCell, 20, onSurface);
+    stateAt({kit::StateGlyph::Control, lit ? 100.f : 0.f, "dirDown", false, 0}, inX + kCell / 2, "square", lit ? activeWell : groupGround);
     L.targets.push_back({"square", inX, kCellY, kCell, kCell, cellR, onSurface});
     return L;
 }
@@ -598,7 +613,7 @@ void TopBar::update(const BarModel &model, const Theme &theme) {
         // The shell told to drop its strip (catchInput is the SHELL_FLAG it gets) leaves the
         // bar's shadow to this canvas, at its z (a popout's height: one shadow with the sheets);
         // an older shell keeps its strip, which casts it.
-        Node n = Node().screen().rect(0, revealed_ ? 0 : -int32_t(kBarHeight) - 8, model.width, int32_t(kBarHeight)).z(model.z).shadow(model.catchInput).instant();
+        Node n = Node().screen().rectF(0, -slidPx_, float(model.width), kBarHeight).z(model.z).shadow(model.catchInput).instant();
         if (model.order >= 0) n.order(model.order);
         material_ = targetMaterial();
         n.material(material_).rim(material_ != MS_MATERIAL_NONE);
@@ -701,6 +716,13 @@ void TopBar::reportTiles() {
     reported_ = std::move(now);
 }
 
+bool TopBar::graceOver(ms_handle t) {
+    if (!t || t != hideTimer_) return false;
+    hideTimer_ = 0;
+    updateReveal();
+    return true;
+}
+
 void TopBar::tick() {
     if (!canvas_ || model_.width <= 0) return;
     updateReveal();
@@ -766,39 +788,90 @@ void TopBar::pointer(double x, double y) {
         }
         if (!damaged) damageAll();
     }
+    // A finger lifted off the bar (the pointer is far out then): it stays until something else is touched.
+    if (y > -9000) pinned_ = pinned_ && y >= 0 && y < kBarHeight;
+    else if (revealed_ && covered() && py_ >= 0 && py_ < kBarHeight) pinned_ = true;
     py_ = y;
     updateReveal();
 }
 
 // TopBar.qml's revealed: away over a maximized or fullscreen window (not while a sheet or the
-// menu is out); back for the pointer at the top edge or on the bar (not over fullscreen). It
-// leaves after a short grace, so a pointer that strays off is not punished.
+// menu is out); back for the pointer at the top edge or on the bar, or drawn out by a finger (not
+// over fullscreen). It leaves after a short grace, so a pointer that strays off is not punished.
 void TopBar::updateReveal() {
-    if (liveUntil_ && host_.timeMs() >= liveUntil_) liveUntil_ = 0, applyMaterial();
-    const bool cover = model_.fullscreenActive || model_.maximizedActive;
-    const bool hide = cover && !model_.held && !menuOpen();
-    const bool want = !hide || (!model_.fullscreenActive && (py_ <= 1 || (revealed_ && py_ >= 0 && py_ < kBarHeight)));
+    const bool hide = covered() && !model_.held && !menuOpen();
+    if (!covered() || model_.fullscreenActive) pinned_ = false;
+    if (slide_.held()) {
+        if (hide) return;  // the finger's
+        show(true);        // a sheet opens: all the way out, from where the finger had it
+    }
+    const bool want = !hide || (!model_.fullscreenActive && (pinned_ || (py_ > -9000 && (py_ <= 1 || (revealed_ && py_ >= 0 && py_ < kBarHeight)))));
     const uint64_t now = host_.timeMs();
     if (want) hideAt_ = 0;
+    if (hideTimer_ && (want || !revealed_)) host_.timerCancel(hideTimer_), hideTimer_ = 0;
     else if (revealed_ && hide) {
         if (!hideAt_) hideAt_ = now + 400;
-        if (now < hideAt_) return;
+        if (now < hideAt_) {
+            if (!hideTimer_) hideTimer_ = host_.timerStart(uint32_t(hideAt_ - now) + 10, false);  // (the pointer may lie still)
+            return;
+        }
     }
     if (want == revealed_ || !canvas_) return;
-    revealed_ = want;
+    show(want);
+}
+
+void TopBar::show(bool on) {
+    revealed_ = on;
     hideAt_ = 0;
-    liveUntil_ = revealed_ ? 0 : now + 1500;  // live until the slide away lands (settled)
+    if (!on) hovered_.clear();
+    slide_.go(on, host_.timeMs(), hero::slowdown());
+    sliding_ = true;
     applyMaterial();
-    if (!revealed_) hovered_.clear();
-    const int32_t y = revealed_ ? 0 : -int32_t(kBarHeight) - 8;
-    host_.nodeSet(canvas_, Node().rect(0, y, model_.width, int32_t(kBarHeight)).curve(MS_CURVE_DEFAULT));
     syncCatch(true);
+    host_.frameRequest();
+}
+
+void TopBar::slideFrame() {
+    if (!canvas_ || !placed_ || !sliding_) return;
+    const uint64_t now = host_.timeMs();
+    const float px = slide_.share(now) * kAwayPx;
+    if (px != slidPx_) {
+        slidPx_ = px;
+        host_.nodeSet(canvas_, Node().rectF(0, -px, float(model_.width), kBarHeight).instant());
+    }
+    if (slide_.busy(now)) {
+        if (!slide_.held()) host_.frameRequest();
+        return;
+    }
+    sliding_ = false;
+    applyMaterial();
+}
+
+void TopBar::touchDrag(uint32_t phase, float inward) {
+    const uint64_t now = host_.timeMs();
+    if (phase == MS_GESTURE_BEGIN) {
+        if (!touchEdge()) return;
+        slide_.hold(kAwayPx, now);
+        revealed_ = sliding_ = true;
+        applyMaterial();
+        syncCatch(true);
+        return;
+    }
+    if (!slide_.held()) return;
+    if (phase == MS_GESTURE_UPDATE) {
+        slide_.pull(inward, now);
+        host_.frameRequest();
+        return;
+    }
+    pinned_ = phase == MS_GESTURE_END && slide_.stays(now);
+    py_ = kFarOut;  // (the finger was on the bar's place)
+    show(pinned_);
 }
 
 PopoutAnchor TopBar::anchor(const char *, float) const {
     PopoutAnchor a;
     a.top = kBarHeight;
-    if (canvas_ && revealed_ && model_.width > 0) {
+    if (canvas_ && model_.width > 0) {  // where it is when it is out: a sheet goes with it (slid)
         // The strip, square, across the screen (its outline reaches past the screen's edges).
         a.attach.node = canvas_;
         a.attach.w = float(model_.width), a.attach.h = kBarHeight;
@@ -1315,7 +1388,7 @@ void TopBar::draw(const Prim &p, bool ghost) {
         break;
     }
     case Prim::State:
-        drawStateGlyph(ui_, p.fadeKey, {p.x, p.y, p.w, p.h}, p.state, p.color);
+        drawStateGlyph(ui_, p.fadeKey, {p.x, p.y, p.w, p.h}, p.state, p.color, p.size > 0 ? p.size : 1.f, p.ink ? &*p.ink : nullptr);
         break;
     case Prim::Text:
         text(ui_, p.text, p.x, p.y, Font{p.size, p.weight}, p.color);

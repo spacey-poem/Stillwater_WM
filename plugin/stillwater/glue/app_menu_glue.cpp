@@ -207,6 +207,44 @@ bool Interface::appMenuKeysTimer(ms_handle t) {
     return true;
 }
 
+// Shortcuts found in an app (the scan below; the agent, web_agent_glue.cpp) into its menu's file: new ones added, known ones brought up to date.
+void Interface::appMenuKeepShortcuts(const std::string &appId, const std::vector<svc::AppMenuShortcutItem> &found, const char *by) {
+    appMenuStoreEnsure();
+    const Window *wf = world.focused();
+    const svc::AtspiTree *atspi = (wf && atspiTree_.pid == uint32_t(wf->pid)) ? &atspiTree_ : nullptr;
+    svc::AppMenuConfig cfg;
+    const std::string path = appMenuStore_.pathForApp(appId);
+    if (!path.empty() && svc::loadAppMenuConfig(path, cfg)) {
+        // Keep existing config entries, update/append scanned shortcuts.
+    } else {
+        const std::string cls = svc::classifyAppMenu(appId, "", &menuTree_, atspi);
+        const auto tmpl = appMenuStore_.classTemplate(cls);
+        cfg = svc::generateDefaultAppMenuConfig(appId, cls, &menuTree_, atspi, *tmpl);
+        cfg.appId = svc::normalizeAppMenuId(appId);
+        cfg.appClass = cls;
+        cfg.generated = true;
+    }
+    std::map<std::string, size_t> pos;
+    for (size_t i = 0; i < cfg.shortcuts.size(); ++i)
+        pos[cfg.shortcuts[i].path + '\n' + svc::plainLabel(cfg.shortcuts[i].label)] = i;
+    for (const svc::AppMenuShortcutItem &sc : found) {
+        const std::string k = sc.path + '\n' + svc::plainLabel(sc.label);
+        if (auto it = pos.find(k); it != pos.end()) cfg.shortcuts[it->second] = sc;
+        else {
+            pos[k] = cfg.shortcuts.size();
+            cfg.shortcuts.push_back(sc);
+        }
+    }
+    cfg.shortcutsTrusted = true;
+    if (by) cfg.generatedBy = by;
+    if (!path.empty()) svc::saveAppMenuConfig(path, cfg);
+    appMenuStore_.clearCache();
+    appMenuDirty_ = true;
+    appMenuBuild();
+    paletteNativeMenu();
+    host.info(std::string("appmenu ") + (by ? by : "scan") + ": saved " + std::to_string(found.size()) + " shortcuts for " + appId);
+}
+
 std::string Interface::appMenuScanStart(bool deep) {
 #ifdef MYSHELL_HAVE_SDBUS
     appMenuStoreEnsure();
@@ -240,38 +278,7 @@ std::string Interface::appMenuScanStart(bool deep) {
             if (!error.empty()) host.info("appmenu scan: " + error);
             return;
         }
-        const Window *wf = world.focused();
-        const svc::AtspiTree *atspi = (wf && atspiTree_.pid == uint32_t(wf->pid)) ? &atspiTree_ : nullptr;
-        svc::AppMenuConfig cfg;
-        const std::string path = appMenuStore_.pathForApp(appId);
-        if (!path.empty() && svc::loadAppMenuConfig(path, cfg)) {
-            // Keep existing config entries, update/append scanned shortcuts.
-        } else {
-            const std::string cls = svc::classifyAppMenu(appId, "", &menuTree_, atspi);
-            const auto tmpl = appMenuStore_.classTemplate(cls);
-            cfg = svc::generateDefaultAppMenuConfig(appId, cls, &menuTree_, atspi, *tmpl);
-            cfg.appId = svc::normalizeAppMenuId(appId);
-            cfg.appClass = cls;
-            cfg.generated = true;
-        }
-        std::map<std::string, size_t> pos;
-        for (size_t i = 0; i < cfg.shortcuts.size(); ++i)
-            pos[cfg.shortcuts[i].path + '\n' + svc::plainLabel(cfg.shortcuts[i].label)] = i;
-        for (const svc::AppMenuShortcutItem &sc : found) {
-            const std::string k = sc.path + '\n' + svc::plainLabel(sc.label);
-            if (auto it = pos.find(k); it != pos.end()) cfg.shortcuts[it->second] = sc;
-            else {
-                pos[k] = cfg.shortcuts.size();
-                cfg.shortcuts.push_back(sc);
-            }
-        }
-        cfg.shortcutsTrusted = true;
-        if (!path.empty()) svc::saveAppMenuConfig(path, cfg);
-        appMenuStore_.clearCache();
-        appMenuDirty_ = true;
-        appMenuBuild();
-        paletteNativeMenu();
-        host.info("appmenu scan: saved " + std::to_string(found.size()) + " shortcuts for " + appId);
+        appMenuKeepShortcuts(appId, found, nullptr);
     };
     return appMenuScanner_.start(winId, &atspiTree_, ops, deep ? 2 : 1, 40);
 #else
@@ -417,6 +424,7 @@ bool Interface::appMenuGenTimer(ms_handle t) {
 std::string Interface::appMenuShellAction(std::string_view action) {
     if (action == "appmenu.scan") return appMenuScanStart(false);
     if (action == "appmenu.scan.deep") return appMenuScanStart(true);
+    if (action == "appmenu.learn") return webAgentLearn();
     if (action == "appmenu.generate") return appMenuGenerateStart();
     if (action == "overview.toggle") {
         toggleOverview();

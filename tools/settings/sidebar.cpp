@@ -51,7 +51,7 @@ void App::sidebar() {
     const auto &p = ui_.pal();
     const float openT = std::clamp((sidebarW_ - kSidebarRail) / (kSidebarFull - kSidebarRail), 0.f, 1.f);
     const float dockedT = std::clamp((contentLeft_ - kSidebarRail) / (kSidebarFull - kSidebarRail), 0.f, 1.f);
-    const float sheet = theme_.sheetOpacity >= 0 ? theme_.sheetOpacity : 0.6f;
+    const float sheet = sideOpacity();
     const float sideH = std::max(0.f, float(wl_.height) - kTitlebarH);
 
     // Sidebar sheet: when docked (dockedT > 0), blends to glass shelf (if glass() is enabled).
@@ -70,7 +70,7 @@ void App::sidebar() {
         ui_.canvas()->drawRect(sr, sp);
     }
     if (dockedT > 0.001f && sideH > 0) {
-        fill(ui_, {contentLeft_ - 1, kTitlebarH, 1, sideH}, 0, fade(p.outlineVariant, .6f * dockedT));
+        fill(ui_, {contentLeft_ - 1, kTitlebarH, 1, sideH}, 0, fade(p.outlineVariant, .45f * dockedT));
     }
 
     Ui::Scope sidebarScope(ui_, {0, kTitlebarH, sidebarW_, sideH});
@@ -79,7 +79,7 @@ void App::sidebar() {
     if (focus_ == 1 && !preedit_.empty()) displayed.text.insert(displayed.cursor, preedit_);
     const float searchY = kTitlebarH + 10.f;
     searchField(ui_, "search", {12, searchY, itemW, 40}, displayed,
-                {.placeholder = stillwater::i18n::tr("settings.search.placeholder", "Search settings"), .hint = "Ctrl+F", .focused = focus_ == 1});
+                {.placeholder = stillwater::i18n::tr("settings.search.placeholder", "Search settings"), .hint = "Ctrl+F", .focused = focus_ == 1, .onGlass = true});
     if (focus_ == 1 && openT > 0.5f) preedit({52, searchY, 180, 40}, query_, false);
     const auto results = filter(query_.text);
     const auto *highlight = results.empty() ? nullptr : results[size_t(std::clamp(searchIndex_, 0, int(results.size()) - 1))];
@@ -177,17 +177,17 @@ void App::sidebar() {
                         const bool current = &pg == page_;
                         const bool selected = searching && &pg == highlight;
                         const float lp = 7.5f + 4.5f * openT;
-                        listRow(ui_, "page/" + pg.id, {rowX, rowY, rowW, 40}, {.icon = pg.iconSvg.empty() ? pg.icon : "", .selected = selected, .checked = current, .zoomHover = true, .centerFill = true, .radius = ui_.shapeRadius(40), .leftPadding = lp});
+                        listRow(ui_, "page/" + pg.id, {rowX, rowY, rowW, 40}, {.icon = pg.iconSvg.empty() ? pg.icon : "", .selected = selected, .checked = current, .zoomHover = true, .centerFill = true, .radius = ui_.shapeRadius(40), .leftPadding = lp, .quiet = true});
                         if (ui_.access())  // the row has no text of its own, folded or not
                             ui_.describe("page/" + pg.id, {rowX, rowY, rowW, 40},
                                          {.role = kit::Role::ListItem, .name = stillwater::i18n::tr("settings.page." + pg.id, pg.title),
                                           .states = kit::kAccSelectable | kit::accIf(current, kit::kAccSelected)});
                         const float selT = ui_.ease("page/" + pg.id + "#cf#amount", current ? 1.f : 0.f, "standard", true);
-                        const auto textCol = mix(p.colorOnSurface, p.colorOnSecondaryContainer, std::clamp(selT, 0.f, 1.f));
+                        const auto iconCol = mix(p.colorOnSurfaceVariant, p.primary, std::clamp(selT, 0.f, 1.f));
                         if (!pg.iconSvg.empty()) {
-                            drawPackedSvgIcon(ui_, pg.id, pg.iconSvg, rowX + lp + 10.f, rowY + 20.f, 20.f, textCol);
+                            drawPackedSvgIcon(ui_, pg.id, pg.iconSvg, rowX + lp + 10.f, rowY + 20.f, 20.f, iconCol);
                         }
-                        if (openT > 0.02f) highlighted(stillwater::i18n::tr("settings.page." + pg.id, pg.title), rowX + 44, midBaseline(ui_, type::bodyMedium, rowY, 40), std::max(0.f, rowW - 56), type::bodyMedium, fade(textCol, openT));
+                        if (openT > 0.02f) highlighted(stillwater::i18n::tr("settings.page." + pg.id, pg.title), rowX + 44, midBaseline(ui_, type::bodyMedium, rowY, 40), std::max(0.f, rowW - 56), type::bodyMedium, fade(p.colorOnSurface, openT));
                         if (revealSearch_ && &pg == highlight) {
                             const float screenY = rowY - sideScroll_;
                             if (screenY < listTop) { sideScroll_ = std::max(0.f, rowY - listTop); ui_.wake(); }

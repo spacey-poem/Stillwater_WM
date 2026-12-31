@@ -17,6 +17,9 @@ struct Stages {
     gpu_frames: u32,
     /// Frames under a full-screen window, by Shown.
     shown: [u32; 6],
+    /// Between two pictures of a covered monitor, ms: shortest, sum, longest, how many.
+    gaps: (f32, f32, f32, u32),
+    torn: u32,
 }
 
 impl Stages {
@@ -100,6 +103,19 @@ impl StatsCollector {
         self.phase_stages.shown[how as usize] += 1;
     }
 
+    pub fn record_torn(&mut self) {
+        self.stages.torn += 1;
+        self.phase_stages.torn += 1;
+    }
+
+    /// A covered monitor showed a picture this long after the one before.
+    pub fn record_gap(&mut self, gap: Duration) {
+        let ms = gap.as_secs_f32() * 1000.0;
+        for g in [&mut self.stages.gaps, &mut self.phase_stages.gaps] {
+            *g = (if g.3 == 0 { ms } else { g.0.min(ms) }, g.1 + ms, g.2.max(ms), g.3 + 1);
+        }
+    }
+
     /// A frame composed for nothing (render_frame found no damage).
     pub fn record_idle_compose(&mut self) {
         self.stages.idle += 1;
@@ -154,6 +170,10 @@ impl StatsCollector {
             drawn_format: stages.shown[S::Format as usize],
             drawn_refused: stages.shown[S::Refused as usize],
             drawn_other: stages.shown[S::Other as usize],
+            shown_ms_min: stages.gaps.0,
+            shown_ms: stages.gaps.1 / stages.gaps.3.max(1) as f32,
+            shown_ms_max: stages.gaps.2,
+            torn: stages.torn,
         }
     }
 

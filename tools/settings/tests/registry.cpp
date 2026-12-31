@@ -4,7 +4,7 @@
 #include <iostream>
 #include <set>
 using namespace settings;
-void check(bool b) { if (!b) { std::cerr << "Registry assertion failed\n"; std::exit(1); } }
+void check(bool b, int line = __builtin_LINE()) { if (!b) { std::cerr << "Registry assertion failed: line " << line << "\n"; std::exit(1); } }
 int main() {
     std::set<std::string> ids; int ported = 0;
     for (const auto &g : groups()) for (const auto &p : g.pages) {
@@ -12,7 +12,7 @@ int main() {
         check(!p.sections.empty()); ported += p.ported;
         for (const auto &s : p.sections) { check(resolve(p.id + "#" + s.id).section == s.id); check(bool(resolve(s.id))); }
     }
-    check(ids.size() == 33); check(ported == 30);
+    check(ids.size() == 36); check(ported == 33);
     check(resolve("system_network").page->id == "system_network" && resolve("sn_plugins").section == "sn_plugins");
     check(resolve("sound").page->id == "sound"); check(resolve("sound").page->ported);
     check(resolve("display").page->ported);
@@ -39,6 +39,10 @@ int main() {
     check(resolve("assign_workspaces").page->id == "assign_workspaces" && resolve("assign_workspaces").page->ported);
     check(resolve("signin").page->id == "signin" && resolve("signin_do").page->id == "signin");
     check(!filter("sddm").empty() && filter("sddm")[0]->id == "signin");
+    check(resolve("agent").page->id == "agent" && resolve("agent_model").page->id == "agent");
+    check(!filter("openai endpoint").empty() && filter("openai endpoint")[0]->id == "agent");
+    check(resolve("speech").page->id == "speech" && resolve("dictation").page->id == "speech" && resolve("agent_speech").page->id == "speech");
+    check(!filter("screen reader").empty() && filter("screen reader")[0]->id == "accessibility" && !filter("espeak").empty() && filter("espeak")[0]->id == "speech");
     check(resolve("app_menus").page->id == "app_menus" && resolve("app_menu_apps").page->id == "app_menus");
     // The Power plugin's page (position 0) lands after Display, before Battery.
     registerPluginPage("power", Page{"power", "Power", "bolt", "", true, {{"power", "Power mode", "power"}}, 0});
@@ -52,7 +56,7 @@ int main() {
     check(resolve("input").page->id == "ime");  // the old "Keyboard & input" page
     check(resolve("keys").page->id == "keys"); check(resolve("remap").page->id == "keys");
     check(resolve("appearance#unknown").section.empty());
-    check(filter("   ").size() == 33); check(filter("no-such-setting").empty());
+    check(filter("   ").size() == 36); check(filter("no-such-setting").empty());
     const auto result = filter("  WIRELESS password  "); check(result.size() == 1 && result[0]->id == "wifi");
     const auto colors = filter("hex saturation"); check(colors.size() == 1 && colors[0]->id == "appearance");
     check(sectionFor(*colors[0], "hex saturation") == "color");

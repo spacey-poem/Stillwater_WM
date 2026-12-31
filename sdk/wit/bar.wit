@@ -160,7 +160,7 @@ interface bar-layout {
     record workspace {
         /// `slot.group`.
         group: u32,
-        /// A numbered workspace's number (1-10; 11: the game workspace), 0 for one that comes and goes.
+        /// A numbered workspace's number (1-10; 11: the game workspace, 12: the agent's), 0 for one that comes and goes.
         number: u32,
         /// The one on screen.
         active: bool,
@@ -253,6 +253,28 @@ interface window-motion {
     /// window gets its rim and shadow only. You never see what is behind it.
     /// A bar in two parts (manifest `strip`) also calls it while it paints the bar: the dock's own glass.
     draw-glass: func(bar: borrow<surface>, c: borrow<canvas>, outline: list<point>, alpha: f32);
+    /// Glass of your own making, in place of the theme's: thicker, clearer, brighter at its edge. The host keeps each within
+    /// its limits, and draws it; you never see what is behind it.
+    record glass-look {
+        /// The lens along the edge: how far in it reaches and how far it bends, px; its curve, 1 (even) to 8 (at the very edge).
+        band: f32,
+        bend: f32,
+        curve: f32,
+        /// How far the lens parts the colours, 0 to 1.
+        split: f32,
+        /// Times the light the edge catches, 0 to 4.
+        light: f32,
+        /// Times the theme's blur, 0.1 to 1.
+        blur: f32,
+        /// Times the glass's own, 0.7 to 1.3 and 0 to 2.5.
+        brightness: f32,
+        saturation: f32,
+    }
+    /// What your popouts, launcher and menus are made of at rest, from the next one that opens; none: the theme's. `tint`:
+    /// how much of the card's colour lies over the glass, 0.3 (clear) to 1. Nothing for whoever has turned glass off.
+    popout-look: func(bar: borrow<surface>, look: option<glass-look>, tint: f32);
+    /// The glass of the popout flying now, said anew each paint (else the one it has at rest). End on the one at rest.
+    flight-look: func(bar: borrow<surface>, look: glass-look);
     /// The window's app's icon (nothing for a popout).
     draw-icon: func(bar: borrow<surface>, c: borrow<canvas>, r: rect, alpha: f32);
 }

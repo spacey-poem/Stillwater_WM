@@ -24,10 +24,10 @@ function(sw_shell_group name)
 endfunction()
 
 sw_shell_group(base SOURCES
-    app_icons.cpp carry_icon.cpp dnd.cpp emerge.cpp frame_style.cpp glass_still.cpp hero.cpp popout_frame.cpp
+    app_icons.cpp carry_icon.cpp dnd.cpp emerge.cpp frame_style.cpp glass_still.cpp hero.cpp popout_frame.cpp popout_keys.cpp
     window_frame.cpp)
 sw_shell_group(bar USES base SOURCES
-    color_observer.cpp control_popout.cpp dock_menu.cpp icon_menu.cpp menu_pill.cpp shortcuts_popout.cpp sidebar.cpp
+    color_observer.cpp control_popout.cpp dock_menu.cpp icon_menu.cpp menu_pill.cpp shortcut_menu.cpp shortcuts_popout.cpp sidebar.cpp
     status_glyphs.cpp topbar.cpp tray_icon.cpp tray_menu.cpp water.cpp)
 sw_shell_group(popouts USES base SOURCES
     calendar_popout.cpp calendar_timers.cpp media_popout.cpp timer_rules.cpp widgets_popout.cpp)
@@ -35,9 +35,9 @@ sw_shell_group(launcher USES base bar popouts SOURCES
     command_palette.cpp start_panel.cpp switcher_ui.cpp)
 sw_shell_group(desktop USES base SOURCES desktop.cpp)
 sw_shell_group(prompts USES base SOURCES
-    builtin_display_osd.cpp critical_overlay.cpp modifier_hint.cpp notify_ui.cpp polkit_ui.cpp session_end.cpp)
+    agent_card.cpp agent_pill.cpp builtin_display_osd.cpp critical_overlay.cpp modifier_hint.cpp osk_emoji.cpp osk_keys.cpp on_screen_keyboard.cpp notify_ui.cpp polkit_ui.cpp session_end.cpp)
 sw_shell_group(capture USES base SOURCES
-    screencast.cpp screenshot.cpp screenshot_menu.cpp scroll_capture.cpp shot_render.cpp)
+    screencast.cpp screenshot.cpp scroll_capture.cpp shot_render.cpp)
 
 set_source_files_properties(shell_ui/bar/color_observer.cpp PROPERTIES COMPILE_OPTIONS "-fno-rtti")
 
@@ -60,4 +60,5 @@ if(BUILD_TESTING OR MYSHELL_TESTS)
     sw_shell_test(desktop_picker desktop)
     sw_shell_test(start_panel launcher)
     sw_shell_test(tray_icon bar)
+    sw_shell_test(osk_keys prompts)
 endif()

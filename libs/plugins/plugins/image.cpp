@@ -456,7 +456,7 @@ bool pack(const std::string &dir, const std::string &out, std::string &err, cons
     if (kind == Kind::App && m.appPart.empty()) return err = "an application package (.swapp) needs an app part", false;
     if (kind == Kind::Lang && m.languages.empty()) return err = "a language package (.swlang) needs contributes.languages", false;
     if (err = classConflict(m); !err.empty()) return false;  // it would be refused everywhere
-    for (const std::string *part : {&m.shellPart, &m.settingsPart, &m.appPart, &m.imePart, &m.filesPart, &m.lockPart, &m.correctorPart, &m.archivePart})
+    for (const std::string *part : {&m.shellPart, &m.settingsPart, &m.appPart, &m.imePart, &m.filesPart, &m.correctorPart, &m.archivePart, &m.spatialPart})
         if (!part->empty() && !fs::is_regular_file(dir + "/" + *part)) return err = "the manifest's part " + *part + " isn't in " + dir, false;
 
     std::vector<std::string> files;
@@ -582,7 +582,7 @@ std::string install(const std::string &src, bool move, std::string &err, std::st
     if (!parseManifest(text, m, err)) return {};
     if (kind == Kind::App && m.appPart.empty()) return err = "an application package (.swapp) needs an app part", std::string();
     if (kind == Kind::Lang && m.languages.empty()) return err = "a language package (.swlang) needs contributes.languages", std::string();
-    for (const std::string *part : {&m.shellPart, &m.settingsPart, &m.appPart, &m.imePart, &m.filesPart, &m.lockPart, &m.correctorPart, &m.archivePart})
+    for (const std::string *part : {&m.shellPart, &m.settingsPart, &m.appPart, &m.imePart, &m.filesPart, &m.correctorPart, &m.archivePart, &m.spatialPart})
         if (!part->empty() && !idx.find(*part)) return err = "the manifest's part " + *part + " isn't in it", std::string();
     std::string key;
     if (!signer(src, idx, key, err)) return {};

@@ -18,6 +18,7 @@
 //
 // A grant ends when the portal's captures stop (capture_monitor.cpp: 2 s without a frame), a
 // minute after it was given if it was never used, or with Stop sharing on the privacy card.
+#include "plugins/sealed_settings.hpp"
 #include "interface.hpp"
 #include "shell_ui/prompts/critical_overlay.hpp"
 #include "util/config.hpp"
@@ -58,6 +59,12 @@ std::string exeOfPid(uint32_t pid, bool *verified = nullptr) {
     std::ifstream f("/proc/" + std::to_string(pid) + "/cmdline", std::ios::binary);
     std::string a;
     std::getline(f, a, '\0');
+    // Settings and the web agent are nobody's to look into (they open sealed settings): root's service says who they are.
+    if (a.ends_with("/stillwater-settings") || a.ends_with("/stillwater-web-agent"))
+        if (std::string exe = sealed::exeOf(pid); !exe.empty()) {
+            if (verified) *verified = true;
+            return exe;
+        }
     return !a.empty() && a[0] == '/' ? a : std::string();
 }
 
@@ -92,9 +99,12 @@ std::string findPortalExe() {
     return "";
 }
 
-std::vector<std::string> readCaptureConf() {
-    std::vector<std::string> out;
-    std::ifstream in(configPath(kCaptureFile));
+// The sealed setting "capture" (docs/storage.md): only the interface can add to it. False: it can't be opened now.
+bool readCaptureConf(std::vector<std::string> &out) {
+    std::string text, why;
+    if (sealed::read("capture", configPath(kCaptureFile), text, why, 500) == sealed::Got::Shut) return false;
+    std::istringstream in(text);
+    out.clear();
     std::string line;
     while (std::getline(in, line)) {
         const size_t a = line.find_first_not_of(" \t");
@@ -103,7 +113,7 @@ std::vector<std::string> readCaptureConf() {
         if (line.empty() || line[0] != '/') continue;  // absolute paths only
         out.push_back(line);
     }
-    return out;
+    return true;
 }
 }  // namespace
 
@@ -122,10 +132,10 @@ bool Interface::captureListed(ms_handle conn) const {
     return false;
 }
 
-// The file is read once a session: after that the list changes only by the card (Allow) and by
+// The list is read once a session (again from houseTick() while it can't be opened, and nobody is on it): after that the list changes only by the card (Allow) and by
 // Settings' remove, so a program that writes itself into the file gets nothing now.
 void Interface::castClientsPush() {
-    if (!captureAppsKnown_) captureApps_ = readCaptureConf(), captureAppsKnown_ = true;
+    if (!captureAppsKnown_) captureAppsKnown_ = readCaptureConf(captureApps_);
     castPortalExe_ = findPortalExe();
     std::string list;
     if (!castPortalExe_.empty()) list += "?" + castPortalExe_ + "\n";
@@ -184,6 +194,7 @@ void Interface::castPickRequest(ms_handle conn, const std::string &labelsJson) {
             if (!o) continue;
             t.kind = MS_CAPTURE_SRC_OUTPUT;
             t.id = o->id;
+            t.target = o->name;
             item.text = world.outputs.size() > 1 ? "Screen " + name : "Whole screen";
             item.subtitle = std::string("Everything on it") + (o->primary && world.outputs.size() > 1 ? " · main screen" : "");
             item.icon = "desktop_windows";
@@ -199,6 +210,7 @@ void Interface::castPickRequest(ms_handle conn, const std::string &labelsJson) {
             if (w.captureHidden()) continue;  // it would only come out gray
             t.kind = MS_CAPTURE_SRC_WINDOW;
             t.id = wid;
+            t.target = ident;
             item.text = !w.title.empty() ? w.title : w.appId;
             item.subtitle = "Only this window" + (w.appId.empty() ? std::string() : " · " + w.appId);
             item.icon = "web_asset";
@@ -209,6 +221,7 @@ void Interface::castPickRequest(ms_handle conn, const std::string &labelsJson) {
         spec.items.push_back(std::move(item));
     }
     if (pick.targets.empty()) return refuse("nothing-to-share");
+    if (remoteAutoPickCast(conn, portal, pick.targets)) return;
     spec.buttons = {{"cancel", "Cancel"}, {"share", "Share"}};
     pick.content = std::make_shared<ui::NoticeContent>(std::move(spec), [this, conn](const std::string &a) { castPickAnswer(conn, a); });
     pick.timer = host.timerStart(kPickTimeoutMs, false);
@@ -246,6 +259,7 @@ void Interface::castPickAnswer(ms_handle conn, const std::string &action) {
     g.kind = t.kind;
     g.id = t.id;
     g.sinceMs = int64_t(host.timeMs());
+    g.target = t.target;
     if (t.kind == MS_CAPTURE_SRC_WINDOW) {
         auto w = world.windows.find(t.id);
         g.what = w == world.windows.end() ? "a window" : (!w->second.title.empty() ? w->second.title : w->second.appId);
@@ -336,7 +350,7 @@ std::string Interface::captureAccessMsg(std::string_view args) {
     }
     if (args == "reload") {  // capture.conf as edited by hand: a program could edit it too
         if (!host.testInput()) return "test runs only: add programs in Settings > Screen capture (a hand edit counts from the next sign-in)";
-        captureApps_ = readCaptureConf();
+        readCaptureConf(captureApps_);
         castClientsPush();
         return "capture list reloaded";
     }
@@ -358,12 +372,14 @@ std::string Interface::captureAccessMsg(std::string_view args) {
 namespace stillwater::iface {
 
 namespace {
-void writeCaptureConf(const std::vector<std::string> &exes) {
-    std::ofstream out(configPath(kCaptureFile), std::ios::trunc);
+void writeCaptureConf(const Host &host, const std::vector<std::string> &exes) {
+    std::ostringstream out;
     out << "# Programs that may capture the screen at any time (Settings > Screen capture), one\n"
            "# executable path a line. Apps' screen sharing goes through the portal and the share\n"
            "# picker instead and needs no line here.\n";
     for (const std::string &e : exes) out << e << '\n';
+    std::string why;
+    if (!sealed::write("capture", configPath(kCaptureFile), out.str(), why, 1000)) host.warn("capture: until the session ends only: " + why);
 }
 }  // namespace
 
@@ -381,6 +397,7 @@ std::string Interface::captureStateJson() const {
         j += (first ? "" : ",") + json::quote(r.name);
         first = false;
     }
+    if (webAgentLive()) j += std::string(first ? "" : ",") + json::quote("AI agent");
     j += "],\"capturing\":[";
     first = true;
     for (const auto &[key, c] : captures_) {
@@ -397,6 +414,7 @@ void Interface::captureCommand(ms_handle conn, const std::string &cmd, std::istr
     if (cmd == "STOP_SHARING") {
         castRevoke(0);
         remoteEndAll();
+        webAgentEnd("stopped", false);
         return reply(conn, "EVENT:CAPTURE " + captureStateJson());
     }
     std::string verb, path;
@@ -404,10 +422,12 @@ void Interface::captureCommand(ms_handle conn, const std::string &cmd, std::istr
     std::getline(args >> std::ws, path);
     while (!path.empty() && (path.back() == ' ' || path.back() == '\r')) path.pop_back();
     if (path.empty() || path[0] != '/' || path.find('\n') != std::string::npos) return reply(conn, "CAPTURE_ERROR bad-path");
+    if (!captureAppsKnown_) castClientsPush();
+    if (!captureAppsKnown_) return reply(conn, "CAPTURE_ERROR locked");  // or what is in it would be lost
     auto &apps = captureApps_;
     if (verb == "remove") {
         apps.erase(std::remove(apps.begin(), apps.end(), path), apps.end());
-        writeCaptureConf(apps);
+        writeCaptureConf(host, apps);
         castClientsPush();
         return reply(conn, "EVENT:CAPTURE " + captureStateJson());
     }
@@ -440,7 +460,7 @@ void Interface::captureConfirmAnswer(const std::string &action) {
     if (action == "allow") {
         auto &apps = captureApps_;
         if (std::find(apps.begin(), apps.end(), c.path) == apps.end()) apps.push_back(c.path);
-        writeCaptureConf(apps);
+        writeCaptureConf(host, apps);
         castClientsPush();
     }
     if (clients_.count(c.conn)) reply(c.conn, "EVENT:CAPTURE " + captureStateJson());

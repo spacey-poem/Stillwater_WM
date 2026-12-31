@@ -20,7 +20,7 @@
 # build/tools/app-host/stillwater-app, build/tools/settings/stillwater-settings, python3.
 set -euo pipefail
 root="$(cd "$(dirname "$0")/../.." && pwd)"
-plugin="${1:-$root/build/ext/plugin/stillwater/libstillwater-interface.so}"
+plugin="${1:-$root/build/plugin/stillwater/libstillwater-interface.so}"
 app="$root/build/tools/app-host/stillwater-app"
 settings="$root/build/tools/settings/stillwater-settings"
 wasm="$root/build/plugin-runtime-test/app.wasm"

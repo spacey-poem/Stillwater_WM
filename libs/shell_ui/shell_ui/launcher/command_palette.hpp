@@ -78,6 +78,7 @@ public:
     bool timerOpen() const { return timerMode_; }
 
     bool isOpen() const { return open_; }
+    uint32_t fieldPresses() const { return fieldPresses_; }  // for the on-screen keyboard
     void open();
     void close();
     void dismiss();  // gone at once (another sheet took it over)
@@ -172,6 +173,7 @@ private:
     hero::Launch launch_;
     float boxH_ = 0;
     kit::LineEdit edit_;
+    uint32_t fieldPresses_ = 0;
     uint64_t textRev_ = ~0ull;
     std::vector<RowGeo> geo_;
     float rowsH_ = 0;

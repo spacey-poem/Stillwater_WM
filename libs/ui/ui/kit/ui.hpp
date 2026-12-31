@@ -23,6 +23,7 @@
 #include "ui/kit/access.hpp"
 #include "ui/kit/palette.hpp"
 #include "ui/motion.hpp"
+#include "ui/style.hpp"
 
 #include "include/core/SkMatrix.h"
 #include "include/core/SkPoint.h"
@@ -69,6 +70,9 @@ enum HitFlag : uint32_t {
     kNoHover = 32,   // takes presses but draws no hover (a list that follows its selection)
     kTrack = 64,     // every move over it repaints (what it draws follows the pointer: a chart's crosshair)
     kDrop = 128,     // takes a drag and drop (underEvent); alone, never hovered, never pressed
+    // On a touchscreen a finger that moves scrolls; here it drags at once (a region that is kDrag alone does so anyway).
+    kGrab = 256,
+    kGrabX = 512,    // only if it moves to the side: a slider on a page that scrolls
 };
 
 struct Event {
@@ -84,9 +88,14 @@ struct Event {
     explicit operator bool() const { return kind != None; }
 };
 
+// Between two frames of what moves for as long as it is seen (Ui::wakeIn): smooth enough for bars and breathing blocks.
+constexpr uint64_t kSlowFrameMs = 40;
+
 class Ui {
 public:
     static constexpr uint32_t kLeftButton = 0x110, kRightButton = 0x111;
+    Ui() = default;
+    ~Ui() { if (pointed_ == this) pointed_ = nullptr; }
 
     // ── The frame (inside a paint) ──
     // `w`, `h`: the canvas in logical px (tooltips stay inside it).
@@ -110,6 +119,24 @@ public:
     Gpu &gpu() const { return *gpu_; }
     const Theme &theme() const { return *theme_; }
     const Palette &pal() const { return pal_; }
+    const Style &style() const { return theme_->style ? *theme_->style : Style::builtin(); }
+    // While it lives what is drawn has that theme's style and curves (a style being shown, not used). The rest is the frame's.
+    class Styled {
+    public:
+        Styled(Ui &ui, const Theme &t) : ui_(ui), was_(ui.theme_) { ui.theme_ = &t; }
+        ~Styled() { ui_.theme_ = was_; }
+        Styled(const Styled &) = delete;
+        Styled &operator=(const Styled &) = delete;
+
+    private:
+        Ui &ui_;
+        const Theme *was_;
+    };
+    // What this frame drew goes with the pointer: a move repaints, though nothing else changed.
+    void followPointer() { follows_ = true; }
+    // Drawn without a style, whatever the theme has: a window that asks for a yes (Theme::plain()).
+    bool plain = false;
+    bool lifted = false;  // inside a kit::Lift (controls.hpp)
     uint64_t now() const { return now_; }
     float windowRadius() const { return windowRadius_; }
     float shapeRadius(float h) const { return kit::shapeRadius(windowRadius_, h); }
@@ -133,7 +160,11 @@ public:
     // Registers where `id` takes the pointer, in the current scope's
     // coordinates. Later regions are over earlier ones. True while hovered.
     bool hit(const std::string &id, Box b, float radius = 0, uint32_t flags = kClick);
-    bool hovered(const std::string &id) const { return !hot_.empty() && hot_ == id; }
+    // Like hit(), but Press and Release emit events targeting `targetId` with fixed local
+    // coordinates (targetX, targetY) and targetId's size; Drag is suppressed. Not exported to
+    // assistive tech (a pointer shortcut for an already-described control).
+    bool hitAlias(const std::string &id, Box b, float radius, const std::string &targetId, float targetX, float targetY);
+    bool hovered(const std::string &id) const { return !touchOnly_ && !hot_.empty() && hot_ == id; }
     // Pressed and not yet released (TapHandler.pressed: also while the
     // pointer has wandered off it).
     bool pressed(const std::string &id) const { return !active_.empty() && active_ == id; }
@@ -146,12 +177,36 @@ public:
     std::string over() const { return hot_.size() > 1 && hot_[0] == '#' ? hot_.substr(1) : hot_; }
     bool over(const std::string &id) const { return !id.empty() && (hot_ == id || (hot_.size() == id.size() + 1 && hot_[0] == '#' && hot_.compare(1, std::string::npos, id) == 0)); }
 
+    // ── Touch (kit/touch_areas.hpp for our windows, the interface answers MS_ASK_TOUCH) ──
+    // Where a finger drags at once, lowest first: a `No` covers what is under it. `titleH`: the top of the window moves it,
+    // unless something lies there that `under` doesn't name.
+    struct TouchArea {
+        enum Kind : uint8_t { No, Any, Sideways } kind;
+        int x, y, w, h;
+        bool operator==(const TouchArea &) const = default;
+    };
+    std::vector<TouchArea> touchAreas(float titleH = 0, const std::function<bool(const std::string &)> &under = {}) const;
+    TouchArea::Kind touchGrabAt(double x, double y, float titleH = 0) const;
+    bool grabs() const;  // where the pointer is
+    // Exclusive touch mode: hover visuals and tooltips stay off until a real mouse/trackpad moves.
+    // Returns true if the mode changed.
+    static bool setTouchOnly(bool on) {
+        const bool changed = touchOnly_ != on;
+        touchOnly_ = on;
+        return changed;
+    }
+    static bool touchOnly() { return touchOnly_; }
+    // The Ui the pointer is on, of all in this process.
+    static const Ui *pointed() { return pointed_; }
+
     struct Hit {
         std::string id;
         Box box;            // canvas logical px
         Box clip;
         float radius = 0;
         uint32_t flags = 0;
+        std::string alias;
+        float aliasX = 0, aliasY = 0;
     };
     size_t hitCount() const { return building_.size(); }
     std::vector<Hit> takeHitsFrom(size_t mark);
@@ -180,12 +235,30 @@ public:
     };
     Memo &memo(const std::string &key);
 
+    // Optional per-Ui origin memory for track sliders (seekBar, levelSlider; thinSlider opts out).
+    // Disabled by default. Unlike memos_, entries survive end() across scrolling/page switches and
+    // are cleared only on reset() or clearOrigins().
+    struct Origin {
+        float value = 0;
+        bool set = false;
+        bool locked = false;
+    };
+    void setSliderOrigins(bool on) { sliderOrigins_ = on; }
+    bool sliderOrigins() const { return sliderOrigins_; }
+    Origin *origin(const std::string &key);
+    void clearOrigins() { origins_.clear(); }
+
     // Another frame, please (a caret, a spinner, a delay counting down).
     void wake() { wake_ = true; }
+    // The same, not sooner than `ms` from now: for what goes on for as long as it is seen (the playing bars), or waits for a time
+    // it knows. At a monitor's full rate a glyph like that has the whole window painted 60 to 165 times a second.
+    void wakeIn(uint64_t ms) { wakeAt_ = wakeAt_ ? std::min(wakeAt_, now_ + ms) : now_ + ms; }
     // The same for something named as ease() keys are ("spin:status:wifi"): only its place is redrawn.
     void wakeFor(const std::string &key) { moving_ = true, movingKeys_.push_back(key); }
     // After end(): something is still on its way.
-    bool moving() const { return moving_ || wake_; }
+    bool moving() const { return moving_ || wake_ || wakeAt_; }
+    // When to paint again, if moving(): 0 at the next frame, else then (now()'s clock). Who doesn't ask paints at the next frame.
+    uint64_t movingAt() const { return moving_ || wake_ ? 0 : wakeAt_; }
     const std::vector<std::string> &movingKeys() const { return movingKeys_; }
 
     // Drawn at end(), over everything, with the canvas back at the frame's
@@ -228,6 +301,11 @@ public:
         int was_ = -1;
         bool on_ = false;
     };
+    // Where a part of the window is (its side pane, its content), before anything is drawn in it: what lies there and is in no
+    // group belongs to that one. For a window whose parts are drawn by somebody else, an app's (tools/app-host).
+    void area(const char *key, const std::string &name, Box b);
+    // What the control `id` is called, and what more there is to say, where nothing drawn says it.
+    void call(const std::string &id, const std::string &name, const std::string &says = {});
     // What is drawn while it lives isn't told: a component that said it all in describe().
     class Quiet {
     public:
@@ -324,7 +402,7 @@ private:
     float pixelScale_ = 1.f;
     Gpu *gpu_ = nullptr;
     const Theme *theme_ = nullptr;
-    Theme themeSeen_;
+    Theme themeSeen_, plainTheme_;
     Palette pal_;
     bool palReady_ = false;
     uint64_t now_ = 0, frame_ = 0;
@@ -336,8 +414,15 @@ private:
     std::vector<std::pair<SkPoint, Box>> scopes_;
 
     std::vector<Hit> building_, live_;
+    static uint32_t grabOf(uint32_t flags);  // kGrab, kGrabX or 0
+    static inline Ui *pointed_ = nullptr;
+    static inline bool touchOnly_ = false;
     std::unordered_map<std::string, Ease> eases_;
     std::unordered_map<std::string, MemoSlot> memos_;
+    std::unordered_map<std::string, Origin> origins_;
+    bool sliderOrigins_ = false;
+    std::string pendingAlias_;
+    float pendingAliasX_ = 0, pendingAliasY_ = 0, pendingAliasW_ = 0, pendingAliasH_ = 0;
 
     float px_ = -1e9f, py_ = -1e9f;
     bool pointerIn_ = false;
@@ -353,7 +438,8 @@ private:
     std::vector<Tip> tips_;
     std::vector<std::function<void()>> later_;
     std::vector<std::string> movingKeys_;
-    bool moving_ = false, wake_ = false, dirty_ = false;
+    bool moving_ = false, wake_ = false, dirty_ = false, follows_ = false;
+    uint64_t wakeAt_ = 0;  // wakeIn()
 
     std::unique_ptr<AccessLog> log_;
     uint32_t accessWanted_ = 0;

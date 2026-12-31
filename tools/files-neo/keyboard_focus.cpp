@@ -43,11 +43,12 @@ std::string App::kbHome() const { return page_.open ? "page" : settingsOpen_ ? "
 FocusMap App::kbMap() const {
     FocusMap::Rules rules;
     rules.scope = kbScope();
-    rules.order = {"titlebar", "sidebar", "strip", "columns", "folder", "page", "settings", "panel", "status", "toasts"};
+    rules.order = {"titlebar", "filterpop", "sidebar", "strip", "columns", "folder", "page", "settings", "panel", "status", "toasts"};
     rules.asDrawn = {"page", "settings"};
     rules.skip = [](const kit::AccessNode &n) {
         // Backgrounds that take a press, and what the arrows do in the tree (kbArrow)
         return n.id == "folder/bg" || n.id == "sidebar" || n.id == "panel/handle" || n.id == "page/media/stage" ||
+               n.id == "filter/icon" ||
                starts(n.id, "viewer/edge/") || starts(n.id, "tree/toggle/");
     };
     return FocusMap(ui_.accessNodes(), rules);

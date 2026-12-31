@@ -117,6 +117,7 @@ std::unique_ptr<Service> makeIconTheme(Daemon &d);
 std::unique_ptr<Service> makeFiles(Daemon &d);
 std::unique_ptr<Service> makeCleanup(Daemon &d);
 std::unique_ptr<Service> makeTimezone(Daemon &d);
+std::unique_ptr<Service> makeWindowButtons(Daemon &d);
 
 // org.freedesktop.Notifications on the session bus (the plugin's notify
 // daemon): the id to replace next time, 0 on failure.

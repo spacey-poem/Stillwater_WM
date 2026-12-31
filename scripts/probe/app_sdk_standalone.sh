@@ -10,7 +10,7 @@
 # Answers and screenshots in /tmp/msc-app-sdk/; the built images in /tmp/msc-app-sdk-out/.
 set -euo pipefail
 root="$(cd "$(dirname "$0")/../.." && pwd)"
-plugin="${1:-$root/build/ext/plugin/stillwater/libstillwater-interface.so}"
+plugin="${1:-$root/build/plugin/stillwater/libstillwater-interface.so}"
 app="$root/build/tools/app-host/stillwater-app"
 command -v stillwater-pkg >/dev/null || { echo "no stillwater-pkg on PATH (install the WM)" >&2; exit 1; }
 t="$(mktemp -d)"
@@ -39,7 +39,7 @@ echo "--- the bar starter, copied out as skills/stillwater-bar says, and Tidebar
 cp -r "$sdk/examples/bar-starter" "$t/my-bar"
 sed -i "s|^exec .*build-app.sh.*|exec \"$sdk/scripts/build-app.sh\" \"\$here\" \"\${1:-\$here/out}\"|" "$t/my-bar/build.sh"
 sed -i "s|path = \".*stillwater-egui\"|path = \"$sdk/rust/stillwater-egui\"|" "$t/my-bar/Cargo.toml"
-for b in "$t/my-bar" "$sdk/examples/tidebar" "$sdk/examples/backlit"; do
+for b in "$t/my-bar" "$sdk/examples/tidebar"; do
     (cd "$b" && CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 ./build.sh) 2>&1 | grep -v '^ *Compiling' | sed 's/^/  /'
     rm -rf "$b/out/target"  # /tmp has a quota
 done

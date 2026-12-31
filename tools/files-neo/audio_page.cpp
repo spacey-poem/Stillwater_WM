@@ -563,7 +563,7 @@ void App::audioPreview(const FileItem *f, const doc::Info &info, bool have, kit:
             if (hoverR >= 0.f && mid <= hoverR && mid > k) col = Rgba{1.f, 1.f, 1.f, 0.5f};
             fill(ui_, {x, wb.cy() - h / 2.f, bw, h}, std::min(bw / 2.f, 2.f), col);
         }
-        ui_.hit("page/media/seek", wb, 0.f, kClick | kDrag);
+        ui_.hit("page/media/seek", wb, 0.f, kClick | kDrag | kGrabX);
         if (ui_.access())
             ui_.describe("page/media/seek", wb, {.role = kit::Role::Slider, .name = "Position", .description = media::clock(pos), .range = {.to = 1, .value = k}});
         du.seekBox = wb;

@@ -35,6 +35,11 @@ std::string imageKeyHex(const Master &master, const std::string &id);
 // 32-byte key for plugin `id`'s KV storage under `cls` ("confined" or "connected").
 // Domain-separated from app image keys and across classes.
 bool kvKey(const Master &master, const std::string &cls, const std::string &id, Master &out);
+// The key of the person's sealed settings (settings.hpp).
+bool settingsKey(const Master &master, Master &out);
+// AES-256-GCM: nonce, text, tag. `what` it is, is bound in: it opens as nothing else. "" / false: it can't be done.
+std::string sealText(const Master &key, const std::string &what, const std::string &text);
+bool openText(const Master &key, const std::string &what, const std::string &sealed, std::string &text);
 // Overwrites memory the compiler may not optimise away.
 void wipe(void *p, size_t n);
 inline void wipe(std::string &s) { wipe(s.data(), s.size()), s.clear(); }

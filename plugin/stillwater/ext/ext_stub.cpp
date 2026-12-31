@@ -42,11 +42,13 @@ void Host::menuShape(const ui::BarView *, const MenuShape &) {}
 std::string Host::barPopout() const { return {}; }
 void Host::systemChanged(const std::vector<std::string> &) {}
 bool Host::popoutOpen() const { return false; }
+Host::Typed Host::popoutTyped() const { return {}; }
 bool Host::opensPopout(const std::string &) const { return false; }
 void Host::dragOpen(const std::string &, const ui::hero::Launch &) {}
 ms_rect Host::popoutBox() const { return {}; }
 void Host::popoutFrame(const ui::PopoutFrame &) {}
 void Host::popoutGlass(uint32_t) {}
+bool Host::popoutDressed() const { return false; }
 void Host::popoutPointer(double, double) {}
 bool Host::popoutButton(uint32_t, bool) { return false; }
 bool Host::popoutAxis(double, int32_t, uint32_t) { return false; }

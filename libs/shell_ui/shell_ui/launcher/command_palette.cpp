@@ -351,6 +351,10 @@ bool CommandPalette::contains(double x, double y) const {
 }
 
 void CommandPalette::pointerSelects() {
+    if (Ui::touchOnly()) {
+        lastOver_.clear();
+        return;
+    }
     const std::string over = ui_.over();
     if (over == lastOver_) return;
     lastOver_ = over;
@@ -377,6 +381,7 @@ bool CommandPalette::button(uint32_t button, bool pressed) {
             close();
             return false;
         }
+        if (py_ - cfg_.top < kHeaderH) ++fieldPresses_;
         onEvent(ui_.press(button));
     } else {
         onEvent(ui_.release(button));

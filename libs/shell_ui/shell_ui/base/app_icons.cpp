@@ -1,4 +1,5 @@
 #include "shell_ui/base/app_icons.hpp"
+#include "ui/kit/icon.hpp"
 #include "ui/picture.hpp"
 #include "util/icons.hpp"
 
@@ -20,7 +21,7 @@ namespace stillwater::ui {
 
 namespace {
 const SkSamplingOptions kSampling(SkFilterMode::kLinear, SkMipmapMode::kLinear);
-constexpr const char *kFallback = "application-x-executable";
+constexpr const char *kNoApp = "application-x-executable";  // what a caller asks for that knows no app
 constexpr int kFirstPx = 64;  // an SVG's first raster: whether there is one
 constexpr float kPi = 3.14159265f;
 
@@ -42,12 +43,13 @@ struct AppIcons::Entry {
     bool svg = false;                       // an SVG that can be drawn, at any size
     sk_sp<SkImage> bitmap;                  // the core's raster (a PNG, or an SVG that can't be read here)
     std::map<int, sk_sp<SkImage>> rasters;  // the SVG at each size bucket
-    bool none = false;                      // no file: the fallback is drawn
+    bool none = false;                      // no file that can be read: its letter
+    std::string key;
     uint64_t epoch = 0;                     // iface::iconEpoch() when it was looked up
     std::string path;                       // the file it was loaded from
 };
 
-AppIcons::AppIcons(const Host &host, IconPath path) : host_(host), path_(std::move(path)) {}
+AppIcons::AppIcons(const Host &host, Gpu &gpu, IconPath path) : host_(host), gpu_(gpu), path_(std::move(path)) {}
 AppIcons::~AppIcons() = default;
 
 AppIcons::Entry *AppIcons::load(const std::string &key) {
@@ -73,12 +75,12 @@ AppIcons::Entry *AppIcons::load(const std::string &key) {
     Entry &e = *ep;
     e.epoch = iface::iconEpoch();
     if (!looked) path = path_ ? path_(key) : std::string();
-    e.path = path;
+    e.path = path, e.key = key;
     if (path.empty()) {
         e.none = true;
     } else {
         if (endsWith(path, ".svg")) {
-            if (sk_sp<SkImage> img = picture::ofFile(path, {.square = kFirstPx})) e.svg = true, e.rasters[kFirstPx] = std::move(img);
+            if (sk_sp<SkImage> img = picture::ofFile(path, {.square = kFirstPx}); !kit::blankIcon(img)) e.svg = true, e.rasters[kFirstPx] = std::move(img);
         }
         if (!e.svg) {
             constexpr int kPx = 128;
@@ -86,7 +88,7 @@ AppIcons::Entry *AppIcons::load(const std::string &key) {
             bm.allocPixels(SkImageInfo::Make(kPx, kPx, kRGBA_8888_SkColorType, kPremul_SkAlphaType));
             if (host_.iconRgba(path, kPx, static_cast<uint8_t *>(bm.getPixels()))) {
                 bm.setImmutable();
-                e.bitmap = bm.asImage();
+                if (e.bitmap = bm.asImage(); kit::blankIcon(e.bitmap)) e.bitmap = nullptr;
             }
         }
         e.none = !e.svg && !e.bitmap;
@@ -100,9 +102,10 @@ AppIcons::Entry *AppIcons::load(const std::string &key) {
 
 // The SVG drawn into a px x px picture, its own size (width/height, else its viewBox) fitted in.
 sk_sp<SkImage> AppIcons::raster(Entry &e, int px) {
-    if (!e.svg) return e.bitmap;
+    if (!e.svg && !e.none) return e.bitmap;
     auto it = e.rasters.find(px);
     if (it != e.rasters.end()) return it->second;
+    if (e.none) return e.rasters[px] = kit::letterIcon(gpu_, e.key == kNoApp ? std::string() : e.key, px);
     sk_sp<SkImage> img = picture::ofFile(e.path, {.square = px});
     if (!img) img = e.rasters.begin()->second;  // the file is gone: scaled
     e.rasters[px] = img;
@@ -112,7 +115,6 @@ sk_sp<SkImage> AppIcons::raster(Entry &e, int px) {
 sk_sp<SkImage> AppIcons::image(const std::string &key, int px) {
     Entry *e = load(key);
     if (!e) return nullptr;
-    if (e->none) return key == kFallback ? nullptr : image(kFallback, px);
     return raster(*e, bucket(float(px)));
 }
 
@@ -123,10 +125,9 @@ bool AppIcons::draw(kit::Ui &ui, const std::string &key, const SkRect &r, const 
         ui.wake();
         return false;
     }
-    if (e->none && key != kFallback) return draw(ui, kFallback, r, fx);
     SkCanvas *c = ui.canvas();
     const float devicePx = r.width() * std::max(1.f, c->getTotalMatrix().getScaleX());
-    const sk_sp<SkImage> img = e->none ? nullptr : raster(*e, bucket(devicePx));
+    const sk_sp<SkImage> img = raster(*e, bucket(devicePx));
     if (!img) {
         // Nothing at all: a soft square where the icon goes.
         SkPaint p;

@@ -86,6 +86,7 @@ Interface::LaunchMatch Interface::takeLaunch(const Window &w) {
                                           [&](const PendingLaunch &l) { return l.until <= now; }),
                            pendingLaunches_.end());
     LaunchMatch m;
+    if (const uint64_t by = webAgentOpened(w)) return m.with = by, m.quiet = true, m;
     if (pendingLaunches_.empty()) return m;
     const std::string scope = svc::launcher::appScopeOf(w.pid);
     const std::string app = lower(w.appId);

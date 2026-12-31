@@ -11,6 +11,7 @@
 #include "include/core/SkPaint.h"
 #include "include/core/SkRRect.h"
 #include "include/core/SkTextBlob.h"
+#include "include/effects/SkGradient.h"
 
 #include <algorithm>
 #include <cmath>
@@ -219,6 +220,22 @@ void stroke(Ui &ui, Box b, float radius, float width, Rgba color) {
     const float in = width / 2;  // inside the box, as a Rectangle's border
     const Box i = b.inset(in);
     const float r = std::max(0.f, std::min(radius - in, std::min(i.w, i.h) / 2));
+    ui.canvas()->drawRRect(SkRRect::MakeRectXY(i.sk(), r, r), p);
+}
+
+void lightEdge(Ui &ui, Box b, float radius, Rgba color) {
+    if (color.a <= 0.002f || b.w <= 1 || b.h <= 1) return;
+    const Box i = b.inset(0.5f);
+    const float r = std::max(0.f, std::min(radius - 0.5f, std::min(i.w, i.h) / 2));
+    const SkPoint pts[2] = {{0, b.y}, {0, b.bottom()}};
+    const auto at = [&](float k) { return SkColor4f{color.r, color.g, color.b, color.a * k}; };
+    const SkColor4f cols[] = {at(1), at(0.35f), at(0.15f), at(0.4f)};
+    const float pos[] = {0, 0.3f, 0.7f, 1};
+    SkPaint p;
+    p.setAntiAlias(true);
+    p.setStyle(SkPaint::kStroke_Style);
+    p.setStrokeWidth(1);
+    p.setShader(SkShaders::LinearGradient(pts, SkGradient(SkGradient::Colors(cols, pos, SkTileMode::kClamp), {})));
     ui.canvas()->drawRRect(SkRRect::MakeRectXY(i.sk(), r, r), p);
 }
 

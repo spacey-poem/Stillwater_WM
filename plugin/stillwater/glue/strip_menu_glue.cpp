@@ -225,7 +225,7 @@ void Interface::stripMenuOpen(const std::string &key) {
     if (skiaTrayMenu_) skiaTrayMenu_->close();
     if (ext_ && ext_->popoutOpen()) ext_->closePopout();
     ui::hero::Launch l;
-    l.origin = r, l.hasOrigin = true, l.originRadius = skiaBar_->targetRadius("menu:" + key);
+    l.origin = r, l.hasOrigin = true, l.originRadius = skiaBar_->targetRadius("menu:" + key), l.key = "menu:" + key;
     stripId_ = stripPick_ = 0;
     stripShown_ = {};
     stripOpenAt_ = host.timeMs();

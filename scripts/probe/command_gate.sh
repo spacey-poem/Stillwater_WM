@@ -28,13 +28,13 @@ sock() { python3 "$root/scripts/probe/sock.py" "\$@"; }
 {
 PROBE_APP_ID=secret "$app" 60 >\$run/app.log 2>&1 & ap=\$!
 sleep 3
-yes status; yes windows; yes tiles; yes layers; yes lens; yes dark; yes "pkg list"; yes "overview close"; yes "scrollcap status"
+yes status; yes windows; yes tiles; yes layers; yes lens; yes dark; yes "pkg list"; yes "overview close"; yes "scrollcap status"; yes webagent
 yes capture hide focused
 no capture show focused
 check a-still-hidden 'p capture | grep -q "^hidden: .*secret"'
 no "scrollcap focused 100 100"; no "shot save"; no "shot copy"; no "cast record"; no "session dryrun true"
 no "pkg enable dev.stillwater.music"; no "shellopen dock capturehide 1 off"; no "launches expect - - here token"
-no "skiabar shortcut shot"; no "palette key enter"; no "uiservice do wifi off"; no "no-such-thing"
+no "skiabar shortcut shot"; no "palette key enter"; no "uiservice do wifi off"; no "webagent answer text"; no "no-such-thing"
 for c in "testkey 30" "realkey 30" "pointer 5 5" "axis 10"; do
     out=\$("\$MSC_BIN" msg \$c 2>&1); check "a-refused \$c" '[[ "\$out" == *"test input is off"* ]]'
 done

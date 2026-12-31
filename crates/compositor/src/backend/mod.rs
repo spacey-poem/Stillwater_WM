@@ -45,6 +45,8 @@ impl State {
             self.focus_changed_by_wm();
         }
         self.screencopy.output_gone(output);
+        self.vrr.remove(&output.name());
+        self.tear.remove(&output.name());
         self.fx.output_gone(&output.name());
         if let Some(global) = global {
             // Withdrawn now, destroyed later: a client that hadn't heard yet
@@ -80,7 +82,8 @@ impl State {
     /// stop drawing), presentation feedback, and the stats.
     pub fn post_frame(&mut self, output: &Output, cpu: Duration) {
         self.lock_frame_done();
-        let feedback = self.send_frames(output, None);
+        let tells = self.tear_tells(output);
+        let feedback = self.send_frames(output, None, tells);
         // A monitor's frame is seen at its vblank, which tells the programs; any other's now.
         if let Some(feedback) = self.udev_feedback_later(output, feedback) {
             self.presented_now(output, feedback);
@@ -95,6 +98,12 @@ impl State {
         self.popups.cleanup();
     }
 
+    /// What on the output is to draw on, some time after its last picture (tear.rs).
+    pub fn tell_frames(&mut self, output: &Output) {
+        let feedback = self.send_frames(output, None, true);
+        self.presented_now(output, feedback);
+    }
+
     /// A frame that drew nothing, answered at the next vblank's time (udev's
     /// idle timer): callbacks only to the surfaces whose own commit asked
     /// for it (frame_waiters) and are still on screen, so a client
@@ -106,7 +115,7 @@ impl State {
         if waiters.is_empty() {
             return;
         }
-        let feedback = self.send_frames(output, Some(&waiters));
+        let feedback = self.send_frames(output, Some(&waiters), true);
         self.presented_now(output, feedback);
         self.popups.cleanup();
     }
@@ -119,8 +128,8 @@ impl State {
     }
 
     /// Frame callbacks to every on-screen surface, or (`only`) to those whose root is listed; returned:
-    /// who wants to know when this frame is seen.
-    fn send_frames(&mut self, output: &Output, only: Option<&[WlSurface]>) -> OutputPresentationFeedback {
+    /// who wants to know when this frame is seen. Not `tells`: only that.
+    fn send_frames(&mut self, output: &Output, only: Option<&[WlSurface]>, tells: bool) -> OutputPresentationFeedback {
         let wanted = |s: &WlSurface| only.is_none_or(|o| o.contains(s));
         let time = self.clock.now();
         let throttle = Some(Duration::from_secs(1));
@@ -133,7 +142,9 @@ impl State {
             let seen = self.wm.on_screen(w, &visible) && !self.fx.window_covered(w.id);
             let captured = !seen && self.primary_output() == Some(output) && (self.screencopy.ext.captures_window(w.id) || self.probe.watches(w.id));
             if ((here && seen) || captured) && wanted(w.toplevel().wl_surface()) {
-                w.window.send_frame(output, time, throttle, |_, _| Some(output.clone()));
+                if tells {
+                    w.window.send_frame(output, time, throttle, |_, _| Some(output.clone()));
+                }
                 w.window.take_presentation_feedback(&mut feedback, |_, _| Some(output.clone()), |_, _| {
                     wp_presentation_feedback::Kind::Vsync
                 });
@@ -173,12 +184,13 @@ impl State {
 
     /// The desk in place is away and was drawn small (desk_pictures.rs): callbacks for what is on it.
     pub fn send_desk_frames(&mut self, output: &Output) {
-        let feedback = self.send_frames(output, None);
+        let feedback = self.send_frames(output, None, true);
         self.presented_now(output, feedback);
     }
 
     /// Once per event-loop iteration.
     pub fn on_loop_iteration(&mut self) {
+        self.pointer_held = self.pointer.is_grabbed();
         log_resume();
         self.plugin_iteration();
         self.desks_iteration();

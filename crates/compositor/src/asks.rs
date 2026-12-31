@@ -45,6 +45,8 @@ pub enum Ask {
     Axis(AxisIn),
     /// The window goes to the monitor it asked for, or stays: nothing is left to do here.
     Monitor,
+    /// Whether a finger on the interface's own drags at once (touch.rs); which finger.
+    Touch(u64),
 }
 
 /// A scroll as it came, the wheel's bounces taken out.
@@ -66,6 +68,8 @@ pub struct Asks {
     /// ms_host.input_rules (None: not given): the swipes that are the interface's (bit n: n fingers),
     /// and whether it may want every scroll.
     pub rules: Option<(u32, bool)>,
+    /// ms_host.touch_edges: bits 1 << ms_side.
+    pub edges: u32,
     /// Windows that asked for full screen on another output (its id, 0: the main one), to be asked
     /// about once the interface has heard of them.
     pub monitors: Vec<(u64, u32)>,
@@ -135,6 +139,7 @@ impl State {
             Ask::Move { .. } | Ask::Resize { .. } => {}
             Ask::Decoration { toplevel } => self.decorate(toplevel, yes),
             Ask::Monitor => {}
+            Ask::Touch(q) => self.touch_grabs(q, if yes { crate::touch::Grab::Any } else { crate::touch::Grab::No }),
             Ask::Closing { node } => {
                 if !yes {
                     self.wm.nodes.remove(&node);

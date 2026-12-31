@@ -77,6 +77,34 @@ std::string lowered(std::string_view s) { return utf8::encode(utf8::fold(s)); }
 
 bool startsWith(std::string_view s, std::string_view p) { return s.substr(0, p.size()) == p; }
 
+// A word begins after what is no letter or digit, and at a capital inside one: "LibreOffice", "GParted".
+std::vector<bool> wordStarts(std::string_view text) {
+    const std::u32string t = utf8::decode(text);
+    const auto capital = [&](size_t i) { return utf8::lower(t[i]) != t[i]; };
+    std::vector<bool> out(t.size());
+    for (size_t i = 0; i < t.size(); ++i)
+        out[i] = utf8::isLetterOrNumber(t[i])
+                 && (!i || !utf8::isLetterOrNumber(t[i - 1]) || (capital(i) && (!capital(i - 1) || (i + 1 < t.size() && utf8::isLetterOrNumber(t[i + 1]) && !capital(i + 1)))));
+    return out;
+}
+
+// Whether every word of the query begins one of the text's: "pri win" is in "New private window", "lock" isn't in "Clocks".
+bool hasWords(std::u32string_view q, std::u32string_view t, const std::vector<bool> *starts = nullptr) {
+    bool any = false;
+    while (!q.empty()) {
+        const size_t end = std::min(q.find(U' '), q.size());
+        const std::u32string_view w = q.substr(0, end);
+        q.remove_prefix(std::min(end + 1, q.size()));
+        if (w.empty()) continue;
+        bool found = false;
+        for (size_t at = t.find(w); !found && at != std::u32string_view::npos; at = t.find(w, at + 1))
+            found = starts ? at < starts->size() && (*starts)[at] : !at || !utf8::isLetterOrNumber(t[at - 1]);
+        if (!found) return false;
+        any = true;
+    }
+    return any;
+}
+
 PaletteEntry parseEntry(std::string_view rec) {
     PaletteEntry e;
     const auto f = split(rec, ',');
@@ -88,6 +116,7 @@ PaletteEntry parseEntry(std::string_view rec) {
     if (f.size() > 5) e.compact = f[5] == "1";
     e.foldText = utf8::fold(e.text);
     e.foldDesc = utf8::fold(e.desc);
+    e.starts = wordStarts(e.text);
     return e;
 }
 
@@ -110,6 +139,13 @@ int64_t wallMs() {
     return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
 }
 
+}  // namespace
+
+namespace {
+const std::string kOpenWindows = "Open windows", kMore = "More";
+constexpr size_t kEmptyWindows = 5, kMenuRows = 8;
+
+bool everydayGroup(const std::string &group) { return group == "AppLauncher" || group == "Running Apps" || group == "Chrome Tabs" || group == "This App"; }
 }  // namespace
 
 std::string pctDecodeField(std::string_view s) { return pctDecode(s); }
@@ -275,15 +311,22 @@ PaletteModel::PaletteModel() {
     app.keepsRecents = false;
 }
 
-void PaletteModel::addGroup(const std::string &title, const std::string &abbr) {
+void PaletteModel::addGroup(const std::string &title, const std::string &abbr, bool own) {
     if (title.empty()) return;
     auto it = pluginGroups_.find(title);
     if (it != pluginGroups_.end() && it->second == abbr && group(title)) return;
     if (it != pluginGroups_.end() && !it->second.empty()) categories_.erase(it->second);
     pluginGroups_[title] = abbr;
-    groupRef(title).abbr = abbr;
+    PaletteGroup &g = groupRef(title);
+    g.abbr = abbr;
+    if (own) {
+        ownGroups_.insert(title);
+        g.scopedOnly = true, g.keepsRecents = false;
+    }
     if (!abbr.empty()) categories_[lowered(abbr)] = title;
 }
+
+void PaletteModel::addWord(const std::string &word, const std::string &group) { words_[lowered(word)] = categories_[lowered(word)] = group; }
 
 void PaletteModel::removeGroup(const std::string &title) {
     auto it = pluginGroups_.find(title);
@@ -382,6 +425,11 @@ bool PaletteModel::feed(std::string_view line) {
             groupRef(title).abbr = abbr;
             if (!abbr.empty()) categories_[lowered(abbr)] = title;
         }
+        for (const std::string &title : ownGroups_) {
+            PaletteGroup &g = groupRef(title);
+            g.scopedOnly = true, g.keepsRecents = false;
+        }
+        for (const auto &[word, group] : words_) categories_[word] = group;
     } else if (verb == "provider") {
         if (words.size() < 2) return true;
         auto p = std::make_unique<PaletteProvider>();
@@ -476,6 +524,7 @@ bool PaletteModel::descend(int index) {
     const PaletteRow *r = row(index);
     if (!r || !r->hasChildren()) return false;
     tree_.push_back({r->p->id, *r->e});
+    wide_ = false;
     lastQuery_.clear();
     update(lastQuery_);
     return true;
@@ -499,9 +548,17 @@ std::string PaletteModel::scopeFor(std::string_view word) const {
     return it == categories_.end() ? std::string() : it->second;
 }
 
+bool PaletteModel::levelAsks() const {
+    if (tree_.empty()) return false;
+    const PaletteProvider *p = provider(tree_.back().providerId);
+    const auto *kids = p ? p->childrenOf(tree_.back().entry.id) : nullptr;
+    return kids && kids->size() == 1 && startsWith(kids->front().action, "query:");
+}
+
 void PaletteModel::setScope(const std::string &group) {
     if (scope_ == group && tree_.empty()) return;
     tree_.clear();
+    wide_ = false;
     scope_ = group;
     lastQuery_.clear();
 }
@@ -510,6 +567,18 @@ void PaletteModel::setScope(const std::string &group) {
 
 void PaletteModel::search(std::string_view query) {
     lastQuery_ = std::string(query);
+    if (trim(query).empty()) wide_ = false;
+    update(lastQuery_);
+}
+
+bool PaletteModel::isEveryday(int i) const {
+    const PaletteRow *r = row(i);
+    return r && everydayGroup(*r->group);
+}
+
+void PaletteModel::setWide(bool on) {
+    if (wide_ == on) return;
+    wide_ = on;
     update(lastQuery_);
 }
 
@@ -522,7 +591,9 @@ void PaletteModel::setGroupFilter(const std::string &title) {
 
 std::vector<PaletteChip> PaletteModel::availableGroups() const {
     std::vector<PaletteChip> out;
+    if (tree_.empty() && scope_.empty() && trim(lastQuery_).empty()) return out;  // nothing to narrow down
     for (const PaletteRow &r : scored_) {
+        if (!r.p && *r.group != kCategories) continue;  // a way elsewhere
         auto it = std::find_if(out.begin(), out.end(), [&](const PaletteChip &c) { return c.title == *r.group; });
         if (it == out.end()) out.push_back({*r.group, 1});
         else ++it->count;
@@ -560,6 +631,13 @@ void PaletteModel::update(std::string_view query) {
             const std::u32string q = utf8::fold(active);
             int order = int(kids->size());
             for (const PaletteEntry &c : *kids) {
+                // A query row in a level: the text is for it, whatever it is.
+                if (startsWith(c.action, "query:")) {
+                    PaletteEntry &e = synth_.emplace_back(c);
+                    if (!active.empty()) e.text = active, e.action += ":" + active;
+                    scored_.push_back({&e, p, &top.entry.text, 1});
+                    continue;
+                }
                 // Empty query keeps the provider's order (its first child is
                 // the one it wants preselected).
                 int score = active.empty() ? 1000 + order : fuzzyScore(q, c.foldText);
@@ -581,6 +659,7 @@ void PaletteModel::update(std::string_view query) {
         groupFilter_ = scope_;
         prefixScoped_ = true;
     }
+    std::string category;  // what the one word typed is the word of, when it is an app's name as well
     const size_t spaceIdx = active.find(' ');
     if (!scope_.empty()) {
         // (Scoped above.)
@@ -596,7 +675,20 @@ void PaletteModel::update(std::string_view query) {
         }
     } else {
         const std::string lowerQuery = lowered(active);
-        if (auto it = categories_.find(lowerQuery); it != categories_.end()) {
+        const auto it = categories_.find(lowerQuery);
+        const auto anApp = [&] {
+            const std::u32string w = utf8::fold(active);
+            for (const auto &p : providers_)
+                if (p->group == "AppLauncher")
+                    for (const PaletteEntry &e : p->items)
+                        if (hasWords(w, e.foldText, &e.starts)) return true;
+            return false;
+        };
+        if (it != categories_.end() && it->second == kUnifiedFiles && std::none_of(providers_.begin(), providers_.end(), [&](const auto &p) { return p->group == kUnifiedFiles; })) {
+            // (Nobody lists files: a word like any other.)
+        } else if (it != categories_.end() && it->second != "AppLauncher" && anApp()) {
+            category = it->second;  // "chrome", "settings": the app is what is meant, the list one row further
+        } else if (it != categories_.end()) {
             groupFilter_ = it->second;
             active.clear();
         } else if (lowerQuery == "file search") {
@@ -624,17 +716,7 @@ void PaletteModel::update(std::string_view query) {
         }
         std::stable_sort(scored_.begin(), scored_.end(), byScore);
     } else if (active.empty() && groupFilter_.empty()) {
-        const int64_t twoDaysAgo = (clock ? clock() : wallMs()) - 2 * 24 * 3600 * 1000ll;
-        for (const PaletteRecent &r : recent_) {
-            if (r.ms < twoDaysAgo) continue;
-            const PaletteProvider *p = provider(r.providerId);
-            if (!p) continue;
-            for (const PaletteEntry &e : p->items)
-                if (e.id == r.itemId) {
-                    scored_.push_back({&e, p, &kRecent, 10000});
-                    break;
-                }
-        }
+        emptyBox();
     } else {
         // Rows that matched on their description only, and whether a query
         // row is showing: it goes above those (see below).
@@ -713,6 +795,8 @@ void PaletteModel::update(std::string_view query) {
                     for (const PaletteEntry &top : holder->items) walk(walk, holder.get(), top.id, top.text, 0);
         }
 
+        if (groupFilter_.empty() && scope_.empty() && !active.empty() && !keys) everyday(q, category);
+
         // Each provider's best score, onto its rows, then group-best first,
         // provider by provider, best row first (the manager's sort).
         for (size_t i = 0; i < scored_.size();) {
@@ -725,6 +809,7 @@ void PaletteModel::update(std::string_view query) {
             while (i < scored_.size() && scored_[i].groupBest) ++i;
         }
         std::stable_sort(scored_.begin(), scored_.end(), [](const PaletteRow &a, const PaletteRow &b) {
+            if (!a.p != !b.p) return b.p == nullptr;  // the ways elsewhere: last
             if (a.groupBest != b.groupBest) return a.groupBest > b.groupBest;
             if (a.p != b.p) return a.providerId() < b.providerId();
             return a.score > b.score;
@@ -732,6 +817,110 @@ void PaletteModel::update(std::string_view query) {
     }
     applyGroupFilter();
     finish();
+}
+
+// Nothing typed: what was used last, the other open windows, and the way into the front app's menus.
+void PaletteModel::emptyBox() {
+    const int64_t twoDaysAgo = (clock ? clock() : wallMs()) - 2 * 24 * 3600 * 1000ll;
+    for (const PaletteRecent &r : recent_) {
+        if (r.ms < twoDaysAgo) continue;
+        const PaletteProvider *p = provider(r.providerId);
+        if (!p) continue;
+        for (const PaletteEntry &e : p->items)
+            if (e.id == r.itemId) {
+                scored_.push_back({&e, p, &kRecent, 10000});
+                break;
+            }
+    }
+    const size_t recents = scored_.size();
+    for (const auto &p : providers_) {
+        if (p->group != "Running Apps") continue;
+        size_t n = 0;
+        for (const PaletteEntry &e : p->items) {
+            if (n == kEmptyWindows) break;
+            if (e.id == front_ || std::any_of(scored_.begin(), scored_.begin() + long(recents), [&](const PaletteRow &r) { return r.p == p.get() && r.e->id == e.id; })) continue;
+            scored_.push_back({&e, p.get(), &kOpenWindows, 5000});
+            ++n;
+        }
+    }
+    for (const auto &p : providers_) {
+        const PaletteGroup *g = group(p->group);
+        if (!g || p->group != "This App" || g->abbr.empty()) continue;
+        const auto app = std::find_if(p->items.begin(), p->items.end(), [](const PaletteEntry &e) { return e.id == "app"; });
+        if (app == p->items.end()) continue;
+        PaletteEntry &e = synth_.emplace_back();
+        e.id = "front_menus", e.text = "Menus of " + app->text, e.desc = "Everything it can do", e.icon = "symbol:menu_open";
+        e.action = "category_fill:" + g->abbr;
+        scored_.push_back({&e, nullptr, &g->title, 1000});
+    }
+}
+
+// Words with no prefix. Kept: everyday rows that have them (an app or a window also by what it is described as, or by
+// letters of its name, below those), and the front app's menu entries that do. When none has: everything, as it was scored.
+void PaletteModel::everyday(const std::u32string &q, const std::string &category) {
+    std::vector<PaletteRow> menus;
+    const auto look = [&](auto &&self, const PaletteProvider *p, const std::vector<PaletteEntry> &items, const std::string &path, int depth) -> void {
+        if (depth > 32) return;
+        for (const PaletteEntry &e : items) {
+            const auto *kids = p->childrenOf(e.id);
+            const bool own = !depth && (e.id == "app" || e.id == "all");  // only what holds the window's commands, or the unlisted ones
+            const bool usable = !own && (kids || (!e.action.empty() && (!startsWith(e.action, "shell:") || e.action == "shell:appmenu.learn")));  // (ours, not the app's: but the one people look for)
+            if (usable && hasWords(q, e.foldText, &e.starts)) {
+                const PaletteEntry *shown = &e;
+                if (!path.empty()) {
+                    PaletteEntry &c = synth_.emplace_back(e);
+                    c.desc = e.desc.empty() ? path : path + " · " + e.desc;
+                    c.foldDesc = utf8::fold(c.desc);
+                    shown = &c;
+                }
+                menus.push_back({shown, p, &p->group, fuzzyScore(q, e.foldText) + (e.foldText == q ? 100 : 0)});
+            }
+            if (kids) self(self, p, *kids, own && e.id == "all" ? path : path.empty() ? e.text : path + " › " + e.text, depth + 1);
+        }
+    };
+    for (const auto &p : providers_)
+        if (p->group == "This App") look(look, p.get(), p->items, {}, 0);
+    std::stable_sort(menus.begin(), menus.end(), [](const PaletteRow &a, const PaletteRow &b) { return a.score > b.score; });
+    if (menus.size() > kMenuRows) menus.resize(kMenuRows);
+
+    std::vector<PaletteRow> kept;
+    std::vector<const std::string *> elsewhere;
+    int more = 0;
+    bool any = !menus.empty();
+    for (const PaletteRow &r : scored_) {
+        const bool named = hasWords(q, r.e->foldText, &r.e->starts);
+        if (!everydayGroup(*r.group)) {
+            if (!named || *r.group == category) continue;
+            ++more;
+            if (std::none_of(elsewhere.begin(), elsewhere.end(), [&](const std::string *g) { return *g == *r.group; })) elsewhere.push_back(r.group);
+            continue;
+        }
+        const bool told = !named && hasWords(q, r.e->foldDesc);
+        any = any || named || told;
+        PaletteRow k = r;
+        if (named) k.score += r.e->foldText == q ? 100 : 20;
+        if (named || told || !r.descOnly) kept.push_back(k);
+    }
+    if (!any) return;
+    if (wide_) {
+        scored_.insert(scored_.end(), menus.begin(), menus.end());
+        return;
+    }
+    scored_ = std::move(kept);
+    scored_.insert(scored_.end(), menus.begin(), menus.end());
+    if (const PaletteGroup *g = category.empty() || everydayGroup(category) ? nullptr : group(category); g && !g->abbr.empty()) {
+        PaletteEntry &e = synth_.emplace_back();
+        e.id = "cat_" + g->title, e.text = "All of " + g->title, e.icon = "symbol:folder", e.action = "category_fill:" + g->abbr;
+        scored_.push_back({&e, nullptr, &kMore, 2});
+    }
+    if (!more) return;
+    std::sort(elsewhere.begin(), elsewhere.end(), [](const std::string *x, const std::string *y) { return *x < *y; });
+    PaletteEntry &e = synth_.emplace_back();
+    e.id = "more", e.text = std::to_string(more) + " more in ", e.icon = "symbol:more_horiz", e.action = "more:";
+    const size_t said = std::min<size_t>(elsewhere.size(), elsewhere.size() > 3 ? 2 : 3);
+    for (size_t i = 0; i < said; ++i) e.text += (i == 0 ? "" : i + 1 == elsewhere.size() ? " and " : ", ") + *elsewhere[i];
+    if (said < elsewhere.size()) e.text += " and " + std::to_string(elsewhere.size() - said) + " others";
+    scored_.push_back({&e, nullptr, &kMore, 1});
 }
 
 }  // namespace stillwater::svc

@@ -1,8 +1,8 @@
-// Bracket pairs: as code editors do, typing an opening bracket puts its
-// closing one in front of the cursor, and typing that closing bracket
-// yourself steps over it instead of doubling it ("type-over"). Backspace
-// on an opening bracket right before its auto-inserted partner removes
-// both.
+// Bracket and quote pairs: as code editors do, typing an opening bracket
+// or double quote puts its closing partner in front of the cursor, and
+// typing that closing character yourself steps over it instead of doubling
+// it ("type-over"). Backspace on an opener right before its auto-inserted
+// partner removes both.
 //
 // The daemon never grabs the keyboard, so all of it is read off the
 // surrounding text the app sends after each change: a state that differs

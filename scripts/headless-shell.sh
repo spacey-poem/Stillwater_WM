@@ -16,7 +16,7 @@
 #   -s  an extra shell command, unsupervised (default none: the plugin's
 #       supervisor starts the shell; another one would stack a second
 #       strip, dock and popouts over the first)
-#   -p  the plugin (default build/myshell/libmyshell-interface.so)
+#   -p  the plugin (default build/plugin/stillwater/libstillwater-interface.so); there must be one
 #   -n  the run's folder: /tmp/msc-NAME (short: Unix socket paths are limited)
 #   -C  copied into the run's XDG_CONFIG_HOME first (settings to start from,
 #       e.g. DIR/MyShell/TelemetryService.conf)
@@ -43,7 +43,7 @@ unset STILLWATER_PERSON; [ -z "${MYSHELL_TEST_PERSON:-}" ] || export STILLWATER_
 here="$(cd "$(dirname "$0")/.." && pwd)"
 secs=20
 shell_cmd="telemetry-service"
-plugin="$here/build/stillwater/libstillwater-interface.so"
+plugin="$here/build/plugin/stillwater/libstillwater-interface.so"
 name="run"
 backend="--headless"
 host_display=""
@@ -74,6 +74,9 @@ run="/tmp/msc-$name"
 # A session that was killed leaves its document portal's and gvfs's mounts: dead, and in the way.
 awk -v r="$run/" 'index($2, r) == 1 {print $2}' /proc/mounts | while read -r m; do fusermount3 -uz "$m" || true; done
 rm -rf "$run"
+# The core runs without an interface as well: a probe would test nothing and say it went fine. (After the last run's answers
+# are gone; "FAIL": scripts/probe/all.sh counts it, also from a probe that goes on.)
+[ -f "$plugin" ] || { echo "FAIL no interface layer at $plugin (cmake --build build --target stillwater-interface)" >&2; exit 2; }
 mkdir -m 700 -p "$run"/{home,config,state,cache,bin}
 # Logs its calls (epoch seconds, arguments) to $run/kbd.log: the keyboard idle / media focus tests read it.
 printf '#!/bin/sh\necho "$(date +%%s.%%N) $*" >>"$(dirname "$0")/../kbd.log"\nexit 0\n' >"$run/bin/kbd-backlight"
@@ -115,7 +118,7 @@ EOF
 chmod +x "$run/inside.sh"
 
 echo "run folder: $run"
-bus_env="DBUS_SYSTEM_BUS_ADDRESS=unix:path=/nonexistent"
+bus_env="DBUS_SYSTEM_BUS_ADDRESS=${MSC_BUS:-unix:path=/nonexistent}"  # MSC_BUS: a stand-in of the probe's own
 pulse_env="MSC_NO_PULSE=1"
 if [ -n "$sysbus" ]; then
     bus_env="MSC_SYSTEM_BUS=1"
@@ -161,6 +164,12 @@ exec "$here/build/tools/app-host/stillwater-app" dev.stillwater.player player >>
 STUB
     chmod +x "$run/bin/start-player"
     printf '[D-BUS Service]\nName=org.myshell.Player\nExec=%s\n' "$run/bin/start-player" >"$run/dbus-1/services/org.myshell.Player.service"
+fi
+# The sound engine as installed (packages/spatial), when it is built.
+if [ -f "$here/build/plugin-pkg/dev.stillwater.spatial/spatial.wasm" ] && [ -n "${STILLWATER_SPATIAL:-}" ]; then
+    mkdir -p "$run/spatial-pkg"
+    cp -r "$here/build/plugin-pkg/dev.stillwater.spatial" "$run/spatial-pkg/"
+    export STILLWATER_SYSTEM_PLUGINS="${STILLWATER_SYSTEM_PLUGINS:+$STILLWATER_SYSTEM_PLUGINS:}$run/spatial-pkg"
 fi
 # STILLWATER_STORAGE_DIR: apps' storage and keys are the run's own, never asked of this machine's stillwater-storaged.
 # MYSHELL_NO_SHELL: as the session has it (no old Qt shell, so the interface draws the bar), whatever started this.

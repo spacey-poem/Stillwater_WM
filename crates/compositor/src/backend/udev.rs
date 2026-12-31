@@ -24,7 +24,7 @@ use smithay::backend::input::InputEvent;
 use smithay::backend::libinput::{LibinputInputBackend, LibinputSessionInterface};
 use smithay::backend::renderer::element::{Element, RenderElementPresentationState as Presented, RenderingReason};
 use smithay::backend::renderer::gles::GlesRenderer;
-use smithay::backend::renderer::{ImportDma, ImportMemWl};
+use smithay::backend::renderer::{ImportDma, ImportMemWl, PresentationMode};
 use smithay::backend::session::libseat::LibSeatSession;
 use smithay::backend::session::{Event as SessionEvent, Session};
 use smithay::backend::udev::{primary_gpu, UdevBackend, UdevEvent};
@@ -177,6 +177,7 @@ struct Card {
 struct Surface {
     output: Output,
     drm_output: Out,
+    connector: connector::Handle,
     modes: Vec<DrmMode>,
     gamma_supported: bool,
     gamma: Option<Vec<u16>>,
@@ -223,6 +224,18 @@ pub struct UdevData {
 }
 
 impl UdevData {
+    /// The session has the screen.
+    pub fn active(&self) -> bool {
+        self.session.is_active()
+    }
+
+    /// Variable refresh on or off, with the output's next frame.
+    pub fn use_vrr(&mut self, output: &Output, on: bool) -> Result<(), String> {
+        let s = self.surfaces.values_mut().find(|s| &s.output == output).ok_or("no such monitor")?;
+        s.dirty = Dirty::Full;
+        s.drm_output.with_compositor(|c| c.use_vrr(on)).map_err(|e| e.to_string())
+    }
+
     fn load_gamma_all(&self) -> usize {
         self.surfaces.keys().filter(|c| self.load_gamma(**c)).count()
     }
@@ -313,6 +326,19 @@ pub fn init(event_loop: &mut EventLoop<'static, State>, state: &mut State) -> an
             match &mut event {
                 InputEvent::DeviceAdded { device } => {
                     crate::input::configure_device(device, &state.input_cfg);
+                    if smithay::backend::input::Device::has_capability(device, smithay::backend::input::DeviceCapability::Touch) {
+                        let output = device.output_name().map(str::to_owned);
+                        state.touch_added(smithay::backend::input::Device::id(device), output);
+                    }
+                    // (libinput says next if it is folded; not if it isn't.)
+                    if device.switch_has_switch(smithay::reexports::input::event::switch::Switch::TabletMode) == Ok(true) {
+                        state.folds.insert(smithay::backend::input::Device::id(device), false);
+                    }
+                    if smithay::backend::input::Device::has_capability(device, smithay::backend::input::DeviceCapability::TabletTool) {
+                        // One that is the screen itself can be calibrated, one beside it can't.
+                        let (output, direct) = (device.output_name().map(str::to_owned), device.config_calibration_has_matrix());
+                        state.pen_added(smithay::backend::input::Device::id(device), output, direct, &(&*device).into());
+                    }
                     if let Backend::Udev(u) = &mut state.backend {
                         u.devices.push(device.clone());
                         // A keyboard plugged in later shows the locks already on.
@@ -324,6 +350,14 @@ pub fn init(event_loop: &mut EventLoop<'static, State>, state: &mut State) -> an
                 InputEvent::DeviceRemoved { device } => {
                     if let Backend::Udev(u) = &mut state.backend {
                         u.devices.retain(|d| d != device);
+                    }
+                    state.folds.remove(&smithay::backend::input::Device::id(device));
+                    if smithay::backend::input::Device::has_capability(device, smithay::backend::input::DeviceCapability::Touch) {
+                        state.touch_cancel();
+                    }
+                    if smithay::backend::input::Device::has_capability(device, smithay::backend::input::DeviceCapability::TabletTool) {
+                        state.pen_gone();
+                        smithay::wayland::tablet_manager::TabletSeatTrait::tablet_seat(&state.seat).remove_tablet(&(&*device).into());
                     }
                 }
                 _ => {}
@@ -612,6 +646,15 @@ impl State {
                 _ => {}
             }
         }
+        // A monitor's own menu can turn it on or off: the kernel tells of that as of a plug.
+        let here: Vec<(SurfaceId, Output)> = match &self.backend {
+            Backend::Udev(u) => u.surfaces.iter().filter(|(s, _)| s.0 == id).map(|(s, v)| (*s, v.output.clone())).collect(),
+            _ => Vec::new(),
+        };
+        for (sid, output) in here {
+            let can = self.udev_vrr_can(sid);
+            self.vrr_found(&output, can, false);
+        }
         self.outputs_changed();
     }
 
@@ -716,12 +759,39 @@ impl State {
         let global = output.create_global::<State>(&dh);
         tracing::info!("output {name}: {}x{}@{}", wl_mode.size.w, wl_mode.size.h, wl_mode.refresh);
         let has_gamma = mon_gamma.is_some() || u.gamma.is_some() || saturation_pct != 100;
-        u.surfaces.insert((card_id, crtc), Surface { output: output.clone(), drm_output, modes, gamma_supported, gamma: mon_gamma, ctm, saturation_pct, global: Some(global), pending: false, dirty: Dirty::Full, feedback: None, idle_timer: false, told: None });
+        u.surfaces.insert((card_id, crtc), Surface { output: output.clone(), drm_output, connector: connector.handle(), modes, gamma_supported, gamma: mon_gamma, ctm, saturation_pct, global: Some(global), pending: false, dirty: Dirty::Full, feedback: None, idle_timer: false, told: None });
         if has_gamma {
             u.load_gamma((card_id, crtc));
         }
+        let can = self.udev_vrr_can((card_id, crtc));
+        self.vrr_found(&output, can, true);
+        let tears = self.udev_tear_can((card_id, crtc));
+        self.tear_found(&output, tears);
         self.outputs.push(output);
         self.needs_redraw = true;
+    }
+
+    /// Whether the driver has flips that don't wait.
+    fn udev_tear_can(&self, id: SurfaceId) -> bool {
+        use smithay::reexports::drm::{Device as _, DriverCapability as Cap};
+        let Backend::Udev(u) = &self.backend else { return false };
+        u.surfaces.get(&id).is_some_and(|s| s.drm_output.with_compositor(|c| c.surface().get_driver_capability(Cap::AtomicASyncPageFlip)).is_ok_and(|v| v == 1))
+    }
+
+    /// What the monitor and its driver say about variable refresh.
+    fn udev_vrr_can(&self, id: SurfaceId) -> crate::vrr::Can {
+        use smithay::backend::drm::VrrSupport;
+        let Backend::Udev(u) = &self.backend else { return Default::default() };
+        let Some(s) = u.surfaces.get(&id) else { return Default::default() };
+        match s.drm_output.with_compositor(|c| c.vrr_supported(s.connector)) {
+            Ok(VrrSupport::Supported) => crate::vrr::Can::Yes,
+            Ok(VrrSupport::RequiresModeset) => crate::vrr::Can::Switch,
+            Ok(VrrSupport::NotSupported) => crate::vrr::Can::No,
+            Err(err) => {
+                tracing::debug!("output {}: variable refresh: {err}", s.output.name());
+                crate::vrr::Can::No
+            }
+        }
     }
 
     fn udev_disconnect(&mut self, id: SurfaceId) {
@@ -738,6 +808,7 @@ impl State {
         let now = Instant::now();
         let Backend::Udev(u) = &mut self.backend else { return };
         let Some(s) = u.surfaces.get_mut(&id) else { return };
+        let torn = s.drm_output.with_compositor(|c| c.pending_frame().is_some_and(|f| f.presentation_mode == PresentationMode::Async));
         if let Err(err) = s.drm_output.frame_submitted() {
             tracing::debug!("frame_submitted: {err:?}");
         }
@@ -745,16 +816,23 @@ impl State {
             Some(DrmEventMetadata { time: DrmEventTime::Monotonic(t), .. }) => *t,
             _ => std::time::Duration::ZERO,
         };
-        let at = crate::clock::from_kernel(kernel, clock_now.into(), now);
-        crate::clock::shown(&s.output, at);
+        // (One that tore is seen from now on; the kernel gives the last vblank's time.)
+        let at = if torn { now } else { crate::clock::from_kernel(kernel, clock_now.into(), now) };
+        let gap = if torn { crate::clock::torn(&s.output, at) } else { crate::clock::shown(&s.output, at) };
+        if let Some(gap) = gap.filter(|_| self.fx.cover(&s.output).is_some()) {
+            self.stats.record_gap(gap);
+        }
         if let Some(mut fb) = s.feedback.take() {
             use smithay::reexports::wayland_protocols::wp::presentation_time::server::wp_presentation_feedback::Kind;
             // The same moment on the clock programs are told of. (A driver without times: now.)
             let clock_at = std::time::Duration::from(clock_now) + at.saturating_duration_since(now) - now.saturating_duration_since(at);
-            let known = if at == now { Kind::Vsync } else { Kind::Vsync | Kind::HwClock | Kind::HwCompletion };
+            let known = if torn { Kind::empty() } else if at == now { Kind::Vsync } else { Kind::Vsync | Kind::HwClock | Kind::HwCompletion };
             fb.presented::<_, smithay::utils::Monotonic>(clock_at, crate::clock::refresh(&s.output), meta.map_or(0, |m| m.sequence as u64), known);
         }
         s.pending = false;
+        let output = s.output.clone();
+        self.vrr_frame(&output, true);
+        self.tear_shown(&output, torn);
         self.udev_render_if_needed();
     }
 
@@ -778,6 +856,7 @@ impl State {
         if !ready && self.virtual_outputs.is_empty() {
             return;
         }
+        self.vrr_sync();
         // Motions are stepped to when this frame will be on screen (the
         // next vblank), not to whenever the loop woke: every displayed frame
         // moves by exactly one refresh, and a wake-up between vblanks steps
@@ -798,16 +877,20 @@ impl State {
             }
             self.virtual_mark(what);
         }
-        let due: Vec<(SurfaceId, Dirty)> = match &mut self.backend {
-            Backend::Udev(u) => u
-                .surfaces
-                .iter_mut()
-                .filter(|(_, s)| !s.pending && s.dirty != Dirty::No)
-                .map(|(id, s)| (*id, std::mem::replace(&mut s.dirty, Dirty::No)))
-                .collect(),
+        let owing: Vec<(SurfaceId, Output)> = match &self.backend {
+            Backend::Udev(u) => u.surfaces.iter().filter(|(_, s)| !s.pending && s.dirty != Dirty::No).map(|(id, s)| (*id, s.output.clone())).collect(),
             _ => return,
         };
-        for (id, what) in due {
+        // A game sets its monitor's pace: what isn't its own waits for its next frame (vrr.rs).
+        let mut held: Option<Instant> = None;
+        for (id, output) in owing {
+            if let Some(until) = self.vrr_hold(&output) {
+                held = Some(held.map_or(until, |h| h.min(until)));
+                continue;
+            }
+            let Backend::Udev(u) = &mut self.backend else { return };
+            let Some(s) = u.surfaces.get_mut(&id) else { continue };
+            let what = std::mem::replace(&mut s.dirty, Dirty::No);
             self.cursor_only_frame = what == Dirty::Cursor;
             self.udev_render(id);
         }
@@ -827,6 +910,9 @@ impl State {
         };
         if self.wm.is_moving() || (self.needs_redraw && lit) {
             self.arm_anim_timer(present);
+        }
+        if let Some(until) = held {
+            self.arm_anim_timer(until);
         }
         // A frame that failed is still owed (udev_render marked it).
         if lit && self.udev_frame_owed() {
@@ -887,7 +973,7 @@ impl State {
         let hidden = CursorImageStatus::Hidden;
         let now: std::time::Duration = self.clock.now().into();
         let cursor_only = self.cursor_only_frame;
-        let State { backend, fx, wm, cursors, cursor_status, cursor_hidden, cursor_named, dnd_icon, pointer_lock, screencopy, luminance, plugin, .. } = self;
+        let State { backend, fx, wm, cursors, cursor_status, cursor_hidden, cursor_named, dnd_icon, pointer_lock, screencopy, luminance, plugin, tear, vrr, .. } = self;
         let cursor_status = if pointer_lock.is_some() || *cursor_hidden { &hidden } else { cursor_named.as_ref().unwrap_or(&*cursor_status) };
         let Backend::Udev(u) = backend else { return };
         let (Some(renderer), Some(s)) = (u.renderer.as_mut(), u.surfaces.get_mut(&id)) else { return };
@@ -909,7 +995,8 @@ impl State {
             _ => (&elements[..], CLEAR_COLOR),
         };
         let mut how = None;
-        let rendered = match s.drm_output.render_frame(renderer, shown, clear, FrameFlags::DEFAULT | any) {
+        let mode = if crate::tear::may(fx, wm, tear, vrr, &output) { PresentationMode::Async } else { PresentationMode::VSync };
+        let rendered = match s.drm_output.render_frame(renderer, shown, clear, FrameFlags::DEFAULT | any, mode) {
             Ok(res) => {
                 how = cover.map(|(_, over)| shown_how(&res, &shown[..fx.pointer_elements(&output).min(shown.len())], over));
                 !res.is_empty
@@ -920,12 +1007,14 @@ impl State {
                 false
             }
         };
+        let mut not_taken = false;
         if rendered {
             match s.drm_output.queue_frame(()) {
                 Ok(()) => s.pending = true,
                 Err(err) => {
                     tracing::warn!("queue_frame: {err:?}");
                     s.dirty = Dirty::Full;
+                    not_taken = true;
                 }
             }
         }
@@ -943,6 +1032,9 @@ impl State {
         });
         self.stats.record_gpu(crate::render::gputime::take());
         self.udev_tell_formats(id);
+        if not_taken {
+            self.vrr_frame(&output, false);
+        }
         let cpu = t0.elapsed();
         if rendered {
             let rim = self.fx.rim_time;

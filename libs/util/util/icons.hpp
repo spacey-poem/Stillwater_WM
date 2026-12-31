@@ -2,6 +2,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -23,6 +24,13 @@ void setExeProcess(const std::string &appId, uint32_t pid);
 // An action icon by name (e.g. "window-close-symbolic") from the installed
 // themes (Adwaita's symbolic set, then any theme's actions), "" if none.
 std::string actionIconPath(const std::string &name);
+// What a desktop entry says an app's icon is ("" none): a theme's name, or a path.
+std::string iconNameOf(const std::string &appId);
+// Icons in place of the apps' own, in this process: asked by iconPathFor on any thread with the app's id, its icon's name and
+// its own file ("" none); "" leaves it that one. Null: none again. Moves iconEpoch(). iconPathOwn is always the app's own.
+using IconStandIn = std::function<std::string(const std::string &appId, const std::string &iconName, const std::string &own)>;
+void setIconStandIn(IconStandIn f);
+std::string iconPathOwn(const std::string &appId);
 // A named icon from the shell's themes in one index.theme Context ("Places", "MimeTypes",
 // "Applications"); an absolute path as is; "" if none. Cached; safe from any thread.
 std::string themeIconPath(const std::string &name, const char *context);

@@ -391,6 +391,19 @@ pub struct swr_host {
         unsafe extern "C" fn(Ctx, u32, u32, u64, u32, i32, swr_str, swr_bytes, *mut swr_out, *mut swr_out) -> i32,
     >,
     pub player: Option<unsafe extern "C" fn(Ctx, u32, f64, swr_str, *mut swr_out) -> i64>,
+    pub ears: Option<unsafe extern "C" fn(Ctx, f32, f32, *mut swr_out) -> i32>,
+}
+
+/// swr_spatial_place.
+#[repr(C)]
+pub struct swr_spatial_place {
+    pub left: f32,
+    pub right: f32,
+    pub top: f32,
+    pub bottom: f32,
+    pub away: f32,
+    pub aspect: f32,
+    pub minimized: u32,
 }
 
 pub const PLAYER_STATUS: u32 = 0;
@@ -560,6 +573,7 @@ pub const BAR_LAYOUT_WORKSPACES: u32 = 10;
 pub const BAR_LAYOUT_MENUS: u32 = 12;
 pub const BAR_LAYOUT_FIT: u32 = 13;
 pub const BAR_LAYOUT_TRAY: u32 = 14;
+pub const BAR_LAYOUT_LOOK: u32 = 15;
 pub const BAR_LAYOUT_SLOTS: u32 = 0;
 pub const BAR_LAYOUT_PLACE: u32 = 1;
 pub const BAR_LAYOUT_SCROLL: u32 = 2;
@@ -673,6 +687,11 @@ pub const CONTROL_SEEK_SLIDER: u32 = 18;
 pub const CONTROL_TOAST: u32 = 19;
 pub const CONTROL_DRAG_TEXT: u32 = 20;
 pub const CONTROL_DROP_TEXT: u32 = 21;
+pub const CONTROL_REGION: u32 = 22;
+pub const CONTROL_GROUP: u32 = 23;
+pub const CONTROL_GROUP_END: u32 = 24;
+pub const CONTROL_NAME: u32 = 25;
+pub const CONTROL_TEXT_INPUT: u32 = 26;
 
 #[repr(C)]
 pub struct swr_control_item {
@@ -1376,7 +1395,9 @@ mod abi_tests {
         assert_eq!(offset_of!(swr_bar_state, media), 80);
         assert_eq!(offset_of!(swr_bar_state, open_popout), 112);
         assert_eq!(size_of::<swr_face>(), 48);
-        assert_eq!(size_of::<swr_host>(), 744);
+        assert_eq!(size_of::<swr_host>(), 752);
+        assert_eq!(offset_of!(swr_host, ears), 744);
+        assert_eq!(size_of::<swr_spatial_place>(), 28);
         assert_eq!(offset_of!(swr_host, player), 736);
         assert_eq!(offset_of!(swr_host, archive_host), 728);
         assert_eq!(offset_of!(swr_host, montage), 720);

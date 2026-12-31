@@ -31,6 +31,8 @@ static const char *const kInputDefaults[][2] = {
     {"mouse_natural", "0"},  {"touchpad_speed", "0"}, {"touchpad_scroll", "1"},
     {"touchpad_swipe", "1"}, {"tap_to_click", "1"},   {"touchpad_natural", "1"},
     {"mouse_debounce_ms", "0"}, {"wheel_debounce_ms", "0"},
+    // A pen: its buttons and its other end (ms_pen_action), how soft it feels.
+    {"pen_button", "1"}, {"pen_button2", "2"}, {"pen_eraser", "3"}, {"pen_pressure", "0"},
     // The keyboard (pushInput's key_modes): sticky modifiers and how long they wait, a
     // double-tapped Shift as Caps Lock, what the Caps Lock key is (ms_caps_key).
     {"sticky_keys", "0"},    {"sticky_ms", "3000"},   {"shift_caps", "0"},
@@ -39,6 +41,18 @@ static const char *const kInputDefaults[][2] = {
     {"game_workspace", "1"},
     // Floating containers, and small always-on-top windows put in one (roles/float_containers.cpp).
     {"float_containers", "1"}, {"float_on_top", "1"},
+    // The on-screen keyboard (glue/osk_glue.cpp): floating, not at the edge; the left edge; the floating one's place.
+    {"osk_float", "0"}, {"osk_left", "0"}, {"osk_top", "0"}, {"osk_box", "-"},
+    // When it comes by itself: never, a text field touched, clicked too; whether password fields show and say the keys.
+    {"osk_auto", "1"}, {"osk_secret", "0"},
+    // The screen turns with the machine (glue/rotation_glue.cpp): when, held as it is, how the sensor sits.
+    {"rotate_auto", "1"}, {"rotate_lock", "0"}, {"rotate_hand", "0"}, {"rotate_up", "0"}, {"rotate_flip", "0"},
+    // Full UI mode (experimental; roles/floating.cpp): each workspace tiled or its windows over one another;
+    // whether a new one starts the second way; the numbered ones left otherwise than they start ("3,t5": 3 floating,
+    // 5 tiled; "-": none).
+    {"floating_windows", "0"}, {"floating_start", "0"}, {"floating_numbers", "-"},
+    // There an X11 app's windows open on a floating workspace (roles/x11_places.cpp).
+    {"x11_floating", "1"},
 };
 
 void Interface::loadSettings() {
@@ -208,6 +222,11 @@ void Interface::pushInput() const {
     c.sentence_gestures = num("MYSHELL_SENTENCE_GESTURES_ENABLED", 0.f) != 0.f;
     c.mouse_debounce_ms = uint32_t(std::clamp(num("mouse_debounce_ms", 0.f), 0.f, 200.f));
     c.wheel_debounce_ms = uint32_t(std::clamp(num("wheel_debounce_ms", 0.f), 0.f, 500.f));
+    auto act = [&](const char *k, float def) { return uint32_t(std::clamp(num(k, def), 0.f, float(MS_PEN_NOTHING))); };
+    c.pen_button = act("pen_button", MS_PEN_RIGHT);
+    c.pen_button2 = act("pen_button2", MS_PEN_MIDDLE);
+    c.pen_eraser = act("pen_eraser", MS_PEN_ERASER);
+    c.pen_pressure = num("pen_pressure", 0.f);
     host.inputConfig(c);
     keyModesPush();
 }

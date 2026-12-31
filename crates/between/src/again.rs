@@ -66,6 +66,14 @@ impl Conn {
                     "wl_data_device" if on != 0 => {
                         self.tell_named(k, "leave", &[]);
                     }
+                    // The next core makes the pens it has anew.
+                    "zwp_tablet_tool_v2" => {
+                        if on != 0 {
+                            self.tell_named(k, "proximity_out", &[]);
+                            self.tell_named(k, "frame", &[now]);
+                        }
+                        self.over(k);
+                    }
                     _ if on != 0 && name.starts_with("zwp_pointer_gesture_") => {
                         self.tell_named(k, "end", &[s, now, Arg::Word(1)]);
                     }
@@ -106,6 +114,7 @@ impl Conn {
             Of::Nothing => match name {
                 "wp_presentation_feedback" => self.over(k),
                 "wl_data_source" | "zwp_primary_selection_source_v1" | "zxdg_imported_v2" | "xdg_activation_token_v1" => self.over(k),
+                "zwp_tablet_v2" | "zwp_tablet_pad_v2" => self.over(k),
                 "wl_data_offer" | "zwp_primary_selection_offer_v1" | "zxdg_exported_v2" => o.inert = true,
                 _ => {}
             },

@@ -66,6 +66,8 @@ public:
 
     void setHandler(std::function<void(const StartAction &)> h) { handler_ = std::move(h); }
     bool isOpen() const { return open_; }
+    // Its search field was pressed, so somebody means to type (0: not since it opened). For the on-screen keyboard.
+    uint32_t fieldPresses() const { return open_ ? fieldPresses_ : 0; }
     float progress() const { return heroSheet_.progress(); }
     bool isScrubbing() const { return heroSheet_.isScrubbing(); }
     void open();
@@ -173,6 +175,8 @@ private:
 
     // Launcher state (LauncherMenu.qml).
     kit::LineEdit edit_;                 // the query
+    kit::Box fieldBox_;
+    uint32_t fieldPresses_ = 0;
     bool allMode_ = false, sortAz_ = false;
     std::vector<const App *> filtered_;  // search results, or all apps
     int selected_ = -1, pinnedSelected_ = 0;

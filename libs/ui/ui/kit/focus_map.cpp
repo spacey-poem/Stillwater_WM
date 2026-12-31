@@ -64,8 +64,6 @@ FocusMap::FocusMap(std::vector<AccessNode> nodes, const Rules &rules) : nodes_(s
         const Role r = n.is.role;
         const bool takes = (n.is.states & kAccPressable) || isField(r) || r == Role::Terminal || (r == Role::Slider && n.is.range.any());
         if (n.id.empty() || !takes || r == Role::ScrollBar || (n.is.states & kAccDisabled)) continue;
-        // Scrolled away it can be brought back; under something else it isn't there.
-        if ((n.is.states & kAccHidden) && !(n.is.states & kAccScrolled)) continue;
         if (rules.skip && rules.skip(n)) continue;
         // Its region: the nearest group around it that is one, else the outermost.
         bool inScope = rules.scope.empty();
@@ -78,6 +76,9 @@ FocusMap::FocusMap(std::vector<AccessNode> nodes, const Rules &rules) : nodes_(s
             if (!known) region = key, known = rankOf(key) < int(order_.size());
         }
         if (!inScope) continue;
+        // Scrolled away it can be brought back; under something else it isn't there.
+        if ((n.is.states & kAccHidden) && !(n.is.states & kAccScrolled) && std::find(rules.under.begin(), rules.under.end(), region) == rules.under.end())
+            continue;
 
         const Role gr = g < 0 ? Role::Panel : nodes_[size_t(g)].is.role;
         const std::string series = alone(r) ? std::string() : seriesOf(n.id);
@@ -108,7 +109,7 @@ FocusMap::FocusMap(std::vector<AccessNode> nodes, const Rules &rules) : nodes_(s
 
     // The arrows go by place in any of them; Home, End and the letters by this order.
     for (Stop &s : stops_)
-        if (!s.series) byPlace(nodes_, s.items);
+        if (!s.series && std::find(rules.itemsAsDrawn.begin(), rules.itemsAsDrawn.end(), s.region) == rules.itemsAsDrawn.end()) byPlace(nodes_, s.items);
     std::stable_sort(stops_.begin(), stops_.end(), [](const Stop &a, const Stop &b) { return a.rank < b.rank; });
     for (size_t from = 0; from < stops_.size();) {
         size_t to = from + 1;
@@ -187,14 +188,11 @@ int FocusMap::region(int from, int dir, const std::string &home, const Memory &l
     return into(stops_[size_t(s)], last);
 }
 
-int FocusMap::arrow(int from, int dx, int dy, bool wrap) const {
-    const int s = stopIndex(from);
-    if (s < 0) return -1;
-    const Stop &stop = stops_[size_t(s)];
+int FocusMap::nearestThat(int from, int dx, int dy, const std::vector<int> &among) const {
     const AccessNode &a = nodes_[size_t(from)];
     int best = -1;
     float score = 0;
-    for (const int i : stop.items) {
+    for (const int i : among) {
         if (i == from) continue;
         const AccessNode &b = nodes_[size_t(i)];
         float d;
@@ -211,13 +209,29 @@ int FocusMap::arrow(int from, int dx, int dy, bool wrap) const {
         }
         if (best < 0 || d < score) best = i, score = d;
     }
-    if (best >= 0) return best;
+    return best;
+}
+
+int FocusMap::arrow(int from, int dx, int dy, bool wrap) const {
+    const int s = stopIndex(from);
+    if (s < 0) return -1;
+    const Stop &stop = stops_[size_t(s)];
+    if (const int best = nearestThat(from, dx, dy, stop.items); best >= 0) return best;
     if (wrap && dy) return dy > 0 ? stop.items.front() : stop.items.back();
     if (stop.series && dx) {
         const int k = int(std::find(stop.items.begin(), stop.items.end(), from) - stop.items.begin()) + dx;
         if (k >= 0 && k < int(stop.items.size())) return stop.items[size_t(k)];
     }
     return -1;
+}
+
+int FocusMap::beyond(int from, int dx, int dy) const {
+    const int s = stopIndex(from);
+    if (s < 0) return -1;
+    std::vector<int> all;
+    for (const Stop &o : stops_)
+        if (o.region == stops_[size_t(s)].region) all.insert(all.end(), o.items.begin(), o.items.end());
+    return nearestThat(from, dx, dy, all);
 }
 
 int FocusMap::end(int from, bool last) const {
@@ -238,11 +252,12 @@ int FocusMap::named(int from, const std::string &prefix) const {
     return -1;
 }
 
-int FocusMap::nearest(const std::string &region, float x, float y) const {
+int FocusMap::nearest(const std::string &region, float x, float y, const std::string &stop) const {
+    const bool there = !stop.empty() && std::any_of(stops_.begin(), stops_.end(), [&](const Stop &s) { return s.region == region && s.key == stop; });
     int best = -1;
     float score = 0;
     for (size_t k = 0; k < nodes_.size(); ++k) {
-        if (in_[k] < 0 || stops_[size_t(in_[k])].region != region) continue;
+        if (in_[k] < 0 || stops_[size_t(in_[k])].region != region || (there && stops_[size_t(in_[k])].key != stop)) continue;
         const float d = std::hypot(cx(nodes_[k]) - x, cy(nodes_[k]) - y);
         if (best < 0 || d < score) best = int(k), score = d;
     }

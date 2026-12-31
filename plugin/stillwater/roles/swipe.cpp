@@ -57,6 +57,8 @@ double Interface::swipeSensitivity() const {
 
 bool Interface::onGesture(const ms_gesture &g) {
     kbdActivity();
+    if (g.kind == MS_GESTURE_EDGE) return barTouchDrag(g);
+    if (g.kind == MS_GESTURE_PINCH) return shotPinch(g);
     if (g.kind != MS_GESTURE_SWIPE) return false;
     if (g.phase == MS_GESTURE_BEGIN) {
         if (g.fingers != 3 && g.fingers != 4) return false;  // four fingers act as three

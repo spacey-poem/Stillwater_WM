@@ -1,4 +1,4 @@
-// A package's code as it may run in a process of its own (stillwater-app, stillwater-lock-view).
+// A package's code as it may run in a process of its own (stillwater-app).
 #pragma once
 
 #include "plugins/package.hpp"

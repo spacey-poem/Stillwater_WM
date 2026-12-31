@@ -39,6 +39,7 @@ constexpr float kMinH = 160, kMaxH = 640, kFirstH = 460;  // kFirstH: a tab's he
 constexpr float kTileH = 60, kTileR = radiusLg, kChevW = 34, kRunH = 56, kGap = space2, kTabGap = 4;
 constexpr float kSlide = space6;  // how far a pane slides as tabs change
 constexpr Font kSection{type::labelSmall.size, 600};  // the section headers (SECTION in the shell's panels)
+constexpr uint32_t kTab = 0xff09, kIsoLeftTab = 0xfe20, kPageUp = 0xff55, kPageDown = 0xff56;
 constexpr uint32_t kEscape = 0xff1b, kHoldMs = 800, kCopiedMs = 1500;
 
 std::string upper(std::string s) {
@@ -70,7 +71,10 @@ const char *osGlyph(const std::string &os) {
 }
 }  // namespace
 
-ControlPopout::ControlPopout(const Host &host, Gpu &gpu) : host_(host), gpu_(gpu), heroSheet_(host) {}
+ControlPopout::ControlPopout(const Host &host, Gpu &gpu) : host_(host), gpu_(gpu), heroSheet_(host),
+      keys_(host, ui_, {"rail", "pane", "head"}, "pane",
+            {.button = [this](uint32_t b, bool down) { onEvent(down ? ui_.press(b) : ui_.release(b)); }, .reveal = [this](const AccessNode &n) { reveal(n); },
+             .damage = [this] { damageAll(); }}) {}
 
 ControlPopout::~ControlPopout() {
     for (ms_handle t : {closeTimer_, holdTimer_, copiedTimer_})
@@ -90,6 +94,7 @@ void ControlPopout::destroyNode() {
 
 void ControlPopout::dismiss() {
     open_ = false;
+    keys_.closed();
     copiedIp_.clear();
     for (ms_handle *t : {&closeTimer_, &holdTimer_, &copiedTimer_}) {
         if (*t) host_.timerCancel(*t);
@@ -201,9 +206,21 @@ void ControlPopout::setTab(const std::string &t) {
     if (open_ && tab_ == "wifi") send({svc::Command::WifiList, {}, {}, 0, true});
 }
 
-void ControlPopout::open(const std::string &tab) {
+std::string ControlPopout::tabName() const {
+    for (const Tab &t : tabs())
+        if (t.key == tab_) return t.name;
+    return "Control";
+}
+
+void ControlPopout::reveal(const AccessNode &n) {
+    const float top = kBodyTop + space2, bottom = h1_ - kPad - space2;
+    scroll_ = std::max(0.f, scroll_ + (n.y < top ? n.y - top : n.y + n.h > bottom ? std::min(n.y + n.h - bottom, n.y - top) : 0.f));  // draw() holds it to the end
+}
+
+void ControlPopout::open(const std::string &tab, bool byKey) {
     if (open_) {
         setTab(tab);
+        if (byKey && !keys_.active()) keys_.opened(true);
         damageAll();
         return;
     }
@@ -221,6 +238,7 @@ void ControlPopout::open(const std::string &tab) {
     auto known = knownH_.find(tab_);
     h1_ = std::clamp(known != knownH_.end() ? known->second : kFirstH, kMinH, maxHeight());
     ui_.reset();
+    keys_.opened(byKey);
     ui_.pointerMove(px_ - left(), py_ - topY() - yOff());
     boxH_ = int32_t(std::ceil(h1_));
     // Closing: the canvas is still there and the run turns round from where it is.
@@ -235,6 +253,7 @@ void ControlPopout::open(const std::string &tab) {
 void ControlPopout::close() {
     if (!open_) return;
     open_ = false;
+    keys_.closed();
     if (tab_ == "wifi") send({svc::Command::WifiList, {}, {}, 0, false});
     ui_.pointerLeave();
     copiedIp_.clear();
@@ -320,6 +339,7 @@ void ControlPopout::damageAll() {
 }
 
 bool ControlPopout::timer(ms_handle t) {
+    if (keys_.timer(t)) return true;
     if (t && t == holdTimer_) {
         holdTimer_ = 0;
         if (open_) onEvent(ui_.hold());
@@ -359,6 +379,7 @@ bool ControlPopout::button(uint32_t button, bool pressed) {
             close();
             return false;
         }
+        keys_.pointer();
         onEvent(ui_.press(button));
         if (holdTimer_) host_.timerCancel(holdTimer_), holdTimer_ = 0;
         if (ui_.holdPending()) holdTimer_ = host_.timerStart(kHoldMs, false);
@@ -379,8 +400,20 @@ bool ControlPopout::axis(double dy, int32_t v120y, uint32_t source) {
     return true;
 }
 
-bool ControlPopout::key(uint32_t sym) {
-    if (!open_ || sym != kEscape) return false;
+bool ControlPopout::key(uint32_t sym, uint32_t mods) {
+    if (!open_) return false;
+    // Ctrl+Tab, Ctrl+Page Down: the next tab.
+    const bool back = sym == kPageUp || sym == kIsoLeftTab || (sym == kTab && (mods & MS_MOD_SHIFT));
+    if (keys_.active() && (mods & MS_MOD_CTRL) && !(mods & (MS_MOD_ALT | MS_MOD_LOGO)) && (back || sym == kTab || sym == kPageDown)) {
+        const std::vector<Tab> ts = tabs();
+        size_t at = 0;
+        while (at + 1 < ts.size() && ts[at].key != tab_) ++at;
+        setTab(ts[(at + (back ? ts.size() - 1 : 1)) % ts.size()].key);
+        keys_.turned();
+        damageAll();
+        return true;
+    }
+    if (sym != kEscape) return keys_.key(sym, mods);
     close();
     return true;
 }
@@ -535,6 +568,8 @@ void ControlPopout::switchRow(const std::string &id, const char *icon, const std
 void ControlPopout::level(const std::string &id, const std::string &title, const std::string &device, const char *icon, const char *offIcon, int value,
                           bool muted, int maxLevel, float x, float w, float &y, int minLevel, bool canToggle, const char *toggleTip) {
     const Palette &P = ui_.pal();
+    const std::string says = id == "out" ? "Volume" : id == "in" ? "Microphone" : id == "kbd" ? "Keyboard backlight"
+                             : id.rfind("bright:", 0) != 0 ? title + " volume" : title.empty() ? "Brightness" : title + " brightness";
     if (!title.empty()) {
         const std::string up = upper(title);
         text(ui_, up, x, y + 12, kSection, P.colorOnSurfaceVariant);
@@ -549,6 +584,8 @@ void ControlPopout::level(const std::string &id, const std::string &title, const
         m.tip = toggleTip ? toggleTip : (muted ? "Unmute" : "Mute");
         m.swapIcon = true;  // muting swaps the glyph in place
         iconButton(ui_, "mute:" + id, x, y, m);
+        if (ui_.access())
+            ui_.describe("mute:" + id, {x, y, 34, 34}, {.role = Role::Toggle, .name = says, .states = kAccCheckable | accIf(id == "kbd" ? value > 0 : !muted, kAccChecked)});
     } else {
         circle(ui_, x + 17, y + 17, 17, P.secondaryContainer);
         glyph(ui_, icon, x + 17, y + 17, 19, P.colorOnSecondaryContainer);
@@ -560,6 +597,7 @@ void ControlPopout::level(const std::string &id, const std::string &title, const
     s.range = {float(minLevel), float(maxLevel), 1, float(shown)};
     s.boostFrom = maxLevel > 100 ? 100.f : -1.f;
     s.enabled = !muted;
+    s.name = says, s.keyStep = 5;
     s.ringColor = P.windowCard;
     levelSlider(ui_, sid, {x + 34 + 6, y, w - 34 - 6 - 40 - 6, 34}, s);
     // The number: tertiary and semibold past 100 % (LevelRow's), the colour fading with the slider's.
@@ -605,6 +643,12 @@ void ControlPopout::tile(const Tab &t, const std::string &sub, bool on, Box b) {
     l.zoomHover = true;
     stateLayer(ui_, "tile:" + t.key, body, kTileR, fg, l);
     stateLayer(ui_, "open:" + t.key, chev, kTileR, fg, l);
+    if (ui_.access()) {
+        // The battery's steps through the power modes: not on or off.
+        const bool steps = t.key == "battery";
+        ui_.describe("tile:" + t.key, body, {.role = steps ? Role::Button : Role::Toggle, .name = t.name, .description = sub, .states = steps ? 0u : kAccCheckable | accIf(on, kAccChecked)});
+        ui_.describe("open:" + t.key, chev, {.role = Role::Button, .name = "More about " + t.name, .states = kAccPopup});
+    }
 }
 
 void ControlPopout::drawOverview(float x, float w, float &y) {
@@ -1014,6 +1058,8 @@ void ControlPopout::draw(float sheetH) {
             if (t.key != tab_ && t.key != prevTab_) ui_.snap(key, 0);
             shown[t.key] = ui_.ease(key, t.key == tab_ ? 1.f : 0.f, "fade");
         }
+        {
+        Ui::Group head(ui_, "head", Role::ToolBar, "Control menu");
         // The header: the tab's name (crossfading with the last), its Settings page (a
         // status tab's: the button fades in and out), close.
         for (const Tab &t : ts)
@@ -1041,14 +1087,17 @@ void ControlPopout::draw(float sheetH) {
             q.icon = "apps", q.size = 32, q.radius = ui_.shapeRadius(32), q.tip = "Shortcuts";
             iconButton(ui_, "run:shortcuts", kW - space2 - 32 - (space1 + 32) * 2, (kHeaderH - 32) / 2, q);
         }
+        }
         // The tab rail, the full width shared out: the checked tab's container fills out from its centre.
         const float n = float(ts.size()), cw = (kW - 2 * kPad - kTabGap * (n - 1)) / n;
         float tx = kPad;
+        Ui::Group rail(ui_, "rail", Role::TabList, "Tabs");
         for (const Tab &t : ts) {
             IconButtonSpec b;
             b.size = kTabsH, b.w = cw, b.h = kTabsH, b.variant = Variant::Tonal, b.checkable = true, b.checked = t.key == tab_;
             b.radius = radiusMd, b.centerFill = true, b.zoomHover = true, b.tip = t.name;
             iconButton(ui_, "tab/" + t.key, tx, kHeaderH, b);
+            if (ui_.access()) ui_.describe("tab/" + t.key, {tx, kHeaderH, cw, kTabsH}, {.role = Role::Tab, .name = t.name, .states = kAccSelectable | accIf(b.checked, kAccSelected)});
             const float on = ui_.ease("tab:" + t.key + "#on", b.checked ? 1.f : 0.f, "fade");
             tabGlyph("tab:" + t.key, t, tx + cw / 2, kHeaderH + kTabsH / 2, 22, mix(P.colorOnSurfaceVariant, P.colorOnSecondaryContainer, on),
                      mix(P.surfaceContainerHighest, P.secondaryContainer, on), on);
@@ -1069,6 +1118,7 @@ void ControlPopout::draw(float sheetH) {
                 c->saveLayerAlphaf(&vr, outO);
                 c->translate(-tabDir_ * kSlide * (1 - outO), -prevScroll_);
                 Ui::Scope inert(ui_, Box{0, 0, 0, 0}, 0, 0, false);
+                Ui::Quiet gone(ui_);
                 drawPane(prevTab_, view.y);
                 c->restore();
                 c->restore();
@@ -1081,6 +1131,7 @@ void ControlPopout::draw(float sheetH) {
             }
             {
                 Ui::Scope scope(ui_, view, tabDir_ * kSlide * (1 - inO), -scroll_);
+                Ui::Group pane(ui_, "pane", Role::Panel);
                 contentH_ = drawPane(tab_, view.y);
             }
             if (layered) c->restore();
@@ -1111,11 +1162,13 @@ void ControlPopout::paint(const ms_canvas_target &t) {
     c->drawColor(SkColors::kTransparent, SkBlendMode::kSrc);
     c->scale(s, s);
     c->translate(0, yOff());  // over the bottom bar: at the canvas's bottom, where the box stands
+    keys_.before();
     ui_.begin(c, gpu_, cfg_.theme, now, cfg_.radius, kW, texH);
     draw(sheetH);
     ui_.end();
     c->restore();
     painting.done();
+    keys_.after();
     // The height the content asks for (a new tab, a list that grew): the tick follows it.
     if (open_) retarget(kBodyTop + contentH_ + kPad, now);
     // On its way (a wash, a swipe, a drag): the next frame again. The grow is the core's.

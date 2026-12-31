@@ -1,0 +1,9 @@
+{
+  "format": 1,
+  "name": "Quiet",
+  "description": "No ripple: what is under the pointer lights up all at once.",
+  "motion": { "glance": { "curve": [0.25, 0.1, 0.25, 1], "time": 140 } },
+  "states": { "press": 0.16 },
+  "hover": { "effect": "fade", "curve": "glance", "leave-time": 1.4 },
+  "select": { "effect": "fade", "curve": "glance" }
+}

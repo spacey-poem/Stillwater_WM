@@ -470,6 +470,25 @@ void main() {{
     )
 }
 
+/// A picture over a box that is turned about the middle of the screen (turn.rs), its edge antialiased.
+fn turned_src() -> String {
+    format!(
+        "{TEX_HEADER}
+uniform vec2 screen;
+uniform vec2 box;
+uniform vec2 turn;
+void main() {{
+    vec2 p = (v_coords - 0.5) * screen;
+    vec2 q = vec2(p.x * turn.x + p.y * turn.y, p.y * turn.x - p.x * turn.y);
+    vec2 d = 0.5 * box - abs(q);
+    float k = min(clamp(d.x + 0.5, 0.0, 1.0), clamp(d.y + 0.5, 0.0, 1.0));
+    if (k <= 0.0) discard;
+    gl_FragColor = sample_tex(clamp(q / box + 0.5, 0.0, 1.0)) * k * alpha;
+}}
+"
+    )
+}
+
 /// Drop shadow + ambient occlusion of a rounded box (Evan Wallace's
 /// closed-form gaussian of a rounded rectangle — what SceneFX's box shadow
 /// approximates). Cut out under the caster so glass shows no shadow through
@@ -605,6 +624,118 @@ void main() {{
     }} else {{
         gl_FragColor = sample_tex(v_coords) * (1.0 - cut) * alpha;
     }}
+}}
+"
+    )
+}
+
+/// A stack's shadow picture (render/stack.rs): the smallest box with these corners, its shadow at
+/// up to eight heights, four to a page (a channel each), the second page under the first.
+fn shadow_patch_make_src() -> String {
+    format!(
+        "
+precision highp float;
+varying vec2 v_coords;
+uniform vec2 size;
+uniform float alpha;
+uniform vec4 caster;
+uniform float radius;
+uniform float side;
+uniform vec2 to_light;
+uniform vec4 look0;
+uniform vec4 look1;
+uniform vec4 look2;
+uniform vec4 look3;
+uniform vec4 look4;
+uniform vec4 look5;
+uniform vec4 look6;
+uniform vec4 look7;
+uniform vec4 ao0;
+uniform vec4 ao1;
+{SHADOW_FNS}
+float at(vec2 p, vec4 look, float ao) {{
+    return clamp(cast_on(p, caster.xy, caster.xy + caster.zw, radius, look, ao, to_light), 0.0, 1.0);
+}}
+void main() {{
+    vec2 p = v_coords * size;
+    if (p.y < side) {{
+        gl_FragColor = vec4(at(p, look0, ao0.x), at(p, look1, ao0.y), at(p, look2, ao0.z), at(p, look3, ao0.w));
+    }} else {{
+        p.y -= side;
+        gl_FragColor = vec4(at(p, look4, ao1.x), at(p, look5, ao1.y), at(p, look6, ao1.z), at(p, look7, ao1.w));
+    }}
+}}
+"
+    )
+}
+
+/// That picture stretched over a box of any size: its corners as they are, its middle row and
+/// column over all between them. Which height shows where: the highest receiver's under the pixel,
+/// else the desktop's.
+fn shadow_patch_src() -> String {
+    let mut recv = String::new();
+    let mut body = String::new();
+    // Lowest first, so the highest one under the pixel wins.
+    for k in (0..super::stack::MAX_STACK_RECEIVERS).rev() {
+        recv += &format!("uniform vec4 recv{k};\nuniform vec4 info{k}; // radius, rim band inside and outside its edge, height\n");
+        body += &format!(
+            "    if (nrecv > {k}.5) {{
+        a = mix(a, level(lo, hi, info{k}.w), inside(p, recv{k}, info{k}.x));
+        cut = max(cut, edge_band(p, recv{k}, info{k}.x, info{k}.y, info{k}.z));
+    }}\n"
+        );
+    }
+    format!(
+        "{TEX_HEADER}{SHADOW_FNS}
+uniform vec2 px;
+uniform vec4 caster;
+uniform float radius;
+uniform vec4 patch_px; // corner's reach inside, outside, a page's side, pages
+uniform vec2 line;     // a dark line round it: px, darkness
+uniform float nrecv;
+{recv}
+uniform float npeer;
+uniform vec4 peer0;
+uniform vec4 peer1;
+uniform vec4 peer2;
+uniform vec4 peer3;
+uniform vec4 peer4;
+uniform vec4 peer5;
+uniform vec4 peer6;
+uniform vec4 peer7;
+uniform vec4 peer_radius0;
+uniform vec4 peer_radius1;
+// Along one side: where the picture has it.
+float fold(float p, float from, float len) {{
+    float a = p - from;
+    float b = from + len - p;
+    return a < patch_px.x ? a + patch_px.y : (b < patch_px.x ? patch_px.z - b - patch_px.y : 0.5 * patch_px.z);
+}}
+float level(vec4 lo, vec4 hi, float k) {{
+    vec4 v = k < 3.5 ? lo : hi;
+    float c = k < 3.5 ? k : k - 4.0;
+    return c < 0.5 ? v.r : (c < 1.5 ? v.g : (c < 2.5 ? v.b : v.a));
+}}
+void main() {{
+    vec2 p = v_coords * px;
+    float side = patch_px.z;
+    vec2 q = clamp(vec2(fold(p.x, caster.x, caster.z), fold(p.y, caster.y, caster.w)), 0.5, side - 0.5);
+    vec4 lo = sample_tex(vec2(q.x, q.y) / vec2(side, side * patch_px.w));
+    vec4 hi = patch_px.w > 1.5 ? sample_tex(vec2(q.x, q.y + side) / vec2(side, side * patch_px.w)) : vec4(0.0);
+    float a = lo.r;
+    float cut = 0.0;
+{body}
+    a = max(a * (1.0 - cut), line.y * edge_band(p, caster, radius, 0.0, line.x));
+    float gone = inside(p, caster, radius);
+    if (npeer > 0.5) gone = max(gone, inside(p, peer0, peer_radius0.x));
+    if (npeer > 1.5) gone = max(gone, inside(p, peer1, peer_radius0.y));
+    if (npeer > 2.5) gone = max(gone, inside(p, peer2, peer_radius0.z));
+    if (npeer > 3.5) gone = max(gone, inside(p, peer3, peer_radius0.w));
+    if (npeer > 4.5) gone = max(gone, inside(p, peer4, peer_radius1.x));
+    if (npeer > 5.5) gone = max(gone, inside(p, peer5, peer_radius1.y));
+    if (npeer > 6.5) gone = max(gone, inside(p, peer6, peer_radius1.z));
+    if (npeer > 7.5) gone = max(gone, inside(p, peer7, peer_radius1.w));
+    gl_FragColor = vec4(0.0, 0.0, 0.0, a * (1.0 - gone) * alpha);
 }}
 "
     )
@@ -918,7 +1049,7 @@ uniform vec4 tone;
 uniform float noise;
 uniform vec2 edge;
 uniform vec4 lens;      // band px, bend px, curve, ring px
-uniform float lens_split; // > 0.5: chromatic RGB split on lens bend
+uniform float lens_split; // 0..1: chromatic RGB split on lens bend
 uniform vec4 light;     // specular, shininess, back light, -
 uniform vec4 rim_tint;  // rgb, strength
 uniform vec2 to_light;  // unit screen direction toward the light
@@ -994,9 +1125,9 @@ void main() {{
     vec4 color;
     if (e <= 0.0) {{
         color = vec4(0.0);
-    }} else if (lens_split > 0.5 && t > 0.0) {{
+    }} else if (lens_split > 0.0 && t > 0.0) {{
         // Wavelength-dependent refraction: blue bends more than red.
-        const float disp = 0.22;
+        float disp = 0.22 * lens_split;
         vec4 cr = sample_glass(v_coords - bend * (1.0 - disp), edge.x);
         vec4 cg = sample_glass(uv, edge.x);
         vec4 cb = sample_glass(v_coords - bend * (1.0 + disp), edge.x);
@@ -1340,9 +1471,13 @@ pub struct Shaders {
     pub clipped_solid: GlesPixelProgram,
     pub backdrop: GlesTexProgram,
     pub gauss: GlesTexProgram,
+    pub turned: GlesTexProgram,
     pub shadow: GlesPixelProgram,
     /// A baked shadow drawn with its peers cut out (shadow_cache).
     pub shadow_cut: GlesTexProgram,
+    /// A stack's shadow pictures (stack.rs): made, and drawn over a box.
+    pub shadow_patch_make: GlesPixelProgram,
+    pub shadow_patch: GlesTexProgram,
     /// An item's glass: the blur map with the lens and the rim.
     pub glass: GlesTexProgram,
     pub bloom: GlesTexProgram,
@@ -1544,6 +1679,10 @@ impl Shaders {
             gauss_src(),
             &[UniformName::new("dir", _2f), UniformName::new("sigma", _1f), UniformName::new("uv_max", _2f)],
         )?;
+        let turned = renderer.compile_custom_texture_shader(
+            turned_src(),
+            &[UniformName::new("screen", _2f), UniformName::new("box", _2f), UniformName::new("turn", _2f)],
+        )?;
         let shadow_cut = {
             let mut u = vec![UniformName::new("px", _2f), UniformName::new("two_level", _1f), UniformName::new("nrecv", _1f), UniformName::new("npeer", _1f)];
             for n in [
@@ -1553,6 +1692,30 @@ impl Shaders {
                 u.push(UniformName::new(n, _4f));
             }
             renderer.compile_custom_texture_shader(shadow_cut_src(), &u)?
+        };
+        let shadow_patch_make = {
+            let mut u = vec![UniformName::new("radius", _1f), UniformName::new("side", _1f), UniformName::new("to_light", _2f)];
+            for n in ["caster", "look0", "look1", "look2", "look3", "look4", "look5", "look6", "look7", "ao0", "ao1"] {
+                u.push(UniformName::new(n, _4f));
+            }
+            renderer.compile_custom_pixel_shader(shadow_patch_make_src(), &u)?
+        };
+        let shadow_patch = {
+            let mut u = vec![
+                UniformName::new("px", _2f),
+                UniformName::new("line", _2f),
+                UniformName::new("radius", _1f),
+                UniformName::new("nrecv", _1f),
+                UniformName::new("npeer", _1f),
+            ];
+            for n in ["caster", "patch_px", "peer0", "peer1", "peer2", "peer3", "peer4", "peer5", "peer6", "peer7", "peer_radius0", "peer_radius1"] {
+                u.push(UniformName::new(n, _4f));
+            }
+            for k in 0..super::stack::MAX_STACK_RECEIVERS {
+                u.push(UniformName::new(format!("recv{k}"), _4f));
+                u.push(UniformName::new(format!("info{k}"), _4f));
+            }
+            renderer.compile_custom_texture_shader(shadow_patch_src(), &u)?
         };
         let outline = renderer.compile_custom_pixel_shader(
             OUTLINE_SRC,
@@ -1601,8 +1764,11 @@ impl Shaders {
             clipped_solid: plain.clipped_solid,
             backdrop: plain.backdrop,
             gauss,
+            turned,
             shadow: plain.shadow,
             shadow_cut,
+            shadow_patch_make,
+            shadow_patch,
             glass: plain.glass,
             bloom: plain.bloom,
             rounded_rect: plain.rounded_rect,
@@ -1629,10 +1795,13 @@ mod tests {
             ("clipped_solid", pix(&super::clipped_solid_src(false))),
             ("backdrop", tex(super::backdrop_src(false))),
             ("gauss", tex(super::gauss_src())),
+            ("turned", tex(super::turned_src())),
             ("glass", tex(super::glass_src(false))),
             ("bloom", tex(super::bloom_src(false))),
             ("shadow", pix(&super::shadow_src(false))),
             ("shadow_cut", tex(super::shadow_cut_src())),
+            ("shadow_patch_make", pix(&super::shadow_patch_make_src())),
+            ("shadow_patch", tex(super::shadow_patch_src())),
             ("rounded_rect", pix(&super::rounded_rect_src(false))),
             ("clipped_shaped", tex(super::clipped_surface_src(true))),
             ("clipped_solid_shaped", pix(&super::clipped_solid_src(true))),

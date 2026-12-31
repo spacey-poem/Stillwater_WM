@@ -13,6 +13,7 @@
 #include "pointer-gestures-unstable-v1-client-protocol.h"
 #include "idle-inhibit-unstable-v1-client-protocol.h"
 #include "ext-background-effect-v1-client-protocol.h"
+#include "ui/kit/touch_areas.hpp"
 #include "xdg-foreign-unstable-v2-client-protocol.h"
 namespace files::wl {
 class Display {
@@ -43,6 +44,8 @@ public:
     void move(uint32_t serial);
     void resize(uint32_t serial, uint32_t edges);
     void maximize();
+    // Where a finger drags at once: after each ui.end().
+    void touch(const stillwater::ui::kit::Ui &ui) { if (touch_) touchAreas_.update(touch_, compositor, surface, ui.touchAreas()); }
     void fullscreenToggle();
     void inhibitIdle(bool on);
     void setTitle(const std::string &title);
@@ -62,6 +65,8 @@ private:
     zxdg_decoration_manager_v1 *decorations_ = nullptr;
     zxdg_toplevel_decoration_v1 *decoration_ = nullptr;
     ext_background_effect_manager_v1 *effects_ = nullptr;
+    stillwater_touch_v1 *touch_ = nullptr;
+    stillwater::ui::kit::TouchAreas touchAreas_;
     ext_background_effect_surface_v1 *effect_ = nullptr;
     zwp_idle_inhibit_manager_v1 *idleInhibitManager_ = nullptr;
     zwp_idle_inhibitor_v1 *idleInhibitor_ = nullptr;

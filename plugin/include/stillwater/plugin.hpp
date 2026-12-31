@@ -381,6 +381,11 @@ public:
     void itemFrame(ms_handle surface, float top, float topLeft, float topRight, float bottomRight, float bottomLeft) const {
         if (canItemFrame()) h_->item_frame(h_->ctx, surface, top, topLeft, topRight, bottomRight, bottomLeft);
     }
+    // Where an item is drawn, frame by frame, for the program on `conn` (see plugin.h).
+    bool canPlaceShare() const { return has(offsetof(ms_host, place_share)); }
+    void placeShare(ms_handle conn, uint32_t slot, ms_handle item, const ms_frect *part = nullptr) const {
+        if (canPlaceShare()) h_->place_share(h_->ctx, conn, slot, item, part);
+    }
     void lightParams(const ms_light_params &p) const {
         if (has(offsetof(ms_host, light_params))) h_->light_params(h_->ctx, &p);
     }
@@ -665,11 +670,41 @@ public:
         w = ww; h = hh;
         return true;
     }
-    // hold: the window keeps the pointer focus after it (one gesture of several scrolls; end it with end).
-    bool windowScroll(uint64_t win, double x, double y, double dx, double dy, bool end, bool hold = false) const {
-        return has(offsetof(ms_host, window_scroll)) &&
-               h_->window_scroll(h_->ctx, win, x, y, dx, dy, (end ? MS_SCROLL_END : 0) | (hold ? MS_SCROLL_HOLD : 0)) != 0;
+    // With its pop-ups on it. `at`: the picture's top left in the window's logical px, its size in px. An older core: without them.
+    bool canReadOpen() const { return has(offsetof(ms_host, window_read_open)); }
+    bool windowReadOpen(uint64_t win, std::vector<uint8_t> &px, ms_rect &at, double scale = 0) const {
+        at = {};
+        if (!canReadOpen()) return windowRead(win, px, at.w, at.h, scale);
+        for (int i = 0; i < 2; ++i) {
+            if (h_->window_read_open(h_->ctx, win, scale, px.data(), px.size(), &at)) return true;
+            if (at.w <= 0 || at.h <= 0) return false;
+            px.resize(size_t(at.w) * size_t(at.h) * 4);
+        }
+        return false;
     }
+    // hold: the window keeps the pointer focus after it (one gesture of several scrolls; end it with end).
+    bool windowScroll(uint64_t win, double x, double y, double dx, double dy, bool end, bool hold = false, bool apart = false) const {
+        return has(offsetof(ms_host, window_scroll)) &&
+               h_->window_scroll(h_->ctx, win, x, y, dx, dy, (end ? MS_SCROLL_END : 0) | (hold ? MS_SCROLL_HOLD : 0) | (apart && canApart() ? MS_SCROLL_APART : 0)) != 0;
+    }
+    // A browser's page without the browser around it (plugin.h window_page_only); Window::pageOnly() once it is so.
+    bool canPageOnly() const { return has(offsetof(ms_host, window_page_only)); }
+    void pageOnly(uint64_t win, bool on) const { if (canPageOnly()) h_->window_page_only(h_->ctx, win, on ? 1 : 0); }
+    // Input for one window only (plugin.h window_input). Look at the window for what it did.
+    bool canWindowInput() const { return has(offsetof(ms_host, window_input)); }
+    void windowInput(uint64_t win, uint32_t kind, double x = 0, double y = 0, uint32_t keysym = 0, uint32_t mods = 0, bool apart = false, bool popups = false) const {
+        const ms_window_input ev{kind, keysym, mods, (apart && canApart() ? uint32_t(MS_WINDOW_INPUT_APART) : 0u) | (popups && canReadOpen() ? uint32_t(MS_WINDOW_INPUT_POPUPS) : 0u), x, y};
+        if (canWindowInput()) h_->window_input(h_->ctx, win, &ev);
+    }
+    // Whether that can be while the person is in another window (`apart`), and whether they hold a button, a drag or a pop-up now.
+    bool canApart() const { return canWindowInput() && now() && now()->input & MS_INPUT_APART; }
+    // What pressed last, if no key came after it: a finger or a pen, the mouse.
+    bool lastTouched() const { return now() && now()->input & MS_INPUT_TOUCHED; }
+    bool lastClicked() const { return now() && now()->input & MS_INPUT_CLICKED; }
+    bool pointerHeld() const { return now() && now()->input & MS_INPUT_POINTER_HELD; }
+    bool touchOnly() const { return now() && now()->input & MS_INPUT_TOUCH_ONLY; }
+    // What the client with the pointer wants the cursor to be (ms_cursor_kind).
+    uint32_t cursorKind() const { return canWindowInput() && now() ? now()->cursor : 0u; }
     uint32_t processPid(ms_handle proc) const { return has(offsetof(ms_host, process_pid)) ? h_->process_pid(h_->ctx, proc) : 0; }
     bool processSignal(ms_handle proc, int sig) const {
         return has(offsetof(ms_host, process_signal)) && h_->process_signal(h_->ctx, proc, sig) != 0;
@@ -769,6 +804,34 @@ public:
     // A node's own edge bloom (strength 0-3, reach 1-16 px) springing there on `curve`; strength < 0: the global look.
     void nodeBloom(ms_handle node, float strength, float reachPx, uint32_t curve = MS_CURVE_DEFAULT) const {
         if (has(offsetof(ms_host, node_bloom))) h_->node_bloom(h_->ctx, node, strength, reachPx, curve);
+    }
+    // A node's own glass (plugin.h ms_glass_look; null: the session's). On an older core: the session's always.
+    void nodeGlass(ms_handle node, const ms_glass_look *look) const {
+        if (has(offsetof(ms_host, node_glass))) h_->node_glass(h_->ctx, node, look);
+    }
+    // A keyboard on the screen (plugin.h screen_inset, node_fingers; nothing on an older core).
+    bool canInset() const { return has(offsetof(ms_host, node_fingers)); }
+    void screenInset(int32_t top, int32_t right, int32_t bottom, int32_t left) const {
+        if (canInset()) h_->screen_inset(h_->ctx, top, right, bottom, left);
+    }
+    void nodeFingers(ms_handle node, bool on) const {
+        if (canInset()) h_->node_fingers(h_->ctx, node, on);
+    }
+    // Whether a window is a game (plugin.h window_game).
+    void windowGame(uint64_t win, bool on) const {
+        if (has(offsetof(ms_host, window_game))) h_->window_game(h_->ctx, win, on);
+    }
+    // An X11 window that knows its place on the screen; where one that floats goes (plugin.h).
+    void windowPopupsAt(uint64_t win, bool on, int x, int y) const {
+        if (has(offsetof(ms_host, window_popups_at))) h_->window_popups_at(h_->ctx, win, on, x, y);
+    }
+    bool canPlaceX11() const { return has(offsetof(ms_host, window_float_at)); }
+    void windowFloatAt(uint64_t win, int x, int y) const {
+        if (canPlaceX11()) h_->window_float_at(h_->ctx, win, x, y);
+    }
+    // The edges a finger can draw something out of (plugin.h touch_edges): bits 1 << MS_SIDE_*.
+    void touchEdges(uint32_t sides) const {
+        if (has(offsetof(ms_host, touch_edges))) h_->touch_edges(h_->ctx, sides);
     }
     bool canBloom() const { return has(offsetof(ms_host, node_bloom)); }
     // Stretches of a node's edge another surface or the screen carries on from (ms_host.
@@ -992,6 +1055,7 @@ struct Window {
     bool mapped() const { return flags & MS_WIN_MAPPED; }
     bool keysInhibit() const { return flags & MS_WIN_KEYS_INHIBIT; }      // holds the keyboard (shortcuts inhibit)
     bool captureHidden() const { return flags & MS_WIN_CAPTURE_HIDDEN; }  // left out of screen captures
+    bool pageOnly() const { return flags & MS_WIN_PAGE_ONLY; }  // it draws itself as if full screen (window_page_only)
     bool pointerLocked() const { return flags & MS_WIN_POINTER_LOCKED; }  // its pointer is locked (mouse look)
 };
 
@@ -1129,6 +1193,13 @@ public:
     // Ours is on screen now, or somebody else's (ms_module.desk_shown; only where several people can be signed in).
     // Starts with "on screen"; what is the machine's (its lights, its monitors) is not ours while away.
     virtual void onDeskShown(bool /*on*/) {}
+    // A finger on a node with nodeFingers() (an ms_finger_phase), and what the keys of the layout type (ms_module.keymap).
+    virtual void onFinger(ms_handle /*node*/, uint32_t /*id*/, uint32_t /*phase*/, double /*x*/, double /*y*/) {}
+    virtual void onKeymap(std::string_view /*faces*/) {}
+    // Folded as a tablet or not, and whether there is a touchscreen (ms_posture flags; ms_module.posture).
+    virtual void onPosture(uint32_t /*flags*/) {}
+    // An app's text field has the keyboard, or was pressed (ms_field flags; ms_module.text_field).
+    virtual void onTextField(uint32_t /*flags*/) {}
     // What became of a windowPing() (see it).
     virtual void onWindowPinged(uint64_t /*window*/, int64_t /*waited*/) {}
     // An outputCapture() answered: cap (nullptr: it failed). Its fd is the
@@ -1144,6 +1215,8 @@ public:
     // A window asks to be activated with a good token (`kind`: MS_ACTIVATION_INPUT or
     // MS_ACTIVATION_LAUNCH): true for the core to bring it up and focus it.
     // A window asked for full screen on another monitor than its own (0: the main one): moved there, or not.
+    // A finger came down on a node of ours, where the pointer is: true if it drags what is there at once.
+    virtual bool onTouch() { return false; }
     virtual bool onFullscreenMonitor(uint64_t /*window*/, uint32_t /*output*/) { return false; }
     virtual bool onWindowActivation(uint64_t /*window*/, uint32_t /*kind*/, std::string_view /*token*/) { return true; }
     // A client set the clipboard selection (`appId` is "" for layer surfaces / data-control).
@@ -1272,6 +1345,7 @@ inline void fill(ms_module *m, Plugin *p) {
             case MS_ASK_CLOSING: return p->onClosing(a->window, a->node);
             case MS_ASK_ACTIVATION: return p->onWindowActivation(a->window, a->arg, sv(a->token));
             case MS_ASK_AXIS: return p->onAxis(a->dx, a->dy, a->v120_x, a->v120_y, a->source);
+            case MS_ASK_TOUCH: return p->onTouch();
             case MS_ASK_MONITOR: return p->onFullscreenMonitor(a->window, a->arg);
             default: return false;
             }
@@ -1428,6 +1502,22 @@ inline void fill(ms_module *m, Plugin *p) {
         Plugin *p = self(s);
         guard(p, "desk_shown", [&] { p->onDeskShown(on != 0); });
     };
+    m->finger = [](void *s, ms_handle node, uint32_t id, uint32_t phase, double x, double y) {
+        Plugin *p = self(s);
+        guard(p, "finger", [&] { p->onFinger(node, id, phase, x, y); });
+    };
+    m->keymap = [](void *s, ms_str faces) {
+        Plugin *p = self(s);
+        guard(p, "keymap", [&] { p->onKeymap(sv(faces)); });
+    };
+    m->posture = [](void *s, uint32_t flags) {
+        Plugin *p = self(s);
+        guard(p, "posture", [&] { p->onPosture(flags); });
+    };
+    m->text_field = [](void *s, uint32_t flags) {
+        Plugin *p = self(s);
+        guard(p, "text_field", [&] { p->onTextField(flags); });
+    };
     m->window_pinged = [](void *s, uint64_t window, int64_t waited) {
         Plugin *p = self(s);
         guard(p, "window_pinged", [&] { p->onWindowPinged(window, waited); });
@@ -1517,6 +1607,7 @@ int init(const ms_host *host, const void *stash, size_t len, ms_module *out) {
         else if (!hostHas(offsetof(ms_host, command_answer))) room = offsetof(ms_module, command_ask);
         else if (!hostHas(offsetof(ms_host, node_share))) room = offsetof(ms_module, canvas_shown);
         else if (!hostHas(offsetof(ms_host, desk_add))) room = offsetof(ms_module, desk_shown);
+        else if (!hostHas(offsetof(ms_host, node_fingers))) room = offsetof(ms_module, finger);
         m.size = uint32_t(room);
         std::memcpy(out, &m, room);
         return 0;

@@ -43,6 +43,7 @@
 #include "ui/kit/paint.hpp"
 #include "ui/kit/terminal.hpp"
 #include "ui/kit/text_area.hpp"
+#include "ui/kit/touch_hand.hpp"
 #include "ui/kit/ui.hpp"
 
 #include <algorithm>
@@ -109,6 +110,7 @@ private:
 
     void paint();
     void titlebar();
+    void filterPopout();
     void sidebar();
     void folderView();
     void settingsView();
@@ -126,6 +128,13 @@ private:
         return wl_.width <= threshold;
     }
     bool panelAutoHidden() const { return wl_.width < 720; }
+    bool inMainFolderView() const {
+        return !settingsOpen_ && !page_.open && !mediaViewer_.isOpen() &&
+               !openWithDialogOpen_ && !errDialogOpen_ && !nameDlg_.open &&
+               !conflictDlg_.open && !confirm_.open && !extractDlg_.open &&
+               !pwDlg_.open && (registry_.empty() || !registry_.hasOverlay()) &&
+               !contextMenuOpen_;
+    }
     float folderPanelW() const {
         if (panelDragging_) return panelW_;
         const bool panelEffectiveOpen = panelOpen_ && !panelAutoHidden();
@@ -134,7 +143,10 @@ private:
 
     void focus(int f);
     kit::LineEdit &editFor(int f);
+    void onMotion(double x, double y, bool fromPointer);
     void onButton(uint32_t b, bool down, uint32_t serial);
+    kit::TouchHand::Grab touchGrabAt(double x, double y) const;
+    void applyTouch(const kit::TouchHand::Out &actions);
     void key(uint32_t sym, uint32_t mods, const std::string &utf8);
     void scroll(double dx, double dy, int v120x, int v120y, uint32_t source, bool stop);
     void cursor();
@@ -163,6 +175,8 @@ private:
     wl::Display wl_;
     wl::Egl egl_;
     wl::Input input_;
+    kit::TouchHand touchHand_;
+    bool touchDragging_ = false;
     wl::Dnd dnd_;
     stillwater::ui::Theme theme_;
     kit::Ui ui_;
@@ -270,6 +284,12 @@ private:
     bool editingPath_ = false;
     kit::LineEdit pathEdit_;
     kit::LineEdit filterEdit_;
+    bool filterCompact_ = false;
+    bool filterPopoutOpen_ = false;
+    float filterBtnX_ = 0.f;
+    float filterBtnW_ = 36.f;
+    float filterPopBoxX_ = 0.f, filterPopBoxY_ = 0.f, filterPopBoxW_ = 0.f, filterPopBoxH_ = 0.f;
+    bool filterPopBoxValid_ = false;
     int focus_ = 0; // 0: none, 1: filter, 2: path, 3: comment, 4: name dialog, 5: password, 6: picker's name
 
     // Comment state (for details pane)
@@ -296,7 +316,12 @@ private:
     bool viewerSnapTaken_ = false;
     bool warmed_ = false;   // the throwaway frame that compiles the viewer's draw shaders
     int warmFrames_ = 0;
-    sk_sp<SkPicture> navOld_;   // the last frame before navigating: replayed as the old view
+    sk_sp<SkPicture> navOld_;   // the last frame before navigating: rasterized once into navOldSnap_
+    sk_sp<SkImage> navOldSnap_; // offscreen FBO snapshot of navOld_ (cropped to viewport, with mipmaps)
+    SkRect folderViewRect_ = SkRect::MakeEmpty(); // last painted folder viewport (layout coords)
+    SkRect navOldView_ = SkRect::MakeEmpty();     // folder viewport when navOld_ was captured
+    bool navOldCropped_ = false;                  // true when navOldSnap_ holds only navOldView_
+    float navOldW_ = 0.f, navOldH_ = 0.f;
     int navHold_ = 0;           // frames to hold at t=0 so slow first paints don't eat the animation
     std::unordered_map<std::string, kit::Box> tileRects_, tileRectsPrev_;  // item tiles (layout coords): this / last frame
     float navAnimStep();
@@ -1301,7 +1326,7 @@ private:
     void openWithDialog();
 
     bool dirty_ = true, debug_ = false;
-    uint64_t lastPaint_ = 0, lastClick_ = 0, lastAddrClick_ = 0, nextTheme_ = 0;
+    uint64_t lastPaint_ = 0, lastClick_ = 0, lastAddrClick_ = 0, lastFilterClick_ = 0, lastViewerBarClick_ = 0, nextTheme_ = 0;
     int64_t themeStamp_ = 0;
     int caretFd_ = -1;
     double px_ = 0, py_ = 0;

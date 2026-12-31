@@ -71,7 +71,14 @@ void Interface::comebackSave(std::ostream &o) const {
         Comeback::Was s;
         s.id = id, s.pid = w.pid, s.start = p.start, s.scopes = p.scopes, s.minimized = w.minimized(), s.floating = w.floating(), s.app = w.appId, s.title = w.title;
         if (const auto r = restorePoints_.find(id); w.minimized() && r != restorePoints_.end()) s.ws = r->second.ws, s.fixed = r->second.fixed;
+        else if (const auto m = maximizeOrigins_.find(id); m != maximizeOrigins_.end() && (m->second.fixed || !m->second.gone))
+            s.ws = m->second.ws ? m->second.ws : w.workspace, s.fixed = m->second.fixed;  // where it goes back to: maximized again, it moves by itself
         else s.ws = w.workspace, s.fixed = fixedOf(w.workspace);
+        if (s.fixed == kAgentFixed) {  // no agent there after that: where it was, else a place of its own
+            const auto p = agentFrom_.find(id);
+            s.fixed = p != agentFrom_.end() ? p->second.fixed : 0;
+            if (p != agentFrom_.end() && !p->second.gone) s.ws = p->second.ws;
+        }
         if (const OutputInfo *out = w.output ? world.extraOutput(w.output) : nullptr) s.output = out->name;
         Comeback::save(o, s);
     }
@@ -88,7 +95,7 @@ bool Interface::comebackLine(const std::string &kind, std::istream &in) {
     if (comeback_.line(kind, in)) return true;
     // Settings and looks, what the person picked for this session, and the components, whose processes went on.
     static constexpr std::string_view keep[] = {"ui-dark", "status", "splash", "hitbox-off", "glass", "look", "rules-applied", "rule",
-                                                "lens", "capture-apps", "capture-app", "component"};
+                                                "lens", "capture-apps", "capture-app", "component", "osk"};
     return std::find(std::begin(keep), std::end(keep), kind) == std::end(keep);
 }
 
@@ -115,6 +122,7 @@ void Interface::comebackWindow(uint32_t what, const Window &w) {
             if (f->second.w > 0 && f->second.h > 0) pipRects_[w.id] = f->second;
         }
         if (const auto t = comeback_.onTop.find(was->id); t != comeback_.onTop.end()) onTopSeen_[w.id] = t->second;
+        if (const auto r = comeback_.frees.find(was->id); r != comeback_.frees.end()) freeRects_[w.id] = r->second;
         comebackDue_.insert(w.id);
         // Its name came only after the window: it was given a place like any other's.
         if (const uint32_t ws = tiledWorkspaceOf(w.id); what != MS_ADDED && ws != kNoWorkspace && tiles(w)) {
@@ -163,6 +171,7 @@ bool Interface::comebackPlace(const Window &w) {
         if (at == kNoWorkspace) {
             at = after + 1;
             if (!insertWorkspace(at)) return false;
+            tiles_[at].setFloats(freeMode() && comeback_.floating.count(was->ws));
             comebackWs_[was->ws] = workspaceUid(at);
         }
     }

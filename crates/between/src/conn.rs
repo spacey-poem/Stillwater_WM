@@ -181,6 +181,7 @@ fn keep(iface: &str, name: &str) -> Keep {
             | "zxdg_toplevel_decoration_v1"
             | "ext_background_effect_surface_v1"
             | "org_kde_kwin_appmenu"
+            | "stillwater_touch_surface_v1"
             | "wp_content_type_v1"
             | "wp_tearing_control_v1"
             | "wp_alpha_modifier_surface_v1",
@@ -202,7 +203,7 @@ fn of(iface: &str) -> Of {
     match iface {
         "wl_surface" => Of::Surface(Box::default()),
         "wl_buffer" => Of::Buffer { busy: false, quiet: false },
-        "wl_pointer" | "wl_keyboard" | "wl_touch" | "wl_data_device" | "zwp_pointer_gesture_swipe_v1" | "zwp_pointer_gesture_pinch_v1" | "zwp_pointer_gesture_hold_v1" => {
+        "wl_pointer" | "wl_keyboard" | "wl_touch" | "wl_data_device" | "zwp_pointer_gesture_swipe_v1" | "zwp_pointer_gesture_pinch_v1" | "zwp_pointer_gesture_hold_v1" | "zwp_tablet_tool_v2" => {
             Of::Focus { on: 0, down: Vec::new() }
         }
         "zwp_text_input_v3" => Of::Text { on: 0, total: 0, base: 0 },
@@ -835,6 +836,9 @@ impl Conn {
             "xdg_activation_token_v1" => {
                 self.tell_named(key, "done", &[Arg::Block(Some(Rc::from(&b"\0"[..])))]);
             }
+            "zwp_tablet_tool_v2" | "zwp_tablet_v2" | "zwp_tablet_pad_v2" => {
+                self.tell_named(key, "removed", &[]);
+            }
             "zxdg_imported_v2" => {
                 self.tell_named(key, "destroyed", &[]);
             }
@@ -1007,6 +1011,8 @@ impl Conn {
                 ("wl_touch", "down") => down.push(word(&args[3])),
                 ("wl_touch", "up") => down.retain(|b| *b != word(&args[2])),
                 ("wl_touch", "cancel") => down.clear(),
+                ("zwp_tablet_tool_v2", "proximity_in") => *on = at(2),
+                ("zwp_tablet_tool_v2", "proximity_out") => *on = 0,
                 (_, "begin") => *on = at(2),
                 (_, "end") => *on = 0,
                 _ => {}

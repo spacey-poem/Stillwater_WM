@@ -13,7 +13,7 @@
 # build/tools/app-host/stillwater-app and the package (packages/scratchpad/build.sh).
 set -euo pipefail
 root="$(cd "$(dirname "$0")/../.." && pwd)"
-plugin="${1:-$root/build/ext/plugin/stillwater/libstillwater-interface.so}"
+plugin="${1:-$root/build/plugin/stillwater/libstillwater-interface.so}"
 app="$root/build/tools/app-host/stillwater-app"
 for f in "$plugin" "$app"; do
     [ ! -f "$f" ] || grep -q STILLWATER_PREINSTALLED_PLUGINS "$f" ||

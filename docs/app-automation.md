@@ -4,6 +4,8 @@ Goal: an AI agent that can work any app from a text description of it, without f
 A picture is the last resort, never the normal way.
 
 Status, 2026-12-22: the app menu is built. **Now: phase 0, making it good.** Nothing after it is started.
+2026-12-28: beside it, a first agent for one window that shares nothing but its picture: docs/web-agent.md (Chrome, by OCR). Its broker,
+card and acts by name are meant for the later phases too; there the tree from AT-SPI would come first and OCR fill the gaps.
 
 ## Decided
 

@@ -175,13 +175,19 @@ impl PopupManager {
 
     /// Returns the popups and their relative positions for a given toplevel surface, if any.
     pub fn popups_for_surface(surface: &WlSurface) -> impl Iterator<Item = (PopupKind, Point<i32, Logical>)> {
-        with_states(surface, |states| {
-            states
+        // MyShell: from where its pop-ups are placed (set_popup_origin).
+        let (popups, origin) = with_states(surface, |states| {
+            let popups = states
                 .data_map
                 .get::<PopupTree>()
                 .map(|x| x.iter_popups())
                 .into_iter()
-                .flatten()
+                .flatten();
+            (popups, origin_of(states))
+        });
+        popups.map(move |(p, at)| {
+            let from = if matches!(p, PopupKind::Xdg(_)) { origin } else { Point::default() };
+            (p, at + from)
         })
     }
 
@@ -233,6 +239,27 @@ pub fn find_popup_root_surface(popup: &PopupKind) -> Result<WlSurface, DeadResou
         .ok_or(DeadResource)?;
     }
     Ok(parent)
+}
+
+/// MyShell: where a surface's xdg pop-ups count their place from, relative to its geometry.
+#[derive(Default)]
+struct PopupOrigin(Mutex<Point<i32, Logical>>);
+
+fn origin_of(states: &crate::wayland::compositor::SurfaceData) -> Point<i32, Logical> {
+    states.data_map.get::<PopupOrigin>().map(|o| *o.0.lock().unwrap()).unwrap_or_default()
+}
+
+/// MyShell: this surface's xdg pop-ups are placed from `origin` (relative to its geometry), not from its corner. For a
+/// client that takes its window to be somewhere it isn't, as xwayland-satellite does.
+pub fn set_popup_origin(surface: &WlSurface, origin: Point<i32, Logical>) {
+    with_states(surface, |states| {
+        *states.data_map.get_or_insert_threadsafe(PopupOrigin::default).0.lock().unwrap() = origin;
+    });
+}
+
+/// MyShell: see [`set_popup_origin`].
+pub fn popup_origin(surface: &WlSurface) -> Point<i32, Logical> {
+    with_states(surface, origin_of)
 }
 
 /// Computes this popup's location relative to its toplevel wl_surface's geometry.

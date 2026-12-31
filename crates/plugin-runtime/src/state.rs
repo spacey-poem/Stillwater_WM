@@ -46,6 +46,8 @@ pub struct ImageRep {
 pub struct State {
     pub table: ResourceTable,
     pub limits: StoreLimits,
+    /// Inside a spatial engine's `start`: the only time it may ask for ears.
+    pub starting: bool,
     pub host: ffi::swr_host,
     pub ctx: *mut c_void,
     pub perms: u32,
@@ -55,8 +57,6 @@ pub struct State {
     /// What the package lists to download and the person fetched (ime-assets' "downloads/...").
     pub downloads_dir: Option<PathBuf>,
     pub storage_quota: u64,
-    /// A lock screen: the parts and actions of its own need no permission (the host knows which).
-    pub lock: bool,
 }
 
 // The store lives on the host's thread; the raw ctx pointer is only ever used there.
@@ -75,6 +75,7 @@ impl State {
     ) -> State {
         State {
             table: ResourceTable::new(),
+            starting: false,
             limits: StoreLimitsBuilder::new()
                 .memory_size(memory_bytes)
                 .instances(64)
@@ -89,7 +90,6 @@ impl State {
             assets_dir,
             downloads_dir: None,
             storage_quota,
-            lock: false,
         }
     }
 
@@ -318,9 +318,6 @@ impl host::Host for State {
     }
 
     fn open_url(&mut self, url: String) -> Result<(), String> {
-        if self.lock {
-            return Err("a lock screen opens nothing".into());
-        }
         if !url_allowed(&url) {
             return Err("only http and https URLs can be opened".into());
         }
@@ -692,9 +689,6 @@ impl settings::Host for State {
     }
 
     fn set(&mut self, key: String, v: Value) -> Result<(), String> {
-        if self.lock {
-            return Err("a lock screen keeps nothing".into()); // it may know what was typed
-        }
         let Some(f) = self.host.settings_set else {
             return Err("not supported here".into());
         };
@@ -1792,6 +1786,24 @@ impl ime_assets::Host for State {
         let p = self.ime_asset(&path)?;
         let meta = std::fs::metadata(p).map_err(|e| e.to_string())?;
         Ok(meta.len())
+    }
+}
+
+// ---- ears (spatial engine) ----------------------------------------------------------------------------
+
+impl crate::bindings::spatial_types::Host for State {}
+
+impl crate::bindings::ears::Host for State {
+    fn at(&mut self, azimuth: f32, elevation: f32) -> Option<crate::bindings::ears::Response> {
+        let f = self.host.ears.filter(|_| self.starting && azimuth.is_finite() && elevation.is_finite())?;
+        let mut out = swr_out::Bytes(None);
+        if unsafe { f(self.ctx, azimuth, elevation, &mut out) } != 1 {
+            return None;
+        }
+        let swr_out::Bytes(Some(b)) = out else { return None };
+        let v: Vec<f32> = b.chunks_exact(4).map(|c| f32::from_ne_bytes(c.try_into().unwrap())).collect();
+        let (left, right) = v.split_at(v.len() / 2);
+        Some(crate::bindings::ears::Response { left: left.to_vec(), right: right.to_vec() })
     }
 }
 
@@ -3017,6 +3029,39 @@ impl controls::Host for State {
         let k = Ctl { op: ffi::CONTROL_DROP_TEXT, canvas: self.canvas(&c), id: &id, r: Some(r), ..Default::default() };
         self.ctl(k, 0.0) > 0.0
     }
+    fn region(&mut self, c: Resource<CanvasRep>, id: String, r: Rect, spec: controls::RegionSpec) {
+        let k = Ctl {
+            op: ffi::CONTROL_REGION,
+            canvas: self.canvas(&c),
+            id: &id,
+            r: Some(r),
+            title: &spec.name,
+            subtitle: &spec.description,
+            flags: spec.kind as u32
+                | (u32::from(spec.selected) << 8)
+                | (u32::from(!spec.enabled) << 9)
+                | (u32::from(spec.opens_menu) << 10)
+                | (u32::from(spec.has_menu) << 11),
+            ..Default::default()
+        };
+        self.ctl(k, 0.0);
+    }
+    fn begin_group(&mut self, c: Resource<CanvasRep>, id: String, kind: controls::GroupKind, name: String) {
+        let k = Ctl { op: ffi::CONTROL_GROUP, canvas: self.canvas(&c), id: &id, title: &name, flags: kind as u32, ..Default::default() };
+        self.ctl(k, 0.0);
+    }
+    fn end_group(&mut self, c: Resource<CanvasRep>) {
+        let k = Ctl { op: ffi::CONTROL_GROUP_END, canvas: self.canvas(&c), ..Default::default() };
+        self.ctl(k, 0.0);
+    }
+    fn name_control(&mut self, c: Resource<CanvasRep>, id: String, name: String, says: String) {
+        let k = Ctl { op: ffi::CONTROL_NAME, canvas: self.canvas(&c), id: &id, title: &name, subtitle: &says, ..Default::default() };
+        self.ctl(k, 0.0);
+    }
+    fn text_input(&mut self, c: Resource<CanvasRep>, r: Rect, secret: bool) {
+        let k = Ctl { op: ffi::CONTROL_TEXT_INPUT, canvas: self.canvas(&c), r: Some(r), flags: u32::from(secret), ..Default::default() };
+        self.ctl(k, 0.0);
+    }
     fn media_tile_height(&mut self, c: Resource<CanvasRep>, width: f32, aspect: f32) -> f32 {
         let k = Ctl {
             op: ffi::CONTROL_TILE_HEIGHT,
@@ -3299,7 +3344,7 @@ impl feeds::Host for State {
     }
 }
 
-// ---- system (shell, lock) ----------------------------------------------------------------------------
+// ---- system (shell) ----------------------------------------------------------------------------
 
 impl State {
     /// One system op: what the host returned and the bytes it wrote; None when it isn't there or refused.
@@ -3321,7 +3366,7 @@ impl system::Host for State {
     fn read(&mut self, part: String) -> Vec<system::Item> {
         // Which of them this part needs is the host's to say.
         let any = [ffi::PERM_SYSTEM_READ, ffi::PERM_MEDIA_READ, ffi::PERM_CALENDAR_READ, ffi::PERM_APPS_READ, ffi::PERM_APPS_CONTROL, ffi::PERM_NOTES_READ];
-        if !(self.lock || any.iter().any(|p| self.can(*p))) || part.len() > 32 {
+        if !any.iter().any(|p| self.can(*p)) || part.len() > 32 {
             return Vec::new();
         }
         let Some((_, b)) = self.system_op(ffi::SYSTEM_READ, part.as_bytes()) else { return Vec::new() };
@@ -3343,7 +3388,7 @@ impl system::Host for State {
         self.table.push(ImageRep { cookie, width, height }).ok()
     }
     fn act(&mut self, action: String, target: String, value: f64) -> bool {
-        if !(self.lock || self.can(ffi::PERM_SYSTEM_CONTROL) || self.can(ffi::PERM_APPS_CONTROL)) || action.len() > 32 || target.len() > 64 || !value.is_finite() {
+        if !(self.can(ffi::PERM_SYSTEM_CONTROL) || self.can(ffi::PERM_APPS_CONTROL)) || action.len() > 32 || target.len() > 64 || !value.is_finite() {
             return false;
         }
         let mut b = value.to_ne_bytes().to_vec();
@@ -3549,6 +3594,17 @@ impl bar_layout::Host for State {
 
 // ---- window-motion (shell): bar-layout's ops -----------------------------------------------------
 
+fn look_bytes(which: u32, look: Option<window_motion::GlassLook>, tint: f32) -> Vec<u8> {
+    let mut b = Vec::with_capacity(44);
+    b.extend_from_slice(&which.to_ne_bytes());
+    b.extend_from_slice(&u32::from(look.is_some()).to_ne_bytes());
+    let v = look.map_or([0.0; 8], |l| [l.band, l.bend, l.curve, l.split, l.light, l.blur, l.brightness, l.saturation]);
+    for f in v.into_iter().chain([tint]) {
+        b.extend_from_slice(&f.to_ne_bytes());
+    }
+    b
+}
+
 impl window_motion::Host for State {
     fn flying(&mut self, bar: Resource<SurfaceRep>) -> Option<window_motion::Flight> {
         let b = self.bar_layout_op(&bar, ffi::BAR_LAYOUT_FLIGHT, &[])?;
@@ -3604,6 +3660,12 @@ impl window_motion::Host for State {
             b.extend_from_slice(&p.y.to_ne_bytes());
         }
         self.bar_layout_op(&bar, ffi::BAR_LAYOUT_FLIGHT_GLASS, &b);
+    }
+    fn popout_look(&mut self, bar: Resource<SurfaceRep>, look: Option<window_motion::GlassLook>, tint: f32) {
+        self.bar_layout_op(&bar, ffi::BAR_LAYOUT_LOOK, &look_bytes(0, look, tint));
+    }
+    fn flight_look(&mut self, bar: Resource<SurfaceRep>, look: window_motion::GlassLook) {
+        self.bar_layout_op(&bar, ffi::BAR_LAYOUT_LOOK, &look_bytes(1, Some(look), 1.0));
     }
     fn draw_icon(&mut self, bar: Resource<SurfaceRep>, c: Resource<CanvasRep>, r: Rect, alpha: f32) {
         let mut b = Vec::with_capacity(28);

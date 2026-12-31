@@ -185,6 +185,69 @@ int main(void) {
     flush();
     expect("(a)|", "race: type-over answered late");
 
+    // Double quotes (symmetric opener/closer).
+    start("", 0);
+    type("\"");
+    expect("\"|\"", "quote gets its closer in front of the cursor");
+    type("hello");
+    expect("\"hello|\"", "typing goes between quotes");
+    type("\"");
+    expect("\"hello\"|", "typing closing quote steps over it");
+
+    start("", 0);
+    type("\"\b");
+    expect("|", "backspace on an empty quote pair takes both");
+
+    start("", 0);
+    type("\"x\b\b");
+    expect("|", "quote pair emptied again, then opener erased, takes both");
+
+    start("", 0);
+    type("\"x<\b");
+    expect("|x\"", "erasing opening quote with content after it leaves closer");
+
+    start("", 0);
+    type("(\"");
+    expect("(\"|\")", "quote nested inside brackets");
+    type("\")");
+    expect("(\"\")|", "quote and bracket typed over in order");
+
+    start("say ", 4);
+    type("\"");
+    expect("say \"|\"", "quote after space auto-closes");
+
+    start("say word", 8);
+    type("\"");
+    expect("say word\"|", "no auto-close right after a word");
+
+    start("5", 1);
+    type("\"");
+    expect("5\"|", "no auto-close right after a digit (inches)");
+
+    start("x = \\", 5);
+    type("\"");
+    expect("x = \\\"|", "no auto-close after backslash (escaped quote)");
+
+    start("\"\"", 2);
+    type("\"");
+    expect("\"\"\"|", "no auto-close after consecutive quotes");
+
+    start("say word", 4);
+    type("\"");
+    expect("say \"|word", "no quote closer right before a word");
+
+    start("key=", 4);
+    type("\"");
+    expect("key=\"|\"", "quote after '=' auto-closes");
+
+    start("", 0);
+    g_deferring = true;
+    type("\"hi");
+    flush();
+    expect("\"hi|\"", "race: quote content typed before closer lands");
+    type("\"");
+    expect("\"hi\"|", "race: closing quote still typed over once settled");
+
     printf("%d failed\n", g_failed);
     return g_failed;
 }

@@ -62,7 +62,7 @@ void Interface::sessionStop() {
 
 void Interface::sessionShow() {
     if (!overlay_) return;
-    if (!se_.content) se_.content = std::make_unique<ui::SessionEndContent>(host, [this](const std::string &a) { sessionAction(a); });
+    if (!se_.content) se_.content = std::make_unique<ui::SessionEndContent>(host, *gpu_, [this](const std::string &a) { sessionAction(a); });
     ui::SessionView v;
     v.phase = se_.phase;
     v.action = se_.action;

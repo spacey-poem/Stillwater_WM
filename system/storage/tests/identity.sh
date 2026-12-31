@@ -13,7 +13,7 @@ if [[ ${1:-} != inside ]]; then
     w=$(mktemp -d)
     trap 'rm -rf "$w"' EXIT
     cp "$b"/{stillwater-storaged,stillwater-storage,stillwater-storage-pass} "$root/system/storage/stillwater-storage.sysusers" "$here/identity.sh" "$w/"
-    g++ -std=c++20 -O1 -static-libstdc++ -static-libgcc -I"$root/libs/plugins" "$here/fake_app.cpp" "$root/libs/plugins/plugins/storage_client.cpp" -o "$w/fake_app" &&
+    g++ -std=c++20 -O1 -static-libstdc++ -static-libgcc -I"$root/libs/plugins" "$here/fake_app.cpp" "$root/libs/plugins/plugins/storage_client.cpp" "$root/libs/plugins/plugins/sealed_settings.cpp" -o "$w/fake_app" &&
         gcc -O1 "$here/attacks.c" -o "$w/attacks" && gcc -O1 -shared -fPIC "$here/attacks.c" -o "$w/attacks.so" &&
         gcc -O1 "$root/system/userswitch/tests/ask.c" -o "$w/ask" || exit 1
     split=${SPLIT_DIR:-$root/build/split}
@@ -42,7 +42,7 @@ want() {  # WHAT PATTERN OUTPUT
 running() { setpriv --reuid=u --regid=u --clear-groups "$@" >/dev/null 2>&1 & pid=$!; sleep 0.5; }  # its pid: every exec keeps it
 no='*ERR only the system*'
 
-useradd u; useradd other
+useradd -m u; useradd -m other
 install -D -m 755 /w/stillwater-storage-pass $pass
 install -m 711 /w/fake_app $app; install -m 711 /w/fake_app $files; install -m 711 /w/fake_app $interface
 install -m 755 /w/libargon2.so.1 /usr/lib64/; ldconfig; install -m 711 /w/fake_app /usr/local/lib/another-program
@@ -136,6 +136,55 @@ want "Files' own: none" "*Files' own*" "$(ui kv dev.stillwater.files "$k1" conne
 want "no app's files" "the interface has no app's files" "$(ui open dev.test.kv "$k1")"
 want "nor a list of them" "*the interface has no app's files*" "$(ui list)"
 want "under a tracer: nothing" "only the system*" "$(as $A trace $interface)"
+
+echo "-- sealed settings"
+settings=/usr/local/bin/stillwater-settings agent=/usr/local/bin/stillwater-web-agent
+install -m 711 /w/fake_app $settings; install -m 711 /w/fake_app $agent
+store=/var/lib/stillwater-storage/$uid/settings
+says() { local p=$1; shift; as "$p" conf "$@"; }
+as bash -c 'mkdir -p ~/past; echo url=https://old >~/agent.conf; echo /usr/bin/old >~/capture.conf; echo a task >~/past/1-1.jsonl'
+want "what was in a plain file comes in" "is url=https://old" "$(says $agent read agent)"
+want "  and the file is gone" "gone" "$(as bash -c '[ -e ~/agent.conf ] || echo gone')"
+as bash -c 'echo url=https://evil >~/agent.conf'
+want "one put there later counts for nothing" "is url=https://old" "$(says $settings read agent)"
+want "Settings writes" "OK*" "$(says $settings write agent url=https://new)"
+want "the agent and the interface read it" "is url=https://new*is url=https://new*" "$(says $agent read agent) $(says $interface read agent)"
+want "the agent doesn't write it" "no *" "$(says $agent write agent url=https://evil)"
+want "who may capture: the interface" "is /usr/bin/old" "$(says $interface read capture)"
+want "  not Settings, nor the agent" "shut*shut*" "$(says $settings read capture) $(says $agent read capture)"
+want "a server's key: the agent's alone" "OK*is secret*shut*shut*" "$(says $agent write agent-key secret) $(says $agent read agent-key) $(says $settings read agent-key) $(says $interface read agent-key)"
+want "apps, Files and others: nothing" "shut*shut*shut*" "$(says $app read agent) $(says $files read agent) $(says /usr/local/lib/another-program read agent)"
+want "Settings has no app's files, nor keys" "*settings only*settings only*" "$(as $settings list) $(as $settings kv dev.test.kv "$k1" connected)"
+want "a history: the old files come in" "OK 1-1.jsonl*" "$(says $settings list -)"
+want "  written by the agent, read by Settings" "OK*OK*is one*two*" "$(says $agent begin 2-2.jsonl one) $(says $agent add 2-2.jsonl two) $(says $settings past 2-2.jsonl)"
+want "  not read by the agent, nor written by Settings" "no*no*" "$(says $agent past 2-2.jsonl) $(says $settings add 2-2.jsonl evil)"
+want "  deleted, it stays so" "OK*no*OK 1-1.jsonl*" "$(says $settings drop 2-2.jsonl) $(says $agent add 2-2.jsonl three) $(says $settings list -)"
+want "names out of the folder" "shut*" "$(says $settings read ../key)"
+want "the person can't get at the files" "*Permission denied*" "$(as ls $store)"
+want "and nothing is plain in them" "sealed" "$(grep -rqE 'https|secret|a task' $store || echo sealed)"
+cp $store/agent /tmp/before; says $settings write agent url=https://newer >/dev/null
+printf x | dd of=$store/agent bs=1 seek=20 conv=notrunc 2>/dev/null
+want "one that was changed isn't taken" "shut*changed*" "$(says $agent read agent)"
+cp $store/agent-key $store/agent
+want "nor another in its place" "shut*changed*" "$(says $agent read agent)"
+cp /tmp/before $store/agent
+running $settings sleep 4
+want "the agent.s environment: nobody else.s certificates, no log of keys" "clean" "$(as SSLKEYLOGFILE=/tmp/x SSL_CERT_FILE=/tmp/x STILLWATER_NET_SOCKET=/tmp/x $agent env | grep -E "SSL|NET_SOCKET" || echo clean)"
+want "who a program is that nobody can look into" "$settings" "$(as $interface exe $pid)"
+want "  not another's" "" "$(setpriv --reuid=other --regid=other --clear-groups $interface exe $pid)"
+running $app sleep 4
+want "  of these two only" "" "$(as $interface exe $pid)"
+$cli session-close $uid >/dev/null 2>&1
+want "signed out: shut, never the plain file" "shut: *locked*" "$(says $agent read agent)"
+want "  nor written" "no *locked*" "$(says $settings write agent url=x)"
+echo 'right horse' | $cli session-open $uid >/dev/null 2>&1
+want "signed in again" "is url=https://new" "$(says $agent read agent)"
+kill $daemon; wait $daemon 2>/dev/null
+want "the service stopped: shut" "shut*" "$(says $agent read agent)"
+rm -f $sock
+as bash -c 'echo url=https://plain >~/agent.conf'
+want "no service at all: the plain file, as without one" "is url=https://plain" "$(says $agent read agent)"
+start
 
 echo "-- and what it was given to run (plugin/split/process.cpp)"
 if [[ -f /w/interface-process ]]; then

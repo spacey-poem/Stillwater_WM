@@ -66,7 +66,7 @@ void Interface::uiServiceStop() {
 }
 
 void Interface::onFdReady(ms_handle watch, uint32_t) {
-    if (brightnessFdReady(watch)) return;
+    if (houseFdReady(watch) || kbdHwFdReady(watch) || brightnessFdReady(watch) || rotationFdReady(watch) || xFdReady(watch)) return;
     if (agentFdReady(watch)) return;
     if (skiaGpuFdReady(watch)) return;
     if (scrollCapFdReady(watch) || captureFdReady(watch)) return;
@@ -152,7 +152,7 @@ void Interface::uiServiceStart() {}
 void Interface::uiUserBusFollow() {}
 void Interface::uiServiceStop() {}
 void Interface::onFdReady(ms_handle watch, uint32_t) {
-    if (brightnessFdReady(watch)) return;
+    if (houseFdReady(watch) || kbdHwFdReady(watch) || brightnessFdReady(watch) || rotationFdReady(watch) || xFdReady(watch)) return;
     if (agentFdReady(watch)) return;
     if (skiaGpuFdReady(watch)) return;
     if (scrollCapFdReady(watch) || captureFdReady(watch)) return;

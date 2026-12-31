@@ -118,10 +118,15 @@ void Interface::skiaBarRemake(bool broken) {
     skiaBarSync();
 }
 
-// Every 2 s (skiaThemePoll_): a bar that is there and draws nothing is made again.
-void Interface::skiaBarLook() {
+// Nothing keeps the bar from being seen now.
+bool Interface::skiaBarMayDraw() const {
     const bool covered = std::any_of(world.windows.begin(), world.windows.end(), [](const auto &w) { return w.second.mapped() && w.second.fullscreen() && !w.second.minimized(); });
-    if (!skiaBar_.dead(!covered && deskShown_ && !host.sessionLocked() && world.output.rect.w > 0)) return;
+    return !covered && deskShown_ && !host.sessionLocked() && world.output.rect.w > 0;
+}
+
+// Every second until it is seen (skiaBarTick): a bar that is there and draws nothing is made again.
+void Interface::skiaBarLook() {
+    if (!skiaBar_.dead(skiaBarMayDraw(), host.timeMs())) return;
     if (!skiaBar_.again()) return;
     host.log(1, ("the bar (" + barStyleId() + ") has drawn nothing: made again, try " + std::to_string(skiaBar_.tries())).c_str());
     skiaBarRemake();

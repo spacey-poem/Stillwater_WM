@@ -166,6 +166,15 @@ done
 # programs it starts) already in place. Then the manifests, which say what is installed.
 [[ -n ${want[$relay]:-} ]] && put "$relay"
 [[ -n ${want[$plugin]:-} ]] && put "$plugin"
+# D-Bus-activated helpers stay resident with a (deleted) binary after upgrade unless stopped.
+if [[ -z $root ]]; then
+    for cf in "${changed_files[@]}"; do
+        if [[ $cf == "$prefix/bin/stillwater-remote-desktop" ]]; then
+            pkill -x stillwater-remote-desktop 2>/dev/null || true
+            break
+        fi
+    done
+fi
 install -d "$mdir"
 for m in "$tmdir"/*; do
     cmp -s "$m" "$mdir/$(basename "$m")" || install -m 644 "$m" "$mdir/$(basename "$m")"

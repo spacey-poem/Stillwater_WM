@@ -271,8 +271,8 @@ bool sendWmCommand(const std::string &cmd, std::string *replyOut = nullptr) {
     if (fd < 0) return false;
 
     struct timeval tv{};
-    tv.tv_sec = 0;
-    tv.tv_usec = 250000;
+    tv.tv_sec = 1;
+    tv.tv_usec = 0;
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
     setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
 
@@ -357,11 +357,19 @@ std::vector<MonitorInfo> parseMonitorsJson(const std::string &jsonText) {
             m.saturationSupported = ss->b;
         }
         if (item.get("saturation_pct")) m.saturationPct = std::clamp(static_cast<int>(item.num("saturation_pct", 100)), 0, 200);
+        m.vrrSupport = item.str("vrr_support", "no");
+        m.vrr = item.str("vrr", "off");
+        if (const auto *on = item.get("vrr_on"); on && on->kind == stillwater::json::Value::Bool) m.vrrOn = on->b;
+        if (const auto *no = item.get("vrr_refused"); no && no->kind == stillwater::json::Value::Bool) m.vrrRefused = no->b;
+        if (const auto *can = item.get("tearing_support"); can && can->kind == stillwater::json::Value::Bool) m.tearingSupport = can->b;
+        m.tearing = item.str("tearing", "asked");
+        if (const auto *on = item.get("tearing_on"); on && on->kind == stillwater::json::Value::Bool) m.tearingOn = on->b;
         m.x = static_cast<int>(item.num("x"));
         m.y = static_cast<int>(item.num("y"));
         m.logicalWidth = static_cast<int>(item.num("logical_width"));
         m.logicalHeight = static_cast<int>(item.num("logical_height"));
         if (const auto *pr = item.get("primary"); pr && pr->kind == stillwater::json::Value::Bool) m.primary = pr->b;
+        if (const auto *vr = item.get("is_virtual"); vr && vr->kind == stillwater::json::Value::Bool) m.isVirtual = vr->b;
         m.maxWindows = static_cast<int>(item.num("max_windows"));
         if (const auto *modesVal = item.get("modes"); modesVal && modesVal->isArray()) {
             for (const auto &mv : modesVal->a) {
@@ -474,6 +482,16 @@ bool sendWmMonitorPosition(const std::string &name, int x, int y) {
     return sendMonitorLine(msg.str());
 }
 
+bool sendWmMonitorVrr(const std::string &name, const std::string &mode) {
+    if (name.empty()) return false;
+    return sendMonitorLine("SET_MONITOR_VRR " + name + ' ' + mode + "\n");
+}
+
+bool sendWmMonitorTearing(const std::string &name, const std::string &mode) {
+    if (name.empty()) return false;
+    return sendMonitorLine("SET_MONITOR_TEARING " + name + ' ' + mode + "\n");
+}
+
 bool sendWmMonitorPrimary(const std::string &name) {
     if (name.empty()) return false;
     return sendMonitorLine("SET_MONITOR_PRIMARY " + name + "\n");
@@ -489,6 +507,53 @@ bool sendWmMonitorMaxWindows(const std::string &name, int maxWindows) {
 bool sendWmMonitorWorkspace(const std::string &name, int workspace) {
     if (name.empty()) return false;
     return sendMonitorLine("SET_WORKSPACE_MONITOR " + name + " " + std::to_string(std::clamp(workspace, 0, 10)) + "\n");
+}
+
+static bool sendMonitorLineWithError(const std::string &line, std::string *errorOut) {
+    std::string resp;
+    if (!sendWmCommand(line, &resp)) {
+        if (errorOut) *errorOut = "Could not reach the compositor.";
+        return false;
+    }
+    const std::string errPrefix = "EVENT:MONITOR_ERROR ";
+    if (const size_t pos = resp.find(errPrefix); pos != std::string::npos) {
+        if (errorOut) {
+            const size_t from = pos + errPrefix.size();
+            const size_t end = resp.find('\n', from);
+            const std::string payload = resp.substr(from, end == std::string::npos ? std::string::npos : end - from);
+            const stillwater::json::Value v = stillwater::json::parse(payload);
+            const std::string msg = v.isObject() ? v.str("message") : std::string();
+            *errorOut = msg.empty() ? payload : msg;
+        }
+        return false;
+    }
+    if (resp.find("EVENT:MONITORS ") == std::string::npos) {
+        if (errorOut) *errorOut = "The compositor did not update the monitor list.";
+        return false;
+    }
+    return true;
+}
+
+bool sendWmCreateVirtualOutput(int width, int height, int refreshMhz, float scale, const std::string &name,
+                               std::string *errorOut) {
+    if (width <= 0 || height <= 0) {
+        if (errorOut) *errorOut = "Invalid resolution.";
+        return false;
+    }
+    std::ostringstream msg;
+    msg << "CREATE_VIRTUAL_OUTPUT " << width << ' ' << height << ' ' << std::max(0, refreshMhz);
+    if (scale > 0.f || !name.empty()) msg << ' ' << (scale > 0.f ? scale : 0.f);
+    if (!name.empty()) msg << ' ' << name;
+    msg << '\n';
+    return sendMonitorLineWithError(msg.str(), errorOut);
+}
+
+bool sendWmRemoveVirtualOutput(const std::string &name, std::string *errorOut) {
+    if (name.empty()) {
+        if (errorOut) *errorOut = "No virtual screen specified.";
+        return false;
+    }
+    return sendMonitorLineWithError("REMOVE_VIRTUAL_OUTPUT " + name + "\n", errorOut);
 }
 
 std::vector<MonitorBrightnessInfo> parseBrightnessJson(const std::string &jsonText) {
@@ -539,5 +604,27 @@ int fetchWmAdaptiveBrightness() {
 bool sendWmAdaptiveBrightness(bool on) {
     return sendWmCommand(std::string("SET_ADAPTIVE_BRIGHTNESS enabled ") + (on ? "1" : "0") + "\n");
 }
+
+RotationInfo parseRotation(const std::string &jsonText) {
+    RotationInfo r;
+    const auto v = stillwater::json::parse(jsonText);
+    if (!v.isObject()) return r;
+    const auto yes = [&](const char *k) { const auto *b = v.get(k); return b && b->kind == stillwater::json::Value::Bool && b->b; };
+    r.sensor = v.str("sensor"), r.panel = v.str("panel");
+    r.axes = int(v.num("axes", 0)), r.side = std::clamp(int(v.num("side", -1)), -1, 3);
+    r.folds = yes("folds"), r.touch = yes("touch"), r.turns = yes("turns"), r.locked = yes("locked");
+    return r;
+}
+
+RotationInfo fetchWmRotation() {
+    std::string resp;
+    const std::string prefix = "EVENT:ROTATION ";
+    if (!sendWmCommand("GET_ROTATION\n", &resp)) return {};
+    const size_t pos = resp.find(prefix);
+    if (pos == std::string::npos) return {};
+    return parseRotation(resp.substr(pos + prefix.size(), resp.find('\n', pos) - pos - prefix.size()));
+}
+
+bool sendWmRotationUpright() { return sendWmCommand("ROTATION_UPRIGHT\n"); }
 
 }  // namespace settings

@@ -1,0 +1,47 @@
+{
+  "format": 1,
+  "name": "Frost",
+  "description": "After GNOME's Adwaita, in glass: quiet neutral buttons with a lit edge, colour only for what matters.",
+  "motion": { "soft": { "curve": [0.25, 0.46, 0.45, 0.94], "time": 200 } },
+  "states": { "hover": 0.07, "press": 0.16 },
+  "hover": { "effect": "fade", "curve": "soft" },
+  "press": { "scale": 0.98 },
+  "select": { "effect": "fade", "curve": "soft" },
+  "corners": { "button": 10, "icon-button": "full", "chip": 10, "segmented": "full", "tools": "full" },
+  "button": {
+    "filled": { "ground": "primary", "ink": "on-primary", "hover": 0.1, "edge": { "light": { "color": "#ffffff", "alpha": 0.35 }, "dark": { "color": "#ffffff", "alpha": 0.45 } } },
+    "tonal": { "ground": { "color": "on-surface", "alpha": 0.1 }, "ink": "on-surface", "edge": { "light": { "color": "#ffffff", "alpha": 0.65 }, "dark": { "color": "#ffffff", "alpha": 0.16 } } },
+    "outlined": { "ground": { "color": "on-surface", "alpha": 0.04 }, "ink": "on-surface", "line": { "color": "on-surface", "alpha": 0.14 } },
+    "text": { "ink": "on-surface" },
+    "elevated": {
+      "ground": { "light": { "color": "#ffffff", "alpha": 0.9 }, "dark": { "color": "#ffffff", "alpha": 0.14 } }, "ink": "on-surface",
+      "line": { "light": { "color": "on-surface", "alpha": 0.09 }, "dark": "none" }, "edge": { "color": "#ffffff", "alpha": 0.18 }
+    }
+  },
+  "icon-button": {
+    "standard": { "ink": "on-surface", "on": { "ground": { "color": "on-surface", "alpha": 0.14 }, "ink": "on-surface" } },
+    "filled": { "off": { "ground": { "color": "on-surface", "alpha": 0.1 }, "ink": "on-surface" } },
+    "tonal": {
+      "ground": { "color": "on-surface", "alpha": 0.16 }, "ink": "on-surface", "edge": { "light": { "color": "#ffffff", "alpha": 0.65 }, "dark": { "color": "#ffffff", "alpha": 0.16 } },
+      "off": { "ground": { "color": "on-surface", "alpha": 0.07 }, "ink": "on-surface" }
+    },
+    "outlined": { "ink": "on-surface", "line": { "color": "on-surface", "alpha": 0.14 } }
+  },
+  "chip": {
+    "off": { "ground": { "color": "on-surface", "alpha": 0.07 }, "ink": "on-surface", "glyph": "on-surface", "wash": "on-surface", "line": "none" },
+    "on": { "ground": { "color": "primary", "alpha": 0.24 }, "ink": "on-surface" }
+  },
+  "switch": {
+    "off": { "ground": { "light": { "color": "on-surface", "alpha": 0.5 }, "dark": { "color": "on-surface", "alpha": 0.16 } }, "ink": { "light": "#ffffff", "dark": { "color": "on-surface", "alpha": 0.85 } }, "line": "none", "hover": 0.04, "press": 0.08 },
+    "on": { "ground": "primary", "ink": "on-primary", "line": "none", "hover": 0.06, "press": 0.12, "edge": { "light": { "color": "#ffffff", "alpha": 0.35 }, "dark": { "color": "#ffffff", "alpha": 0.45 } } },
+    "handle": 20
+  },
+  "row": { "chosen": { "ground": { "color": "on-surface", "alpha": 0.1 }, "ink": "on-surface", "edge": { "light": { "color": "#ffffff", "alpha": 0.5 }, "dark": { "color": "#ffffff", "alpha": 0.1 } } } },
+  "segmented": {
+    "row": { "ground": { "color": "on-surface", "alpha": 0.07 }, "ink": "on-surface" },
+    "chosen": {
+      "ground": { "light": "#ffffff", "dark": { "color": "#ffffff", "alpha": 0.2 } }, "ink": "on-surface",
+      "line": { "light": { "color": "on-surface", "alpha": 0.09 }, "dark": "none" }, "edge": { "color": "#ffffff", "alpha": 0.16 }
+    }
+  }
+}

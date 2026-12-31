@@ -111,7 +111,7 @@ bool parseDesktop(const std::string &path, AppEntry &out) {
     if (!in) return false;
     const std::string prefix = "[Desktop Action ";
     bool inEntry = false, isApp = false, noDisplay = false, hidden = false, terminal = false, game = false, gameStore = false, shells = false;
-    std::string action, name, generic, comment, exec, icon, onlyShowIn, notShowIn;
+    std::string action, name, generic, comment, exec, icon, onlyShowIn, notShowIn, categories;
     std::vector<std::string> order;
     std::map<std::string, AppAction> actions;
     std::map<std::string, std::string> actionExec;
@@ -147,6 +147,7 @@ bool parseDesktop(const std::string &path, AppEntry &out) {
         else if (key == "Hidden") hidden = truth(value);
         else if (key == "Terminal") terminal = truth(value);
         else if (key == "Categories") {
+            categories = ";" + value + ";";
             game = (";" + value + ";").find(";Game;") != std::string::npos;
             gameStore = (";" + value + ";").find(";PackageManager;") != std::string::npos;
             shells = (";" + value + ";").find(";TerminalEmulator;") != std::string::npos || (";" + value + ";").find(";IDE;") != std::string::npos;
@@ -172,6 +173,7 @@ bool parseDesktop(const std::string &path, AppEntry &out) {
     out.game = game;
     out.gameStore = gameStore;
     out.shells = shells || terminal;
+    out.categories = categories;
     for (const std::string &a : order) {
         auto it = actions.find(a);
         if (it != actions.end() && !it->second.name.empty() && !actionExec[a].empty()) {
@@ -419,6 +421,15 @@ void Apps::setRunning(const std::set<std::string> &appIds) {
 }
 
 uint64_t Apps::version() const { return version_.load() + iface::sessionAppsVersion(); }
+
+std::vector<std::string> Apps::folders() const {
+    std::vector<std::string> out;
+    for (const std::string &d : searchDirs()) {
+        const std::string share = d.substr(0, d.rfind('/'));
+        out.insert(out.end(), {d, share + "/icons/hicolor/scalable/apps", share + "/pixmaps"});
+    }
+    return out;
+}
 
 int64_t Apps::stamp() const {
     int64_t s = mtimeOf(settingsPath());

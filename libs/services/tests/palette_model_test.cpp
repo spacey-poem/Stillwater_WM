@@ -118,6 +118,44 @@ void testMatcher() {
     CHECK((at == std::vector<int>{0, 2, 14}));
 }
 
+// "agent", an app, then a sentence (glue/web_agent_glue.cpp).
+void testAsks() {
+    stillwater::svc::PaletteModel m;
+    m.clock = [] { return int64_t(1'000'000'000'000); };
+    feedSample(m);
+    m.addGroup("AI Agent", "agent", true);
+    m.addWord("agnt", "AI Agent");
+    m.feed(provider("plugin.agent", "AI Agent", {{"chrome", "Google Chrome", "", "", ""}, {"text", "Text Editor", "", "", ""}}, {},
+                    {{"chrome", {{"ask:chrome", "What should it do?", "", "", "query:run"}}}, {"text", {{"ask:text", "What should it do?", "", "", "query:run"}}}}));
+    m.feed("meta a=AppLauncher AppLauncher,,apps");  // the shell's tables: ours stay
+    CHECK_EQ(m.scopeFor("agnt"), std::string("AI Agent"));
+    CHECK_EQ(m.scopeFor("Agent"), std::string("AI Agent"));
+    CHECK(!m.keepsRecents("plugin.agent"));
+    m.search("text editor");
+    CHECK(texts(m).empty());  // only by its word
+    stillwater::svc::PaletteController c(m);
+    c.opened();
+    std::string typed;
+    const auto type = [&](const std::string &s) {
+        for (char ch : s) typed = c.text() + ch, c.edited(typed);
+    };
+    type("agent ");
+    CHECK((texts(m) == std::vector<std::string>{"Google Chrome", "Text Editor"}));
+    type("chrome ");
+    CHECK(m.levelAsks());
+    CHECK((texts(m) == std::vector<std::string>{"What should it do?"}));
+    c.takeActions();
+    c.enter();
+    CHECK(c.takeActions().empty());  // nothing said yet
+    type("Play the latest: a  b");
+    CHECK((texts(m) == std::vector<std::string>{"Play the latest: a  b"}));
+    c.enter();
+    bool ran = false;
+    for (const auto &a : c.takeActions())
+        if (a.kind == stillwater::svc::PaletteAction::Activate) ran = a.a == "plugin.agent" && a.b == "ask:chrome" && a.c == "query:run:Play the latest: a  b";
+    CHECK(ran);
+}
+
 void testSearch() {
     stillwater::svc::PaletteModel m;
     m.clock = [] { return int64_t(1'000'000'000'000); };
@@ -152,7 +190,7 @@ void testSearch() {
     // Recent: empty box, within two days.
     m.feed("recent provider_1,code," + std::to_string(int64_t(1'000'000'000'000) - 1000));
     m.search("");
-    CHECK((texts(m) == std::vector<std::string>{"Visual Studio Code"}));
+    CHECK((texts(m) == std::vector<std::string>{"Visual Studio Code", "Menus of Firefox"}));
     CHECK_EQ(*m.rows()[0].group, std::string("Recent"));
 
     // This App searches its tree: "this paste" finds Edit › Paste.
@@ -162,6 +200,76 @@ void testSearch() {
     // Grouping: the best provider first.
     m.search("e");
     CHECK(!m.rows().empty());
+}
+
+// With no prefix: apps, windows and the front app's menus, one row for the rest, and the rest itself when they have nothing.
+void testEveryday() {
+    using namespace stillwater::svc;
+    PaletteModel m;
+    m.clock = [] { return int64_t(1'000'000'000'000); };
+    feedSample(m);
+    m.feed(provider("plugin.running", "Running Apps",
+                    {{"switch_3", "Harbour notes", "Text Editor", "", "switch:3"}, {"switch_2", "Tide tables", "Firefox · minimized", "", "switch:2"}, {"switch_1", "Dark room", "Firefox", "", "switch:1"}}));
+    m.setFront("switch_1");
+    m.search("");
+    CHECK((texts(m) == std::vector<std::string>{"Harbour notes", "Tide tables", "Menus of Firefox"}));  // not the one in front
+    CHECK_EQ(*m.row(0)->group, std::string("Open windows"));
+    CHECK(m.availableGroups().empty());
+    m.feed("recent plugin.running,switch_2," + std::to_string(int64_t(1'000'000'000'000) - 1000));
+    CHECK((texts(m) == std::vector<std::string>{"Tide tables", "Harbour notes", "Menus of Firefox"}));  // once
+
+    m.search("fire");  // the app, and its windows by whose they are
+    CHECK((texts(m) == std::vector<std::string>{"Firefox", "Tide tables", "Dark room"}));
+    m.search("paste");
+    CHECK((texts(m) == std::vector<std::string>{"Paste"}));
+    CHECK_EQ(m.row(0)->e->desc, std::string("Edit · Ctrl+V"));
+    m.search("aste");
+    CHECK(m.rows().empty() || m.row(0)->e->text != "Paste");
+
+    m.search("dark");
+    CHECK((texts(m) == std::vector<std::string>{"Dark room", "1 more in Settings"}));
+    m.search("dim");  // nothing everyday: Settings by itself
+    CHECK(!m.rows().empty() && m.row(0)->e->text == "Screen dim" && m.row(int(m.rows().size()) - 1)->e->id != "more");
+
+    PaletteController c(m);
+    c.opened();
+    c.edited("dark");
+    CHECK_EQ(c.chips().size(), size_t(1));
+    c.down();
+    c.takeActions();
+    c.enter();
+    CHECK(c.takeActions().empty());
+    CHECK((texts(m) == std::vector<std::string>{"Dark room", "Dark mode"}) || (texts(m) == std::vector<std::string>{"Dark mode", "Dark room"}));
+    CHECK(m.row(c.current()) && m.row(c.current())->e->text == "Dark mode");
+    CHECK_EQ(c.text(), std::string("dark"));
+    c.edited("");
+    c.edited("dark");
+    CHECK_EQ(m.rows().back().e->id, std::string("more"));  // the next search is a small one again
+
+    // A word that is a list's and an app's: the app, and the way to the list; Space still goes into it.
+    m.feed(provider("provider_9", "AppLauncher", {{"set", "Settings", "Preferences", "", "set.desktop"}, {"clocks", "Clocks", "", "", "c"}, {"lo", "LibreOffice Writer", "", "", "w"}, {"gp", "GParted", "", "", "g"}}));
+    m.search("settings");
+    CHECK((texts(m) == std::vector<std::string>{"Settings", "All of Settings"}));
+    m.search("stng");
+    CHECK((texts(m) == std::vector<std::string>{"Dark mode", "Screen dim"}));
+    c.edited("");
+    c.edited("settings");
+    c.edited("settings ");
+    CHECK_EQ(m.scope(), std::string("Settings"));
+    c.escape();
+
+    // A word starts at a capital too, never in the middle.
+    m.feed(provider("plugin.session", "Session", {{"lock", "Lock the screen", "", "", "lock"}}));
+    m.search("office");
+    CHECK_EQ(m.row(0)->e->text, std::string("LibreOffice Writer"));
+    m.search("parted");
+    CHECK_EQ(m.row(0)->e->text, std::string("GParted"));
+    m.search("lock");
+    CHECK_EQ(m.row(0)->e->text, std::string("Lock the screen"));
+    m.search("file");  // nobody lists files: no empty list for it
+    for (const auto &r : m.rows()) CHECK(*r.group != "Unified Files");
+    m.search("copy");
+    CHECK(!m.rows().empty() && m.row(0)->e->text == "Copy");
 }
 
 void testTree() {
@@ -390,8 +498,10 @@ void testKeys() {
     CHECK_EQ(m.row(0)->e->id, std::string("inc"));
     m.search("alt+left");
     CHECK_EQ(m.row(0)->e->id, std::string("back"));
-    // Its names stay behind the prefix, and so do bare modifiers.
+    // Its names are found by their words; bare modifiers stay behind the prefix.
     m.search("private");
+    CHECK(m.rows().size() == 1 && m.row(0)->e->desc == "File · Ctrl+Shift+N");
+    m.search("rivat");
     CHECK(m.rows().empty());
     m.search("ctrl");
     for (const PaletteRow &r : m.rows()) CHECK(*r.group != "This App");
@@ -439,6 +549,8 @@ int main() {
     testMatcher();
     testStash();
     testSearch();
+    testEveryday();
+    testAsks();
     testTree();
     testController();
     testCalculator();

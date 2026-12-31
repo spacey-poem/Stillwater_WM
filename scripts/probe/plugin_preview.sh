@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Packages' icons and square pictures (manifest `icon`, `preview`: docs/plugins.md "Icon and preview") in Settings,
-# headless: the Plugins list, one plugin's page, the bar styles, the lock screens; then square corners in the dark, and
+# headless: the Plugins list, one plugin's page, the bar styles; then square corners in the dark, and
 # round ones. A bad picture is left out shape by shape and said so. Pictures in /tmp/msc-preview-<part>/. The parts run side by side.
 #   scripts/probe/plugin_preview.sh [PLUGIN.so]        ONLY="light square round": which parts
 set -euo pipefail
@@ -11,7 +11,7 @@ settings="$root/build/tools/settings/stillwater-settings"
 seed="$(mktemp -d)"; trap 'rm -rf "$seed"' EXIT
 # The packages with this checkout's manifests (so unsigned): built ones, which their folder must have the parts of.
 mkdir -p "$seed/pkgs"
-for src in packages/{maclike,tidebar,music,scratchpad} sdk/examples/{bar-starter,sealed-bar,layout-bar,weathervane,wasm-hello} packages/backlit; do
+for src in packages/{maclike,tidebar,music,scratchpad} sdk/examples/{bar-starter,sealed-bar,layout-bar,weathervane,wasm-hello}; do
     m="$root/$src/manifest.json"; id=$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["id"])' "$m")
     [ -d "$root/build/plugin-pkg/$id" ] || { echo "(no build/plugin-pkg/$id: left out)"; continue; }
     cp -r "$root/build/plugin-pkg/$id" "$seed/pkgs/"; rm -f "$seed/pkgs/$id/SIGNATURE"; cp "$m" "$seed/pkgs/$id/"
@@ -38,7 +38,7 @@ q pkg enable dev.example.maclike; q pkg enable dev.example.tideline; sleep 2
 page plugins list
 page plugins/dev.example.maclike page
 page "desktop#pluginbars" bars
-[ $part != light ] || { page plugins/dev.example.tidebar tidebar; page plugins/dev.stillwater.music music; page plugins/dev.example.crooked crooked; page "lock#locklook" lock; }
+[ $part != light ] || { page plugins/dev.example.tidebar tidebar; page plugins/dev.stillwater.music music; page plugins/dev.example.crooked crooked; }
 echo finished; "\$MSC_BIN" msg quit >/dev/null
 EOF
     MYSHELL_CORE_HEADLESS=1280x1000 MYSHELL_CORE_HEADLESS_SHOTS=$run/shots "$root/scripts/headless-shell.sh" -t 80 -s true -p "$plugin" -n "preview-run-$part" -C "$seed/config-$part" -- "bash $seed/run-$part.sh >$run/answers.txt 2>&1" >"$run/run.log" 2>&1 || true

@@ -98,6 +98,8 @@ public:
         return i_.host.processSpawn(svc::launcher::programCommand(bin && *bin ? bin : "stillwater-app", {"--service", packageId}), "plugin-app " + packageId);
     }
     void appServiceSignal(ms_handle process, int sig) override { i_.host.processSignal(process, sig); }
+    std::string barStyleWanted() const override { return i_.pendingBarStyle_.empty() ? i_.settings_.barStyle : i_.pendingBarStyle_; }
+    bool ownProcess() const override { return i_.host.apart(); }
     void precompileApps() override {
         if (::access("/run/stillwater-wasm.sock", F_OK) != 0) return;
         const char *bin = std::getenv("STILLWATER_APP_BIN");
@@ -118,11 +120,15 @@ public:
             at = i_.extShortcutKey(key);
             if (!i_.skiaBar_->targetRect(at, r)) return false;
         }
-        out.origin = r;
-        out.hasOrigin = true;
-        out.originRadius = i_.skiaBar_->targetRadius(at);
+        out = i_.skiaBar_->launch(at);
         return true;
 #endif
+    }
+    ui::hero::Launch launchAt(const std::string &key) const override {
+#ifdef MYSHELL_HAVE_SKIA
+        if (i_.skiaBar_) return i_.skiaBar_->launch(key);
+#endif
+        return {};
     }
     bool keyTaken(uint32_t mods, uint32_t sym) const override {
         for (const auto &b : i_.shortcuts_)
@@ -337,7 +343,7 @@ uint32_t Interface::extWmAction(uint32_t action, uint64_t window, uint64_t arg) 
     case 5: host.setFloating(window, arg != 0); return 0;
     case 6:
         // Never the home workspace (0), as MOVE_WINDOW_TO_WORKSPACE.
-        if (arg < 1 || arg >= world.workspaces.count) return 2;
+        if (arg < 1 || arg >= world.workspaces.count || agentBars(window, uint32_t(arg))) return 2;
         host.moveToWorkspace(window, uint32_t(arg));
         return 0;
     default: return 4;
@@ -355,6 +361,7 @@ std::string Interface::extLaunch(const std::string &desktopId) {
 
 void Interface::extContributionsChanged() {
     sessionAppsSync();  // the apps of the packages on now: the app list, its icons, zmyshell_apps_v1
+    styleSeen_ = 0;
     barStylesFromPlugins();
     desktopWidgetsSync();
     if (palette_) paletteNativeRefresh("plugin.ext");
@@ -434,11 +441,12 @@ std::string Interface::extPaletteMsg() const {
 void Interface::barStylesFromPlugins() {
     if (!barStyles_) return;  // read when the registry is made
     barStyles_->setExternal(ext_ ? ext_->barStyles() : std::vector<bar::BarStylePlugin *>{}, "plugin");
+    houseSoon(0);  // its icons for the apps come and go with it
     if (!pendingBarStyle_.empty() && std::chrono::steady_clock::now() < pendingBarStyleUntil_ && barStyles_->find(pendingBarStyle_)) {
         const std::string id = std::move(pendingBarStyle_);
         pendingBarStyle_.clear();
         host.info("bar style " + id + ": in force, as asked before its plugin came");
-        setBarStyle(id, "");
+        if (setBarStyle(id, "")) packageStyleForBar(id);
         return;
     }
     const std::string want = settings_.barStyle;

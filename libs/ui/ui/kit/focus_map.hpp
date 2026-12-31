@@ -19,9 +19,11 @@ namespace stillwater::ui::kit {
 class FocusMap {
 public:
     struct Rules {
+        std::vector<std::string> itemsAsDrawn;  // lists whose rows come before the buttons on them: their items stay as drawn
         std::string scope;                // only what is in this group (a dialog, a menu); "": all but those
         std::vector<std::string> order;   // the regions (groups' keys) as Tab and F6 go through them
         std::vector<std::string> asDrawn; // regions whose stops go as they were drawn (columns); the rest by place
+        std::vector<std::string> under;   // regions that scroll out from under what floats over them: covered, still a stop
         std::function<bool(const AccessNode &)> skip;
     };
     // The control each stop was left on: Tab comes back to it.
@@ -31,6 +33,7 @@ public:
 
     // Everything below speaks of nodes by their index; -1: none.
     const AccessNode &operator[](int i) const { return nodes_[size_t(i)]; }
+    int size() const { return int(nodes_.size()); }
     bool empty() const { return stops_.empty(); }
     int find(const std::string &key) const;
     int findId(const std::string &id) const;
@@ -43,11 +46,13 @@ public:
     int region(int from, int dir, const std::string &home, const Memory &last) const;
     // An arrow, in a stop with several controls: to the nearest that way. `wrap`: round at the ends (a menu).
     int arrow(int from, int dx, int dy, bool wrap) const;
+    // The same past the stop's end: to the nearest of any stop in its region.
+    int beyond(int from, int dx, int dy) const;
     int end(int from, bool last) const;
     // The next one (round) in the same stop whose name begins with `prefix`, in any case.
     int named(int from, const std::string &prefix) const;
-    // Where the keyboard goes when its control has gone: the nearest in the same region.
-    int nearest(const std::string &region, float x, float y) const;
+    // Where the keyboard goes when its control has gone: the nearest in the same region, in the same stop while there is one (`stop`: stopOf()).
+    int nearest(const std::string &region, float x, float y, const std::string &stop = {}) const;
     // The first stop's control: what is checked or selected in it, else the first (the last).
     int entry(bool last = false) const;
 
@@ -65,6 +70,7 @@ private:
         bool series = false;  // read on past a row's end
         std::vector<int> items;
     };
+    int nearestThat(int from, int dx, int dy, const std::vector<int> &among) const;
     int into(const Stop &s, const Memory &last) const;
     int stopIndex(int node) const { return node < 0 || size_t(node) >= in_.size() ? -1 : in_[size_t(node)]; }
 

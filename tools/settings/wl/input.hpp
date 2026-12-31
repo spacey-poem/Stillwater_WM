@@ -13,6 +13,10 @@ public:
     std::function<void(double, int, uint32_t, bool)> scroll;
     std::function<void(uint32_t, uint32_t, const std::string &)> key;
     std::function<void(const std::string &, const std::string &, uint32_t, uint32_t)> edit;
+    std::function<void(int32_t id, double x, double y, uint32_t serial)> touchDown;
+    std::function<void(int32_t id, double x, double y)> touchMotion;
+    std::function<void(int32_t id)> touchUp;
+    std::function<void()> touchCancel;
     int repeatFd() const { return repeatFd_; }
     uint32_t mods() const { return mods_; }
     void repeat();
@@ -27,6 +31,7 @@ private:
     void commitFocus();
     Display &wl_;
     wl_pointer *pointer_ = nullptr;
+    wl_touch *touch_ = nullptr;
     wl_keyboard *keyboard_ = nullptr;
     wp_cursor_shape_device_v1 *cursor_ = nullptr;
     zwp_text_input_v3 *text_ = nullptr;

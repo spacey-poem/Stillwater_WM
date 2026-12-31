@@ -22,7 +22,9 @@ uniform float radius;
 uniform float4 lens;     // band, bend, curve, ring
 uniform float split;
 uniform half4 tint;
-uniform half4 rim;       // the ring's hairline colour (a = its strength)
+uniform float chroma;      // saturation multiplier to keep colors rich after lift/tint
+uniform float brightness;  // screen-style luminance lift so dark backdrops stay visible
+uniform half4 rim;         // the ring's hairline colour (a = its strength)
 uniform float light;     // the theme's reflective bloom on the ring (0: none)
 
 float edge(float2 p, out float2 n) {
@@ -57,6 +59,13 @@ half4 main(float2 p) {
         g = src.eval(p - bend).rgb;
     }
     g = mix(g, tint.rgb, tint.a);
+    if (brightness > 0.0) {
+        g = clamp(g + (half3(1.0) - g) * brightness, half3(0.0), half3(1.0));
+    }
+    if (chroma != 1.0) {
+        float luma = dot(g, half3(0.2126, 0.7152, 0.0722));
+        g = clamp(mix(half3(luma), g, chroma), half3(0.0), half3(1.0));
+    }
     if (lens.w > 0.0) {
         float ring = clamp(lens.w + sd + 0.5, 0.0, 1.0);
         g = mix(g, rim.rgb, ring * rim.a);
@@ -95,6 +104,8 @@ void drawGlassPanel(SkCanvas *canvas, const SkRRect &rr, const Theme &theme, con
         b.uniform("split") = theme.lensRgbSplit ? 1.f : 0.f;
         const Rgba surf = theme.role("surface", theme.dark ? Rgba{0.07f, 0.07f, 0.08f, 1} : Rgba{0.98f, 0.98f, 0.99f, 1});
         b.uniform("tint") = SkV4{surf.r, surf.g, surf.b, std::clamp(style.tint, 0.f, 1.f)};
+        b.uniform("chroma") = std::max(0.f, style.chroma);
+        b.uniform("brightness") = std::clamp(style.brightness, 0.f, 1.f);
         // A hairline: light on dark glass, dark on light glass.
         b.uniform("rim") = theme.dark ? SkV4{1, 1, 1, 0.14f} : SkV4{0, 0, 0, 0.10f};
         b.uniform("light") = std::clamp(theme.ringLight(), 0.f, 3.f);

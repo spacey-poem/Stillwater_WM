@@ -80,26 +80,28 @@ void Interface::onTopCheck(const Window &w) {
         return;
     }
     const ms_rect screen = world.output.rect, u = world.output.usable;
-    double scale = 1;  // satellite runs X at the outputs' largest scale
-    for (const OutputInfo &o : world.outputs) scale = std::max(scale, o.scale);
+    const double scale = xScale();
     const int bw = int(std::lround(a.w / scale)), bh = int(std::lround(a.h / scale));
     const bool small = bw > 1 && bh > 1 && bw <= u.w && bh <= u.h && int64_t(bw) * bh * 4 <= int64_t(screen.w) * screen.h;
     const bool put = a.above && !a.fullscreen && !a.modal && a.companion && !a.ofAWindow && small && gamePlaceReason(w).empty();
     onTopSeen_[w.id] = put;
     if (!put) return;
-    // Top left, not where it asked: its pop-ups lie from its corner (Zoom's controls reach 950 px to
-    // the right), and where they don't fit they're pushed back on screen without their menus.
+    // Where it asked to be (roles/x11_places.cpp: its pop-ups come along right), else top left.
     int n = 0;
     for (const auto &[id, in] : onTopSeen_) n += in && id != w.id && floatUser_.count(id);
     const int off = kMargin + (n % 6) * kStep;
     floatUser_.insert(w.id);
-    pipRects_[w.id] = {u.x + std::min(off, u.w - bw), u.y + std::min(off, u.h - bh), bw, bh};
+    onTopNatural_.insert(w.id);
+    const auto asked = xTops_.count(w.id) ? xAskOf(w.id, true) : std::nullopt;
+    const int initW = w.mapped() && w.rect.w > 1 ? w.rect.w : bw;
+    const int initH = w.mapped() && w.rect.h > 1 ? w.rect.h : bh;
+    pipRects_[w.id] = {asked ? asked->x : u.x + std::min(off, u.w - initW), asked ? asked->y : u.y + std::min(off, u.h - initH), initW, initH};
     host.info("on top: window " + std::to_string(w.id) + " (" + w.appId + ") in a floating container");
 }
 
 bool Interface::containerIn(uint64_t id) {
     auto it = world.windows.find(id);
-    if (it == world.windows.end() || inContainer(id) || !canFloatContain(it->second)) return false;
+    if (it == world.windows.end() || inContainer(id) || agentBars(id) || !canFloatContain(it->second)) return false;
     const Window &w = it->second;
     const ms_rect s = world.output.rect;
     ms_rect b = pipRects_.count(id) ? pipRects_[id] : w.rect;
@@ -117,6 +119,7 @@ bool Interface::containerIn(uint64_t id) {
 
 bool Interface::containerOut(uint64_t id) {
     if (!floatUser_.erase(id)) return false;
+    onTopNatural_.erase(id);
     auto it = world.windows.find(id);
     if (it == world.windows.end()) return true;
     if (auto s = onTopSeen_.find(id); s != onTopSeen_.end() && s->second) onTopAppSet(it->second.appId, false);

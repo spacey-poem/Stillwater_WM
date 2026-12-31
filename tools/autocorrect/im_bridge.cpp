@@ -163,6 +163,10 @@ struct SwrApi {
              loadSym(ime_surrounding, "swr_ime_surrounding") && loadSym(ime_pick, "swr_ime_pick") &&
              loadSym(out_bytes, "swr_out_bytes");
         loadSym(corrector_check, "swr_corrector_check");
+        // What the compile service made ahead (docs/plugins.md "Compiled plugins"): compiling a pack here costs time and memory.
+        decltype(&swr_set_compiled_dir) compiledDir = nullptr;
+        constexpr std::string_view kCompiled = "/var/cache/stillwater-wasm";
+        if (loadSym(compiledDir, "swr_set_compiled_dir")) compiledDir({kCompiled.data(), kCompiled.size()});
         return ok;
     }
 };

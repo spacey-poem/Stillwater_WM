@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<protocol name="stillwater_touch_v1">
+  <description summary="what a finger drags at once">
+    For clients that only know a pointer. The compositor makes one of their touches: a tap is a click, a
+    finger that moves on scrolls, one that is held first and then moves drags. On a slider or a title bar
+    a finger is to drag without waiting; only the client knows where those are.
+  </description>
+
+  <interface name="stillwater_touch_v1" version="1">
+    <request name="destroy" type="destructor"/>
+    <request name="get_surface">
+      <arg name="id" type="new_id" interface="stillwater_touch_surface_v1"/>
+      <arg name="surface" type="object" interface="wl_surface"/>
+    </request>
+  </interface>
+
+  <interface name="stillwater_touch_surface_v1" version="1">
+    <request name="destroy" type="destructor">
+      <description summary="nothing on the surface drags at once any more"/>
+    </request>
+    <request name="set_drag_regions">
+      <description summary="where a finger drags at once">
+        Surface-local, copied, in force at once. `sideways`: only if the finger moves more to the side than
+        up or down (a slider on a page that scrolls); else it scrolls. Null: nowhere.
+      </description>
+      <arg name="any" type="object" interface="wl_region" allow-null="true"/>
+      <arg name="sideways" type="object" interface="wl_region" allow-null="true"/>
+    </request>
+  </interface>
+</protocol>

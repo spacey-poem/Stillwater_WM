@@ -31,7 +31,7 @@ constexpr float kScreenMargin = 48.f;
 }  // namespace
 
 SwitcherUi::SwitcherUi(const Host &host, Gpu &gpu, AppIcons::IconPath iconPath)
-    : host_(host), gpu_(gpu), icons_(host, std::move(iconPath)) {}
+    : host_(host), gpu_(gpu), icons_(host, gpu, std::move(iconPath)) {}
 
 SwitcherUi::~SwitcherUi() {
     if (node_) {
@@ -222,9 +222,9 @@ void SwitcherUi::paint(const ms_canvas_target &t) {
             fill(ui_, tile, tileRadius, fade(P.primaryContainer, 0.85f));
             stroke(ui_, tile, tileRadius, 1.5f, fade(P.primary, 0.75f));
         } else if (pressed) {
-            fill(ui_, tile, tileRadius, fade(P.colorOnSurface, statePressed));
+            fill(ui_, tile, tileRadius, fade(P.colorOnSurface, ui_.style().states.press));
         } else if (hovered) {
-            fill(ui_, tile, tileRadius, fade(P.colorOnSurface, stateHover));
+            fill(ui_, tile, tileRadius, fade(P.colorOnSurface, ui_.style().states.hover));
         }
 
         const Box iconBox{tx + (kTileW - kIconSize) / 2.f, ty + kTilePadTop, kIconSize, kIconSize};

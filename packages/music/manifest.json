@@ -1,10 +1,10 @@
 {
   "id": "dev.stillwater.music",
   "name": "Music",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "sdk": "1",
   "description": "Your music library and player: albums, artists, songs, genres, years, playlists and the queue, in the system's media controls.",
-  "icon": "library_music",
+  "icon": "assets/icon.svg",
   "preview": [
     { "box": [0, 0, 100, 100], "fill": ["primaryContainer", "secondaryContainer"] },
     { "circle": [63, 46, 27], "fill": "onPrimaryContainer", "opacity": 0.85 },
@@ -16,6 +16,7 @@
     { "box": [14, 83, 40, 4], "fill": "primary", "round": "full" }
   ],
   "permissions": ["files", "media"],
+  "enabledByDefault": true,
   "folders": [
     { "id": "music", "title": "Your music library", "access": "read", "suggest": "MUSIC" }
   ],
@@ -28,9 +29,9 @@
   "parts": { "app": "app.wasm" },
   "contributes": {
     "apps": [
-      { "id": "music", "title": "Music", "icon": "library_music",
+      { "id": "music", "title": "Music", "icon": "assets/icon.svg",
         "windows": [ { "id": "main", "title": "Music", "kind": "window", "size": [1180, 760], "minSize": [560, 420],
-                       "frame": { "top": true,
+                       "frame": { "top": true, "split": true,
                                   "left": { "width": 232,
                                             "pages": [ { "id": "albums", "title": "Albums", "icon": "album" },
                                                        { "id": "artists", "title": "Artists", "icon": "person" },

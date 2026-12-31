@@ -13,17 +13,20 @@ std::vector<Group> &mutableGroups() {
         {"appearance", "Theme", "palette", "Light or dark, accent color, wallpaper and colors", true, {
             {"appearance", "Light & dark", "dark light theme mode color scheme accent variant gradient appearance match wallpaper hue"},
             {"wallpaper", "Wallpaper", "background image picture desktop wallpaper coastline generator"},
+            {"style", "Style", "style styles look buttons switches ripple hover effect mouseover press animation curves adwaita gnome glass frost glow quiet flat corners controls"},
             {"color", "Colors", "color colour palette theme edit customize hex hue saturation brightness vivid preview surface role dark light color"}}},
         // "tray" was a page of its own: its links land on the Tray icons section here.
-        {"desktop", "Desktop", "desktop_windows", "Bar, tray, icons, workspaces and on-screen display", true, {
+        {"desktop", "Desktop", "desktop_windows", "Bar, tray, window arrangement, icons and on-screen display", true, {
             {"dock", "Bar", "bar dock plugin tidebar mac-like style layout sidebar top bar bottom bar islands edge left right breadth width app icon size bigger icons installed style panel dock"},
             {"shortcuts", "Bar shortcuts", "bar shortcuts quick actions pin unpin more button control centre center tile plugin scratchpad clipboard screenshot settings notifications overview power accounts shortcuts"},
             {"statusicons", "Status icons", "status icons bar sound network wi-fi bluetooth battery tailscale display warm light always when needed hidden hide show control menu quick settings"},
             {"tray", "Tray icons", "tray system tray status notifier icon hide show bar notification area history forget"},
+            {"arrangement", "Window arrangement", "window arrangement full ui mode floating windows float overlap stack stacked free move resize tiling tiles tiled workspace strip experimental experiment"},
             {"desktop", "Icons & shelf", "desktop icons files widgets shelf background opacity transparency hide show desktop"},
             {"osd", "On-screen display", "osd volume brightness backlight keys keyboard popup overlay position align key size offset steps on-screen display"}}},
         {"windows", "Windows", "web_asset", "Corners, shadows, glass and app rules", true, {
             {"windows", "Corners & shadows", "corner radius rounded shadow height elevation popout ambient occlusion window windows"},
+            {"buttons", "Window buttons", "window buttons close minimize maximize left right side position order titlebar title bar controls traffic lights gnome kde button-layout"},
             {"bloom", "Edge bloom", "edge bloom glow rim reflection back light transmit strength size tail light dark"},
             {"blur", "Blur & glass", "blur frosted glass backdrop radius passes tone droplet islands sheet lens bend rgb split surface transparency translucent opacity shelf title bar card dock top bar popouts"},
             {"apps", "Per-app rules", "app application per-app window opacity transparency translucent transparent edge cover app blur whitelist rule windows"}}},
@@ -34,8 +37,14 @@ std::vector<Group> &mutableGroups() {
     // The Power and Cooling plugin pages join here (their "power" group is an alias).
     {"system", "System", "computer", {
         {"display", "Display", "monitor", "Scale, color and brightness", true, {
-            {"display", "Display", "scale scaling dpi zoom fractional size hidpi color night light warm temperature blue contrast gamma saturation grayscale greyscale vivid invert negative paper grain display windows per workspace limit tiling how many preview layout"},
+            {"display", "Display", "scale scaling dpi zoom fractional size hidpi color night light warm temperature blue contrast gamma saturation grayscale greyscale vivid invert negative paper grain display virtual screen monitor headless stream unplug windows per workspace limit tiling how many preview layout refresh rate variable vrr freesync g-sync adaptive sync hertz games"},
+            {"rotation", "Rotation", "rotation rotate auto-rotate automatic orientation portrait landscape turn screen tablet accelerometer sensor sideways upside down wrong"},
             {"backlight", "Brightness", "brightness backlight adaptive automatic auto content dark boost boosted normal level glare dim shroud shade opacity fade transition delay curve gamma test flicker backlight"}}, -10},
+        {"accessibility", "Accessibility", "accessibility_new", "Seeing, listening, keyboard and mouse", true, {
+            {"accessibility", "Seeing", "accessibility a11y accessible blind low vision screen reader read aloud voice zoom magnify larger bigger text size scale cursor contrast dark"},
+            {"a11y_speech", "Listening and speaking", "accessibility read window aloud text to speech dictation dictate voice typing microphone"},
+            {"a11y_keyboard", "Keyboard", "accessibility sticky keys one-handed caps lock tab focus keyboard navigation without mouse"},
+            {"a11y_pointer", "Mouse & touchpad", "accessibility mouse pointer speed click double press window buttons side"}}, 5},
         {"battery", "Battery", "battery_full", "Usage per app and runtime", true, {
             {"battery", "Battery", "battery energy power usage drain runtime remaining time left charge limit capacity battery"},
             {"usage", "Where it goes", "usage drain consumption watts split screen devices tracking monitor per-app scaphandre rapl"},
@@ -48,7 +57,7 @@ std::vector<Group> &mutableGroups() {
             {"cleanup_findings", "Findings", "findings categories clean terminal report"}}, 10},
         {"sound", "Sound", "volume_up", "Volume, devices, audio focus and notification sounds", true, {
             {"sound", "Volume & devices", "volume speaker output microphone input device sink source pipewire pulse mute sound"},
-            {"sound_windows", "Sound follows windows", "spatial sound follows windows position left right stereo pan side speakers headphones earphones hdmi displayport room strength workspace media app left out"},
+            {"sound_windows", "Sound follows windows", "spatial sound follows windows position left right stereo pan side speakers headphones earphones hdmi displayport room strength workspace height up down vertical muffle minimized engine plugin media app left out"},
             {"audio_focus", "Audio focus", "audio focus media player mpris pause cooldown music"},
             {"notification_sounds", "Notification & system sounds", "notification sounds chime tone beep volume feedback event login message-new-instant bell complete theme ocean sound"},
             {"app_volumes", "App volumes", "app application volume stream mixer per-app mute"}}, 10},
@@ -80,9 +89,10 @@ std::vector<Group> &mutableGroups() {
             {"sn_requests", "Requests", "record requests inspect urls live debug developer"},
             {"sn_log", "Log", "log clear forget history kept days"}}}}},
     {"input", "Input", "keyboard", {
-        {"pointer", "Mouse & touchpad", "mouse", "Speed, acceleration and scrolling", true, {
+        {"pointer", "Mouse & touchpad", "mouse", "Speed, scrolling and the pen", true, {
             {"pointer", "Mouse", "mouse pointer cursor speed sensitivity acceleration accel scroll wheel natural reverse direction mouse"},
-            {"touchpad", "Touchpad", "touchpad trackpad pointer speed tap click two finger three finger swipe gesture scroll natural reverse direction workspaces touchpad"}}},
+            {"touchpad", "Touchpad", "touchpad trackpad pointer speed tap click two finger three finger swipe gesture scroll natural reverse direction workspaces touchpad"},
+            {"pen", "Pen", "pen stylus eraser barrel button pressure tilt usi wacom drawing tablet right click"}}},
         // The first section's id is "input": the old "Keyboard & input" page's links land here.
         {"ime", "IME", "spellcheck", "Languages, input sources, autocorrect and dictionary", true, {
             {"input", "Typing & Autocorrect", "ime input method autocorrect typing spelling spell check typo fix correct sentence gestures backspace arrows autoclose brackets quotes parenthesis"},
@@ -92,9 +102,14 @@ std::vector<Group> &mutableGroups() {
             {"vocabulary", "Vocabulary", "medical terms clinical vocabulary word list biomedical vocabulary"}}},
         {"keys", "Keyboard", "keyboard", "Sticky keys, Caps Lock, shortcuts and remapping", true, {
             {"typing", "Typing", "sticky keys sticky modifiers latch one-handed tap shift ctrl alt super hold modifier double tap shift caps lock key reassign remap escape backspace launcher accessibility keyboard game workspace games mode steam proton"},
-            {"keys", "Shortcuts", "keyboard shortcuts hotkeys key bindings keybinds combination super modifier media keys volume mute play pause next previous lock screen power suspend screenshot launcher overview command run keyboard"},
+            {"screen_keyboard", "On-screen keyboard", "on-screen keyboard virtual touch keyboard osk touchscreen tablet typing floating docked edge left handed right automatic open text field password show pressed keys"},
+            {"keys", "Shortcuts", "keyboard shortcuts hotkeys key bindings keybinds combination super modifier media keys volume mute play pause next previous lock screen power suspend screenshot launcher overview rotate rotation orientation auto-rotate command run keyboard"},
             {"remap", "Key remapping", "remap remapping swap key function keys f keys top row multimedia media key volume play pause brightness acts as keyboard"},
-            {"builtin", "Built-in shortcuts", "built-in default shortcuts super tab launcher app grid close restart reload keyboard"}}}}},
+            {"builtin", "Built-in shortcuts", "built-in default shortcuts super tab launcher app grid close restart reload keyboard"}}},
+        {"speech", "Speech", "record_voice_over", "Reading out, and dictation", true, {
+            {"speech", "Reading out", "speech screen reader read aloud text to speech tts voice orca speech dispatcher espeak piper accessibility blind low vision rate pitch"},
+            {"dictation", "Dictation", "dictation dictate speech to text stt voice typing microphone transcribe whisper model engine"},
+            {"agent_speech", "The agent", "agent ai assistant talk ask answer aloud voice listen reply spoken"}}}}},
     {"privacy", "Privacy & security", "security", {
         {"permissions", "App permissions", "shield_person", "Camera, microphone, location and what apps were allowed", true, {
             {"permissions", "App permissions", "app permissions privacy camera webcam blocked unblock allow deny microphone mic location background notifications screenshot wallpaper gamemode realtime remembered screen share remote desktop portal flatpak snapshot forget reset"}}},
@@ -107,7 +122,7 @@ std::vector<Group> &mutableGroups() {
             {"fine", "Fine positioning", "fine gps gnss satellite radio nmea receiver"},
             {"map_provider", "Map service", "map provider openstreetmap carto opentopomap tiles preview"}}},
         {"lock", "Lock screen", "lock", "Look, PIN and fingerprint", true, {
-            {"locklook", "Look", "look lock screen theme style clock plugin horizon backlit appearance design change"},
+            {"locklook", "Look", "look lock screen theme style clock horizon backlit appearance design change"},
             {"lock", "Lock screen", "lock screen pin code unlock password security sign in passcode digits lock screen"},
             {"fingerprint", "Fingerprint", "fingerprint finger reader sensor fprintd biometric enroll enrol add remove touch swipe unlock fingerprint sudo pam polkit permission prompt password trouble help not allowed busy recognised recognized"}}},
         {"signin", "Login screen", "groups", "Who starts the desktop, and signing in as somebody else", true, {
@@ -127,6 +142,10 @@ std::vector<Group> &mutableGroups() {
         {"plugins", "Plugins", "extension", "Installed settings and file manager plugins", true, {{"plugins", "Plugins", "plugin plugins extensions power cooling files-neo gdrive vault security"}}},
         {"sync", "Sync", "sync", "Scratchpad and clipboard across machines", false, {{"sync", "Sync", "sync synchronize firebase google sign in account passphrase encryption encrypted scratchpad clipboard copy paste other machines devices computers windows laptop share cloud notes text offline conflict sync"}}}}},
     {"automation", "Automation", "auto_mode", {
+        {"agent", "Agent", "smart_toy", "Which model decides for the agent, and what it did", true, {
+            {"agent", "Agent", "automation agent ai assistant web agent browse autonomous"},
+            {"agent_model", "Model", "model claude haiku anthropic openai compatible endpoint server address api key ollama openrouter llama vllm local llm vision multimodal"},
+            {"agent_history", "History", "agent history log what it did looked at read steps past tasks privacy clear delete"}}},
         {"app_menus", "App menus", "menu_open", "One menu for every app, and which apps are read for it", true, {
             {"app_menus", "App menus", "automation app menu corner top-left pill menu bar global menu mac style command palette this app"},
             {"app_menu_apps", "Apps", "apps per-app automation controls buttons accessibility at-spi atspi dbusmenu electron vs code chrome read full menus only off"}}},

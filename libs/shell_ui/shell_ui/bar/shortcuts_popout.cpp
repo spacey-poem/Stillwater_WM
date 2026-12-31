@@ -22,7 +22,10 @@ constexpr float kW = 2 * kPad + kColumns * kTileW + (kColumns - 1) * kGap;
 constexpr uint32_t kCloseMs = 400, kHoldMs = 500, kEscape = 0xff1b;
 }  // namespace
 
-ShortcutsPopout::ShortcutsPopout(const Host &host, Gpu &gpu) : host_(host), gpu_(gpu), heroSheet_(host) {}
+ShortcutsPopout::ShortcutsPopout(const Host &host, Gpu &gpu) : host_(host), gpu_(gpu), heroSheet_(host),
+      keys_(host, ui_, {"tiles", "pins"}, "tiles",
+            {.button = [this](uint32_t b, bool down) { onEvent(down ? ui_.press(b) : ui_.release(b)); }, .reveal = {},
+             .damage = [this] { if (canvas_) host_.canvasDamage(canvas_); }}) {}
 
 ShortcutsPopout::~ShortcutsPopout() {
     stopHold();
@@ -63,7 +66,7 @@ void ShortcutsPopout::place() {
     host_.canvasDamage(canvas_);
 }
 
-void ShortcutsPopout::open(const hero::Launch &l) {
+void ShortcutsPopout::open(const hero::Launch &l, bool byKey) {
     if (open_) return;
     if (canvas_) destroyNode();
     if (closeTimer_) host_.timerCancel(closeTimer_), closeTimer_ = 0;
@@ -72,6 +75,7 @@ void ShortcutsPopout::open(const hero::Launch &l) {
     open_ = true;
     launch_ = l;
     ui_.reset();
+    keys_.opened(byKey);
     place();
     heroSheet_.open(canvas_, frame::cardSpec(cfg_, box()), l);
     ui_.pointerMove(px_ - x_, py_ - y_);
@@ -80,6 +84,7 @@ void ShortcutsPopout::open(const hero::Launch &l) {
 void ShortcutsPopout::close() {
     if (!open_) return;
     open_ = false;
+    keys_.closed();
     stopHold();
     ui_.pointerLeave();
     if (!canvas_) return;
@@ -142,6 +147,7 @@ void ShortcutsPopout::onEvent(const Event &e) {
 bool ShortcutsPopout::button(uint32_t button, bool pressed) {
     if (!open_) return false;
     stopHold();
+    if (pressed) keys_.pointer();
     const bool mine = contains(px_, py_);
     if (pressed) {
         if (!mine) {
@@ -157,13 +163,15 @@ bool ShortcutsPopout::button(uint32_t button, bool pressed) {
     return mine;
 }
 
-bool ShortcutsPopout::key(uint32_t sym) {
-    if (!open_ || sym != kEscape) return false;
+bool ShortcutsPopout::key(uint32_t sym, uint32_t mods) {
+    if (!open_) return false;
+    if (sym != kEscape) return keys_.key(sym, mods);
     close();
     return true;
 }
 
 bool ShortcutsPopout::timer(ms_handle t) {
+    if (keys_.timer(t)) return true;
     if (t && t == holdTimer_) {
         holdTimer_ = 0;
         if (open_) onEvent(ui_.hold());
@@ -190,13 +198,16 @@ void ShortcutsPopout::paint(const ms_canvas_target &t) {
     c->save();
     c->drawColor(SkColors::kTransparent, SkBlendMode::kSrc);
     c->scale(s, s);
+    keys_.before();
     ui_.begin(c, gpu_, cfg_.theme, host_.timeMs(), cfg_.radius, kW, h_);
     const Palette &P = ui_.pal();
     rect(ui_, {0, 0, kW, h_}, cfg_.radius, fade(P.surfaceContainerHigh, hero::cardAlpha(cfg_.theme)), 1, P.outlineVariant);
     label(ui_, "Shortcuts", {kPad + space1, 0, kW - 2 * kPad, kHeadH}, type::titleSmall, P.colorOnSurface);
+    const auto place = [](size_t i) { return Box{kPad + float(i % kColumns) * (kTileW + kGap), kHeadH + float(i / kColumns) * (kTileH + kGap), kTileW, kTileH}; };
+    std::optional<Ui::Group> group(std::in_place, ui_, "tiles", Role::List, "Shortcuts");
     for (size_t i = 0; i < cfg_.tiles.size(); ++i) {
         const ShortcutsConfig::Tile &q = cfg_.tiles[i];
-        const Box b{kPad + float(i % kColumns) * (kTileW + kGap), kHeadH + float(i / kColumns) * (kTileH + kGap), kTileW, kTileH};
+        const Box b = place(i);
         fill(ui_, b, radiusLg, P.surfaceContainerLow);
         if (const StateGlyph g = shortcutGlyph(q.id)) drawStateGlyph(ui_, "q:" + q.id, {b.cx() - 14, b.y + 16, 28, 28}, g, P.surfaceContainerLow);
         else glyph(ui_, q.icon, b.cx(), b.y + 30, 26, P.colorOnSurface);
@@ -204,6 +215,12 @@ void ShortcutsPopout::paint(const ms_canvas_target &t) {
         Layer l;
         l.flags = q.hold ? kClick | kRightClick | kHold : kClick | kRightClick;
         stateLayer(ui_, "q:" + q.id, b, radiusLg, P.colorOnSurface, l);
+        if (ui_.access()) ui_.describe("q:" + q.id, b, {.role = Role::Button, .name = q.label, .description = q.hold ? "the Menu key: more" : ""});
+    }
+    group.emplace(ui_, "pins", Role::List, "On the bar");
+    for (size_t i = 0; i < cfg_.tiles.size(); ++i) {
+        const ShortcutsConfig::Tile &q = cfg_.tiles[i];
+        const Box b = place(i);
         // The pin: outlined off the bar, filled in the accent on it.
         const float on = ui_.ease("pinned:" + q.id, q.pinned ? 1.f : 0.f, "fade");
         IconButtonSpec p;
@@ -211,10 +228,15 @@ void ShortcutsPopout::paint(const ms_canvas_target &t) {
         p.iconColor = mix(fade(P.colorOnSurfaceVariant, 0.75f), P.primary, on);
         p.tip = q.pinned ? "Take off the bar" : "Put on the bar";
         iconButton(ui_, "pin:" + q.id, b.right() - kPinHit, b.y, p);
+        if (ui_.access())
+            ui_.describe("pin:" + q.id, {b.right() - kPinHit, b.y, kPinHit, kPinHit},
+                         {.role = Role::Toggle, .name = q.label + " on the bar", .states = kAccCheckable | accIf(q.pinned, kAccChecked)});
     }
+    group.reset();
     ui_.end();
     c->restore();
     painting.done();
+    keys_.after();
     if (ui_.moving()) host_.canvasDamage(canvas_);
 }
 

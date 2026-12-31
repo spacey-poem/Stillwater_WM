@@ -197,7 +197,7 @@ std::string trim(const std::string &s) {
 std::string g_requester;
 
 struct Config {
-    // `primary = myshell akhil`: every account the compositor may run as (GDM starting its own
+    // `primary = myshell user`: every account the compositor may run as (GDM starting its own
     // account, or a person logging in as themselves). `primary` is the one asking now (the one
     // running the compositor: its audio server, never switched to), `display` the first, which
     // GDM logs in automatically when AUTOLOGIN is on.

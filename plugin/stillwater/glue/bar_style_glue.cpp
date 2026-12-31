@@ -92,6 +92,7 @@ bool Interface::setBarStyle(const std::string &wanted, const std::string &wanted
     if (e->spec.mirrorable && (edge == "left" || edge == "right")) settings_.barEdge = edge;
     if (was == barStyleId() && wasEdge == settings_.barEdge) return true;
     saveShellLayout();
+    appIconsLook(false);  // (its icons for the apps, before it is made)
     applyReservedArea();
     if (skiaBar_) {
         // The new style's bar, its popouts anchored there.

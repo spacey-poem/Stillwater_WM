@@ -207,6 +207,13 @@ pub struct FrameStats {
     pub drawn_format: u32,
     pub drawn_refused: u32,
     pub drawn_other: u32,
+    /// The time between two pictures on a covered monitor: shortest, mean, longest. At a fixed rate always a multiple of
+    /// one interval.
+    pub shown_ms_min: f32,
+    pub shown_ms: f32,
+    pub shown_ms_max: f32,
+    /// Pictures that didn't wait for the monitor (tearing).
+    pub torn: u32,
 }
 
 /// Shell -> compositor.
@@ -244,6 +251,23 @@ pub enum Request {
     /// testing headless): dy px, the wheel's notches (120 each), its
     /// ms_axis_source. Only the plugin sees it.
     PluginAxis { dy: f64, v120: i32, source: u32 },
+    /// A finger on a touchscreen, on the primary output (for testing headless): `what` down, move, up or cancel.
+    TestTouch { what: String, id: u32, x: f64, y: f64 },
+    /// A pen there (for testing headless): `what` move (it comes near by it), down, up, press or release (its button `code`),
+    /// gone. `eraser`: its other end.
+    TestPen {
+        what: String,
+        x: f64,
+        y: f64,
+        #[serde(default)]
+        pressure: f64,
+        #[serde(default)]
+        eraser: bool,
+        #[serde(default)]
+        code: u32,
+    },
+    /// The switch of a machine that folds (for testing headless): on, off, or gone.
+    TestFold { what: String },
     /// Moves the pointer to (x, y) on the primary output and optionally
     /// presses/releases the left button, as real input (for testing headless).
     TestPointer {
@@ -351,9 +375,12 @@ pub enum Request {
         refresh_mhz: i32,
     },
     /// Change a monitor's orientation ("normal", "90", "180", "270").
+    /// `passing`: only for now, what is saved stays; "saved" is that again.
     SetMonitorTransform {
         name: String,
         transform: String,
+        #[serde(default)]
+        passing: bool,
     },
     /// Change a monitor's DPI scale factor.
     SetMonitorScale {
@@ -374,6 +401,16 @@ pub enum Request {
     SetMonitorMaxWindows {
         name: String,
         max_windows: u32,
+    },
+    /// Variable refresh: "off", "games" or "always".
+    SetMonitorVrr {
+        name: String,
+        mode: String,
+    },
+    /// Tearing: "never", "asked" (if the game asks) or "games" (always in games).
+    SetMonitorTearing {
+        name: String,
+        mode: String,
     },
     /// Change a monitor's hardware color adjustment (gamma LUT; saturation
     /// through the colour matrix, where the CRTC has one).
@@ -425,6 +462,25 @@ pub struct MonitorInfo {
     pub saturation_supported: bool,
     #[serde(default = "default_hundred")]
     pub saturation_pct: i32,
+    /// Variable refresh: "no", "yes", "switch" (yes, but the picture may go dark as it is turned on or off).
+    #[serde(default)]
+    pub vrr_support: String,
+    /// What was chosen: "off", "games", "always".
+    #[serde(default)]
+    pub vrr: String,
+    /// It is on now.
+    #[serde(default)]
+    pub vrr_on: bool,
+    /// The monitor said it can, then didn't take it.
+    #[serde(default)]
+    pub vrr_refused: bool,
+    /// Tearing: whether the driver can, what was chosen ("never", "asked", "games"), whether the last picture came so.
+    #[serde(default)]
+    pub tearing_support: bool,
+    #[serde(default)]
+    pub tearing: String,
+    #[serde(default)]
+    pub tearing_on: bool,
     pub modes: Vec<MonitorMode>,
     /// Its top-left in the layout (logical px; the main output at 0,0).
     #[serde(default)]
@@ -508,7 +564,7 @@ mod tests {
         let back: Request = serde_json::from_str(encode(&mr).trim()).unwrap();
         assert_eq!(mr, back);
 
-        let tr = Request::SetMonitorTransform { name: "HDMI-A-1".into(), transform: "90".into() };
+        let tr = Request::SetMonitorTransform { name: "HDMI-A-1".into(), transform: "90".into(), passing: false };
         let back: Request = serde_json::from_str(encode(&tr).trim()).unwrap();
         assert_eq!(tr, back);
 
@@ -547,6 +603,13 @@ mod tests {
                 invert_colors: true,
                 saturation_supported: true,
                 saturation_pct: 130,
+                vrr_support: "yes".into(),
+                vrr: "games".into(),
+                vrr_on: true,
+                vrr_refused: false,
+                tearing_support: true,
+                tearing: "asked".into(),
+                tearing_on: false,
                 modes: vec![MonitorMode { width: 1920, height: 1080, refresh_mhz: 60000, preferred: true }],
                 x: 0,
                 y: 0,

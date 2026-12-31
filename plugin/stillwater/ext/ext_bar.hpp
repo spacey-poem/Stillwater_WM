@@ -67,6 +67,10 @@ public:
     ms_handle canvas() const override { return canvas_; }
     ms_handle stripCanvas() const override { return stripCanvas_; }
     bool away() const override { return !revealed_; }
+    bool out(const std::string &key) const override;
+    // (The core moves this one: it comes out once the finger went far enough, not with it.)
+    uint32_t touchEdge() const override;
+    void touchDrag(uint32_t phase, float inward) override;
     uint32_t glass() const override { return material_; }
     // The focused app's menu titles: whether it is to be told them (it draws its content, "menus.read"), and has them up.
     bool wantsMenus() const { return drawsContent() && (inst_->perms & plugins::PermMenusRead); }
@@ -92,6 +96,7 @@ public:
     // Windows on their way into the bar and back (window-motion; Host's are these, ext_host.hpp).
     uint32_t flightMs(bool minimizing) const;
     void flightGlass(ms_handle flight, uint32_t material);
+    const std::optional<PopoutLook> &popoutLook() const { return popoutLook_; }
     uint32_t popoutMs(bool closing) const;  // a popout's, 0: the host's own way
     // What a popout from the bar's button at `r` comes out of: a window's icon, not its title too.
     ms_rect launchTile(const ms_rect &r) const;
@@ -127,6 +132,7 @@ private:
     void glassInside(ms_handle node, std::vector<swr_point> &o, float radius, uint32_t material, float alpha);
     ms_handle stripCanvas_ = 0, dockGlass_ = 0;
     bool stripShown_ = true;
+    uint64_t revealedAt_ = 0, stripAt_ = 0;  // on their way out since (0: there)
     bool dockGlassDirty_ = false;
     ms_rect dockGlassAt_{};  // where it was sent last (it may be on its way there)
     std::vector<swr_point> dockOutline_, dockOutlineNew_;  // in the dock's canvas
@@ -135,9 +141,11 @@ private:
     bool covered() const { return model_.fullscreenActive || model_.maximizedActive; }
     ms_rect shownRect() const;  // rect(), or past its edge while away
     // What keeps it away: a covering window, or being one that floats. Its popouts hold it out; a floating one only
-    // if it was out already, or the start panel comes (a popout of the strip's is no reason).
+    // if it was out already, or the start panel comes (a popout of the strip's is no reason, nor for the dock of a bar
+    // in two parts).
     bool hides() const {
         if (model_.floats) return !model_.startOpen && !(model_.held && revealed_);
+        if (strip()) return covered() && !model_.startOpen && !(model_.held && revealed_);
         return covered() && !model_.held;
     }
     ms_rect dockBox() const;  // where the bar is, in its canvas: a dock's pill, else all of it
@@ -208,6 +216,7 @@ private:
         // draw-window draws goes in there, so the edge's light lies over it, as on a window or a card at rest.
         ms_handle body = 0;
         std::vector<swr_point> outline;        // of this paint, canvas px; empty: none drawn
+        std::optional<ms_glass_look> look;     // of this paint: the popout's glass on the way (flight-look)
         float bodyAlpha = 1, glassAlpha = 1;   // with the window's own opacity; as the plugin gave it
         bool square = false;                   // the picture's corners are whole: the outline cuts them
         // This step's paint, recorded once by whichever canvas is painted first.
@@ -225,8 +234,11 @@ private:
         std::unique_ptr<ui::GlassStill> still;
         std::vector<Bent> bent;
     };
+    std::optional<PopoutLook> popoutLook_;
+    int32_t lookOp(const uint8_t *in, size_t len);
     void flightBody(Flying &fl);
     void homeTile(kit::Ui &ui, float cx, float cy, float px) const;
+    void arrangeTile(kit::Ui &ui, float cx, float cy, float px) const;
     void flightRecord(SkCanvas *gpu, Flying &fl);
     void flightDamage(ms_handle node, Flying &fl);
     uint32_t lengthOf(const WindowFlight &f) const { return f.popout || f.asPopout ? popoutMs(f.minimizing) : flightMs(f.minimizing); }
@@ -251,6 +263,8 @@ private:
     std::string hovered_;
     bool inside_ = false;
     double px_ = -1e4, py_ = -1e4;
+    float drawn_ = 0;      // how far a finger has drawn at its edge
+    bool pinned_ = false;  // out by one: until something else is touched
 
     // ---- sealed: the host's own layout over the plugin's look ----
     struct Cell {
@@ -272,6 +286,7 @@ private:
         std::string label;       // the clock's text, an input source's letters (looks)
         bool active = false;     // an app on the workspace shown
         bool home = false;       // the desktop's tile (an App slot with no window, key "home")
+        bool arrange = false;    // full UI mode's button (an App slot too, key "arrange": ui::BarModel::arrange)
         float defX = 0;          // the host's own place: the slots' order
         bool shown = true, scrolls = false;
         float iconSize = 0, opacity = 1;

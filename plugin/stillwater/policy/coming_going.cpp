@@ -25,11 +25,15 @@ void Interface::onDeskShown(bool on) {
         kbdIdleArm(0);
         if (ab_) ab_->away(true);
         deskShown_ = false;
+        rotationSync();
         lockTellShown();
         awaySync();
         return;
     }
     deskShown_ = true;
+    rotationSync();
+    houseChanged_ = true;
+    houseLast_ = 0, houseSoon(0);  // what changed meanwhile, at once
     lockTellShown();
     awaySync();
     // (In a moment: who left puts the lights up, and root moves the monitors' devices.)

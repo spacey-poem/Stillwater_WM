@@ -42,7 +42,7 @@ struct SessionView {
 class SessionEndContent : public OverlayContent {
 public:
     // action: logout|restart|shutdown (a menu tile), lock, confirm, cancel, now, retry.
-    SessionEndContent(const Host &host, std::function<void(const std::string &)> onAction);
+    SessionEndContent(const Host &host, Gpu &gpu, std::function<void(const std::string &)> onAction);
     void setView(SessionView v);
     const SessionView &view() const { return v_; }
 
@@ -51,6 +51,7 @@ public:
     void click(const kit::Event &e) override;
     void key(uint32_t sym, uint32_t mods) override;
     bool axis(double dy) override;
+    CardWords words() const override;
     bool ticking() const override { return v_.phase == "confirm"; }
 
 private:

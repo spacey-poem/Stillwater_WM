@@ -445,6 +445,7 @@ void Interface::outPreviewDirty(uint64_t window) {
 }
 
 void Interface::onWindowContent(uint64_t window) {
+    quiet_ = true;
     if (!outPreviews_.empty()) outPreviewDirty(window);
     if (growths_.empty()) return;
     if (auto w = world.windows.find(window); w != world.windows.end()) growthDrew(w->second.surface);

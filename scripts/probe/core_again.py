@@ -6,6 +6,8 @@
   USE=1 BETWEEN=1 core_again.py CASE    one of between_use.py's: typed into and clicked on before and after, the core killed with its menu open
   MOVES=1 KEEP=1 BETWEEN=1 core_again.py CASE    one that draws all the time: does it still
 
+  PEN=1 BETWEEN=1 core_again.py    an app that knows pens: a stroke before and after, the core killed with the pen on it
+
 The listening socket is this script's, as stillwater-person's would be: programs connect to it and are handed on to the core's own, so
 one that connects while there is no core waits. The core is killed (-9), a second later there is a new one. For each program: does its
 process live on, and is there a window of its again."""
@@ -135,6 +137,17 @@ def moves(name):
     print("PASS" if pics[0] != pics[1] else "FAIL", f"{want[0]}: it moves, {name}")
 
 
+def stroke(name, lift):
+    """What the app logged of a pen that comes, draws, and maybe goes."""
+    log = f"{run}/pen.log"
+    n = len(open(log).read())
+    for what, x, press in (("move", 900, 0), ("down", 900, 0.5), ("move", 940, 0.5)) + ((("up", 940, 0), ("gone", 0, 0)) if lift else ()):
+        msg("pen", what, x, 600, press)
+    time.sleep(0.3)
+    got = open(log).read()[n:]
+    print("PASS" if "pen in top" in got and "pen down" in got and "press 5" in got and ("pen up" in got) == lift else "FAIL", f"pen: {name}: {got!r}"[:700])
+
+
 def shot(name):
     if not os.environ.get("KEEP"):
         return
@@ -202,6 +215,9 @@ if os.environ.get("MOVES"):
     sys.path.insert(0, here + "/scripts/probe")
     import between_use
     cases = between_use.moving
+pens = bool(os.environ.get("PEN"))
+if pens:
+    cases = {"pen": ([here + "/build/probe/touch_probe", "100"], {"PROBE_PEN": "1", "PROBE_APP_ID": "probe.pen"}, "probe.pen", 0)}
 between = [here + "/target/release/stillwater-between"] if os.environ.get("BETWEEN") else []
 want = sys.argv[1:] or (list(pages) if os.environ.get("REOPEN") else [n for n in cases if n not in ("files", "settings")])  # (those of our own: only when named)
 
@@ -258,16 +274,24 @@ try:
         use(30, "a", 1, 1)
     if os.environ.get("MOVES"):
         moves("core 1")
+    if pens:
+        time.sleep(1)
+        stroke("core 1", False)
+        n = len(open(f"{run}/pen.log").read())
     shot("before")
     for turn in range(int(os.environ.get("TIMES", "1"))):
         corep.kill()
         corep.wait()
         time.sleep(1)
         begin()
-        time.sleep(4 if used or os.environ.get('MOVES') else 9)
+        time.sleep(4 if used or pens or os.environ.get('MOVES') else 9)
         if used:
             shot(f"again{turn}")
             use((48, 46, 32)[turn], "abcd"[: turn + 2], turn + 2, turn + 2)
+        if pens:
+            got = open(f"{run}/pen.log").read()[n:]
+            print("PASS" if "pen out" in got and "pen removed" in got else "FAIL", f"pen: it went with its core: {got!r}")
+            stroke(f"core {turn + 2}", True)
         if os.environ.get("MOVES"):
             moves(f"core {turn + 2}")
     if os.environ.get("TIMES") == "0":  # (the core stays: does it live so long by itself)

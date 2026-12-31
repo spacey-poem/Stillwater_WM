@@ -16,6 +16,7 @@
 #include <poll.h>
 #include <set>
 #include <sys/uio.h>
+#include <tuple>
 #include <vector>
 
 namespace stillwater::iface {
@@ -49,6 +50,11 @@ struct X11Clients::Impl {
     uint8_t xres = 0;  // X-Resource's major opcode, 0 if the server has none
     xcb_atom_t netWmPid = 0, netWmName = 0, utf8 = 0, clientList = 0;
     xcb_atom_t netWmState = 0, stateAbove = 0, stateFullscreen = 0, stateModal = 0, netWmType = 0, typeNormal = 0, typeUtility = 0;
+    xcb_atom_t at = 0;  // _STILLWATER_AT: mark (two words), home x, y
+    std::map<xcb_window_t, Top> tops;    // every top-level seen, pop-ups aside
+    std::set<xcb_window_t> shown;        // of them, mapped
+    std::map<xcb_window_t, std::vector<std::pair<int, int>>> laid;  // where put() had them, the last few
+    std::set<xcb_window_t> hintsDirty;   // windows whose WM_NORMAL_HINTS changed
     std::vector<xcb_atom_t> typesOther;  // the types that are no window of their own
     Clock::time_point retryAt{};
 
@@ -124,6 +130,7 @@ struct X11Clients::Impl {
                               "_NET_WM_WINDOW_TYPE_TOOLBAR", "_NET_WM_WINDOW_TYPE_MENU", "_NET_WM_WINDOW_TYPE_DROPDOWN_MENU", "_NET_WM_WINDOW_TYPE_POPUP_MENU",
                               "_NET_WM_WINDOW_TYPE_TOOLTIP", "_NET_WM_WINDOW_TYPE_NOTIFICATION", "_NET_WM_WINDOW_TYPE_COMBO", "_NET_WM_WINDOW_TYPE_DND"})
             others.push_back(intern(n));
+        const unsigned at1 = intern("_STILLWATER_AT");
         const unsigned ext = xcb_query_extension(c, 10, "X-Resource").sequence;
         auto atom = [&](unsigned seq) {
             Freed<xcb_intern_atom_reply_t> r{static_cast<xcb_intern_atom_reply_t *>(wait(seq, deadline))};
@@ -132,6 +139,13 @@ struct X11Clients::Impl {
         netWmPid = atom(a1), netWmName = atom(a2), utf8 = atom(a3), clientList = atom(a4);
         netWmState = atom(s1), stateAbove = atom(s2), stateFullscreen = atom(s3), stateModal = atom(s4);
         netWmType = atom(t1), typeNormal = atom(t2), typeUtility = atom(t3);
+        at = atom(at1);
+        tops.clear();
+        shown.clear();
+        laid.clear();
+        // Told of every top-level's place from now on (anybody may ask for that).
+        const uint32_t mask = XCB_EVENT_MASK_SUBSTRUCTURE_NOTIFY;
+        if (root) xcb_change_window_attributes(c, root, XCB_CW_EVENT_MASK, &mask);
         typesOther.clear();
         for (const unsigned o : others)
             if (const xcb_atom_t a = atom(o)) typesOther.push_back(a);
@@ -145,6 +159,7 @@ struct X11Clients::Impl {
     }
 
     std::vector<xcb_window_t> find(const std::string &appId, const std::string &title, std::string &note, Clock::time_point deadline);
+    void take(const xcb_generic_event_t *e);
 
     std::string property(xcb_get_property_reply_t *r) const {
         if (!r || r->format != 8) return "";
@@ -187,7 +202,7 @@ std::vector<xcb_window_t> X11Clients::Impl::find(const std::string &appId, const
 
     struct Info {
         xcb_window_t id;
-        bool viewable = false;
+        bool viewable = false, popup = false;
         std::string instance, cls, title;
     };
     // Everything asked at once, then read: one round trip's wait in all.
@@ -207,6 +222,7 @@ std::vector<xcb_window_t> X11Clients::Impl::find(const std::string &appId, const
             Info in{ids[i]};
             Freed<xcb_get_window_attributes_reply_t> a{static_cast<xcb_get_window_attributes_reply_t *>(x.wait(seqs[i].attr, deadline))};
             in.viewable = a && a->map_state == XCB_MAP_STATE_VIEWABLE;
+            in.popup = a && a->override_redirect;  // no window of ours: satellite's pop-ups
             Freed<xcb_get_property_reply_t> k{static_cast<xcb_get_property_reply_t *>(x.wait(seqs[i].cls, deadline))};
             const std::string wmClass = x.property(k.p);  // "instance\0Class\0"
             in.instance = lower(wmClass.substr(0, wmClass.find('\0')));
@@ -242,7 +258,7 @@ std::vector<xcb_window_t> X11Clients::Impl::find(const std::string &appId, const
     const std::string want = lower(appId);
     std::vector<const Info *> hits;
     for (const Info &in : infos)
-        if (in.viewable && (in.instance == want || in.cls == want)) hits.push_back(&in);
+        if (in.viewable && !in.popup && (in.instance == want || in.cls == want)) hits.push_back(&in);
     if (hits.size() > 1 && !title.empty()) {
         std::vector<const Info *> named;
         for (const Info *in : hits)
@@ -343,8 +359,10 @@ bool X11Clients::asksOf(const std::string &appId, const std::string &title, Asks
     const std::vector<uint32_t> h = words(hints), o = words(owner);
     Freed<xcb_get_geometry_reply_t> g{static_cast<xcb_get_geometry_reply_t *>(x.wait(geo, deadline))};
     if (!g || !answered) return false;
+    // Prefer the window's actual geometry over obsolete ICCCM PSize/USSize fields.
     constexpr uint32_t kUSSize = 1u << 1, kPSize = 1u << 3;
-    if (h.size() >= 5 && (h[0] & (kUSSize | kPSize)) && int32_t(h[3]) > 1 && int32_t(h[4]) > 1) out.w = int32_t(h[3]), out.h = int32_t(h[4]);
+    if (g->width > 1 && g->height > 1) out.w = g->width, out.h = g->height;
+    else if (h.size() >= 5 && (h[0] & (kUSSize | kPSize)) && int32_t(h[3]) > 1 && int32_t(h[4]) > 1) out.w = int32_t(h[3]), out.h = int32_t(h[4]);
     else out.w = g->width, out.h = g->height;
     if (!o.empty() && o[0] && o[0] != x.root) {  // the owner may never be shown (Zoom's is a 1x1 helper)
         Freed<xcb_get_window_attributes_reply_t> a{
@@ -352,6 +370,188 @@ bool X11Clients::asksOf(const std::string &appId, const std::string &title, Asks
         out.ofAWindow = a && a->map_state == XCB_MAP_STATE_VIEWABLE;
     }
     return true;
+}
+
+// ---- where the windows are ----
+
+// What the server said: a place given by somebody else than us is satellite's, once the window is up; before that it is
+// the app's own wish. Ours are told by override_redirect, which put() has on just then.
+void X11Clients::Impl::take(const xcb_generic_event_t *e) {
+    switch (e->response_type & 0x7f) {
+    case XCB_CREATE_NOTIFY: {
+        const auto *n = reinterpret_cast<const xcb_create_notify_event_t *>(e);
+        if (n->parent != root || n->override_redirect) return;
+        Top t;
+        t.x = n->x, t.y = n->y, t.w = n->width, t.h = n->height;
+        t.origW = n->width, t.origH = n->height;
+        t.asked = {{n->x, n->y}};
+        tops[n->window] = t;
+        break;
+    }
+    case XCB_CONFIGURE_NOTIFY: {
+        const auto *n = reinterpret_cast<const xcb_configure_notify_event_t *>(e);
+        const auto it = tops.find(n->window);
+        if (it == tops.end()) return;
+        Top &t = it->second;
+        if (n->override_redirect) return;  // our own put(), noted there
+        if (shown.count(n->window)) {
+            // Raised, or only its size: still where we put it (or did just before; what is said lags behind).
+            const std::pair<int, int> at{n->x, n->y};
+            const bool home = t.homeKnown && at == std::pair{t.homeX, t.homeY};
+            if (const auto l = laid.find(n->window); !home && l != laid.end() && std::find(l->second.begin(), l->second.end(), at) != l->second.end()) {
+                t.w = n->width, t.h = n->height;
+                return;
+            }
+            t.homeX = n->x, t.homeY = n->y;
+            t.homeKnown = true;
+        } else {
+            t.asked = {{n->x, n->y}};
+            if (n->width > 1 && n->height > 1) t.origW = n->width, t.origH = n->height;
+        }
+        t.x = n->x, t.y = n->y, t.w = n->width, t.h = n->height;
+        break;
+    }
+    case XCB_MAP_NOTIFY:
+        if (const auto w = reinterpret_cast<const xcb_map_notify_event_t *>(e)->window; tops.count(w)) shown.insert(w);
+        break;
+    case XCB_UNMAP_NOTIFY: shown.erase(reinterpret_cast<const xcb_unmap_notify_event_t *>(e)->window); break;
+    case XCB_PROPERTY_NOTIFY: {
+        const auto *n = reinterpret_cast<const xcb_property_notify_event_t *>(e);
+        if (n->atom == XCB_ATOM_WM_NORMAL_HINTS && tops.count(n->window)) hintsDirty.insert(n->window);
+        break;
+    }
+    case XCB_DESTROY_NOTIFY: {
+        const auto w = reinterpret_cast<const xcb_destroy_notify_event_t *>(e)->window;
+        tops.erase(w);
+        shown.erase(w);
+        laid.erase(w);
+        hintsDirty.erase(w);
+        break;
+    }
+    default: break;  // errors too: a window that closed just before a request
+    }
+}
+
+int X11Clients::fd() const { return impl_->c && !xcb_connection_has_error(impl_->c) ? xcb_get_file_descriptor(impl_->c) : -1; }
+
+void X11Clients::pump() {
+    Impl &x = *impl_;
+    if (!x.c) return;
+    while (Freed<xcb_generic_event_t> e{xcb_poll_for_event(x.c)}) x.take(e.p);
+    if (xcb_connection_has_error(x.c)) {
+        x.tops.clear(), x.shown.clear(), x.laid.clear(), x.hintsDirty.clear();
+        return;
+    }
+    if (!x.hintsDirty.empty()) {
+        std::set<xcb_window_t> dirty;
+        dirty.swap(x.hintsDirty);
+        const auto deadline = Clock::now() + kBudget;
+        std::vector<std::pair<xcb_window_t, unsigned>> seqs;
+        for (xcb_window_t w : dirty)
+            if (x.tops.count(w)) seqs.emplace_back(w, xcb_get_property(x.c, 0, w, XCB_ATOM_WM_NORMAL_HINTS, XCB_GET_PROPERTY_TYPE_ANY, 0, 18).sequence);
+        for (const auto &[w, seq] : seqs) {
+            Freed<xcb_get_property_reply_t> r{static_cast<xcb_get_property_reply_t *>(x.wait(seq, deadline))};
+            const auto it = x.tops.find(w);
+            if (!r || it == x.tops.end()) continue;
+            constexpr uint32_t kPMinSize = 1u << 4;
+            if (r->format == 32 && xcb_get_property_value_length(r.p) >= 28) {
+                const auto *p = static_cast<const uint32_t *>(xcb_get_property_value(r.p));
+                if (p[0] & kPMinSize) it->second.minW = std::max(0, int32_t(p[5])), it->second.minH = std::max(0, int32_t(p[6]));
+                else it->second.minW = it->second.minH = 0;
+            }
+        }
+    }
+}
+
+const X11Clients::Top *X11Clients::top(uint32_t id) const {
+    const auto it = impl_->tops.find(id);
+    return it == impl_->tops.end() ? nullptr : &it->second;
+}
+
+uint32_t X11Clients::topFor(const std::string &appId, const std::string &title, uint64_t mark, const std::set<uint32_t> &taken, int w, int h) {
+    Impl &x = *impl_;
+    std::string note;
+    if (appId.empty() || !x.connect(note)) return 0;
+    xcb_connection_t *c = x.c;
+    const auto deadline = Clock::now() + kBudget;
+    struct Found {
+        xcb_window_t id = 0;
+        unsigned at = 0, hints = 0, geo = 0;
+        int x = 0, y = 0, w = 0, h = 0;
+        std::vector<uint32_t> hint, was;
+    };
+    std::vector<Found> all;
+    for (const xcb_window_t id : x.find(appId, title, note, deadline))
+        if (!taken.count(id))
+            all.push_back({id, xcb_get_property(c, 0, id, x.at, XCB_ATOM_INTEGER, 0, 4).sequence,
+                           xcb_get_property(c, 0, id, XCB_ATOM_WM_NORMAL_HINTS, XCB_GET_PROPERTY_TYPE_ANY, 0, 18).sequence, xcb_get_geometry(c, id).sequence});
+    auto words = [&](unsigned seq) {
+        Freed<xcb_get_property_reply_t> r{static_cast<xcb_get_property_reply_t *>(x.wait(seq, deadline))};
+        if (!r || r->format != 32) return std::vector<uint32_t>{};
+        const auto *p = static_cast<const uint32_t *>(xcb_get_property_value(r.p));
+        return std::vector<uint32_t>(p, p + xcb_get_property_value_length(r.p) / 4);
+    };
+    bool answered = true;
+    for (Found &f : all) {
+        f.was = words(f.at);
+        f.hint = words(f.hints);
+        Freed<xcb_get_geometry_reply_t> g{static_cast<xcb_get_geometry_reply_t *>(x.wait(f.geo, deadline))};
+        if (g) f.x = g->x, f.y = g->y, f.w = g->width, f.h = g->height;
+        else answered = false;
+    }
+    if (all.empty() || !answered) return 0;
+    auto marked = [&](const Found &f) { return f.was.size() == 4 && (uint64_t(f.was[0]) << 32 | f.was[1]) == mark; };
+    // The one marked before; else of the size (when known), else the first made.
+    const bool matchSize = w > 1 && h > 1;
+    std::sort(all.begin(), all.end(), [&](const Found &a, const Found &b) {
+        auto key = [&](const Found &f) { return std::make_tuple(!marked(f), matchSize && std::abs(f.w - w) + std::abs(f.h - h) > 4, f.id); };
+        return key(a) < key(b);
+    });
+    const Found &f = all.front();
+    pump();
+    const bool fresh = !x.tops.count(f.id);  // there before we were
+    Top &t = x.tops[f.id];
+    if (fresh) t.x = f.x, t.y = f.y, t.w = f.w, t.h = f.h, t.origW = f.w, t.origH = f.h, x.shown.insert(f.id);
+    const uint32_t propMask = XCB_EVENT_MASK_PROPERTY_CHANGE;
+    xcb_change_window_attributes(c, f.id, XCB_CW_EVENT_MASK, &propMask);
+    constexpr uint32_t kPMinSize = 1u << 4;
+    if (f.hint.size() >= 7 && (f.hint[0] & kPMinSize)) t.minW = std::max(0, int32_t(f.hint[5])), t.minH = std::max(0, int32_t(f.hint[6]));
+    else t.minW = t.minH = 0;
+    if (marked(f)) {
+        t.homeX = int32_t(f.was[2]), t.homeY = int32_t(f.was[3]), t.homeKnown = true;
+        t.asked.reset();  // long since placed
+        return f.id;
+    }
+    // Only what the app says it chose, itself or its person; many say so with 0, 0 and mean nothing by it.
+    // Prefer initial geometry (CreateNotify / pre-map ConfigureNotify, else current geometry) over obsolete ICCCM PSize/USSize.
+    constexpr uint32_t kUSPosition = 1u << 0, kPPosition = 1u << 2, kUSSize = 1u << 1, kPSize = 1u << 3;
+    const uint32_t flags = f.hint.size() >= 5 ? f.hint[0] : 0;
+    if (!(flags & (kUSPosition | kPPosition))) t.asked.reset();
+    else if (!t.asked || (!t.asked->first && !t.asked->second)) t.asked = {{int32_t(f.hint[1]), int32_t(f.hint[2])}};
+    if (t.asked && !t.asked->first && !t.asked->second) t.asked.reset();
+    if (t.origW > 1 && t.origH > 1) t.askW = t.origW, t.askH = t.origH;
+    else if (f.w > 1 && f.h > 1) t.askW = f.w, t.askH = f.h;
+    else if (flags & (kUSSize | kPSize)) t.askW = std::max(0, int32_t(f.hint[3])), t.askH = std::max(0, int32_t(f.hint[4]));
+    if (t.askW <= 1 || t.askH <= 1) t.askW = f.w, t.askH = f.h;
+    return f.id;
+}
+
+void X11Clients::put(uint32_t id, int px, int py, uint64_t mark) {
+    Impl &x = *impl_;
+    const auto it = x.tops.find(id);
+    if (it == x.tops.end() || !x.c) return;
+    Top &t = it->second;
+    const uint32_t on = 1, off = 0, at[2] = {uint32_t(px), uint32_t(py)};
+    const uint32_t said[4] = {uint32_t(mark >> 32), uint32_t(mark), uint32_t(t.homeX), uint32_t(t.homeY)};
+    xcb_change_window_attributes(x.c, id, XCB_CW_OVERRIDE_REDIRECT, &on);
+    xcb_configure_window(x.c, id, XCB_CONFIG_WINDOW_X | XCB_CONFIG_WINDOW_Y, at);
+    xcb_change_window_attributes(x.c, id, XCB_CW_OVERRIDE_REDIRECT, &off);
+    if (x.at) xcb_change_property(x.c, XCB_PROP_MODE_REPLACE, id, x.at, XCB_ATOM_INTEGER, 32, 4, said);
+    xcb_flush(x.c);
+    t.x = px, t.y = py;
+    auto &l = x.laid[id];
+    if (l.size() >= 8) l.erase(l.begin());
+    l.emplace_back(px, py);
 }
 
 }  // namespace stillwater::iface
@@ -367,6 +567,11 @@ uint32_t X11Clients::pidFor(const std::string &, const std::string &) {
     return 0;
 }
 bool X11Clients::asksOf(const std::string &, const std::string &, Asks &) { return false; }
+uint32_t X11Clients::topFor(const std::string &, const std::string &, uint64_t, const std::set<uint32_t> &, int, int) { return 0; }
+const X11Clients::Top *X11Clients::top(uint32_t) const { return nullptr; }
+void X11Clients::put(uint32_t, int, int, uint64_t) {}
+int X11Clients::fd() const { return -1; }
+void X11Clients::pump() {}
 }  // namespace stillwater::iface
 
 #endif

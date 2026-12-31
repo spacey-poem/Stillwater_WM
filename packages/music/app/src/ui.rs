@@ -4,7 +4,7 @@
 //! Regions that take clicks are recorded as they are drawn (App::hits) and looked up on release.
 
 use crate::library::{self, duration, long_duration, plural, Library};
-use crate::stillwater::plugin::controls::Emphasis;
+use crate::stillwater::plugin::controls::{Emphasis, GroupKind, RegionKind, RegionSpec};
 use crate::stillwater::plugin::draw::{Align, Canvas, Paint, Radii, TextStyle, Weight};
 use crate::stillwater::plugin::theme::{self, Palette};
 use crate::*;
@@ -65,6 +65,12 @@ fn text(c: &Canvas, s: &str, x: f32, y: f32, st: TextStyle) {
     };
     c.text(s, Point { x: x.round(), y: (y - st.size * 0.95).round() }, st);
 }
+/// What is drawn at `r` by us and found by our own hit test, for Tab and for a screen reader.
+fn tell(c: &Canvas, id: &str, r: Rect, kind: RegionKind, name: &str, description: &str, selected: bool, has_menu: bool) {
+    let spec = RegionSpec { kind, name: name.into(), description: description.into(), selected, enabled: true, opens_menu: false, has_menu };
+    controls::region(c, id, r, &spec);
+}
+
 fn ago(t: i64) -> String {
     let d = (now_s() - t).max(0);
     match d {
@@ -326,6 +332,7 @@ fn list_buttons(a: &mut App, c: &Canvas, f: &mut Flow, tracks: &[usize]) {
         controls::button(c, "hdr.play", rect(x, y, 104.0, 40.0), "Play", Some("play_arrow"), Emphasis::Filled);
         controls::button(c, "hdr.shuffle", rect(x + 114.0, y, 116.0, 40.0), "Shuffle", Some("shuffle"), Emphasis::Tonal);
         controls::icon_button(c, "hdr.more", rect(x + 240.0, y, 40.0, 40.0), "more_horiz");
+        controls::name_control(c, "hdr.more", "More", "for all of these songs");
         if let View::Playlist(_) = a.view() {
             controls::button(c, "hdr.rename", rect(x + 290.0, y, 100.0, 40.0), "Rename", None, Emphasis::Text);
             controls::button(c, "hdr.delete", rect(x + 394.0, y, 96.0, 40.0), "Delete", None, Emphasis::Text);
@@ -375,6 +382,7 @@ fn album_grid(a: &mut App, c: &Canvas, p: &Palette, f: &mut Flow, albums: &[usiz
     let th = tw + 52.0;
     let rows = albums.len().div_ceil(cols);
     let clip = Some(f.area);
+    controls::begin_group(c, "albums", GroupKind::List, "Albums");
     for row in 0..rows {
         let y = f.y + row as f32 * (th + gap);
         if !f.visible(y, th) {
@@ -395,6 +403,7 @@ fn album_grid(a: &mut App, c: &Canvas, p: &Palette, f: &mut Flow, albums: &[usiz
             text(c, &title, x, sy + tw + 22.0, style(14.0, Weight::Medium, p.on_surface, tw));
             let sub = if year > 0 { format!("{artist} · {year}") } else { artist };
             text(c, &sub, x, sy + tw + 40.0, style(12.0, Weight::Regular, p.on_surface_variant, tw));
+            tell(c, &format!("album/{}", row * cols + col), whole, RegionKind::Row, &title, &sub, false, true);
             a.hit(whole, Hit::Go(View::Album(key)), clip);
             if hot {
                 c.rect(cr, radii(10.0), fill(alpha(0xff000000, 0x22)));
@@ -405,6 +414,7 @@ fn album_grid(a: &mut App, c: &Canvas, p: &Palette, f: &mut Flow, albums: &[usiz
             }
         }
     }
+    controls::end_group(c);
     f.y += rows as f32 * (th + gap);
 }
 
@@ -412,6 +422,7 @@ fn name_rows(a: &mut App, c: &Canvas, p: &Palette, f: &mut Flow, rows: &[(String
     let clip = Some(f.area);
     let w = f.area.w - 2.0 * PAD;
     let first = ((f.top - f.y) / LIST_ROW).floor().max(0.0) as usize;
+    controls::begin_group(c, "names", GroupKind::List, "");
     for (i, (name, sub, view)) in rows.iter().enumerate().skip(first) {
         let y = f.y + i as f32 * LIST_ROW;
         if y > f.top + f.area.h {
@@ -433,8 +444,10 @@ fn name_rows(a: &mut App, c: &Canvas, p: &Palette, f: &mut Flow, rows: &[(String
         }
         text(c, name, r.x + 60.0, r.y + 24.0, style(15.0, Weight::Medium, p.on_surface, w - 60.0));
         text(c, sub, r.x + 60.0, r.y + 43.0, style(12.0, Weight::Regular, p.on_surface_variant, w - 60.0));
+        tell(c, &format!("name/{i}"), r, RegionKind::Row, name, sub, false, true);
         a.hit(r, Hit::Go(view.clone()), clip);
     }
+    controls::end_group(c);
     f.y += rows.len() as f32 * LIST_ROW;
 }
 
@@ -464,6 +477,7 @@ fn song_table(a: &mut App, c: &Canvas, p: &Palette, f: &mut Flow, tracks: &[usiz
                 ("Time", time_w, SongSort::Time),
             ];
             let mut x = x0;
+            controls::begin_group(c, "sort", GroupKind::Toolbar, "Sort by");
             for (label, cw, key) in cols {
                 if cw <= 0.0 {
                     continue;
@@ -471,14 +485,19 @@ fn song_table(a: &mut App, c: &Canvas, p: &Palette, f: &mut Flow, tracks: &[usiz
                 let on = a.sort.0 == key && key != SongSort::Default;
                 let l = if on { format!("{label} {}", if a.sort.1 { "↑" } else { "↓" }) } else { label.to_string() };
                 text(c, &l, x + 8.0, y + 20.0, style(12.0, Weight::Medium, if on { p.primary } else { p.on_surface_variant }, cw - 12.0));
+                let name = if key == SongSort::Default { "As in the library" } else { label };
+                let way = if !on { "" } else if a.sort.1 { "ascending" } else { "descending" };
+                tell(c, &format!("sort/{label}"), rect(x, y, cw, 30.0), RegionKind::Button, name, way, on, false);
                 a.hit(rect(x, y, cw, 30.0), Hit::Sort(key), clip);
                 x += cw;
             }
+            controls::end_group(c);
             c.rect(rect(x0, y + 31.0, w, 1.0), radii(0.0), fill(alpha(p.outline, 0x55)));
         }
         f.y += 34.0;
     }
     let first = ((f.top - f.y) / ROW).floor().max(0.0) as usize;
+    controls::begin_group(c, &format!("songs{base}"), GroupKind::List, "Songs");
     for (i, &ti) in tracks.iter().enumerate().skip(first) {
         let y = f.y + i as f32 * ROW;
         if y > f.top + f.area.h {
@@ -522,8 +541,11 @@ fn song_table(a: &mut App, c: &Canvas, p: &Palette, f: &mut Flow, tracks: &[usiz
         let mut st = style(13.0, Weight::Regular, p.on_surface_variant, time_w - 16.0);
         st.align = Align::End;
         text(c, &duration(u64::from(t.dur)), x + time_w - 12.0, base_y, st);
+        let more = format!("{}, {}, {}", t.artist_name(), a.lib.albums[a.lib.album_of[ti]].title, duration(u64::from(t.dur)));
+        tell(c, &format!("song/{}", base + i), r, RegionKind::Row, &t.name(), &more, playing, true);
         a.hit(r, Hit::Play(base + i), clip);
     }
+    controls::end_group(c);
     f.y += tracks.len() as f32 * ROW;
 }
 
@@ -547,6 +569,7 @@ fn album_page(a: &mut App, c: &Canvas, p: &Palette, f: &mut Flow, key: &str) {
         let aw = tw.min(c_measure(&al.artist, 15.0) + 4.0);
         text(c, &al.artist, tx, y + 108.0, style(15.0, Weight::Medium, p.primary, tw));
         if library::fold(&al.artist) != "various artists" {
+            tell(c, "artist", rect(tx, y + 90.0, aw, 26.0), RegionKind::Link, &al.artist, "The artist", false, true);
             a.hit(rect(tx, y + 90.0, aw, 26.0), Hit::Go(View::Artist(al.artist.clone())), clip);
         }
         let mut meta = Vec::new();
@@ -603,6 +626,7 @@ fn queue_page(a: &mut App, c: &Canvas, p: &Palette, f: &mut Flow) {
     let cur = a.status.current.map(|c| c as usize);
     let first = ((f.top - f.y) / LIST_ROW).floor().max(0.0) as usize;
     let n = a.queue.len();
+    controls::begin_group(c, "queue", GroupKind::List, "Queue");
     for i in first..n {
         let y = f.y + i as f32 * LIST_ROW;
         if y > f.top + f.area.h {
@@ -632,8 +656,11 @@ fn queue_page(a: &mut App, c: &Canvas, p: &Palette, f: &mut Flow) {
         let mut st = style(13.0, Weight::Regular, p.on_surface_variant, 60.0);
         st.align = Align::End;
         text(c, &duration(u64::from(it.duration_ms)), r.x + w - 12.0, r.y + 33.0, st);
+        let more = format!("{}, {}, {} of {n}", it.artist, duration(u64::from(it.duration_ms)), i + 1);
+        tell(c, &format!("queue/{i}"), r, RegionKind::Row, &it.title, &more, on, true);
         a.hit(r, Hit::QueueJump(i), clip);
     }
+    controls::end_group(c);
     f.y += n as f32 * LIST_ROW;
 }
 
@@ -664,6 +691,7 @@ fn rows_with_note(a: &mut App, c: &Canvas, p: &Palette, f: &mut Flow, tracks: &[
     let base = a.shown.len();
     a.shown.extend_from_slice(tracks);
     let cur = a.current_track();
+    controls::begin_group(c, &format!("songs{base}"), GroupKind::List, "Songs");
     for (i, &ti) in tracks.iter().enumerate() {
         let y = f.y + i as f32 * LIST_ROW;
         if !f.visible(y, LIST_ROW) {
@@ -683,8 +711,11 @@ fn rows_with_note(a: &mut App, c: &Canvas, p: &Palette, f: &mut Flow, tracks: &[
         let mut st = style(12.0, Weight::Regular, p.on_surface_variant, 110.0);
         st.align = Align::End;
         text(c, notes.get(i).map(|s| s.as_str()).unwrap_or(""), r.x + w - 12.0, r.y + 33.0, st);
+        let more = format!("{}, {}, {}", t.artist_name(), album, notes.get(i).map(|s| s.as_str()).unwrap_or(""));
+        tell(c, &format!("song/{}", base + i), r, RegionKind::Row, &t.name(), &more, Some(ti) == cur, true);
         a.hit(r, Hit::Play(base + i), clip);
     }
+    controls::end_group(c);
     f.y += tracks.len() as f32 * LIST_ROW;
 }
 
@@ -774,7 +805,9 @@ fn left(a: &mut App, c: &Canvas, p: &Palette, scale: f32, r: Rect) {
     text(c, &line1, r.x + 20.0, fy + 26.0, style(12.0, Weight::Medium, p.on_surface, r.w - 110.0));
     text(c, &line2, r.x + 20.0, fy + 44.0, style(11.0, Weight::Regular, p.on_surface_variant, r.w - 110.0));
     controls::icon_button(c, "lib.rescan", rect(r.x + r.w - 88.0, fy + 14.0, 36.0, 36.0), "refresh");
+    controls::name_control(c, "lib.rescan", "Read the folder again", "");
     controls::icon_button(c, "lib.folder", rect(r.x + r.w - 48.0, fy + 14.0, 36.0, 36.0), "folder_open");
+    controls::name_control(c, "lib.folder", "Choose another folder", "");
 }
 
 // ---- the right pane: what plays, and what comes next ----
@@ -858,6 +891,7 @@ fn right(a: &mut App, c: &Canvas, p: &Palette, scale: f32, r: Rect) {
     let radius = theme::current_metrics().window_radius.min(QROW / 3.0);
     let first = (a.right_scroll / QROW).floor().max(0.0) as usize;
     let mut y = list.y + first as f32 * QROW - a.right_scroll;
+    controls::begin_group(c, "next", GroupKind::List, "Playing queue");
     for (k, &qi) in rows.iter().enumerate().skip(first) {
         if y > list.y + list.h {
             break;
@@ -892,9 +926,13 @@ fn right(a: &mut App, c: &Canvas, p: &Palette, scale: f32, r: Rect) {
                 c.icon(icon, rect(row.x + row.w - 28.0, row.y + 14.0, 20.0, 20.0), Some(p.primary));
             }
         }
+        if let Some(it) = a.queue.get(qi) {
+            tell(c, &format!("next/{k}"), row, RegionKind::Row, &it.title, &format!("{}, {} of {}", it.artist, k + 1, rows.len()), current, true);
+        }
         a.hit(row, Hit::QueueJump(qi), Some(list));
         y += QROW;
     }
+    controls::end_group(c);
     c.restore();
 }
 
@@ -921,6 +959,7 @@ fn bottom(a: &mut App, c: &Canvas, p: &Palette, b: Rect) {
             text(c, t.artist_name(), tx, my + 12.0, style(13.0, Weight::Medium, p.primary, left_w));
             let sub = if t.year > 0 { format!("{} · {}", al.title, t.year) } else { al.title.clone() };
             text(c, &sub, tx, my + 30.0, style(11.0, Weight::Regular, p.on_surface_variant, left_w));
+            tell(c, "now", rect(art.x, art.y, cs + 14.0 + left_w, cs), RegionKind::Link, &format!("Now playing: {}", t.name()), &format!("{}, {sub}", t.artist_name()), false, true);
             let akey = al.key.clone();
             a.hit(rect(art.x, art.y, cs + 14.0 + left_w, cs), Hit::Go(View::Album(akey)), None);
         }
@@ -935,6 +974,7 @@ fn bottom(a: &mut App, c: &Canvas, p: &Palette, b: Rect) {
             c.oval(r, fill(alpha(p.primary, 0x30)));
         }
     };
+    controls::begin_group(c, "transport", GroupKind::Toolbar, "Playback");
     let sh = rect(cx - 124.0, top + 4.0, 36.0, 36.0);
     toggle_bg(st.shuffle, sh);
     controls::icon_button(c, "pl.shuffle", sh, "shuffle");
@@ -946,11 +986,22 @@ fn bottom(a: &mut App, c: &Canvas, p: &Palette, b: Rect) {
     let rp = rect(cx + 88.0, top + 4.0, 36.0, 36.0);
     toggle_bg(st.repeat != RepeatMode::Off, rp);
     controls::icon_button(c, "pl.repeat", rp, if st.repeat == RepeatMode::One { "repeat_one" } else { "repeat" });
+    controls::name_control(c, "pl.shuffle", "Shuffle", if st.shuffle { "on" } else { "off" });
+    controls::name_control(c, "pl.prev", "Previous", "");
+    controls::name_control(c, "pl.play", if playing { "Pause" } else { "Play" }, "");
+    controls::name_control(c, "pl.next", "Next", "");
+    controls::name_control(c, "pl.repeat", "Repeat", match st.repeat {
+        RepeatMode::Off => "off",
+        RepeatMode::All => "all",
+        RepeatMode::One => "this song",
+    });
+    controls::end_group(c);
     let sw = (b.w - 2.0 * (left_w + 120.0) - 120.0).clamp(160.0, 560.0);
     let sy = b.y + b.h - 32.0;
     let pos = st.position();
     let dur = st.dur.max(1);
     controls::slider(c, "pl.seek", rect(cx - sw / 2.0, sy, sw, 24.0), pos as f32, 0.0, dur as f32);
+    controls::name_control(c, "pl.seek", "Position", &format!("{} of {}", duration(pos), duration(st.dur)));
     let mut tl = style(11.0, Weight::Regular, p.on_surface_variant, 50.0);
     tl.align = Align::End;
     text(c, &duration(pos), cx - sw / 2.0 - 8.0, sy + 16.0, tl);
@@ -962,6 +1013,8 @@ fn bottom(a: &mut App, c: &Canvas, p: &Palette, b: Rect) {
         let icon = if st.muted || st.volume <= 0.001 { "volume_off" } else if st.volume < 0.5 { "volume_down" } else { "volume_up" };
         controls::icon_button(c, "pl.mute", rect(vx - 44.0, b.y + (b.h - 36.0) / 2.0, 36.0, 36.0), icon);
         controls::slider(c, "pl.vol", rect(vx, b.y + (b.h - 24.0) / 2.0, vw, 24.0), st.volume, 0.0, 1.0);
+        controls::name_control(c, "pl.mute", if st.muted { "Sound on" } else { "Mute" }, "");
+        controls::name_control(c, "pl.vol", "Volume", &format!("{} %", (st.volume * 100.0).round()));
     }
 }
 
@@ -992,6 +1045,7 @@ fn menu(a: &mut App, c: &Canvas, p: &Palette, win: Rect) {
     c.shadow(r, radii(12.0), 8.0);
     c.rect(r, radii(12.0), fill(p.surface));
     let mut rects = Vec::new();
+    controls::begin_group(c, "menu", GroupKind::Menu, "");
     for (i, (label, act)) in m.items.iter().enumerate() {
         let ir = rect(x + 6.0, y + 6.0 + i as f32 * ih, w - 12.0, ih);
         let hot = a.hover.map_or(false, |pt| contains(&ir, &pt));
@@ -1000,8 +1054,11 @@ fn menu(a: &mut App, c: &Canvas, p: &Palette, win: Rect) {
         }
         let color = if act.is_some() { p.on_surface } else { p.on_surface_variant };
         text(c, label, ir.x + 12.0, ir.y + 23.0, style(13.0, Weight::Regular, color, ir.w - 24.0));
+        let spec = RegionSpec { kind: RegionKind::MenuItem, name: label.clone(), description: String::new(), selected: false, enabled: act.is_some(), opens_menu: false, has_menu: false };
+        controls::region(c, &format!("menu/{i}"), ir, &spec);
         rects.push(ir);
     }
+    controls::end_group(c);
     a.menu_rects = rects;
 }
 
@@ -1023,6 +1080,7 @@ fn dialog(a: &mut App, c: &Canvas, p: &Palette, win: Rect) {
             false,
         ),
     };
+    controls::begin_group(c, "dialog", GroupKind::Dialog, title);
     text(c, title, r.x + 24.0, r.y + 40.0, style(19.0, Weight::Bold, p.on_surface, w - 48.0));
     if field {
         controls::text_field(c, "dlg.name", rect(r.x + 24.0, r.y + 64.0, w - 48.0, 44.0), &d.text, "Name");
@@ -1036,6 +1094,7 @@ fn dialog(a: &mut App, c: &Canvas, p: &Palette, win: Rect) {
     }
     controls::button(c, "dlg.cancel", rect(r.x + w - 220.0, r.y + h - 60.0, 96.0, 40.0), "Cancel", None, Emphasis::Text);
     controls::button(c, "dlg.ok", rect(r.x + w - 116.0, r.y + h - 60.0, 96.0, 40.0), ok, None, Emphasis::Filled);
+    controls::end_group(c);
     a.hits.push((win, Hit::Block));
 }
 

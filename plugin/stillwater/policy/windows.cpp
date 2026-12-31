@@ -28,6 +28,7 @@ namespace stillwater::iface {
 namespace {
 // A floating window over the tiled ones (the plan's "1.0 + small step").
 constexpr float kFloatingStep = 0.1f;
+constexpr float kSoloStep = 0.15f;  // on its way to or from its own workspace: over every window, under the bars
 }  // namespace
 
 // The original's Server::isShellAppWindow(): Settings (the shell's app id,
@@ -47,11 +48,16 @@ bool Interface::shellAppWindow(const Window &w) const {
 // The height a window rests at: the shell's window height (floating a step
 // up), else the core's own for a window.
 float Interface::restZ(const Window &w) const {
+    if (soloFlights_.count(w.id)) return heights_.window + kSoloStep;
+    if (const auto s = stackZ_.find(w.id); s != stackZ_.end()) return s->second;  // lying over others (roles/floating.cpp)
     if (!look_.heightsSet) return heights_.zFor(1.f);
     return heights_.window + (w.floating() ? kFloatingStep : 0.f);
 }
 
 uint32_t Interface::glassFor(const Window &w) const {
+    const uint32_t tws = tiledWorkspaceOf(w.id);
+    if (stackZ_.count(w.id) || (freeMode() && floatsOn(tws != kNoWorkspace ? tws : w.workspace) && !viewAimedOut()))
+        return MS_MATERIAL_STACK;  // the windows below it show through
     return w.floating() && !viewAimedOut() ? MS_MATERIAL_LIVE : MS_MATERIAL_DESKTOP;
 }
 
@@ -93,8 +99,8 @@ void Interface::applyWindowLook(const Window &w) {
     // Growing back into its tile: its height and content are on their way (dragExpand, landLook).
     const bool landing = dragged && drag_.hero.heroing;
     if (landing) {}
-    else if (carried && !lowered) it.z(carriedZ());
-    else if (lowered || (look_.heightsSet && !pips_.count(w.id))) it.z(restZ(w));
+    else if (carried && !lowered) host.item(w.surface, Item().z(carriedZ()).instant());
+    else if (lowered || ((look_.heightsSet || stackZ_.count(w.id) || soloFlights_.count(w.id)) && !pips_.count(w.id))) it.z(restZ(w));
 
     float opacity = 1.f;
     const uint32_t glass = windowGlass(w, &opacity);
@@ -129,7 +135,7 @@ void Interface::applyEdgeCover(const Window &w) {
     auto rule = rules_.find(w.appId);
     const int inset = rule == rules_.end() ? 0 : rule->second.edgeInset;
     auto node = edgeCovers_.find(w.id);
-    const bool show = inset > 0 && w.mapped() && !w.minimized() && !w.maximized() && !w.fullscreen() && !pips_.count(w.id) && !inMotion(w.id) &&
+    const bool show = inset > 0 && w.mapped() && !w.minimized() && !w.maximized() && !w.fullscreen() && !pips_.count(w.id) && !inMotion(w.id) && !soloFlights_.count(w.id) &&
                       !viewAimedOut();
     if (!show) {
         if (node != edgeCovers_.end()) {
@@ -143,7 +149,7 @@ void Interface::applyEdgeCover(const Window &w) {
     const float r = look_.windowRadius >= 0 ? look_.windowRadius : 12.f;
     const ms_rect &b = w.rect;
     Node n;
-    n.rect(b.x, b.y, b.w, b.h).radius(r).z((look_.heightsSet ? heights_.window : 1.f) + (w.floating() ? kFloatingStep : 0.f) + 0.002f)
+    n.rect(b.x, b.y, b.w, b.h).radius(r).z(windowZ(w) + 0.002f)
         .color(c[0], c[1], c[2], c[3]).shadow(false).space(w.workspace);
     n.raw.set |= MS_NODE_SET_HOLES;
     n.raw.nholes = 1;

@@ -279,7 +279,7 @@ void SystemPlayer::play(const svc::PlayerRequest &r, bool load) {
     }
     if (!load) {
         if (owned() && owner_ != r.sender) bus_->closed(owner_, "taken");
-        owner_ = r.sender;
+        owner_ = o.detached ? std::string() : r.sender;
         if (bus_) bus_->setOwner(owner_), bus_->pauseOthers(o.mprisName, r.sender);
         identity_ = o.identity, appId_ = o.appId, ownMpris_ = !o.mprisName.empty();
     }

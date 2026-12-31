@@ -1,0 +1,5 @@
+# stillwater-style: which styles there are, checking and drawing one, choosing one (docs/styles.md)
+add_executable(stillwater-style main.cpp)
+target_link_libraries(stillwater-style PRIVATE sw::ui_kit sw::util)
+target_compile_options(stillwater-style PRIVATE -Wall -Wextra -Wno-missing-field-initializers)
+set_target_properties(stillwater-style PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON BUILD_WITH_INSTALL_RPATH ON INSTALL_RPATH "${MYSHELL_SKIA_RPATH}")

@@ -81,6 +81,8 @@ enum ms_window_flags {
     MS_WIN_POINTER_LOCKED = 1u << 8,
     /* Hidden from screen captures (window_capture_hide). An older core never sets it. */
     MS_WIN_CAPTURE_HIDDEN = 1u << 9,
+    /* It has drawn itself as window_page_only asked. An older core never sets it. */
+    MS_WIN_PAGE_ONLY = 1u << 10,
 };
 
 /* A toplevel. `rect` is where the tiling puts it (logical px, relative to
@@ -246,7 +248,8 @@ enum ms_item_field {
     MS_ITEM_RIM = 1u << 4,             /* rim: 1 glass ring + edge bloom, MS_RIM_BLOOM the bloom only */
     MS_ITEM_OPACITY = 1u << 5,         /* opacity: the whole item (shadow, glass, content) */
     MS_ITEM_CONTENT_OPACITY = 1u << 6, /* content_opacity: the client's pixels only */
-    MS_ITEM_SPACE = 1u << 7,           /* space: a workspace index or MS_SPACE_SCREEN */
+    MS_ITEM_SPACE = 1u << 7,           /* space: a workspace index or MS_SPACE_SCREEN. What is seen stays where it is on the screen and
+                                          goes on to its rect from there: say only where it is to be (instant: there at once) */
     MS_ITEM_INPUT = 1u << 8,           /* input: ms_item_input */
     MS_ITEM_CONFIGURE = 1u << 9,       /* configure_w/h: the size the client is asked to draw at */
     MS_ITEM_SHADOW = 1u << 10,         /* shadow: casts one (0 for fullscreen, desktop items) */
@@ -257,6 +260,9 @@ enum ms_material {
     MS_MATERIAL_NONE = 0,    /* nothing: the content as is */
     MS_MATERIAL_DESKTOP = 1, /* the cached blurred desktop picture (cheap) */
     MS_MATERIAL_LIVE = 2,    /* what is really underneath, blurred every frame */
+    MS_MATERIAL_STACK = 3,   /* a window over others (each at a z of its own, at most the window level's):
+                              * the desktop and the windows below it, kept blurred and redone only where
+                              * they change. An older core draws none. */
 };
 
 enum ms_item_input {
@@ -381,8 +387,29 @@ typedef struct ms_lens_params {
     uint32_t rgb_split; /* 1 = chromatic RGB split on lens bend */
 } ms_lens_params;
 
+/* One node's own glass, in place of the session's (node_glass). As it is said: nothing springs, say it each frame. */
+typedef struct ms_glass_look {
+    float band, bend, curve; /* its lens, as in ms_lens_params; a bend below 0: the session's lens */
+    float split;             /* 0-1: how much the lens parts the colours */
+    float light;             /* 0-4: times the light its rim catches */
+    float blur;              /* 0.05-1: times the session's blur. Under 1 what is under it is blurred for it alone, again
+                              * whenever that or this changes: for menus and cards. One over half the monitor's size, or
+                              * zoomed out, has the session's */
+    float brightness;        /* 0.5-1.5, times the glass's own */
+    float saturation;        /* 0-3, the same */
+} ms_glass_look;
+
 /* The most glass boxes an item takes (item_glass_boxes). */
 #define MS_GLASS_BOXES_MAX 4
+
+enum ms_pen_action {
+    MS_PEN_APP = 0,     /* the app is told which button it is, and decides */
+    MS_PEN_RIGHT = 1,   /* right click: by itself, or held while the tip taps */
+    MS_PEN_MIDDLE = 2,
+    MS_PEN_ERASER = 3,  /* the pen is an eraser (for apps that know pens; else a click) */
+    MS_PEN_TIP = 4,     /* as the tip: the other end draws too */
+    MS_PEN_NOTHING = 5
+};
 
 /* Mouse and touchpad settings (input_config), for every such device now
  * and later. A touchpad is a device that can tap. */
@@ -399,6 +426,9 @@ typedef struct ms_input_config {
     uint32_t sentence_gestures;
     uint32_t mouse_debounce_ms; /* button press-after-release debounce in ms (0: off) */
     uint32_t wheel_debounce_ms; /* scroll wheel direction-reversal debounce in ms (0: off) */
+    /* A pen (crates/compositor/src/pen.rs): what its first and second button and its other end do. */
+    uint32_t pen_button, pen_button2, pen_eraser; /* ms_pen_action */
+    float pen_pressure; /* -1 firm .. 1 soft; 0 as the pen says */
 } ms_input_config;
 
 /* The keyboard's own behaviour (key_modes), kept by the core across
@@ -446,6 +476,8 @@ enum ms_remote_kind {
     MS_REMOTE_WHEEL = 5,       /* x, y: wheel notches (right and down positive) */
     MS_REMOTE_KEY = 6,         /* code: an evdev key (KEY_A = 30); pressed */
     MS_REMOTE_KEYSYM = 7,      /* code: an X keysym, typed with the key the current layout has for it; pressed */
+    MS_REMOTE_OWN_KEY = 8,     /* as MS_REMOTE_KEY, but not a remote session's: the person's, on a keyboard the plugin draws.
+                                * remote_input_now says 0. Cores that have screen_inset only. */
 };
 /* One event of a remote desktop session (ms_host.remote_input). */
 typedef struct ms_remote_input {
@@ -455,6 +487,30 @@ typedef struct ms_remote_input {
     uint32_t reserved;
     double x, y;
 } ms_remote_input;
+
+/* ms_window_input's `kind`. */
+enum ms_window_input_kind {
+    MS_WINDOW_INPUT_LEAVE = 0, /* the pointer is again over what is really under it */
+    MS_WINDOW_INPUT_POINT = 1, /* x, y: the window sees the pointer here until LEAVE or the person's next move */
+    MS_WINDOW_INPUT_CLICK = 2, /* x, y: the same, and one press and release of the left button */
+    MS_WINDOW_INPUT_KEY = 3,   /* code: an X keysym, pressed and let go with the key the layout has for it; mods: MS_MOD_CTRL,
+                                * MS_MOD_ALT, MS_MOD_SHIFT around it */
+};
+/* Input for one window (ms_host.window_input): window-local logical px, as window_read's picture. */
+typedef struct ms_window_input {
+    uint32_t kind; /* an ms_window_input_kind */
+    uint32_t code, mods;
+    uint32_t flags; /* ms_window_input_flags */
+    double x, y;
+} ms_window_input;
+enum ms_window_input_flags {
+    /* The person may be in another window, and stays there: that window alone is told of a pointer or a keyboard, not the seat.
+     * Its keys go together once the plugin's call is over. What such a click opens takes no focus. Cores that say
+     * MS_INPUT_APART only; others send no key to a window without the keyboard. */
+    MS_WINDOW_INPUT_APART = 1u << 0,
+    /* The window's own pop-ups too, where one is on top there (cores with window_read_open). */
+    MS_WINDOW_INPUT_POPUPS = 1u << 1,
+};
 
 /* Runtime XKB layout / keymap switch (ms_host.set_keymap). */
 typedef struct ms_keymap {
@@ -538,7 +594,7 @@ enum ms_node_field {
     MS_NODE_SET_COLOR = 1u << 3,
     MS_NODE_SET_COLOR2 = 1u << 4,
     MS_NODE_SET_OPACITY = 1u << 5,
-    MS_NODE_SET_SPACE = 1u << 6,
+    MS_NODE_SET_SPACE = 1u << 6, /* (with a rect, not instant: it stays where it is seen and goes on from there) */
     MS_NODE_SET_MATERIAL = 1u << 7,
     MS_NODE_SET_RIM = 1u << 8,
     MS_NODE_SET_SHADOW = 1u << 9,
@@ -735,7 +791,12 @@ typedef struct ms_node {
 
 /* A touchpad gesture, offered to the plugin before the core's own
  * handling. Taking the begin (returning 1) takes the whole gesture. */
-enum ms_gesture_kind { MS_GESTURE_SWIPE = 1, MS_GESTURE_PINCH = 2, MS_GESTURE_HOLD = 3 };
+enum ms_gesture_kind {
+    MS_GESTURE_SWIPE = 1,
+    MS_GESTURE_PINCH = 2,
+    MS_GESTURE_HOLD = 3,
+    MS_GESTURE_EDGE = 4 /* one finger on the screen, in from an edge named with touch_edges(): `fingers` is the ms_side; dx, dy the finger's own px */
+};
 enum ms_gesture_phase { MS_GESTURE_BEGIN = 1, MS_GESTURE_UPDATE = 2, MS_GESTURE_END = 3, MS_GESTURE_CANCEL = 4 };
 
 typedef struct ms_gesture {
@@ -857,7 +918,25 @@ typedef struct ms_now {
                         * crash is stashed as it changes, there may be no unload() */
     uint32_t desk;     /* whose desk this plugin is of (desk_add); on screen if it is `owner` */
     float glass_sigma; /* what glass_view returns: the blur of the bars' glass, physical px (0: no blur) */
+    uint32_t cursor;   /* an ms_cursor_kind: what the client with the pointer wants the cursor to be */
+    uint32_t input;    /* ms_now_input */
 } ms_now;
+
+enum ms_now_input {
+    MS_INPUT_APART = 1u << 0,        /* the core knows MS_WINDOW_INPUT_APART and MS_SCROLL_APART */
+    MS_INPUT_POINTER_HELD = 1u << 1, /* a button is held, a drag is on or a pop-up has the pointer */
+    MS_INPUT_TOUCHED = 1u << 2,      /* the last press was a finger's or a pen's, and no key of a keyboard came after it */
+    MS_INPUT_CLICKED = 1u << 3,      /* the same with a mouse button */
+    MS_INPUT_TOUCH_ONLY = 1u << 4,   /* the last pointer input was a finger (cursor hidden until mouse/trackpad moves) */
+};
+
+enum ms_cursor_kind {
+    MS_CURSOR_OTHER = 0, /* a picture of its own, or any other shape */
+    MS_CURSOR_DEFAULT = 1,
+    MS_CURSOR_HAND = 2, /* over a link or button */
+    MS_CURSOR_TEXT = 3, /* over text or a text field */
+    MS_CURSOR_BUSY = 4,
+};
 
 /* A question the core doesn't wait about (ms_module.ask, ms_host.answer). */
 enum ms_ask_what {
@@ -869,6 +948,8 @@ enum ms_ask_what {
     MS_ASK_AXIS = 6,       /* axis: dx, dy, v120_x, v120_y, source */
     MS_ASK_MONITOR = 7,    /* `window` asked for full screen on output `arg` (0: the main one), where it isn't:
                             * the plugin moves it there or not. It is in full screen where it is meanwhile */
+    MS_ASK_TOUCH = 8,      /* a finger came down where the pointer is now, on a node of the plugin's: does it drag what
+                            * is there at once? No: it scrolls, and drags only once held */
 };
 typedef struct ms_ask {
     uint32_t what; /* ms_ask_what */
@@ -1807,7 +1888,72 @@ typedef struct ms_host {
      * is drawn; an item_reveal has its own shape while it is on. A negative one: one radius again.
      * 0 if `surface` is no window. */
     int (*item_frame)(void *ctx, ms_handle surface, float top, float top_left, float top_right, float bottom_right, float bottom_left);
+
+    /* Where `item` (a window's surface or a node, not an attached one) is drawn, told to another program with nobody in
+     * between: the core writes it with every frame into slot `slot` (below MS_PLACES) of a page of memory (ms_place), which
+     * that program only reads. `part`: only this of a node, in its own px (NULL: all of it). The first call for the connection
+     * `conn` makes the page and sends it there, with the line "EVENT:PLACES". item 0: the slot is empty. So is one whose item
+     * is gone or can't be seen, until it can. The page goes with the connection. A plugin just loaded finds all slots empty. */
+    void (*place_share)(void *ctx, ms_handle conn, uint32_t slot, ms_handle item, const ms_frect *part);
+
+    /* Input made up for one window: it reaches that window's own surfaces only, never another window, a pop-up (its own
+     * only with MS_WINDOW_INPUT_POPUPS), the interface or the core's bindings. The pointer on the screen doesn't move. A key goes only while the window
+     * has the keyboard (but see MS_WINDOW_INPUT_APART). 0 and nothing sent: the screen is locked, a card has the input (secure_input), a button, a drag or
+     * a modifier is held, the window is hidden from captures (window_capture_hide), or there is nothing there. The core asks
+     * nobody: only for what the person agreed to. */
+    int (*window_input)(void *ctx, uint64_t window, const ms_window_input *ev);
+
+    /* `node`'s glass (its material, rim and lens) looks like this from now on; NULL: the session's again. 0: no such node. */
+    int (*node_glass)(void *ctx, ms_handle node, const ms_glass_look *look);
+
+    /* window_read with the window's open pop-ups on it (menus, tooltips). They may reach out of the window, the picture is
+     * larger then: *at is its top left in the window's logical px (0, 0 or less) and its size in px. Always set when
+     * the window can be drawn; the pixels are copied only if `cap` holds them. To click in one: MS_WINDOW_INPUT_POPUPS. */
+    int (*window_read_open)(void *ctx, uint64_t window, double scale, uint8_t *rgba, size_t cap, ms_rect *at);
+
+    /* The window's app is told that it is full screen, while the window stays where and as large as it is, and is no
+     * full-screen window to anybody else: a browser then shows the page alone, without its tabs, address and toolbar.
+     * MS_WIN_PAGE_ONLY is set once it has drawn itself so. Until on = 0, the app leaves full screen, or the window
+     * closes; it outlives a reload. 0: no such window. */
+    int (*window_page_only)(void *ctx, uint64_t window, uint32_t on);
+
+    /* --- a keyboard on the screen (the core's osk.rs) ---
+     * This much of the main monitor's edges (logical px) is kept from everything else: ms_output's rect and usable, the
+     * strip, full screen, the pointer's px and captures of the output all are what is left, its corner 0, 0. A node put
+     * past that (x < 0, or beyond the output's size) shows on the edge taken. Lock surfaces and layer surfaces keep the
+     * whole monitor. Kept across reloads. Give whole physical px (a multiple of 4 is one at any quarter scale). */
+    void (*screen_inset)(void *ctx, int32_t top, int32_t right, int32_t bottom, int32_t left);
+    /* A node that catches the pointer gets the fingers put on it as they are, each to the module's finger(), no mouse made
+     * of them. on = 0: a mouse again. */
+    void (*node_fingers)(void *ctx, ms_handle node, uint32_t on);
+
+    /* The window is a game (on 1), or none. In full screen its monitor's refresh may then vary with its frames (the core's
+     * vrr.rs; monitors.json "vrr": "games"). Until said otherwise or the window closes. */
+    void (*window_game)(void *ctx, uint64_t window, uint32_t on);
+
+    /* An X11 window whose app knows where it is on the screen, x, y (logical px in its workspace or output): what it opens
+     * comes with places on the screen, not in the window, and is put there. Its focus is no longer told to it by a
+     * configure: xwayland-satellite takes the window's place away with each. on = 0: like any other. */
+    void (*window_popups_at)(void *ctx, uint64_t window, uint32_t on, int32_t x, int32_t y);
+    /* A floating window's top left (in its workspace), now or as it is first shown; without this it opens centred. */
+    void (*window_float_at)(void *ctx, uint64_t window, int32_t x, int32_t y);
+
+    /* The main monitor's edges (bits 1 << ms_side) a finger can draw something of the plugin's out of: one that comes down
+     * by such an edge and goes inward is no longer the app's (as a swipe's fingers are not), and comes as gestures of kind
+     * MS_GESTURE_EDGE. A tap there, or a finger that goes along the edge, is the app's as ever. 0: none, as at first. */
+    void (*touch_edges)(void *ctx, uint32_t sides);
 } ms_host;
+
+#define MS_PLACES 16u
+/* A slot of the page place_share() makes: read it as a seqlock (`seq` odd: being written; the same before and after: whole).
+ * A thing at rest isn't written again: `speed` holds only until about a frame after `at_ns`. */
+typedef struct ms_place {
+    uint32_t seq;
+    uint32_t on;    /* 0: empty */
+    int64_t at_ns;  /* CLOCK_MONOTONIC: when that frame is seen, a little ahead */
+    float rect[4];  /* x, y, w, h as drawn (camera, zoom, springs), main output px, on another monitor too */
+    float speed[4]; /* of each, px a second */
+} ms_place;
 
 #define MS_NOBODY 0xffffffffu
 enum ms_client_kind {
@@ -1827,6 +1973,7 @@ enum ms_glass_view {
 enum ms_scroll_flags {
     MS_SCROLL_END = 1u << 0,
     MS_SCROLL_HOLD = 1u << 1,
+    MS_SCROLL_APART = 1u << 2, /* as MS_WINDOW_INPUT_APART: a button may be held meanwhile, in another program's window */
 };
 
 enum ms_capture_flags {
@@ -2080,7 +2227,39 @@ typedef struct ms_module {
     void (*desk_shown)(void *self, uint32_t on);
     /* desk_say() from the plugin of `uid`. */
     void (*desk_said)(void *self, uint32_t uid, ms_str text);
+
+    /* A finger on a node with node_fingers(): `id` tells it from others down with it, `phase` an ms_finger_phase, x, y in
+     * pointer()'s px (0 when it lifts or is cancelled). It stays that node's wherever it goes. */
+    void (*finger)(void *self, ms_handle node, uint32_t id, uint32_t phase, double x, double y);
+    /* What the keys of the layout in use type: "caps 0" or "caps 1" (Caps Lock), then a line a key, its evdev code and four
+     * characters (code points; 0: none): alone, with Shift, with AltGr, with both. After a load and whenever it changes. */
+    void (*keymap)(void *self, ms_str faces);
+    /* How the machine is held to be used, ms_posture flags: whenever it changes, from 0 after a load. */
+    void (*posture)(void *self, uint32_t flags);
+    /* An app's text field got or lost the keyboard, or was pressed (ms_field flags): what the on-screen keyboard comes and goes
+     * by. Only apps that say so (text-input-v3), and only while an input method is running; nothing while locked. */
+    void (*text_field)(void *self, uint32_t flags);
 } ms_module;
+
+enum ms_field {
+    MS_FIELD_ON = 1u << 0,      /* a text field has the keyboard */
+    MS_FIELD_TOUCHED = 1u << 1, /* it was just pressed by a finger or a pen, whether it had the keyboard before or not */
+    MS_FIELD_CLICKED = 1u << 2, /* the same with the mouse */
+    MS_FIELD_SECRET = 1u << 3,  /* what is typed there isn't to be seen: a password, a PIN */
+};
+
+enum ms_posture {
+    MS_POSTURE_FOLDS = 1u << 0,  /* it has a switch that tells whether it is folded as a tablet, and */
+    MS_POSTURE_TABLET = 1u << 1, /* it is */
+    MS_POSTURE_TOUCH = 1u << 2,  /* it has a touchscreen */
+};
+
+enum ms_finger_phase {
+    MS_FINGER_DOWN = 0,
+    MS_FINGER_MOVED = 1,
+    MS_FINGER_UP = 2,
+    MS_FINGER_CANCEL = 3, /* something else has the screen now: what it was on isn't pressed */
+};
 
 enum ms_activation_kind {
     MS_ACTIVATION_INPUT = 0,  /* a client's own token, made from a recent input event while it had focus */

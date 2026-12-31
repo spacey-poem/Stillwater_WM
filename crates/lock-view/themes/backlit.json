@@ -1,0 +1,49 @@
+{
+  "format": 1,
+  "name": "Backlit clock",
+  "description": "Large numerals lit from behind in your theme's three colours; the light swells as you type",
+  "unit": {"long": 0.0112, "min": 13, "max": 26},
+  "colors": {
+    "wall": {"mix": ["background", "black"], "by": {"dark": 0.25, "light": 0.08}},
+    "red": {"vivid": "error"},
+    "lamp": {"across": ["glow-1", "glow-2", "glow-3"], "angle": 30, "over": "clock"}
+  },
+  "shapes": {
+    "high": {"circle": [{"wide": {"w": -0.04, "h": 0.236}, "narrow": {"w": 0.3}}, {"h": {"wide": 0.3, "narrow": 0.14}}], "radius": 0},
+    "middle": {"circle": [{"wide": {"w": 0.06, "h": 0.236}, "narrow": {"w": 0.4}}, {"h": {"wide": 0.5, "narrow": 0.24}}], "radius": 0},
+    "low": {"circle": [{"wide": {"w": 0.18, "h": 0.236}, "narrow": {"w": 0.52}}, {"h": {"wide": 0.72, "narrow": 0.36}}], "radius": 0}
+  },
+  "layers": [
+    {"fill": "wall"},
+    {"shape": "high", "color": "glow-1", "wrong": "red",
+     "falloff": [{"curve": "fade", "power": 2.2, "reach": {"w": 0.42, "min-h": 0.378}, "strength": {"dark": 0.34, "light": 0.39}}],
+     "opacity": {"base": 0.55, "typed": 0.3, "key": 0.35, "breath": 0.3, "leaving": 0.4}},
+    {"shape": "middle", "color": "glow-2", "wrong": "red",
+     "falloff": [{"curve": "fade", "power": 2.2, "reach": {"w": 0.42, "min-h": 0.378}, "strength": {"dark": 0.34, "light": 0.39}}],
+     "opacity": {"base": 0.55, "typed": 0.3, "key": 0.35, "breath": 0.3, "leaving": 0.4}},
+    {"shape": "low", "color": "glow-3", "wrong": "red",
+     "falloff": [{"curve": "fade", "power": 2.2, "reach": {"w": 0.42, "min-h": 0.378}, "strength": {"dark": 0.34, "light": 0.39}}],
+     "opacity": {"base": 0.55, "typed": 0.3, "key": 0.35, "breath": 0.3, "leaving": 0.4}},
+    {"shape": "clock", "color": "lamp", "wrong": "red", "blur": {"w": 0.045},
+     "opacity": {"base": 0.5, "typed": 0.35, "key": 0.4, "breath": 0.3, "leaving": 0.3}},
+    {"shape": "clock", "color": "lamp", "wrong": "red", "blur": {"w": 0.008},
+     "opacity": {"base": 0.55, "typed": 0.3, "key": 0.45, "breath": 0.3, "leaving": 0.3}}
+  ],
+  "style": {
+    "panel": {"dark": {"mix": ["surface", "on-surface"], "by": 0.08}, "light": "white"}, "panel-opacity": 0.72,
+    "line": "outline", "line-opacity": 0.55, "field-align": "left"
+  },
+  "edge": {"w": 0.022, "min": 16},
+  "layout": [
+    {"wide": {"at": [{"w": 0.06}, {"h": 0.5}], "anchor": "middle", "align": "left", "items": ["clock"]},
+     "narrow": {"at": [{"w": 0.06}, {"h": 0.24}], "anchor": "middle", "align": "left", "items": ["clock"]}},
+    {"wide": {"at": [{"w": 0.93}, {"h": 0.5}], "anchor": "middle", "align": "left", "from": "right", "width": {"unit": 27, "max-w": 0.42}, "gap": 1.4,
+              "items": ["date", "title", "accounts", "field", "message", "media"]},
+     "narrow": {"at": [{"w": 0.5}, {"h": 0.64}], "anchor": "middle", "align": "left", "from": "center", "width": {"unit": 34, "max-w": 0.9}, "gap": 1.4,
+              "items": ["date", "title", "accounts", "field", "message", "media"]}}
+  ],
+  "clock": {"style": "stacked", "size": {"h": {"wide": 0.43, "narrow": 0.21}}, "max-width": {"wide": {"w": 0.8, "unit": -24.8, "min": 160}, "narrow": {"w": 0.8}},
+            "weight": 860, "stretch": 125, "color": {"dark": {"mix": ["background", "black"], "by": 0.65}, "light": "white"}},
+  "date": {"size": 1.7},
+  "title": {"size": 1.05, "color": "on-surface-variant"}
+}

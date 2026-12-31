@@ -33,6 +33,8 @@ pub enum Material {
     Desktop,
     /// What is really underneath, blurred this frame.
     Live,
+    /// The desktop and the windows below it, each kept blurred (render/stack.rs).
+    Stack,
 }
 
 impl Material {
@@ -40,6 +42,7 @@ impl Material {
         match v {
             1 => Material::Desktop,
             2 => Material::Live,
+            3 => Material::Stack,
             _ => Material::None,
         }
     }
@@ -393,6 +396,18 @@ impl ItemProps {
     }
 }
 
+/// A node's own glass (node_glass) in place of the session's.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct NodeGlass {
+    /// band, bend (logical px), curve, colour split (0..1); None: the session's.
+    pub lens: Option<[f32; 4]>,
+    /// These times the session's.
+    pub light: f32,
+    pub blur: f32,
+    pub brightness: f32,
+    pub saturation: f32,
+}
+
 /// A node's own edge bloom (node_bloom): strength (0-3) and reach (px), springing.
 pub struct NodeBloom {
     pub strength: Spring,
@@ -440,6 +455,8 @@ pub struct Node {
     pub icon: String,
     /// The pointer over it reaches no client (a plugin-drawn bar).
     pub catch_pointer: bool,
+    /// Gets the fingers put on it as they are (ms_host.node_fingers).
+    pub fingers: bool,
     /// Where it catches it, in its own px (None: all of it).
     pub catch_rects: Option<Vec<[f32; 4]>>,
     /// It takes drags (node_drop; dnd.rs).
@@ -470,6 +487,8 @@ pub struct Node {
     pub view: Option<(u64, [f32; 4])>,
     /// node_bloom: its own bloom, instead of the global look.
     pub bloom: Option<NodeBloom>,
+    /// node_glass: its own glass, instead of the session's.
+    pub glass: Option<NodeGlass>,
     /// node_fused_edges: stretches of its edge another surface or the
     /// screen carries on from: [side, from, to, fillet], node px.
     pub fused: Vec<[f32; 4]>,
@@ -497,6 +516,11 @@ pub struct Node {
 }
 
 impl Node {
+    /// Placed by itself in a workspace: goes with that, not with a window.
+    pub fn in_workspace(&self) -> bool {
+        self.placed && self.attach.is_none() && matches!(self.space, Space::Workspace(_))
+    }
+
     /// All of it, by so much: where it is and where it is going.
     pub fn shift(&mut self, dx: f32, dy: f32) {
         let by = |r: &mut RectSpring| {
@@ -629,6 +653,7 @@ impl Node {
             picture_uv: [0.0, 0.0, 1.0, 1.0],
             desk: None,
             catch_pointer: false,
+            fingers: false,
             catch_rects: None,
             drop_target: false,
             attach: None,
@@ -641,6 +666,7 @@ impl Node {
             order: None,
             view: None,
             bloom: None,
+            glass: None,
             fused: Vec::new(),
             edge: None,
             reveal: None,
@@ -752,6 +778,8 @@ pub struct Entry {
     pub glass_boxes: Vec<[f32; 4]>,
     /// A node's own bloom (strength, reach px), instead of the global look.
     pub bloom: Option<(f32, f32)>,
+    /// A node's own glass.
+    pub glass: Option<NodeGlass>,
     /// node_fused_edges, on the screen: [side (1 left, 2 top, 3 right,
     /// 4 bottom), from, to (screen x along top/bottom, y along left/right),
     /// fillet], logical px. Empty: the core's own guesses.
@@ -856,6 +884,7 @@ fn bare(what: What, z: f32, band: u8, rect: [f32; 4]) -> Entry {
         shapes: Vec::new(),
         glass_boxes: Vec::new(),
         bloom: None,
+        glass: None,
         fused: Vec::new(),
         edge: None,
     }
@@ -925,7 +954,7 @@ pub fn build(wm: &Wm, cfg: &ShadowConfig, output: &Output, primary: bool) -> Vec
             }
             let props = wm.items.get(&w.surface_id());
             let screen_fixed = w.screen_fixed;
-            if !screen_fixed && !visible.contains(&w.ws) {
+            if !wm.in_view(w, &visible) {
                 continue;
             }
             if !w.visible() || wm.drag_hides(w.id) {
@@ -988,6 +1017,7 @@ pub fn build(wm: &Wm, cfg: &ShadowConfig, output: &Output, primary: bool) -> Vec
                 shapes: Vec::new(),
                 glass_boxes: Vec::new(),
                 bloom: None,
+                glass: None,
                 fused: Vec::new(),
                 edge: None,
             };
@@ -1043,6 +1073,7 @@ pub fn build(wm: &Wm, cfg: &ShadowConfig, output: &Output, primary: bool) -> Vec
                 shapes: Vec::new(),
                 glass_boxes: Vec::new(),
                 bloom: None,
+                glass: None,
                 fused: Vec::new(),
                 edge: None,
             });
@@ -1082,6 +1113,7 @@ pub fn build(wm: &Wm, cfg: &ShadowConfig, output: &Output, primary: bool) -> Vec
                 shapes: Vec::new(),
                 glass_boxes: Vec::new(),
                 bloom: None,
+                glass: None,
                 fused: Vec::new(),
                 edge: None,
             });
@@ -1119,6 +1151,7 @@ pub fn build(wm: &Wm, cfg: &ShadowConfig, output: &Output, primary: bool) -> Vec
                 shapes: Vec::new(),
                 glass_boxes: Vec::new(),
                 bloom: None,
+                glass: None,
                 fused: Vec::new(),
                 edge: None,
             });
@@ -1154,6 +1187,7 @@ pub fn build(wm: &Wm, cfg: &ShadowConfig, output: &Output, primary: bool) -> Vec
                 shapes: Vec::new(),
                 glass_boxes: Vec::new(),
                 bloom: None,
+                glass: None,
                 fused: Vec::new(),
                 edge: None,
             });
@@ -1209,7 +1243,8 @@ pub fn build(wm: &Wm, cfg: &ShadowConfig, output: &Output, primary: bool) -> Vec
                             continue;
                         }
                         let own = landed(&by.rect, &by.land, (0.0, 0.0), 1.0, grid);
-                        let r = [own[0] - extra_loc.0, own[1] - extra_loc.1, own[2], own[3]];
+                        let (ox, oy) = wm.origin();
+                        let r = [own[0] + ox - extra_loc.0, own[1] + oy - extra_loc.1, own[2], own[3]];
                         if r[0] >= extra_size.0 || r[1] >= extra_size.1 || r[0] + r[2] <= 0.0 || r[1] + r[3] <= 0.0 {
                             continue;
                         }
@@ -1262,6 +1297,7 @@ pub fn build(wm: &Wm, cfg: &ShadowConfig, output: &Output, primary: bool) -> Vec
                 shapes: Vec::new(),
                 glass_boxes: Vec::new(),
                 bloom: None,
+                glass: None,
                 fused: Vec::new(),
                 edge: None,
             };
@@ -1301,6 +1337,7 @@ pub fn build(wm: &Wm, cfg: &ShadowConfig, output: &Output, primary: bool) -> Vec
                 }
                 (None, None) => {}
             }
+            entry.glass = n.glass;
             entry.bloom = n.bloom.as_ref().map(|b| (b.strength.value, b.reach.value));
             out.push(entry);
         }
@@ -1453,6 +1490,7 @@ fn layer_entry(wm: &Wm, cfg: &ShadowConfig, l: LayerSurface, kind: Layer, lg: Re
             shapes: Vec::new(),
         glass_boxes: Vec::new(),
             bloom: None,
+            glass: None,
             fused: Vec::new(),
             edge: None,
         },
@@ -1488,6 +1526,7 @@ fn layer_entry(wm: &Wm, cfg: &ShadowConfig, l: LayerSurface, kind: Layer, lg: Re
             shapes: Vec::new(),
         glass_boxes: Vec::new(),
             bloom: None,
+            glass: None,
             fused: Vec::new(),
             edge: None,
         },

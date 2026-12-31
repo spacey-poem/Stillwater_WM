@@ -249,11 +249,13 @@ impl ClippedSurface {
         };
         let mut key = vec![if self.solid.is_some() { 2.0 } else { 1.0 }];
         for u in uniforms {
-            match u.value {
-                UniformValue::_1f(a) => key.push(a),
-                UniformValue::_2f(a, b) => key.extend([a, b]),
-                UniformValue::_3f(a, b, c) => key.extend([a, b, c]),
-                UniformValue::_4f(a, b, c, d) => key.extend([a, b, c, d]),
+            match &u.value {
+                &UniformValue::_1f(a) => key.push(a),
+                &UniformValue::_2f(a, b) => key.extend([a, b]),
+                &UniformValue::_3f(a, b, c) => key.extend([a, b, c]),
+                &UniformValue::_4f(a, b, c, d) => key.extend([a, b, c, d]),
+                // An outline's pieces (a NaN is never the same: redrawn every frame).
+                UniformValue::Matrix4x4 { matrices, .. } => key.extend(matrices.iter().flatten()),
                 _ => key.push(f32::NAN),
             }
         }
@@ -1182,6 +1184,29 @@ impl FxTexture {
         if !rects.is_empty() {
             self.damage.add(rects);
         }
+    }
+
+    /// If only the texture's contents changed since the last update, and only inside `changed`
+    /// (screen, physical; `reach` px round it are read too): damages that much. False: more did,
+    /// or nothing: `update_hinted`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn patch_contents(
+        &mut self,
+        texture: &GlesTexture,
+        serial: u64,
+        src: Rectangle<f64, Buffer>,
+        dst: Rectangle<i32, Physical>,
+        alpha: f32,
+        program: &GlesTexProgram,
+        uniforms: &[Uniform<'static>],
+        changed: Rectangle<i32, Physical>,
+        reach: i32,
+    ) -> bool {
+        let only = self.texture.is_some() && self.dst == dst && self.src == src && self.alpha == alpha && self.tex_serial != serial && uniforms_eq(&self.uniforms, uniforms);
+        if only {
+            self.update_patched(texture, serial, src, dst, alpha, Some(program), uniforms, Some(&[changed]), reach);
+        }
+        only
     }
 
     /// The same, `hints` saying what changes damage less than the whole

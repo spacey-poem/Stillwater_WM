@@ -110,7 +110,7 @@ std::string Interface::polkitMsg(std::string_view arg) {
         v.active = true;
         v.actionId = "org.freedesktop.policykit.exec";
         v.message = "Authentication is needed to run '/usr/bin/true' as the super user";
-        v.identities = {{"akhil", "Akhil"}, {"root", "root"}};
+        v.identities = {{"user", "User"}, {"root", "root"}};
         v.details = {{"program", "/usr/bin/true"}, {"command_line", "pkexec /usr/bin/true --with --many --arguments"}};
         v.prompt = "Password:";
         polkitPrompt_->setView(v);
@@ -121,7 +121,7 @@ std::string Interface::polkitMsg(std::string_view arg) {
         v.active = true;
         v.actionId = "org.freedesktop.policykit.exec";
         v.message = "Authentication is needed to run '/usr/bin/true' as the super user";
-        v.identities = {{"akhil", "Akhil"}};
+        v.identities = {{"user", "User"}};
         v.prompt = "Password:";
         v.errorText = "That didn't work. Try again.";
         v.failures = 1;
@@ -134,7 +134,7 @@ std::string Interface::polkitMsg(std::string_view arg) {
         v.busy = true;
         v.actionId = "org.freedesktop.policykit.exec";
         v.message = "Authentication is needed to run '/usr/bin/true' as the super user";
-        v.identities = {{"akhil", "Akhil"}};
+        v.identities = {{"user", "User"}};
         v.infoText = "Place your right index finger on FocalTech FT9366 (RTS5811)";
         if (arg == "finger miss") v.errorText = "Failed to match fingerprint", v.scanMisses = 1;
         polkitPrompt_->setView(v);

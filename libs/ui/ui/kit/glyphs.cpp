@@ -219,6 +219,7 @@ void drawFolderOpen(Ui &ui, Box b, float progress, Rgba sheetFill, Rgba sheetBor
 
 void drawPlayingBars(Ui &ui, Box b, Rgba color, bool active) {
     if (color.a <= 0.002f || b.w <= 0.f || b.h <= 0.f) return;
+    if (ui.canvas()->quickReject(b.sk())) return;  // scrolled out of its list: nothing to go on for
     const float sz = std::min(b.w, b.h);
     const float iconW = sz * 0.72f;
     const float iconH = sz * 0.76f;
@@ -241,7 +242,7 @@ void drawPlayingBars(Ui &ui, Box b, Rgba color, bool active) {
         const float bx = x0 + float(i) * (barW + gap);
         fill(ui, Box{bx, cy - bh * 0.5f, barW, bh}, r, color);
     }
-    if (active) ui.wake();
+    if (active) ui.wakeIn(kSlowFrameMs);
 }
 
 }  // namespace stillwater::ui::kit

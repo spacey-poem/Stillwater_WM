@@ -21,7 +21,7 @@ public:
     bool isOpen() const { return popout_.isOpen(); }
     bool held() const { return popout_.isOpen() || popout_.canvas(); }  // it hangs from the bar still
     ms_rect box() const { return popout_.box(); }
-    void open(const ui::hero::Launch &from) { popout_.open(from); }
+    void open(const ui::hero::Launch &from, bool byKey = false) { popout_.open(from, byKey); }
     void close() { popout_.close(); }
     // The button was clicked: the press closed an open one already (a press outside), so it stays shut.
     void clicked(const ui::hero::Launch &from) {
@@ -34,7 +34,8 @@ public:
         if (pressed) wasOpen_ = popout_.isOpen();
         return popout_.button(button, pressed);
     }
-    bool key(uint32_t sym) { return popout_.key(sym); }
+    bool key(uint32_t sym, uint32_t mods) { return popout_.key(sym, mods); }
+    ui::PopoutKeys &keys() { return popout_.keys(); }
     bool timer(ms_handle t) { return popout_.timer(t); }
     bool settled(ms_handle node) { return popout_.settled(node); }
     bool paint(ms_handle node, const ms_canvas_target &t) {

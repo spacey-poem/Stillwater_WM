@@ -17,6 +17,10 @@ std::string speedText(float v) {
     const int pct = int(std::lround(v * 100.f));
     return pct == 0 ? "Default" : (pct > 0 ? "+" : "") + std::to_string(pct);
 }
+std::string feelText(float v) {
+    const int pct = int(std::lround(std::fabs(v) * 100.f));
+    return pct == 0 ? "Default" : (v > 0 ? "Softer " : "Firmer ") + std::to_string(pct);
+}
 std::string factorText(float v) {
     if (std::fabs(v - 1.f) < 0.001f) return "Default";
     char b[16];
@@ -25,7 +29,7 @@ std::string factorText(float v) {
     if (s.back() == '0') s.pop_back();
     return s + "×";
 }
-bool isSpeed(const std::string &k) { return k == "mouse_speed" || k == "touchpad_speed"; }
+bool isSpeed(const std::string &k) { return k == "mouse_speed" || k == "touchpad_speed" || k == "pen_pressure"; }
 
 void divider(Ui &ui, float x, float y, float w) { fill(ui, {x + 16, y, w - 32, 1}, 0, fade(ui.pal().outlineVariant, 0.35f)); }
 
@@ -57,7 +61,8 @@ void App::pointer(float x, float &y, float w) {
     auto slider = [&](const std::string &key, const std::string &title, const std::string &sub, const std::string &icon) {
         const auto r = pointerSliderRange(key);
         const bool speed = isSpeed(key);
-        const std::string value = speed ? speedText(r.value) : factorText(r.value);
+        const auto say = key == "pen_pressure" ? feelText : speed ? speedText : factorText;
+        const std::string value = say(r.value);
         const PillSpec vp{.text = value, .compact = true, .enabled = false, .flags = 0};
         const float vw = pillWidth(ui_, vp), rightX = x + w - pad - vw;
         rect(ui_, {rightX, y + 12, vw, 24}, 12, P.secondaryContainer);
@@ -71,7 +76,7 @@ void App::pointer(float x, float &y, float w) {
             .scaleStep = speed ? 0.5f : 0.75f,
             .scaleShown = true,
             .scaleAlways = true,
-            .scaleText = speed ? std::function<std::string(float)>(speedText) : std::function<std::string(float)>(factorText),
+            .scaleText = say,
         });
         y += kSliderH;
     };
@@ -133,6 +138,40 @@ void App::pointer(float x, float &y, float w) {
     toggle("touchpad_natural", "Natural scrolling", "Content follows your fingers, as on a touchscreen", "swap_vert");
     y += 16;
 
+    // A pen on the screen or a tablet beside it (the core's pen.rs; ms_pen_action's numbers).
+    struct Choice { int act; const char *text; };
+    struct Part { const char *key, *title, *sub; std::vector<Choice> choices; };
+    static const std::vector<Part> parts = {
+        {"pen_button", "Pen button", "Click it, or hold it while you tap. As the eraser, hold it while you draw.",
+         {{1, "Right click"}, {2, "Middle click"}, {3, "Eraser"}, {0, "Let the app decide"}, {5, "Nothing"}}},
+        {"pen_button2", "Second pen button", "On pens that have two",
+         {{1, "Right click"}, {2, "Middle click"}, {3, "Eraser"}, {0, "Let the app decide"}, {5, "Nothing"}}},
+        {"pen_eraser", "Eraser end", "Erases in apps made for pens. Elsewhere it clicks.",
+         {{3, "Erase"}, {4, "Draw like the tip"}, {1, "Right click"}, {2, "Middle click"}, {5, "Nothing"}}},
+    };
+    std::vector<std::vector<std::pair<std::string, ChipSpec>>> penChips;
+    float penH = kSliderH;
+    std::vector<float> partH;
+    for (const Part &p : parts) {
+        auto &chips = penChips.emplace_back();
+        const int now = int(pointerPref(p.key));
+        for (const Choice &c : p.choices)
+            chips.push_back({std::string(p.key) + "/" + std::to_string(c.act), {.text = c.text, .checkable = true, .selected = now == c.act}});
+        partH.push_back(52 + chipRows(ui_, "", chips, 0, 0, inner, false) + 8);
+        penH += partH.back() + 1;
+    }
+    section("pen", "Pen", x, y, w);
+    card({x, y, w, penH});
+    for (size_t i = 0; i < parts.size(); ++i) {
+        label(ui_, parts[i].title, {x + pad, y + 8, inner, 20}, type::titleSmall, P.colorOnSurface);
+        label(ui_, parts[i].sub, {x + pad, y + 28, inner, 18}, type::bodySmall, P.colorOnSurfaceVariant);
+        chipRows(ui_, "ptr/pen/", penChips[i], x + pad, y + 52, inner, true);
+        y += partH[i];
+        divider(ui_, x, y, w); y += 1;
+    }
+    slider("pen_pressure", "Pressure", "Softer draws thick lines with less force, in apps made for pens", "stylus");
+    y += 16;
+
     const PillSpec reset{.text = "Reset to defaults", .icon = "restart_alt", .variant = PillVariant::Tonal, .zoomHover = true};
     pillButton(ui_, "ptr/reset", x + w - pillWidth(ui_, reset), y, reset);
     y += 48;
@@ -157,6 +196,11 @@ bool App::pointerEvent(const Event &e) {
     } else if (e.under("ptr/wheel_debounce/", &tail)) {
         const int ms = std::atoi(tail.c_str());
         if (ms >= 0 && ms <= 500) setPointerPref("wheel_debounce_ms", ms);
+    } else if (e.under("ptr/pen/", &tail)) {
+        const size_t sl = tail.find('/');
+        if (sl == std::string::npos || !inputDefaults().count(tail.substr(0, sl))) return false;
+        const int act = std::atoi(tail.c_str() + sl + 1);
+        if (act >= 0 && act <= 5) setPointerPref(tail.substr(0, sl), act);
     } else if (e.is("ptr/reset")) {
         for (const auto &[k, v] : inputDefaults()) setPointerPref(k, v);
     } else return false;

@@ -86,6 +86,7 @@ uint32_t Interface::outputOf(uint64_t win) const {
 
 // The item space a window's rect is in: its extra output's, else its workspace.
 uint32_t Interface::winSpace(const Window &w) const {
+    if (soloFlights_.count(w.id)) return MS_SPACE_SCREEN;
     if (w.output && world.extraOutput(w.output)) return MS_SPACE_OUTPUT(w.output);
     if (const uint32_t o = outputOf(w.id); o && world.extraOutput(o)) return MS_SPACE_OUTPUT(o);
     return w.workspace;
@@ -205,6 +206,9 @@ bool Interface::moveToOutput(uint64_t win, uint32_t id, const Lanes *as) {
     host.item(w.surface, Item().space(MS_SPACE_OUTPUT(id)));
     if (!as || !tree.take(win, *as)) tree.addWindow(win);
     outHome_.erase(win);
+    maximizeOrigins_.erase(win);
+    maximized_.erase(win);
+    soloMoves_.erase(win);
     layoutOutput(id);
     scheduleCleanup();
     return true;
@@ -226,8 +230,8 @@ void Interface::outputToStrip(uint64_t win) {
     if (it == world.windows.end()) return;
     releaseFromOutput(win, 0);
     if (it->second.minimized()) return;  // its restore places it
-    uint32_t at = firstFixed();
-    if (!insertWorkspace(at)) return;
+    const uint32_t at = insertFor(it->second);
+    if (at == kNoWorkspace) return;
     tileTree(at).addWindow(win);
     host.item(it->second.surface, Item().space(at));
     host.moveToWorkspace(win, at);
@@ -239,6 +243,7 @@ void Interface::outputToStrip(uint64_t win) {
 // the overview's room for the symbolic.
 void Interface::onOutputs() {
     for (auto &o : world.outputs) outNames_[o.id] = o.name;
+    rotationOutputs();    // glue/rotation_glue.cpp
     brightnessOutputs();  // glue/brightness_glue.cpp: new monitors probed for DDC/CI
     // Gone, or the main one now.
     std::vector<uint32_t> gone;

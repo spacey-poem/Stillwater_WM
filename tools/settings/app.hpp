@@ -1,4 +1,5 @@
 #pragma once
+#include "speech/speaker.hpp"
 #include "pages.hpp"
 #include "notice_queue.hpp"
 #include "appearance_prefs.hpp"
@@ -24,16 +25,21 @@
 #include "pointer_prefs.hpp"
 #include "shortcut_keys.hpp"
 #include "ui/a11y/access_window.hpp"
+#include "ui/kit/key_nav.hpp"
 #include "ui/kit/controls.hpp"
 #include "ui/kit/frame_damage.hpp"
 #include "ui/kit/terminal.hpp"
+#include "ui/kit/touch_hand.hpp"
 #include "services/app_automation.hpp"
 #include "services/internal_menu_client.hpp"
 #include "services/apps.hpp"
 #include "services/notify_store.hpp"
 #include "services/tray_store.hpp"
 #include "services/ui_service.hpp"
+#include "util/agent_history.hpp"
+#include "util/agent_model.hpp"
 #include "util/fprint.hpp"
+#include "util/lock_theme.hpp"
 #include "util/workspace_assignments.hpp"
 #include "fingerprint_pam.hpp"
 
@@ -138,6 +144,10 @@ private:
     void stopWallpaperThumbWorker();
     sk_sp<SkImage> presetThumb(const std::string &path);
     void windows(float x, float &y, float w);
+    void windowButtonsCard(float x, float &y, float w);
+    bool windowButtonsEvent(const kit::Event &e);  // false: not one of its controls
+    void setWindowButtons(const stillwater::winbuttons::Layout &l);
+    std::optional<stillwater::winbuttons::Layout> winBtnDraft_;  // where the one in the hand would go
     kit::SliderRange winSliderRange(const std::string &sliderKey) const;
     void updateWinSliderDraft(const std::string &sliderKey, float value);
     void commitWinSlider(const std::string &sliderKey, float value);
@@ -226,6 +236,7 @@ private:
     bool soundEvent(const kit::Event &e);
     // Sound follows windows: the shell's (myshell-wm.sock GET_SPATIAL), asked again while the page shows.
     void soundWindows(float x, float &y, float w);
+    void soundEngines(float x, float &y, float w);
     void refreshSpatial() { spatialAsk("GET_SPATIAL"); }
     void spatialAsk(const std::string &line);
     bool soundSlider(const kit::Event &e, bool commit);
@@ -253,7 +264,23 @@ private:
     bool signinEvent(const kit::Event &e);
     void lockQuery();
     void lockLooks(float x, float &y, float w);
-    void lockUse(const std::string &key);
+    void lockUse(const std::string &id);
+    // pages/style.cpp: which style the controls are drawn in (ui/style.hpp).
+    struct StyleShown {
+        stillwater::ui::style::Found found;
+        stillwater::ui::Theme theme;  // ours in that style, for its samples
+    };
+    struct StyleTry { bool icon = true, week = false, on = true, chip = true; };
+    std::vector<StyleShown> styles_;
+    std::map<std::string, StyleTry> styleTry_;
+    std::string styleNow_;
+    bool stylesRead_ = false;
+    std::optional<stillwater::ui::Theme> stylesOf_;  // what `styles_`' themes were made from
+    bool styleRefresh();
+    void styleAsk(const std::string &id);
+    void styleSamples(const std::string &id, const stillwater::ui::Theme &theme, float x, float cy, float right);
+    void styleCard(float x, float &y, float w);
+    bool styleEvent(const kit::Event &e);
     void options(float x, float &y, float w);
     void calendars(float x, float &y, float w);
     // pages/capture.cpp: Screen capture (GET_CAPTURE, SET_CAPTURE_APPS, STOP_SHARING).
@@ -298,6 +325,59 @@ private:
     void refreshWorkspaceAssignments();
     void refreshRunningWindows();  // GET_WINDOWS -> wsRunningWindows_ (and the app catalog's poll)
     // pages/app_menus.cpp: Automation > App menus.
+    // pages/agent.cpp: Automation > Agent, the agent's model.
+    void agentPage(float x, float &y, float w);
+    bool agentEvent(const kit::Event &e);
+    void agentShown();
+    void agentHistory(float x, float &y, float w);
+    void agentPastRefresh();  // looked at every 2 s while the page shows: a task may be going on
+    void agentSave();
+    void agentDone();
+    void agentRun(const std::string &what, std::string key = {});  // "has", "save", "forget", "check"
+    struct AgentState {
+        struct Job {
+            std::string what, said;
+            int rc = 0;
+            bool hasKey = false;
+            std::atomic<bool> done{false};
+        };
+        stillwater::agent_model::Config cfg;
+        std::string claude, note, what;
+        bool hasKey = false, busy = false, ok = false, edited = false, draft = false;
+        std::shared_ptr<Job> job;
+        // The history: every task without its steps; the open one with them.
+        std::vector<stillwater::agent_history::Task> past;
+        stillwater::agent_history::Task open;
+        std::set<size_t> read;  // of the open one's steps: those whose text is shown
+        std::string stamp;
+        bool all = false, clear = false;
+        float cardH = 0;
+    } agent_;
+    kit::LineEdit agentName_, agentUrl_, agentModel_, agentKey_;  // focus 26, 20, 21, 22
+    kit::Box agentNameBox_, agentUrlBox_, agentModelBox_, agentKeyBox_;
+    void accessibilityPage(float x, float &y, float w);  // pages/accessibility.cpp
+    bool accessibilityEvent(const kit::Event &e);
+    // pages/speech.cpp: Input > Speech, reading out and dictation.
+    void speechPage(float x, float &y, float w);
+    bool speechEvent(const kit::Event &e);
+    bool speechSlider(const kit::Event &e, bool commit);
+    void speechShown();
+    void speechVoices();
+    void speechDone();
+    bool speechSave(const stillwater::speech::Config &c);
+    struct SpeechState {
+        struct Job {
+            std::vector<std::string> voices;
+            std::atomic<bool> done{false};
+        };
+        stillwater::speech::Config cfg;
+        bool installed = false, open = false, asked = false;
+        std::vector<std::string> voices;  // of our language
+        std::shared_ptr<Job> job;
+    } speech_;
+    std::unique_ptr<stillwater::speech::Speaker> speaker_;  // "Try it"
+    kit::LineEdit speechEngine_, speechModel_, speechLanguage_;  // focus 23, 24, 25
+    kit::Box speechEngineBox_, speechModelBox_, speechLanguageBox_;
     void appMenusPage(float x, float &y, float w);
     bool appMenusEvent(const kit::Event &e);
     stillwater::svc::AppAutomationConfig appAutomation_;
@@ -320,6 +400,9 @@ private:
     void pkgList(float x, float &y, float w);
     void pkgDetailPage(float x, float &y, float w);
     void pkgSchemaPage(float x, float &y, float w);
+    void pkgSettings(const stillwater::plugins::Package &p, float x, float &y, float w);
+    void pkgCredits(const stillwater::plugins::Manifest &m, float x, float &y, float w);
+    bool pkgCreditEvent(const std::string &tail);
     void pkgDownloads(const stillwater::plugins::Manifest &m, float x, float &y, float w);
     bool pkgDownloadEvent(const std::string &what, const std::string &tail);  // what: get, cancel, remove, source, license
     void pkgFetched();  // fetch_ got further, or ended (pickerFd_)
@@ -358,6 +441,7 @@ private:
     void desktopPageShown(bool shown);
     void refreshDesktopWm();
     void desktopIcons(float x, float &y, float w);
+    void desktopWindows(float x, float &y, float w);  // Desktop > Window arrangement
     void desktopDock(float x, float &y, float w);
     void barShortcuts(float x, float &y, float w);  // Desktop > Bar shortcuts (pages/packages.cpp)
     void setBarPin(const std::string &id, bool pinned);
@@ -382,6 +466,7 @@ private:
     void navigate(const std::string &, bool record = true);
     void history(int delta);
     void jump(const std::string &section);
+    void onMotion(double x, double y, bool fromPointer);
     void onButton(uint32_t, bool, uint32_t serial);
     void event(const kit::Event &);
     void key(uint32_t sym, uint32_t mods, const std::string &utf8);
@@ -406,6 +491,10 @@ private:
     wl::Display wl_;
     wl::Egl egl_;
     wl::Input input_;
+    kit::TouchHand touchHand_;
+    bool touchDragging_ = false;
+    void applyTouch(const kit::TouchHand::Out &actions);
+    kit::TouchHand::Grab touchGrabAt(double x, double y) const;
     stillwater::svc::UiService service_;
     stillwater::svc::Status status_;
     NetUsage netUsage_;
@@ -444,7 +533,7 @@ private:
         bool there = false, speakers = false, headphones = false, installed = false;  // there: a shell that knows of it answered
         bool onHeadphones = false, follows = false;                                  // what is in use, and whether it is on there
         std::string fault;                                                           // why not on headphones
-        int strength = 100, away = 6, room = 60;
+        std::string engine, engineNow, engineNote;                                   // the package chosen, the one in use, why it isn't the same
         std::vector<SpatialApp> apps;
         bool operator==(const SpatialState &) const = default;
     } spatial_;
@@ -463,6 +552,9 @@ private:
     kit::LineEdit lockPin_, lockPw_;  // focus 9, 10
     kit::Box lockPinBox_, lockPwBox_;
     int lockPinSet_ = -1, autologin_ = -1;
+    std::vector<stillwater::locktheme::Theme> lockThemes_;
+    std::string lockTheme_;
+    int64_t lockThemesAt_ = -1;
     bool lockQueried_ = false, lockNoteOk_ = false, gdmConfirm_ = false;
     bool lockGreeter_ = false;  // this session is MyShell's own account (the greeter), not a person's own login
     std::string lockNote_;
@@ -556,12 +648,19 @@ private:
     DisplayConfig displayCfg_, displaySaved_;
     std::vector<MonitorInfo> monitors_;
     std::string selectedMonitor_;
+    std::string virtualPreset_ = "1920x1080";
+    int virtualRefreshMhz_ = 60000;
     // Brightness (pages/display.cpp): every monitor's, fetched on the page and
     // every so often while it shows (a probe's answer, the keys, the monitor's own menu).
     std::vector<MonitorBrightnessInfo> brightness_;
     int adaptiveBrightness_ = -1;  // the panel's adaptive brightness: -1 unknown
     uint64_t nextBrightness_ = 0;
     void refreshBrightness(bool askMonitors);
+    // The screen turning with the machine (pages/rotation.cpp).
+    RotationInfo rotation_;
+    void refreshRotation();
+    void rotationCard(float x, float &y, float w);
+    bool rotationEvent(const std::string &id);
     void displayBrightness(float x, float &y, float w);
     // The monitors' arrangement (pages/display.cpp): the one being dragged,
     // where in it the pointer took it, and where it is now (layout px).
@@ -673,6 +772,13 @@ private:
     // The accessibility bus (access.cpp): what the window shows, and presses from there.
     std::unique_ptr<stillwater::ui::AccessWindow> access_;
     void accessStart();
+    // Tab, F6 and the arrows through every control (kit/key_nav.hpp; access.cpp).
+    std::unique_ptr<kit::KeyNav> nav_;
+    void navStart();
+    kit::FocusMap::Rules navRules() const;
+    void bringIntoView(const kit::AccessNode &n, bool side);
+    bool pairingTypes() const { const auto &r = status_.bluetooth.pairingRequest; return r.active && (r.kind == "pin" || r.kind == "passkey"); }
+    std::string pairAsked_;  // the pairing request whose field was given the keyboard
     bool accessOwn(const stillwater::ui::AccessServer::Request &r, const kit::AccessNode &n);
     kit::FrameDamage frameDamage_;
     const Page *page_ = nullptr;
@@ -699,6 +805,7 @@ private:
     NoticeQueue notices_;
     bool dirty_ = true, debug_ = false, readOnly_ = false, revealSearch_ = false;
     bool sidebarOpen_ = true, sidebarHover_ = false, sidebarSuppressHover_ = false;
+    float sideOpacity() const { return theme_.sheetOpacity >= 0 ? theme_.sheetOpacity : 0.6f; }  // the sidebar's, over its glass
     float sidebarW_ = kSidebarFull, contentLeft_ = kSidebarFull;
     // Edge-strip rims (edge_rim.hpp) on the floating cards;
     // SETTINGS_RIM_BENCH=N adds N drifting cards over content that keeps

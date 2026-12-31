@@ -1,4 +1,5 @@
 #include "app.hpp"
+#include "ui/kit/window_chrome.hpp"
 #include "util/i18n.hpp"
 #include "include/core/SkBlurTypes.h"
 #include "include/core/SkCanvas.h"
@@ -70,6 +71,9 @@ void App::content() {
         else if (page_->id == "screen_time") screenTime(x, y, w);
         else if (page_->id == "disk_cleanup") diskCleanup(x, y, w);
         else if (page_->id == "app_menus") appMenusPage(x, y, w);
+        else if (page_->id == "agent") agentPage(x, y, w);
+        else if (page_->id == "speech") speechPage(x, y, w);
+        else if (page_->id == "accessibility") accessibilityPage(x, y, w);
         else if (page_->id == "assign_workspaces") assignWorkspaces(x, y, w);
         else if (page_->id == "plugins") pluginsPage(x, y, w);
         else if (page_->id.rfind("pkg-", 0) == 0) pkgSchemaPage(x, y, w);
@@ -151,41 +155,40 @@ void App::titlebar() {
     const float barOpacity = float(effectiveSurfaceOpacity(appearCfg_, "bar"));
     const float defaultBarA = theme_.sheetOpacity >= 0 ? theme_.sheetOpacity : 0.65f;
     const float barA = glass() ? (barOpacity < 0.999f ? barOpacity : defaultBarA) : 1.f;
-    fill(ui_, b, 0, fade(ui_.pal().windowBar, barA));
-    fill(ui_, {0, kTitlebarH - 1.f, float(wl_.width), 1.f}, 0, fade(ui_.pal().outlineVariant, 0.35f));
+    const float dockedT = std::clamp((contentLeft_ - kSidebarRail) / (kSidebarFull - kSidebarRail), 0.f, 1.f);
+    const kit::BarSlots slots = kit::barSlots(theme_, b.w, contentLeft_, dockedT);
+    kit::barGround(ui_, {.W = b.w, .contentLeft = contentLeft_, .docked = dockedT, .bar = kit::barMaterial(ui_, wl_.activated, barA),
+                         .side = fade(ui_.pal().surface, glass() ? sideOpacity() : 1.f), .seam = kit::barSeam(ui_, .45f)});
 
     Ui::Scope titleScope(ui_, b);
-    ui_.hit("titlebar", b, 0, kClick | kNoHover);
+    ui_.hit("titlebar", b, 0, kClick | kNoHover | kGrab);
 
-    const float dockedT = std::clamp((contentLeft_ - kSidebarRail) / (kSidebarFull - kSidebarRail), 0.f, 1.f);
-
-    // Sidebar expand/collapse button and window title:
-    const float toggleX = 18.f + (contentLeft_ - 44.f - 18.f) * dockedT;
-    iconButton(ui_, "sidebar/close", toggleX, 8, {.icon = sidebarOpen_ ? "left_panel_close" : "left_panel_open", .size = 36, .zoomHover = true,
+    // The sidebar's header: the app's name and the fold button
+    iconButton(ui_, "sidebar/close", slots.toggleX, 8, {.icon = sidebarOpen_ ? "left_panel_close" : "left_panel_open", .size = 36, .zoomHover = true,
                .tip = sidebarOpen_ ? stillwater::i18n::tr("settings.sidebar.collapse", "Collapse sidebar")
                                    : stillwater::i18n::tr("settings.sidebar.expand", "Expand sidebar")});
 
-    if (dockedT > 0.05f) {
-        glyph(ui_, "settings", 20, 26, 20, fade(ui_.pal().primary, dockedT));
-        text(ui_, stillwater::i18n::tr("settings.title", "Settings"), 44, midBaseline(ui_, type::titleMedium, 0, kTitlebarH), type::titleMedium, fade(ui_.pal().colorOnSurface, dockedT));
+    if (dockedT > 0.05f && slots.titleW > 20.f) {
+        if (slots.titleIcon) glyph(ui_, "settings", 24, 26, 20, fade(ui_.pal().primary, dockedT));
+        label(ui_, stillwater::i18n::tr("settings.title", "Settings"), {slots.titleX, 0, slots.titleW, kTitlebarH}, type::titleMedium, fade(ui_.pal().colorOnSurface, dockedT));
     }
 
-    // Page navigation (aligned with content pane at contentLeft_):
-    const float navLeft = contentLeft_ + 8.f;
-    iconButton(ui_, "back", navLeft, 8, {.icon = "arrow_back", .size = 36, .zoomHover = true, .enabled = historyIndex_ > 0, .tip = stillwater::i18n::tr("common.back", "Back")});
-    iconButton(ui_, "forward", navLeft + 36.f, 8, {.icon = "arrow_forward", .size = 36, .zoomHover = true, .enabled = historyIndex_ + 1 < history_.size(), .tip = stillwater::i18n::tr("common.forward", "Forward")});
+    // Page navigation (at the content's left edge):
+    kit::ToolGroup nav(ui_, slots.mainX, 2);
+    nav.add("back", {.icon = "arrow_back", .enabled = historyIndex_ > 0, .tip = stillwater::i18n::tr("common.back", "Back")});
+    nav.add("forward", {.icon = "arrow_forward", .enabled = historyIndex_ + 1 < history_.size(), .tip = stillwater::i18n::tr("common.forward", "Forward")});
 
-    const float end = float(wl_.width) - 116.f;
-    const float titleW = std::min(200.f, std::max(80.f, end - (navLeft + 84.f)));
-    label(ui_, stillwater::i18n::tr("settings.page." + page_->id, page_->title), {navLeft + 76.f, 0, titleW, kTitlebarH}, type::titleLarge, ui_.pal().colorOnSurface);
-    float x = navLeft + 84.f + titleW;
+    const float titleX = slots.mainX + kit::ToolGroup::width(2) + 12.f, end = slots.mainRight;
+    const float titleW = std::min(200.f, std::max(80.f, end - titleX - 8.f));
+    label(ui_, stillwater::i18n::tr("settings.page." + page_->id, page_->title), {titleX, 0, titleW, kTitlebarH}, type::titleLarge, ui_.pal().colorOnSurface);
+    float x = titleX + 8.f + titleW;
     if (page_->sections.size() > 1) for (const auto &s : page_->sections) {
         ChipSpec chipSpec{.text = stillwater::i18n::tr("settings.section." + page_->id + "." + s.id, s.title), .zoomHover = true}; const float cw = chipWidth(ui_, chipSpec);
         if (x + cw > end - 4) break;
         chip(ui_, "section/" + s.id, x, 10, chipSpec); x += cw + 6;
     }
-    iconButton(ui_, "minimize", float(wl_.width) - 112, 8, {.icon = "remove", .size = 36, .zoomHover = true, .tip = stillwater::i18n::tr("common.minimize", "Minimize")});
-    iconButton(ui_, "maximize", float(wl_.width) - 76, 8, {.icon = wl_.maximized ? "filter_none" : "crop_square", .size = 36, .zoomHover = true, .tip = wl_.maximized ? stillwater::i18n::tr("common.restore", "Restore") : stillwater::i18n::tr("common.maximize", "Maximize")});
-    iconButton(ui_, "close", float(wl_.width) - 40, 8, {.icon = "close", .size = 36, .zoomHover = true, .tip = stillwater::i18n::tr("common.close", "Close")});
+    kit::windowButtons(ui_, b.w, {.maximized = wl_.maximized, .focused = wl_.activated, .minimizeTip = stillwater::i18n::tr("common.minimize", "Minimize"),
+                                  .maximizeTip = stillwater::i18n::tr("common.maximize", "Maximize"), .restoreTip = stillwater::i18n::tr("common.restore", "Restore"),
+                                  .closeTip = stillwater::i18n::tr("common.close", "Close")});
 }
 }

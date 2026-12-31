@@ -53,7 +53,9 @@ static const struct xdg_surface_listener surf_l = {surface_configure};
 static void tl_configure(void *d, struct xdg_toplevel *t, int32_t w, int32_t h, struct wl_array *s) {
     if (w > 0 && h > 0) cw = w, ch = h;
 }
-static void tl_close(void *d, struct xdg_toplevel *t) {}
+static void tl_close(void *d, struct xdg_toplevel *t) {  // PROBE_CLOSE=1: it goes when asked to
+    if (getenv("PROBE_CLOSE")) exit(0);
+}
 static const struct xdg_toplevel_listener tl_l = {tl_configure, tl_close};
 static void k_keymap(void *d, struct wl_keyboard *k, uint32_t f, int32_t fd, uint32_t sz) { close(fd); }
 static void k_enter(void *d, struct wl_keyboard *k, uint32_t serial, struct wl_surface *s, struct wl_array *keys) {
@@ -161,6 +163,7 @@ int main(int argc, char **argv) {
     xdg_toplevel_add_listener(tl, &tl_l, NULL);
     const char *app = getenv("PROBE_APP_ID");
     xdg_toplevel_set_app_id(tl, app && *app ? app : "keyprobe");
+    if (getenv("PROBE_TITLE")) xdg_toplevel_set_title(tl, getenv("PROBE_TITLE"));
     int mw = 0, mh = 0;  // PROBE_MIN=WxH: its own smallest size
     if (getenv("PROBE_MIN") && sscanf(getenv("PROBE_MIN"), "%dx%d", &mw, &mh) == 2) xdg_toplevel_set_min_size(tl, mw, mh);
     wl_surface_commit(s);

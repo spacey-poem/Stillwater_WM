@@ -19,7 +19,7 @@ void BarPart::drop(bool keepNodes) {
     if (view_ && keepNodes) view_->release();
     delete std::exchange(view_, nullptr);  // its canvases go with it
     drawn_ = false;
-    looks_ = 0;
+    since_ = 0;
 }
 
 bool BarPart::paint(ms_handle node, const ms_canvas_target &t, bool proof) {
@@ -38,9 +38,10 @@ void BarPart::seen() {
     tries_ = 0;
 }
 
-bool BarPart::dead(bool mayDraw) {
-    if (!view_ || drawn_ || !told_ || !mayDraw || !view_->canvas()) return looks_ = 0, false;
-    return ++looks_ >= kLooks;
+bool BarPart::dead(bool mayDraw, uint64_t nowMs) {
+    if (!view_ || drawn_ || !told_ || !mayDraw || !view_->canvas()) return since_ = 0, false;
+    if (!since_) since_ = nowMs;
+    return nowMs - since_ >= kUnseen;
 }
 
 bool BarPart::again() {
@@ -57,7 +58,7 @@ void BarPart::drop(bool) {}
 bool BarPart::paint(ms_handle, const ms_canvas_target &, bool) { return false; }
 void BarPart::shown(ms_handle) {}
 void BarPart::seen() {}
-bool BarPart::dead(bool) { return false; }
+bool BarPart::dead(bool, uint64_t) { return false; }
 bool BarPart::again() { return false; }
 
 #endif

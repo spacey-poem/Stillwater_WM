@@ -17,13 +17,14 @@ public:
                  const std::string &current, std::unique_ptr<stillwater::net::Search> search);
     const std::string &endpoint() const { return e_.id; }
     std::function<std::string()> paste;  // the clipboard's text, for Ctrl+V
-    void paint() override;
-    void key(uint32_t sym, uint32_t mods, const std::string &utf8) override;
     void scroll(double dy) override;
     int fd() const override { return search_ ? search_->fd() : -1; }
     void readable() override;
 
 private:
+    void paint() override;
+    void key(uint32_t sym, uint32_t mods, const std::string &utf8) override;
+    void replaceText(const std::string &text) override;
     void act(const stillwater::ui::kit::Event &e) override;
     void submit();
     void pick(size_t i);

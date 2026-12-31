@@ -283,6 +283,27 @@ void Interface::themeSync(bool force) {
         dirty = true;
     }
     if (!sameScheme(doc.get("scheme"), active)) dirty |= setKey(doc, "scheme", schemeJson(active));
+    // Mirror colorOverrides from TelemetryService.conf so Settings never reads back a stale copy.
+    {
+        auto modeObj = [&](const char *key) {
+            pal::SchemeMap m;
+            const json::Value *edits = overrides.isObject() ? overrides.get(key) : nullptr;
+            if (edits && edits->isObject())
+                for (const auto &[role, v] : edits->o)
+                    if (pal::Rgb c; v.kind == json::Value::String && schemes[0].count(role) && pal::parseHex(v.s, c)) m[role] = pal::toHex(c);
+            return m;
+        };
+        const pal::SchemeMap ovLight = modeObj("light"), ovDark = modeObj("dark");
+        const json::Value *haveOv = doc.get("colorOverrides");
+        if (!haveOv || !sameScheme(haveOv->get("light"), ovLight) || !sameScheme(haveOv->get("dark"), ovDark)) {
+            json::Value co;
+            co.kind = json::Value::Object;
+            co.o.emplace_back("light", schemeJson(ovLight));
+            co.o.emplace_back("dark", schemeJson(ovDark));
+            setKey(doc, "colorOverrides", std::move(co));
+            dirty = true;
+        }
+    }
     // A glass window's edge and settingsd's flip both take the primary.
     if (const auto it = active.find("primary"); it != active.end()) {
         const json::Value *edge = doc.get("frameFocusedColor");

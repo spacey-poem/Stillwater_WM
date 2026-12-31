@@ -5,6 +5,7 @@
 //!   - `start`: a scroll capture. It measures how far things moved in the pictures it is handed, says where to scroll next and
 //!     puts the long picture together (capture.rs has the steps)
 //!   - `save`, `copy`, `ocr`: a screenshot cut, blended with what was drawn on it, encoded, and saved, handed back or read (still.rs)
+//!   - `look`, `view`: what a window shows as lines of text, what changed in it, a small picture of a part (look.rs)
 //! - `encoders`, `record ...`: a recording (record.rs)
 //!
 //! It is a process, and Rust with no `unsafe` in it, because it reads what any window chooses to show: whatever
@@ -16,6 +17,7 @@ mod capture;
 mod container;
 mod frame;
 mod image;
+mod look;
 mod mosaic;
 mod pack;
 mod record;

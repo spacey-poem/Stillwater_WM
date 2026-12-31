@@ -242,6 +242,11 @@ void Desktop::tickWidgets(uint64_t nowMs) {
     if (any) damage(false);
 }
 
+bool Desktop::widgetsTick() const {
+    if (!cfg_.visible || !cfg_.showWidgets) return false;
+    return std::any_of(widgetPlugins_.begin(), widgetPlugins_.end(), [&](const auto *p) { return p && p->nextTickMs() != 0 && placed_.count("w:" + p->spec().id); });
+}
+
 void Desktop::act(DesktopAction a) {
     if (handler_) handler_(a);
 }
@@ -1100,7 +1105,7 @@ void Desktop::drawIcons() {
             }
             activeWells.insert(e.path);
         }
-        const float pressA = ui_.ease("p:" + e.path, ui_.pressed(id) && !isMoving ? statePressed : 0.f, "quick");
+        const float pressA = ui_.ease("p:" + e.path, ui_.pressed(id) && !isMoving ? ui_.style().states.press : 0.f, "quick");
         if (pressA > 0.002f) fill(ui_, well, r, fade(selected ? P.colorOnPrimaryContainer : P.colorOnSurface, pressA));
         // Thumbnail / storyboard drawing.
         // For thumbable files (images, videos, PDFs) show a content thumbnail instead of the
@@ -1281,7 +1286,7 @@ void Desktop::drawCard() {
             const bool rowHover = ui_.hit(id, wash, ui_.shapeRadius(b.h), kClick | kDrag);
             const std::string xid = "x:" + std::to_string(i);
             hoverRipple(ui_, "eh:" + s.path, wash, ui_.shapeRadius(b.h), P.surfaceContainerHighest, rowHover || ui_.hovered(xid), 0.8f);
-            const float pressA = ui_.ease("ep:" + s.path, ui_.pressed(id) ? statePressed : 0.f, "quick");
+            const float pressA = ui_.ease("ep:" + s.path, ui_.pressed(id) ? ui_.style().states.press : 0.f, "quick");
             if (pressA > 0.002f) fill(ui_, wash, ui_.shapeRadius(b.h), fade(P.colorOnSurface, pressA));
             const float iconY = L.columns > 1 ? b.y + (kGridRow - 26) / 2 : b.y + 7;
             const Box shelfIconBox = {b.x + 6, iconY, 26, 26};
@@ -1329,7 +1334,7 @@ void Desktop::drawCard() {
             const float xcx = b.right() - 12 - 7.5f, xcy = b.cy();
             if (showX) ui_.hit(xid, {xcx - 12 - 4, xcy - 12 - 4, 32, 32}, 16, kClick);
             const bool xHover = ui_.hovered(xid);
-            hoverRipple(ui_, "xh:" + s.path, {xcx - 12, xcy - 12, 24, 24}, 12, P.colorOnSurface, xHover, stateHover);
+            hoverRipple(ui_, "xh:" + s.path, {xcx - 12, xcy - 12, 24, 24}, 12, P.colorOnSurface, xHover);
             if (xo > 0.002f) glyph(ui_, "close", xcx, xcy, 15, fade(xHover ? P.colorOnSurface : P.colorOnSurfaceVariant, xo), 0, 400, 0, xs);
         }
     }
@@ -1453,12 +1458,14 @@ void Desktop::destroyMenu() {
         gpu_.forget(menuCanvas_);
         host_.nodeDestroy(menuCanvas_);
         menuCanvas_ = 0;
+        menuGlass_ = false;
     }
     menuUi_.reset();
 }
 
 void Desktop::paintMenu(const ms_canvas_target &t) {
     if (!menuCanvas_) return;
+    gpu_.keepInPlace(menuCanvas_);  // its glass goes with this very picture
     Gpu::Painting painting(gpu_, menuCanvas_, t);
     if (!painting.canvas()) return;
     SkCanvas *c = painting.canvas();
@@ -1469,8 +1476,8 @@ void Desktop::paintMenu(const ms_canvas_target &t) {
     c->translate(kMenuPad, kMenuPad);  // the card's own coordinates, inside the margin
     menuUi_.begin(c, gpu_, cfg_.theme, host_.timeMs(), cfg_.windowRadius, menuW_, menuH_);
 
-    // The menu's progress on the system's hero spring (0 gone, 1 settled).
-    const float o = menuUi_.easeHero("mo", menuOpen_ ? 1.f : 0.f);
+    // The menu's progress (0 gone, 1 settled).
+    const float o = menuProgress(menuUi_, "mo", menuOpen_);
 
     if (o <= 0.002f && !menuOpen_) {
         menuUi_.end();
@@ -1482,10 +1489,14 @@ void Desktop::paintMenu(const ms_canvas_target &t) {
 
     // Revealed from the pointer position where the menu opened as a window spawns
     // (kit/menu_motion.hpp), with its shadow drawn in the canvas.
-    const auto motion = beginMenuMotion(menuUi_, MenuMotion::Reveal, {0.f, 0.f, menuW_, menuH_}, 14.f,
-                                        {menuOriginX_, menuOriginY_}, o, true, true);
-    drawMenu();
-    endMenuMotion(menuUi_, motion);
+    const float corner = menuCorner(menuUi_, 14);
+    const Style::Menu &look = menuUi_.style().menu;
+    const bool glass = look.glass && cfg_.theme.glass;
+    const auto motion = beginMenuMotion(menuUi_, {0.f, 0.f, menuW_, menuH_}, corner, {menuOriginX_, menuOriginY_}, o, true, true, !glass);
+    const Style::Glass g = glass ? look.from.value_or(*look.glass).towards(*look.glass, o) : Style::Glass{};
+    drawMenu(corner, glass ? g.tint : 1.f);
+    endMenuMotion(menuUi_, motion, !glass);
+    menuGlass(glass ? &g : nullptr, motion.shown, motion.alpha);
 
     menuUi_.end();
     c->restore();
@@ -1496,15 +1507,31 @@ void Desktop::paintMenu(const ms_canvas_target &t) {
     }
 }
 
-void Desktop::drawMenu() {
+// The core's glass under what is seen of the menu in this very frame (null: none).
+void Desktop::menuGlass(const Style::Glass *g, const SkRRect &shown, float alpha) {
+    if (!g && !menuGlass_) return;
+    menuGlass_ = g != nullptr;
+    const SkRect &r = shown.rect();
+    if (!g || r.isEmpty()) {
+        host_.nodeSet(menuCanvas_, Node().material(MS_MATERIAL_NONE).rim(false).shapesF(nullptr, 0).instant());
+        return;
+    }
+    const ms_glass_look look{g->band, g->bend, g->curve, g->split, g->light, g->blur, g->brightness, g->saturation};
+    host_.nodeGlass(menuCanvas_, &look);
+    const ms_fshape s{{r.x() + kMenuPad, r.y() + kMenuPad, r.width(), r.height()}, shown.getSimpleRadii().x(), 0};
+    host_.nodeSet(menuCanvas_, Node().material(MS_MATERIAL_DESKTOP).rim(true).opacity(alpha).shapesF(&s, 1).instant());
+}
+
+void Desktop::drawMenu(float corner, float tint) {
     const Palette &P = menuUi_.pal();
     const auto items = menuItems();
     const Box panel{0, 0, menuW_, menuH_};
-    rect(menuUi_, panel, 14, P.surfaceContainer, 1, P.outlineVariant);
+    if (tint < 1) fill(menuUi_, panel, corner, fade(P.surfaceContainer, tint));  // (its glass has an edge)
+    else rect(menuUi_, panel, corner, P.surfaceContainer, 1, P.outlineVariant);
     for (size_t i = 0; i < items.size(); ++i) {
         const Box row{6, 6 + float(i) * kMenuRow, menuW_ - 12, kMenuRow};
         const bool hov = menuOpen_ && menuUi_.hit(items[i].id, row, menuUi_.shapeRadius(row.h), kClick);
-        hoverRipple(menuUi_, items[i].id + "#h", row, menuUi_.shapeRadius(row.h), P.surfaceContainerHighest, hov, 1.f);
+        hoverRipple(menuUi_, items[i].id + "#h", row, menuUi_.shapeRadius(row.h), tint < 1 ? fade(P.colorOnSurface, 0.12f) : P.surfaceContainerHighest, hov, 1.f);
         glyph(menuUi_, items[i].icon, row.x + 10 + 9, row.cy(), 18, P.colorOnSurfaceVariant);
         label(menuUi_, items[i].label, {row.x + 10 + 18 + 10, row.y, row.w - 48, row.h}, type::bodyMedium.px(13), P.colorOnSurface);
     }

@@ -101,6 +101,7 @@ typedef struct {
     struct zwp_input_method_v2 *im;
     PopoutPickFn onPick;
     void (*onUndo)(void); // Backspace right after a correction (picks v3)
+    void (*onCommitText)(const char *text); // UTF-8 insert from shell (picks v5)
 } PopoutGlobals;
 
 // False if the popout can't work here (no compositor/shm); autocorrect

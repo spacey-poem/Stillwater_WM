@@ -1,8 +1,9 @@
 // The numbered workspaces (Super+1..9, Super+0 = 10), kept out of the
 // dynamic ones:
 //  - the core keeps one flat list of workspaces; the fixed ones shown are
-//    always its last ones, in ascending number (fixedShown_), after home (0)
-//    and the dynamic ones. So on a row strip they sit to the right, on a
+//    always after home (0) and the dynamic ones, in ascending number (fixedShown_);
+//    between them and the game workspace come those of maximized and full-screen
+//    windows (soloShown_, roles/solo_workspaces.cpp). So on a row strip they sit to the right, on a
 //    column at the bottom, and the keyboard, the swipes and the overview
 //    reach them as any other workspace;
 //  - a fixed workspace is shown only while it holds a window, or while it is
@@ -31,7 +32,8 @@
 //    fresh workspace at the dynamic ones' end. Drags and Super+Shift+N still
 //    put any window there (reservedAgainst, placeNewWindow);
 //  - the game workspace (number 11, Super+-) is the last of them, kept for games
-//    alone (roles/game_workspace.cpp); Super+` goes home (workspace 0).
+//    alone (roles/game_workspace.cpp); Super+` goes home (workspace 0). Past it only the agent's (12, Super+=,
+//    roles/agent_workspace.cpp).
 //  - a number can live on an extra monitor instead (roles/output_workspaces.cpp):
 //    it is then never on the strip while that monitor is there.
 // The bars show the number in the workspace's well (BarGroup::fixed);
@@ -53,33 +55,34 @@ uint32_t Interface::wsCount() const {
 }
 
 uint32_t Interface::firstFixed() const {
-    const uint32_t n = wsCount(), k = static_cast<uint32_t>(fixedShown_.size());
+    const uint32_t n = wsCount(), k = static_cast<uint32_t>(fixedShown_.size()) + soloShown_;
     // Home is never a fixed one.
     return k < n ? n - k : std::min<uint32_t>(1, n);
 }
 
 uint32_t Interface::fixedOf(uint32_t ws) const {
     const uint32_t first = firstFixed();
-    if (ws < first || ws == 0) return 0;
-    const size_t i = ws - first;
+    if (ws < first || ws == 0 || isSolo(ws)) return 0;
+    const size_t i = ws - first - (ws >= firstSolo() ? soloShown_ : 0);
     return i < fixedShown_.size() ? fixedShown_[i] : 0;
 }
 
 uint32_t Interface::fixedIndex(uint32_t n) const {
     auto it = std::find(fixedShown_.begin(), fixedShown_.end(), n);
     if (it == fixedShown_.end()) return kNoWorkspace;
-    return firstFixed() + static_cast<uint32_t>(it - fixedShown_.begin());
+    return firstFixed() + static_cast<uint32_t>(it - fixedShown_.begin()) + (n > kFixedCount ? soloShown_ : 0);
 }
 
 uint32_t Interface::ensureFixed(uint32_t n) {
-    if (n < 1 || (n > kFixedCount && n != kGameFixed)) return kNoWorkspace;
+    if (n < 1 || (n > kFixedCount && n != kGameFixed && !(n == kAgentFixed && webAgentLive()))) return kNoWorkspace;
     if (fixedMonitor(n)) return kNoWorkspace;  // that number is a monitor (roles/output_workspaces.cpp)
     if (uint32_t at = fixedIndex(n); at != kNoWorkspace) return at;
     auto pos = std::lower_bound(fixedShown_.begin(), fixedShown_.end(), n);
     const size_t i = static_cast<size_t>(pos - fixedShown_.begin());
-    const uint32_t at = firstFixed() + static_cast<uint32_t>(i);
+    const uint32_t at = firstFixed() + static_cast<uint32_t>(i) + (n > kFixedCount ? soloShown_ : 0);
     if (!insertWorkspaceAt(at)) return kNoWorkspace;
     fixedShown_.insert(fixedShown_.begin() + static_cast<long>(i), n);
+    if (n <= kFixedCount && freeMode() && freeNumber(n)) tiles_[at].setFloats(true);  // as it was left
     windowsChanged();  // the bars and GET_WINDOWS show it at once
     return at;
 }
@@ -110,11 +113,17 @@ void Interface::showFixed(uint32_t n) {
 
 bool Interface::moveToFixed(uint64_t id, uint32_t n) {
     auto it = world.windows.find(id);
-    if (it == world.windows.end() || !it->second.mapped() || it->second.minimized() || pips_.count(id)) return false;
+    if (it == world.windows.end() || !it->second.mapped() || it->second.minimized() || pips_.count(id) || agentBars(id)) return false;
     const Window &w = it->second;
     if (const OutputInfo *o = fixedMonitor(n)) return moveToNumberedOutput(id, *o);
     const uint32_t from = extraOutputOf(w);
     uint32_t at = fixedIndex(n);
+    // Maximized or full screen it stays with those: the number is where it comes back to.
+    if (!from && isSolo(tiledWorkspaceOf(id))) {
+        if (at != kNoWorkspace && !roomOn(at, id)) return false;
+        soloOrigin(id, at, n);
+        return true;
+    }
     if (at != kNoWorkspace) {
         if (!from && w.workspace == at) {
             // Already there: the toggle. Out, alone on a new workspace at the
@@ -147,12 +156,12 @@ bool Interface::fixedKey(uint32_t sym, uint32_t mods) {
     uint32_t n = 0;
     if (sym >= '1' && sym <= '9') n = sym - '0';
     else if (sym == '0') n = 10;
-    else if (sym == '`' || sym == '-') {
-        // Super+`: home; Super+-: the game workspace, while a game is there (it is never
+    else if (sym == '`' || sym == '-' || sym == '=') {
+        // Super+`: home; Super+-: the game workspace, while a game is there, Super+=: the agent's (never
         // summoned empty, and nothing is moved there by hand: games go by themselves).
         if (mods & MS_MOD_SHIFT) return false;
         if (sym == '`') showHome();
-        else if (fixedIndex(kGameFixed) != kNoWorkspace) showFixed(kGameFixed);
+        else if (const uint32_t last = sym == '-' ? kGameFixed : kAgentFixed; fixedIndex(last) != kNoWorkspace) showFixed(last);
         return true;
     }
     else return false;
@@ -170,7 +179,7 @@ bool Interface::fixedKeepEmpty(uint32_t ws) {
     const uint32_t n = fixedOf(ws);
     // The game workspace goes as soon as its game has (the view back to the strip, not left on
     // an empty workspace); it is never summoned empty.
-    if (!n || n == kGameFixed || fixedMonitor(n)) return false;
+    if (!n || n > kFixedCount || fixedMonitor(n)) return false;
     // Active, or the overview's camera on it.
     if (ws == world.workspaces.active || std::fabs(cameraPos_ - static_cast<float>(ws)) < 0.5f) {
         if (n == fixedHeld_) fixedHeldSeen_ = true;
@@ -188,7 +197,11 @@ bool Interface::fixedKeepEmpty(uint32_t ws) {
 void Interface::fixedRemoved(uint32_t ws) {
     const uint32_t first = firstFixed();
     if (ws < first || ws == 0) return;
-    const size_t i = ws - first;
+    if (isSolo(ws)) {
+        --soloShown_;
+        return;
+    }
+    const size_t i = ws - first - (ws >= firstSolo() ? soloShown_ : 0);
     if (i >= fixedShown_.size()) return;
     if (fixedShown_[i] == fixedHeld_) fixedHeld_ = 0;
     fixedShown_.erase(fixedShown_.begin() + static_cast<long>(i));
@@ -199,6 +212,7 @@ std::string Interface::fixedStatus() const {
     o << "workspaces " << wsCount() << " first fixed " << firstFixed() << " shown";
     if (fixedShown_.empty()) o << " none";
     for (uint32_t n : fixedShown_) o << ' ' << n << '@' << fixedIndex(n);
+    if (soloShown_) o << " solo " << soloShown_ << '@' << firstSolo();
     if (fixedHeld_) o << " held " << fixedHeld_ << (fixedHeldSeen_ ? " (visited)" : "");
     o << monitorNumbersStatus();
     return o.str();
@@ -215,6 +229,7 @@ bool Interface::saveWorkspaceReserved() {
 }
 
 uint32_t Interface::assignedFixedOf(const Window &w) {
+    if (agentTakes(w)) return kAgentFixed;
     if (gameTakes(w)) return kGameFixed;
     const auto *rule = matchWorkspaceAssignment(w);
     if (!rule || (rule->firstOnly && hasOtherAssignedMatch(*rule, w.id))) return 0;
@@ -223,7 +238,7 @@ uint32_t Interface::assignedFixedOf(const Window &w) {
 
 bool Interface::reservedAgainst(uint32_t ws, uint32_t assigned) const {
     const uint32_t n = fixedOf(ws);
-    if (n == kGameFixed) return assigned != kGameFixed;  // the game workspace: games only
+    if (n > kFixedCount) return assigned != n;  // the game workspace: games only; the agent's: its own
     return n && (workspaceReserved_ & stillwater::util::reservedBit(n)) && n != assigned;
 }
 

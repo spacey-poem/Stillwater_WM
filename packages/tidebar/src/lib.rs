@@ -48,6 +48,7 @@ const GLYPH: f32 = 20.0;
 const TITLE: f32 = 170.0; // a title's width at most
 const LEAD: f32 = 17.0; // a workspace's number before its apps
 const GAMES: u32 = 11; // the game workspace's number: a gamepad
+const AGENT: u32 = 12; // the agent's: its icon
 
 thread_local! {
     static REPORT: RefCell<String> = RefCell::new(String::from("no bar yet"));
@@ -520,9 +521,9 @@ impl Bar {
                 if cap.number > 0 {
                     let at = pos2(c.0 - scroll + cap.lead / 2.0 + if cap.to - cap.from > cap.lead { 1.5 } else { 0.0 }, r.center().y);
                     let ink = faded(if cap.active { p.primary } else { p.on_surface_variant }, near(at.x));
-                    if cap.number == GAMES {
+                    if cap.number >= GAMES {
                         let side = if cap.lead < CELL { 14.0 } else { GLYPH };
-                        apps.add(stillwater_egui::Picture::glyph("sports_esports", ink).at(Rect::from_center_size(at, vec2(side, side))));
+                        apps.add(stillwater_egui::Picture::glyph(if cap.number == AGENT { "smart_toy" } else { "sports_esports" }, ink).at(Rect::from_center_size(at, vec2(side, side))));
                     } else {
                         say(&apps, &cap.number.to_string(), at.x, at.y, egui::Align::Center, FontId::proportional(13.0), 40.0, ink);
                     }

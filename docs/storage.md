@@ -100,7 +100,7 @@ shows a **pass**:
    (`system/storage/storage_pass.cpp`). It is set-group-ID `stillwater-storage`, a group with no
    members, so only a connection it makes carries that group (SO_PEERCRED). The kernel ignores the bit
    for a traced process, and the loader ignores `LD_*` for such a program.
-2. The daemon answers `PASS app|files|interface` on such a connection only: an HMAC of the process (uid, pid,
+2. The daemon answers `PASS app|files|interface|settings|agent` on such a connection only: an HMAC of the process (uid, pid,
    start time) and the role, under a secret of this boot (`/run/stillwater-storage/pass-key`). It is
    worth nothing to another process, and still good after the daemon restarts.
 3. The pass program gives the group up, drops the environment variables that make a library load
@@ -127,6 +127,33 @@ publisher, having checked the code it runs against the signature.
 Without a key, and so unable to save: plugins in an interface that runs in the core (`interface=core`), one from a build tree
 (tests use `STILLWATER_STORAGE_DIR`), and one started after an update replaced the program under a running session, until the next
 sign-in.
+
+### Sealed settings
+
+What decides over the session's safety, or tells of the person, isn't in a file of theirs: any program they run could read or change that. The
+daemon keeps it (`system/storage/settings.hpp`: the format, and the table of who may do what), each AES-256-GCM under a key made from the person's
+storage key, in a folder of root's, `<state>/<uid>/settings`. So other programs can't read, change, delete or put back an old one.
+
+| Setting | Reads | Writes |
+|---|---|---|
+| `agent` (was `agent.conf`): the web agent's model, its address, pictures, history | Settings, the agent, the interface (its card) | Settings |
+| `agent-key`: the keys of the model's servers (were in the keyring) | the agent | the agent |
+| `agent-history/...`: what the agent did and read | Settings | the agent adds, Settings deletes |
+| `capture` (was `capture.conf`): the programs that may capture the screen at any time | the interface | the interface, after its card |
+
+Two more programs have a pass for them, and for nothing else: `stillwater-settings` and `stillwater-web-agent`, mode 711 as the others. As their
+`/proc/<pid>/exe` is closed to the interface then, the daemon says who they are (`EXE`).
+
+- The old plain file comes in the first time there is no sealed one, and goes. One put there later counts for nothing.
+- Locked (autologin, until `stillwater-storage unlock`): the agent doesn't start and says why, Settings says it too, nobody is on the capture list. Never the
+  plain file instead, or defaults: they would send what the agent reads elsewhere.
+- No service, one from before this (until the next start of the machine after an update), or `STILLWATER_STORAGE_DIR`: the plain files as they were.
+- An interface without a pass (`interface=core`, a build tree's) has none of them.
+- `libs/plugins/plugins/sealed_settings.*` is the asking side. A new one: a line in `kRules`, and `sealed::read`/`write` with the plain file it had.
+
+What belongs here is what another program would gain something by. Left in plain files: looks, keys, window rules (a program of the person's can't do more by
+them than it can already), `speech.conf` (any program can record the microphone itself), plugins' grants (`plugins.json`: files that many programs read, and a
+package's own signature guards its space). What it doesn't stop: a program that works the Settings window itself, through the accessibility bus or as a remote control that was allowed.
 
 ### Whose package a space is
 
@@ -162,9 +189,11 @@ descriptor.
 | `REKEY\n<old>\n<new>` | you, or PAM's chauthtok | Re-wraps the key for a new password |
 | `LOCK` | you | Closes everything and forgets the key |
 | `STATUS` | you | `OK unset\|locked\|unlocked <images open>` |
-| `PASS app\|files\|interface` | `stillwater-storage-pass` (by its group) | `OK <pass>`, for the asking process |
-| `CHECK-PASS <uid> <pid>\n<pass>` | root, and the network broker (docs/network.md) | `OK app\|files\|interface` if that pass is that process's |
+| `PASS app\|files\|interface\|settings\|agent` | `stillwater-storage-pass` (by its group) | `OK <pass>`, for the asking process |
+| `CHECK-PASS <uid> <pid>\n<pass>` | root, and the network broker (docs/network.md) | `OK` and the role if that pass is that process's |
 | `OPEN <app id>\n<pass>\n<key>` | a process with a pass | `OK` plus the folder's descriptor. `<key>`: who signed the app, "" nobody (role `app` only) |
+| `SET-READ`, `SET-WRITE`, `SET-ADD`, `SET-DROP`, `SET-LIST <name>\n<pass>[\n<text>]` | as the table under "Sealed settings" says | `OK`, for a read `OK\n<text>` or `NONE` |
+| `EXE <pid>` | anyone, for a process of their own | `OK <path>` if it is Settings or the web agent |
 | `KV-KEY <app id>\n<pass>\n<key>\n<confined\|connected>` | a process with a pass | `OK <64 hex digits>`: the key of what that plugin saves. All the interface's pass is good for |
 | `CLOSE <app id>\n<pass>` | a process with a pass | Unmounts that image |
 | `LIST\n<pass>` | a process with a pass | `OK <app id> ...` |

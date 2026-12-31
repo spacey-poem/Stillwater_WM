@@ -10,7 +10,7 @@ endif()
 # The session's lock screen and user switch prompt (main.cpp).
 find_package(PkgConfig REQUIRED)
 # libsystemd: sd-bus for fprintd (the fingerprint reader, ../../libs/util/util/fprint.cpp).
-pkg_check_modules(DEPS REQUIRED IMPORTED_TARGET wayland-client xkbcommon cairo pangocairo libsystemd)
+pkg_check_modules(DEPS REQUIRED IMPORTED_TARGET wayland-client xkbcommon cairo pangocairo fontconfig libsystemd)
 # libcrypt's header only: pin.cpp opens libcrypt.so.2 or .so.1 at run time (Debian names it .so.1).
 pkg_check_modules(CRYPT REQUIRED libcrypt)
 pkg_get_variable(WL_PROTOCOLS wayland-protocols pkgdatadir)
@@ -36,18 +36,23 @@ endforeach()
 if(NOT TARGET sw_util)
     add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/../../libs ${CMAKE_CURRENT_BINARY_DIR}/libs)
 endif()
-add_executable(stillwater-lock main.cpp art.cpp glyphs.cpp pin.cpp status.cpp theme_shim.cpp view.cpp
+add_executable(stillwater-lock main.cpp art.cpp glyphs.cpp keyboard.cpp lock_words.cpp look.cpp pin.cpp status.cpp theme_shim.cpp view.cpp
+    # (The keys alone: nothing that draws with Skia.)
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../libs/shell_ui/shell_ui/prompts/osk_keys.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/../../libs/util/util/account.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/../../libs/util/util/face.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/../../libs/util/util/fprint.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../libs/util/util/lock_theme.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/../../libs/util/util/login_look.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/../../libs/util/util/qsettings_ini.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/../../libs/util/util/time_format.cpp
     ${PROTO_SOURCES})
-target_include_directories(stillwater-lock PRIVATE ${GEN})
+target_include_directories(stillwater-lock PRIVATE ${GEN} ${CMAKE_CURRENT_SOURCE_DIR}/../../libs/shell_ui)
 target_include_directories(stillwater-lock PRIVATE ${CRYPT_INCLUDE_DIRS})
 target_link_libraries(stillwater-lock PRIVATE sw::theme PkgConfig::DEPS pam ${CMAKE_DL_LIBS})
 # install.sh copies the binary from the build tree, so it keeps the build rpath: no rpath at all
 # (it links only system libraries), or a release would carry the build machine's library folders.
 set_target_properties(stillwater-lock PROPERTIES BUILD_WITH_INSTALL_RPATH ON)
 target_compile_options(stillwater-lock PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-Wall -Wextra -Wno-unused-parameter>)
+
+add_executable(lock_words_test EXCLUDE_FROM_ALL lock_words_test.cpp lock_words.cpp)

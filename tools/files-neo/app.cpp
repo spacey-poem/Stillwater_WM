@@ -156,139 +156,7 @@ App::App(bool debug, StartOptions opts)
         });
 
     input_.motion = [this](double x, double y) {
-        const double prevPx = px_;
-        px_ = x; py_ = y;
-        dirty_ |= ui_.pointerMove(x, y);
-        dirty_ = true; // pointer motion smoothly drives video storyboard scrubbing & hover visuals
-        if (mediaViewer_.isOpen()) {
-            const auto dragEv = ui_.drag();
-            if (dragEv) mediaViewer_.handleUiEvent(dragEv);
-            mediaViewer_.pointerMove(x, y);
-            return;
-        }
-
-        if (page_.open && page_.mouseDown && !page_.selection) {
-            // A drag across the page swipes it, as a finger would
-            const float dx = float(x) - page_.mouseStartX;
-            if (!page_.mouseMoved && std::abs(dx) >= 10.f) {
-                page_.mouseMoved = true;
-                page_.swiping = true;
-            }
-            if (page_.mouseMoved) {
-                page_.swipe = page_.mouseStartSwipe + dx;
-                dirty_ = true;
-            }
-            return;
-        }
-
-        if (panelDragging_) {
-            const float delta = float(panelDragStartX_) - float(x);
-            if (std::abs(delta) >= 3.f) panelDragMoved_ = true;
-            const float maxW = std::min(480.f, float(wl_.width) * 0.45f);
-            panelTargetW_ = std::clamp(panelDragStartW_ + delta, 200.f, maxW);
-            ui_.snap("panel/width", panelTargetW_);
-            panelW_ = panelTargetW_;
-            dirty_ = true;
-        }
-
-        if (folderScrollDragging_) {
-            const float viewTop = (currentViewMode() == "list") ? (kTitlebarH + 34.f) : kTitlebarH;
-            const float statusH = statusBarH();
-            const float statusY = float(wl_.height) - statusH;
-            const float viewH = statusY - viewTop;
-            const float trackH = std::max(10.f, viewH - 12.f);
-            const float thumbH = std::max(28.f, trackH * (viewH / (viewH + folderMaxScroll_)));
-            const float availTrack = std::max(1.f, trackH - thumbH);
-            const float deltaY = float(y) - folderDragStartY_;
-            setFolderScrollImmediate(folderDragStartScroll_ + deltaY * (folderMaxScroll_ / availTrack));
-            dirty_ = true;
-        }
-
-        if (dragPending_ && !dragOut_ &&
-            std::hypot(float(x) - dragPressX_, float(y) - dragPressY_) >= 8.f) {
-            dragPending_ = false;
-            startDrag();
-            return;
-        }
-
-        if (bandDragPending_ || banding_) {
-            bandCurrentX_ = float(x);
-            bandCurrentY_ = float(y);
-            const float dist = std::hypot(bandCurrentX_ - bandStartX_, bandCurrentY_ - bandStartY_);
-            if (!banding_ && dist >= 5.f) {
-                banding_ = true;
-                bandDragPending_ = false;
-                bandDragMoved_ = true;
-                const bool additive = (input_.mods() & (1 | 2)) != 0;
-                if (!additive) {
-                    clearSelection();
-                }
-            }
-            if (banding_) {
-                // Autoscroll near view edges
-                const std::string curView = currentViewMode();
-                const float headerH = (curView == "list") ? 34.f : 0.f;
-                const float viewTop = kTitlebarH + stripH_ + headerH;  // the downloads strip, then the column header
-                const float statusH = statusBarH();
-                const float statusY = float(wl_.height) - statusH;
-                const float viewH = statusY - viewTop;
-
-                if (folderMaxScroll_ > 0.f) {
-                    if (bandCurrentY_ < viewTop + 36.f && folderScroll_ > 0.f) {
-                        const float spd = std::clamp((viewTop + 36.f - bandCurrentY_) / 36.f, 0.f, 1.f) * 12.f;
-                        setFolderScrollImmediate(folderScroll_ - spd);
-                    } else if (bandCurrentY_ > viewTop + viewH - 36.f && folderScroll_ < folderMaxScroll_) {
-                        const float spd = std::clamp((bandCurrentY_ - (viewTop + viewH - 36.f)) / 36.f, 0.f, 1.f) * 12.f;
-                        setFolderScrollImmediate(folderScroll_ + spd);
-                    }
-                }
-
-                const float bx = std::min(bandStartX_, bandCurrentX_);
-                const float by = std::min(bandStartY_, bandCurrentY_);
-                const float bw = std::abs(bandCurrentX_ - bandStartX_);
-                const float bh = std::abs(bandCurrentY_ - bandStartY_);
-                const Box selBox{bx, by, bw, bh};
-
-                const auto hits = indicesIn(selBox);
-                const auto &items = fsModel_.items();
-                selectedPaths_ = bandBaseSelection_;
-                for (size_t hIdx : hits) {
-                    if (hIdx < items.size()) {
-                        selectedPaths_.insert(items[hIdx].path);
-                        selectedItem_ = int(hIdx);
-                    }
-                }
-                dirty_ = true;
-            }
-        }
-
-        if (page_.open && term_ && ui_.pressed("page/term/grid")) {
-            term_->drag(float(x) - termGrid_.x, float(y) - termGrid_.y);
-            dirty_ = true;
-        }
-
-        if (page_.open && !(sidebarHover_ && px_ < sidebarW_)) mediaPointer(x, y);
-
-        if (focus_ == 10 && page_.open && ui_.pressed("page/doc/note")) {
-            const kit::Box nb = page_.docUi.noteBox;
-            page_.docUi.note.drag(ui_, float(x - nb.x - 10.f), float(y - nb.y - 8.f));
-            dirty_ = true;
-        }
-
-        if (focus_ == 3 && ui_.pressed("details/comment")) {
-            commentEdit_.drag(ui_, float(x - commentEditBox_.x - 10.f), float(y - commentEditBox_.y - 8.f));
-            dirty_ = true;
-        }
-
-        const bool effectiveOpen = sidebarOpen_ && !sidebarAutoCollapsed();
-        const float guardW = std::max(kSidebarRail, sidebarW_);
-        if (sidebarSuppressHover_ && (prevPx >= guardW || px_ >= guardW || py_ < kTitlebarH || py_ >= wl_.height)) {
-            sidebarSuppressHover_ = false;
-        }
-        const bool hover = !effectiveOpen && !sidebarSuppressHover_ && px_ >= 0 && px_ < sidebarW_ && py_ >= kTitlebarH && py_ < wl_.height;
-        if (hover != sidebarHover_) { sidebarHover_ = hover; dirty_ = true; }
-
-        cursor();
+        onMotion(x, y, true);
     };
 
     dnd_.enter = [this](double, double) { dropOver_ = true; dirty_ = true; };
@@ -340,11 +208,26 @@ App::App(bool debug, StartOptions opts)
     };
 
     input_.button = [this](uint32_t b, bool down, uint32_t serial) {
+        if (Ui::setTouchOnly(false)) dirty_ = true;
         if (down) kbPointer();
         onButton(b, down, serial);
     };
     input_.scroll = [this](double dx, double dy, int vx, int vy, uint32_t src, bool stop) {
         scroll(dx, dy, vx, vy, src, stop);
+    };
+    input_.touchDown = [this](int32_t id, double x, double y, uint32_t serial) {
+        if (Ui::setTouchOnly(true)) dirty_ = true;
+        if (sidebarHover_) { sidebarHover_ = false; dirty_ = true; }
+        applyTouch(touchHand_.down(id, x, y, monoMs(), serial, touchGrabAt(x, y)));
+    };
+    input_.touchMotion = [this](int32_t id, double x, double y) {
+        applyTouch(touchHand_.motion(id, x, y, monoMs()));
+    };
+    input_.touchUp = [this](int32_t id) {
+        applyTouch(touchHand_.up(id, monoMs()));
+    };
+    input_.touchCancel = [this] {
+        applyTouch(touchHand_.cancel());
     };
     input_.pinchBegin = [this](uint32_t) {
         if (mediaViewer_.isOpen()) {
@@ -1024,6 +907,7 @@ float App::navAnimStep() {
     if (t >= 0.999f) {
         navKind_ = NavKind::None;
         navOld_.reset();
+        navOldSnap_.reset();
         return 1.f;
     }
     return t;
@@ -1122,6 +1006,11 @@ void App::navigateTo(const std::string &path, bool pushHistory) {
         if (navKind_ == NavKind::None) navKind_ = NavKind::Push;
         navHold_ = 1;
         navOld_ = frameDamage_.lastPicture();
+        navOldSnap_.reset();
+        navOldView_ = folderViewRect_;
+        navOldCropped_ = false;
+        navOldW_ = float(wl_.width);
+        navOldH_ = float(wl_.height);
     }
 
     selectedPlace_ = "";
@@ -2640,6 +2529,7 @@ void App::focus(int f) {
         commitComment();
     }
     if (focus_ == 10 && f != 10) docCommitNote();
+    if (focus_ == 1 && f != 1 && filterEdit_.text.empty()) filterPopoutOpen_ = false;
     if (f) kb_.key.clear();  // a field has the keyboard now, not a control
     focus_ = f;
     if (focus_) timer(caretFd_, 500, true);
@@ -2746,6 +2636,7 @@ int App::run() {
         if (!registry_.empty()) {
             registry_.tick();
         }
+        if (touchHand_.active()) applyTouch(touchHand_.tick(monoMs()));
         if (wl_display_dispatch_pending(wl_.display) < 0) return 1;
         const uint64_t now = monoMs();
         if (now >= nextTheme_) {
@@ -2807,6 +2698,8 @@ int App::run() {
         // At most a second asleep: the stall reporter takes 3 s of silence as a stall
         int wait = int(std::min(uint64_t(1000), deadline > beforePoll ? deadline - beforePoll : 0));
         if (prefsDue_ && prefsDue_ > beforePoll) wait = std::min(wait, int(prefsDue_ - beforePoll) + 1);
+        if (const uint64_t t = touchHand_.nextMs(); t)
+            wait = std::min(wait, int(t > beforePoll ? t - beforePoll : 0));
         if (dirty_ || mediaViewer_.isOpen()) wait = 16;
         const int result = poll(fds, std::size(fds), wait);
         if (result < 0) { wl_display_cancel_read(wl_.display); if (errno == EINTR) continue; return 1; }
@@ -2960,13 +2853,30 @@ void App::paint() {
         t3 = traceNow();
         titlebar();
         if (dropTarget_.kind != DropTarget::None) dropOverlay();
+        {
+            const bool wantFilterPopout = !mediaViewer_.isOpen() && !settingsOpen_ && !page_.open &&
+                                          filterCompact_ && (filterPopoutOpen_ || !filterEdit_.text.empty());
+            const float ft = kit::menuProgress(ui_, "filterpop/t", wantFilterPopout);
+            if (wantFilterPopout || ft > 0.004f) {
+                if (wantFilterPopout && ft < 0.01f) filterPopBoxValid_ = false;
+                const SkPoint origin{filterBtnX_ + filterBtnW_ / 2.f, kTitlebarH - 8.f};
+                const auto motion = kit::beginMenuMotion(ui_, {filterPopBoxX_, filterPopBoxY_, filterPopBoxW_, filterPopBoxH_},
+                                                         kit::menuCorner(ui_, radiusMd), origin, ft, filterPopBoxValid_);
+                {
+                    std::optional<kit::Ui::Quiet> gone;
+                    if (!wantFilterPopout) gone.emplace(ui_);
+                    filterPopout();
+                }
+                kit::endMenuMotion(ui_, motion);
+            }
+        }
         if (traceOn() && traceNow() - tP0 > 30.0)
             std::fprintf(stderr, "[files-trace]   folderView %.0f, panel %.0f, sidebar %.0f, titlebar %.0f\n",
                          t1 - tP0, t2 - t1, t3 - t2, traceNow() - t3);
     }
     {
-        // On the system's hero spring; closing runs it backwards and keeps drawing until it is gone.
-        const float mt = ui_.easeHero("ctxmenu/t", contextMenuOpen_ ? 1.f : 0.f);
+        // On the system's hero spring or the style's curves; closing runs it backwards and keeps drawing until it is gone.
+        const float mt = kit::menuProgress(ui_, "ctxmenu/t", contextMenuOpen_);
         if (contextMenuOpen_ || mt > 0.004f) {
             // Revealed from the point of the placed menu nearest the pointer / button (the menu
             // is moved to stay on screen, so the pointer is often outside it), as a window
@@ -2975,8 +2885,7 @@ void App::paint() {
             if (contextMenuOpen_ && mt < 0.01f) menuBoxValid_ = false;
             float ox = menuX_, oy = menuY_;
             if (menuX_ == menuAnchorForX_ && menuY_ == menuAnchorForY_) ox = menuAnchorX_, oy = menuAnchorY_;
-            const auto motion = kit::beginMenuMotion(ui_, kit::MenuMotion::Reveal, {menuBoxX_, menuBoxY_, menuBoxW_, menuBoxH_},
-                                                     radiusMd, {ox, oy}, mt, menuBoxValid_);
+            const auto motion = kit::beginMenuMotion(ui_, {menuBoxX_, menuBoxY_, menuBoxW_, menuBoxH_}, kit::menuCorner(ui_, radiusMd), {ox, oy}, mt, menuBoxValid_);
             {
                 // Closed, it isn't there any more to read or to Tab past, nor over what it covers
                 std::optional<kit::Ui::Quiet> gone;
@@ -3005,12 +2914,14 @@ void App::paint() {
         std::optional<kit::Ui::Quiet> gone;
         if (!mediaViewer_.isOpen()) gone.emplace(ui_);
         const kit::Ui::Group told(ui_, "viewer", kit::Role::Panel, "Viewer");
+        mediaViewer_.setWindowState(wl_.maximized, wl_.activated);
         mediaViewer_.paint(recCanvas, ui_, theme_, wl_.scale, wl_.width, wl_.height, now, egl_.gpu());
     }
     tViewer = traceNow() - tV0;
     const double tRec = tV0 - tP0;
 
     ui_.end();
+    wl_.touch(ui_);
     access_->painted(ui_.moving(), now);
     if (ui_.moving()) dirty_ = true;
 
@@ -3071,6 +2982,50 @@ void App::paint() {
                 viewerSnap_ = off->makeImageSnapshot();
             }
             viewerPre_.reset();
+        }
+        if (navOld_ && !navOldSnap_ && surface) {
+            // One replay of the pre-navigation frame into an offscreen FBO image cropped to the
+            // folder viewport before generating mipmaps, so adjacent panes (titlebar, sidebar,
+            // status bar, details panel) cannot bleed into the 4 edges while scaling down.
+            const float s = std::max(0.5f, float(wl_.scale));
+            const bool canCrop = !navOldView_.isEmpty() && navOldView_.width() >= 1.f && navOldView_.height() >= 1.f;
+            if (canCrop) {
+                const SkRect devV = SkRect::MakeLTRB(navOldView_.fLeft * s, navOldView_.fTop * s,
+                                                     navOldView_.fRight * s, navOldView_.fBottom * s);
+                const SkIRect pxV = devV.roundIn();
+                if (pxV.width() > 0 && pxV.height() > 0) {
+                    SkImageInfo info = SkImageInfo::MakeN32Premul(pxV.width(), pxV.height());
+                    if (sk_sp<SkSurface> off = surface->makeSurface(info)) {
+                        SkCanvas *oc = off->getCanvas();
+                        oc->clear(SK_ColorTRANSPARENT);
+                        oc->translate(-float(pxV.fLeft), -float(pxV.fTop));
+                        oc->scale(s, s);
+                        oc->clipRect(navOldView_);
+                        oc->drawPicture(navOld_);
+                        navOldSnap_ = off->makeImageSnapshot();
+                        if (navOldSnap_) {
+                            if (auto mm = navOldSnap_->withDefaultMipmaps()) navOldSnap_ = std::move(mm);
+                        }
+                        navOldCropped_ = (navOldSnap_ != nullptr);
+                        navOldW_ = float(pxV.width()) / s;
+                        navOldH_ = float(pxV.height()) / s;
+                    }
+                }
+            }
+            if (!navOldSnap_) {
+                // Fallback: full-window snapshot without mipmaps so adjacent panes don't bleed in
+                SkImageInfo info = SkImageInfo::MakeN32Premul(surface->width(), surface->height());
+                if (sk_sp<SkSurface> off = surface->makeSurface(info)) {
+                    off->getCanvas()->clear(SK_ColorTRANSPARENT);
+                    off->getCanvas()->scale(s, s);
+                    off->getCanvas()->drawPicture(navOld_);
+                    navOldSnap_ = off->makeImageSnapshot();
+                    navOldCropped_ = false;
+                    navOldW_ = float(wl_.width);
+                    navOldH_ = float(wl_.height);
+                }
+            }
+            navOld_.reset();
         }
         if (!pendingFolderTiles_.empty() && surface) {
             for (auto &pt : pendingFolderTiles_) {
@@ -3141,6 +3096,224 @@ void App::cursor() {
 // When the media viewer is open, all pointer clicks that are not on viewer toolbar
 // controls (widgets with IDs starting with "viewer/") MUST route directly to
 // mediaViewer_.button(...). Never consume them as background folder clicks!
+void App::onMotion(double x, double y, bool fromPointer) {
+    if (fromPointer && Ui::setTouchOnly(false)) dirty_ = true;
+    const double prevPx = px_;
+    px_ = x; py_ = y;
+    dirty_ |= ui_.pointerMove(x, y);
+    if (fromPointer) dirty_ = true; // pointer motion smoothly drives video storyboard scrubbing & hover visuals
+    if (mediaViewer_.isOpen()) {
+        const auto dragEv = ui_.drag();
+        if (dragEv) mediaViewer_.handleUiEvent(dragEv);
+        if (fromPointer || dragEv) mediaViewer_.pointerMove(x, y);
+        return;
+    }
+
+    if (page_.open && page_.mouseDown && !page_.selection) {
+        // A drag across the page swipes it, as a finger would
+        const float dx = float(x) - page_.mouseStartX;
+        if (!page_.mouseMoved && std::abs(dx) >= 10.f) {
+            page_.mouseMoved = true;
+            page_.swiping = true;
+        }
+        if (page_.mouseMoved) {
+            page_.swipe = page_.mouseStartSwipe + dx;
+            dirty_ = true;
+        }
+        return;
+    }
+
+    if (panelDragging_) {
+        const float delta = float(panelDragStartX_) - float(x);
+        if (std::abs(delta) >= 3.f) panelDragMoved_ = true;
+        const float maxW = std::min(480.f, float(wl_.width) * 0.45f);
+        panelTargetW_ = std::clamp(panelDragStartW_ + delta, 200.f, maxW);
+        ui_.snap("panel/width", panelTargetW_);
+        panelW_ = panelTargetW_;
+        dirty_ = true;
+    }
+
+    if (folderScrollDragging_) {
+        const float viewTop = (currentViewMode() == "list") ? (kTitlebarH + 34.f) : kTitlebarH;
+        const float statusH = statusBarH();
+        const float statusY = float(wl_.height) - statusH;
+        const float viewH = statusY - viewTop;
+        const float trackH = std::max(10.f, viewH - 12.f);
+        const float thumbH = std::max(28.f, trackH * (viewH / (viewH + folderMaxScroll_)));
+        const float availTrack = std::max(1.f, trackH - thumbH);
+        const float deltaY = float(y) - folderDragStartY_;
+        setFolderScrollImmediate(folderDragStartScroll_ + deltaY * (folderMaxScroll_ / availTrack));
+        dirty_ = true;
+    }
+
+    if (fromPointer && dragPending_ && !dragOut_ &&
+        std::hypot(float(x) - dragPressX_, float(y) - dragPressY_) >= 8.f) {
+        dragPending_ = false;
+        startDrag();
+        return;
+    }
+
+    if (bandDragPending_ || banding_) {
+        bandCurrentX_ = float(x);
+        bandCurrentY_ = float(y);
+        const float dist = std::hypot(bandCurrentX_ - bandStartX_, bandCurrentY_ - bandStartY_);
+        if (!banding_ && dist >= 5.f) {
+            banding_ = true;
+            bandDragPending_ = false;
+            bandDragMoved_ = true;
+            const bool additive = (input_.mods() & (1 | 2)) != 0;
+            if (!additive) {
+                clearSelection();
+            }
+        }
+        if (banding_) {
+            // Autoscroll near view edges
+            const std::string curView = currentViewMode();
+            const float headerH = (curView == "list") ? 34.f : 0.f;
+            const float viewTop = kTitlebarH + stripH_ + headerH;  // the downloads strip, then the column header
+            const float statusH = statusBarH();
+            const float statusY = float(wl_.height) - statusH;
+            const float viewH = statusY - viewTop;
+
+            if (folderMaxScroll_ > 0.f) {
+                if (bandCurrentY_ < viewTop + 36.f && folderScroll_ > 0.f) {
+                    const float spd = std::clamp((viewTop + 36.f - bandCurrentY_) / 36.f, 0.f, 1.f) * 12.f;
+                    setFolderScrollImmediate(folderScroll_ - spd);
+                } else if (bandCurrentY_ > viewTop + viewH - 36.f && folderScroll_ < folderMaxScroll_) {
+                    const float spd = std::clamp((bandCurrentY_ - (viewTop + viewH - 36.f)) / 36.f, 0.f, 1.f) * 12.f;
+                    setFolderScrollImmediate(folderScroll_ + spd);
+                }
+            }
+
+            const float bx = std::min(bandStartX_, bandCurrentX_);
+            const float by = std::min(bandStartY_, bandCurrentY_);
+            const float bw = std::abs(bandCurrentX_ - bandStartX_);
+            const float bh = std::abs(bandCurrentY_ - bandStartY_);
+            const Box selBox{bx, by, bw, bh};
+
+            const auto hits = indicesIn(selBox);
+            const auto &items = fsModel_.items();
+            selectedPaths_ = bandBaseSelection_;
+            for (size_t hIdx : hits) {
+                if (hIdx < items.size()) {
+                    selectedPaths_.insert(items[hIdx].path);
+                    selectedItem_ = int(hIdx);
+                }
+            }
+            dirty_ = true;
+        }
+    }
+
+    if (page_.open && term_ && ui_.pressed("page/term/grid")) {
+        term_->drag(float(x) - termGrid_.x, float(y) - termGrid_.y);
+        dirty_ = true;
+    }
+
+    if (page_.open && fromPointer && !(sidebarHover_ && px_ < sidebarW_)) mediaPointer(x, y);
+
+    if (focus_ == 10 && page_.open && ui_.pressed("page/doc/note")) {
+        const kit::Box nb = page_.docUi.noteBox;
+        page_.docUi.note.drag(ui_, float(x - nb.x - 10.f), float(y - nb.y - 8.f));
+        dirty_ = true;
+    }
+
+    if (focus_ == 3 && ui_.pressed("details/comment")) {
+        commentEdit_.drag(ui_, float(x - commentEditBox_.x - 10.f), float(y - commentEditBox_.y - 8.f));
+        dirty_ = true;
+    }
+
+    if (fromPointer) {
+        const bool effectiveOpen = sidebarOpen_ && !sidebarAutoCollapsed();
+        const float guardW = std::max(kSidebarRail, sidebarW_);
+        if (sidebarSuppressHover_ && (prevPx >= guardW || px_ >= guardW || py_ < kTitlebarH || py_ >= wl_.height)) {
+            sidebarSuppressHover_ = false;
+        }
+        const bool hover = !effectiveOpen && !sidebarSuppressHover_ && px_ >= 0 && px_ < sidebarW_ && py_ >= kTitlebarH && py_ < wl_.height;
+        if (hover != sidebarHover_) { sidebarHover_ = hover; dirty_ = true; }
+        cursor();
+    }
+}
+
+kit::TouchHand::Grab App::touchGrabAt(double x, double y) const {
+    auto &ui = const_cast<kit::Ui &>(ui_);
+    ui.pointerMove(x, y);
+    const bool isTitle = ui.over("titlebar") || ui.over("shelf/header");
+    const auto kind = ui.touchGrabAt(x, y, 0);
+    ui.pointerLeave();
+    if (isTitle) return kit::TouchHand::Grab::TitleBar;
+    if (kind == Ui::TouchArea::Sideways) return kit::TouchHand::Grab::Sideways;
+    if (kind == Ui::TouchArea::Any) return kit::TouchHand::Grab::Any;
+    return kit::TouchHand::Grab::No;
+}
+
+void App::applyTouch(const kit::TouchHand::Out &actions) {
+    for (const auto &a : actions) {
+        switch (a.kind) {
+        case kit::TouchHand::Action::Tap:
+            px_ = a.x; py_ = a.y;
+            ui_.pointerMove(a.x, a.y);
+            onButton(Ui::kLeftButton, true, a.serial);
+            onButton(Ui::kLeftButton, false, a.serial);
+            ui_.pointerLeave();
+            break;
+        case kit::TouchHand::Action::RightClick:
+            px_ = a.x; py_ = a.y;
+            ui_.pointerMove(a.x, a.y);
+            onButton(Ui::kRightButton, true, a.serial);
+            onButton(Ui::kRightButton, false, a.serial);
+            ui_.pointerLeave();
+            break;
+        case kit::TouchHand::Action::DragStart:
+            if (a.titleBar) {
+                touchDragging_ = false;
+                wl_.move(a.serial);
+            } else {
+                touchDragging_ = true;
+                px_ = a.fromX; py_ = a.fromY;
+                ui_.pointerMove(a.fromX, a.fromY);
+                onButton(Ui::kLeftButton, true, a.serial);
+                onMotion(a.x, a.y, false);
+            }
+            break;
+        case kit::TouchHand::Action::DragMove:
+            if (touchDragging_) onMotion(a.x, a.y, false);
+            break;
+        case kit::TouchHand::Action::DragEnd:
+            if (touchDragging_) {
+                touchDragging_ = false;
+                if (a.cancelled) {
+                    ui_.cancelPress();
+                    panelDragging_ = folderScrollDragging_ = banding_ = bandDragPending_ = false;
+                } else {
+                    onMotion(a.x, a.y, false);
+                    onButton(Ui::kLeftButton, false, 0);
+                }
+                ui_.pointerLeave();
+                dirty_ = true;
+            }
+            break;
+        case kit::TouchHand::Action::Scroll:
+            px_ = a.x; py_ = a.y;
+            ui_.pointerMove(a.x, a.y);
+            scroll(a.dx, a.dy, 0, 0, WL_POINTER_AXIS_SOURCE_FINGER, false);
+            ui_.pointerLeave();
+            break;
+        case kit::TouchHand::Action::ScrollStop:
+            scroll(0, 0, 0, 0, WL_POINTER_AXIS_SOURCE_FINGER, true);
+            break;
+        case kit::TouchHand::Action::PinchBegin:
+            if (mediaViewer_.isOpen()) { mediaViewer_.pinchBeginAt(a.x, a.y); dirty_ = true; }
+            break;
+        case kit::TouchHand::Action::PinchUpdate:
+            if (mediaViewer_.isOpen()) { mediaViewer_.pinchUpdateAt(a.x, a.y, a.scale); dirty_ = true; }
+            break;
+        case kit::TouchHand::Action::PinchEnd:
+            if (mediaViewer_.isOpen()) { mediaViewer_.pinchEnd(a.cancelled); dirty_ = true; }
+            break;
+        }
+    }
+}
+
 void App::onButton(uint32_t b, bool down, uint32_t serial) {
     // Mouse back / forward buttons (BTN_SIDE 0x113, BTN_EXTRA 0x114)
     if ((b == 0x113 || b == 0x114) && !mediaViewer_.isOpen()) {
@@ -3157,6 +3330,33 @@ void App::onButton(uint32_t b, bool down, uint32_t serial) {
             return;
         }
     }
+        if (e && e.is("viewer/tb/drag")) {
+            if (down && b == kit::Ui::kLeftButton) {
+                const auto now = monoMs();
+                if (now - lastViewerBarClick_ < 350) {
+                    wl_.maximize();
+                    lastViewerBarClick_ = 0;
+                } else {
+                    wl_.move(serial);
+                    lastViewerBarClick_ = now;
+                }
+                ui_.release(b);
+                dirty_ = true;
+            }
+            return;
+        }
+        if (e && e.is("viewer/win/minimize")) {
+            if (e.kind == kit::Event::Click) xdg_toplevel_set_minimized(wl_.toplevel);
+            return;
+        }
+        if (e && e.is("viewer/win/maximize")) {
+            if (e.kind == kit::Event::Click) wl_.maximize();
+            return;
+        }
+        if (e && e.is("viewer/win/close")) {
+            if (e.kind == kit::Event::Click) wl_.running = false;
+            return;
+        }
         if (e && e.under("viewer/")) {
             if (mediaViewer_.handleUiEvent(e)) {
                 dirty_ = true;
@@ -3407,7 +3607,8 @@ void App::onButton(uint32_t b, bool down, uint32_t serial) {
             const float viewTop = kTitlebarH + stripH_ + headerH;  // the downloads strip, then the column header
             const float viewH = statusY - viewTop;
 
-            if (b == 0x110 && !page_.open && px_ >= left && px_ < panelX && py_ >= viewTop && py_ < viewTop + viewH) {
+            const bool onFilterPopout = e.is("filter/popout") || e.is("filter") || e.is("filter/clear");
+            if (b == 0x110 && !page_.open && !onFilterPopout && px_ >= left && px_ < panelX && py_ >= viewTop && py_ < viewTop + viewH) {
                 if (!e.is("folder/scrollbar") && itemAt(px_, py_) == -1) {
                     bandDragPending_ = true;
                     bandDragMoved_ = false;
@@ -3424,7 +3625,7 @@ void App::onButton(uint32_t b, bool down, uint32_t serial) {
                     }
                 }
             }
-            if (b == 0x110 && down && !page_.open && px_ >= left && px_ < panelX && py_ >= viewTop && py_ < viewTop + viewH &&
+            if (b == 0x110 && down && !page_.open && !onFilterPopout && px_ >= left && px_ < panelX && py_ >= viewTop && py_ < viewTop + viewH &&
                 !e.is("folder/scrollbar") && !dnd_.dragging()) {
                 const int it = itemAt(px_, py_);
                 if (it >= 0 && size_t(it) < fsModel_.items().size() && !fsModel_.items()[size_t(it)].path.empty() &&
@@ -3457,7 +3658,31 @@ void App::onButton(uint32_t b, bool down, uint32_t serial) {
             }
             ui_.release(b); return;
         }
-        if (e.is("filter")) {
+        if (e.is("filter") && !filterCompact_ && focus_ != 1) {
+            if (serial == 0) {
+                focus(1);
+                if (!filterEdit_.text.empty()) filterEdit_.all = true;
+                dirty_ = true;
+                return;
+            }
+            const auto now = monoMs();
+            if (now - lastFilterClick_ < 350) {
+                focus(1);
+                if (!filterEdit_.text.empty()) filterEdit_.all = true;
+                lastFilterClick_ = 0;
+                dirty_ = true;
+            } else {
+                lastFilterClick_ = now;
+                wl_.move(serial);
+            }
+            ui_.release(b); return;
+        }
+        if (e.is("filter/icon")) {
+            focus(1);
+            if (!filterEdit_.text.empty()) filterEdit_.all = true;
+            lastFilterClick_ = 0;
+            dirty_ = true;
+        } else if (e.is("filter") || e.is("filter/popout")) {
             focus(1);
         } else if (e.is("address/field")) {
             focus(2);
@@ -3467,7 +3692,7 @@ void App::onButton(uint32_t b, bool down, uint32_t serial) {
             focus(3);
             commentEdit_.press(ui_, float(px_ - commentEditBox_.x - 10.f), float(py_ - commentEditBox_.y - 8.f), false, 1);
             dirty_ = true;
-        } else if (!e.is("filter/clear") && !e.is("address/clear")) {
+        } else if (!e.is("filter/clear") && !e.is("filter/compact_toggle") && !e.is("address/clear")) {
             if (focus_) focus(0);
         }
     }
@@ -3758,14 +3983,23 @@ void App::onButton(uint32_t b, bool down, uint32_t serial) {
         }
         else if (e.is("filter/compact_toggle")) {
             if (focus_ == 1) {
+                if (filterEdit_.text.empty()) {
+                    filterPopoutOpen_ = false;
+                }
                 focus(0);
-                filterEdit_.clear(monoMs());
             } else {
+                filterPopoutOpen_ = true;
                 focus(1);
+                if (!filterEdit_.text.empty()) filterEdit_.all = true;
             }
+            dirty_ = true;
         }
         else if (e.is("filter/clear")) {
             filterEdit_.clear(monoMs());
+            if (filterCompact_) {
+                filterPopoutOpen_ = false;
+                if (focus_ == 1) focus(0);
+            }
             dirty_ = true;
         }
         else if (e.is("address/clear")) {
@@ -4465,6 +4699,7 @@ void App::key(uint32_t sym, uint32_t mods, const std::string &utf8) {
     }
     if (sym == XKB_KEY_q && (mods & MS_MOD_CTRL)) { wl_.running = false; return; }
     if ((mods & MS_MOD_CTRL) && (sym == XKB_KEY_f || sym == XKB_KEY_F)) {
+        if (filterCompact_ && !settingsOpen_ && !page_.open) filterPopoutOpen_ = true;
         focus(1);
         filterEdit_.all = true;
         return;
@@ -4742,49 +4977,18 @@ void App::key(uint32_t sym, uint32_t mods, const std::string &utf8) {
         }
     }
 
-    // ── Quick type-to-navigate in folder view ──
-    if (!(mods & (MS_MOD_CTRL | MS_MOD_ALT | MS_MOD_LOGO)) && !utf8.empty() && utf8.size() == 1 &&
-        std::isprint(static_cast<unsigned char>(utf8[0])) &&
+    // ── Type-to-filter in main folder view ──
+    if (inMainFolderView() && !focus_ && !editingPath_ &&
+        !(mods & (MS_MOD_CTRL | MS_MOD_ALT | MS_MOD_LOGO)) && !utf8.empty() &&
+        static_cast<unsigned char>(utf8[0]) >= 0x20 && utf8[0] != 0x7f &&
         sym != XKB_KEY_space && sym != XKB_KEY_Return && sym != XKB_KEY_KP_Enter &&
-        sym != XKB_KEY_Escape && sym != XKB_KEY_BackSpace && sym != XKB_KEY_Delete && sym != XKB_KEY_Tab) {
-        char targetCh = char(std::tolower(static_cast<unsigned char>(utf8[0])));
-        const auto vis = visualIndices();
-        if (!vis.empty()) {
-            const auto &items = fsModel_.items();
-            int startPos = -1;
-            for (size_t i = 0; i < vis.size(); ++i) {
-                if (vis[i] == size_t(selectedItem_)) {
-                    startPos = int(i);
-                    break;
-                }
-            }
-            int found = -1;
-            for (size_t i = startPos + 1; i < vis.size(); ++i) {
-                const auto &it = items[vis[i]];
-                if (!it.name.empty() && std::tolower(static_cast<unsigned char>(it.name[0])) == targetCh) {
-                    found = int(vis[i]);
-                    break;
-                }
-            }
-            if (found < 0) {
-                for (int i = 0; i <= startPos && size_t(i) < vis.size(); ++i) {
-                    const auto &it = items[vis[i]];
-                    if (!it.name.empty() && std::tolower(static_cast<unsigned char>(it.name[0])) == targetCh) {
-                        found = int(vis[i]);
-                        break;
-                    }
-                }
-            }
-            if (found >= 0) {
-                clearSelection();
-                selectedPaths_.insert(items[size_t(found)].path);
-                selectedItem_ = found;
-                selectAnchor_ = found;
-                ensureItemVisible(found);
-                dirty_ = true;
-                return;
-            }
-        }
+        sym != XKB_KEY_Escape && sym != XKB_KEY_BackSpace && sym != XKB_KEY_Delete &&
+        sym != XKB_KEY_Tab && sym != XKB_KEY_ISO_Left_Tab) {
+        if (filterCompact_) filterPopoutOpen_ = true;
+        focus(1);
+        filterEdit_.insert(utf8, monoMs());
+        dirty_ = true;
+        return;
     }
 }
 
@@ -4837,6 +5041,10 @@ void App::scroll(double dx, double dy, int v120x, int v120y, uint32_t source, bo
         settingsScroll_ = std::clamp(settingsScroll_ + float(dy), 0.f, settingsMaxScroll_);
     } else if (contextMenuOpen_) {
         menuScroll_ = std::clamp(menuScroll_ + float(dy), 0.f, menuMaxScroll_);
+    } else if (filterCompact_ && filterPopBoxValid_ && (filterPopoutOpen_ || !filterEdit_.text.empty()) &&
+               !settingsOpen_ && !page_.open && !mediaViewer_.isOpen() &&
+               kit::Box{filterPopBoxX_, filterPopBoxY_, filterPopBoxW_, filterPopBoxH_}.contains(float(px_), float(py_))) {
+        return;
     } else if (px_ >= 0 && px_ < sidebarW_ && py_ >= kTitlebarH && sidebarMaxScroll_ > 0.f && !(input_.mods() & MS_MOD_CTRL)) {
         sidebarScroll_ = std::clamp(sidebarScroll_ + float(dy), 0.f, sidebarMaxScroll_);
     } else if (px_ >= float(wl_.width) - panelW_) {
@@ -5585,8 +5793,22 @@ void App::runInternalMenuAction(const std::string &id) {
     if (id == "viewer/fullscreen") { mediaViewer_.toggleFullscreen(); dirty_ = true; return; }
     if (id == "viewer/trash") { mediaViewer_.trashCurrent(); dirty_ = true; return; }
     if (id == "viewer/close") { mediaViewer_.close(); dirty_ = true; return; }
-    if (id == "filter/focus") { focus(1); filterEdit_.all = true; dirty_ = true; return; }
-    if (id == "filter/clear") { filterEdit_.clear(monoMs()); dirty_ = true; return; }
+    if (id == "filter/focus") {
+        if (filterCompact_ && !settingsOpen_ && !page_.open) filterPopoutOpen_ = true;
+        focus(1);
+        filterEdit_.all = true;
+        dirty_ = true;
+        return;
+    }
+    if (id == "filter/clear") {
+        filterEdit_.clear(monoMs());
+        if (filterCompact_) {
+            filterPopoutOpen_ = false;
+            if (focus_ == 1) focus(0);
+        }
+        dirty_ = true;
+        return;
+    }
     if (id.rfind("page/", 0) == 0 && page_.open) {
         kit::Event pe;
         pe.kind = kit::Event::Click;

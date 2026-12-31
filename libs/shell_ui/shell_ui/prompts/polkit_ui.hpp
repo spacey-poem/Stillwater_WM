@@ -50,8 +50,11 @@ public:
     void key(uint32_t sym, uint32_t mods) override;
     bool axis(double dy) override;
     float offsetX() const override { return shakeX_; }
+    CardWords words() const override;
+    Typing typing() const override { return waiting() ? Typing::None : Typing::Secret; }
 
 private:
+    bool waiting() const { return view_.waiting(); }
     void close();
     void emit(const PolkitPromptAction &a) { if (handler_) handler_(a); }
     void submit();

@@ -33,7 +33,8 @@ foreach(xml
     ${WL_PROTOCOLS}/unstable/pointer-gestures/pointer-gestures-unstable-v1.xml
     ${WL_PROTOCOLS}/unstable/idle-inhibit/idle-inhibit-unstable-v1.xml
     ${WL_PROTOCOLS}/unstable/xdg-foreign/xdg-foreign-unstable-v2.xml
-    ${CMAKE_CURRENT_SOURCE_DIR}/../../protocols/ext-background-effect-v1.xml)
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../protocols/ext-background-effect-v1.xml
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../protocols/stillwater-touch-v1.xml)
     get_filename_component(base ${xml} NAME_WE)
     add_custom_command(OUTPUT ${GEN}/${base}-client-protocol.h ${GEN}/${base}-protocol.c
         COMMAND ${WAYLAND_SCANNER} client-header ${xml} ${GEN}/${base}-client-protocol.h

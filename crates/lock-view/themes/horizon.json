@@ -1,0 +1,62 @@
+{
+  "format": 1,
+  "name": "Horizon",
+  "description": "A dawn over the edge of a planet, in your theme's three colours",
+  "unit": 13,
+  "colors": {
+    "sweep": {"across": ["glow-1", "glow-2", "glow-3"]},
+    "red": {"across": ["error", {"mix": ["error", "error-container"], "by": 0.4}, "error"]},
+    "sky": "surface-dim",
+    "ground": {"dark": {"mix": ["sky", "black"], "by": 0.6}, "light": {"mix": ["sky", "white"], "by": 0.35}},
+    "sun": {"dark": {"mix": ["glow-2", "white"], "by": 0.9}, "light": "glow-2"},
+    "red-sun": {"dark": {"mix": ["error", "white"], "by": 0.35}, "light": "error"}
+  },
+  "shapes": {
+    "planet": {"circle": [{"w": 0.5}, {"h": 0.6, "w": 1.25}], "radius": {"w": 1.25}},
+    "sun": {"circle": [{"w": 0.5}, {"h": 0.6}], "radius": 0}
+  },
+  "layers": [
+    {"fill": "sky"},
+    {"shape": "planet", "color": "sweep", "wrong": "red", "falloff": [
+      {"side": "out", "curve": "exp", "reach": {"h": 0.0385}, "strength": {"dark": 0.5, "light": 0.42}},
+      {"side": "out", "curve": "exp", "reach": {"h": 0.1667}, "strength": {"dark": 0.4, "light": 0.34}}]},
+    {"shape": "sun", "color": "glow-2", "wrong": "error", "outside": "planet", "falloff": [
+      {"curve": "exp", "reach": {"h": 0.143}, "strength": 0.55}]},
+    {"shape": "sun", "color": "sun", "wrong": "red-sun", "outside": "planet", "falloff": [
+      {"curve": "gauss", "reach": {"h": 0.022}, "strength": 0.85}]},
+    {"shape": "planet", "color": "ground", "falloff": [
+      {"side": "in", "curve": "smooth", "reach": {"h": 0.42}, "strength": 1}]},
+    {"shape": "planet", "color": "sweep", "wrong": "red", "falloff": [
+      {"side": "in", "curve": "exp", "reach": {"h": 0.0625}, "strength": {"dark": 0.3, "light": 0.26}}]},
+    {"shape": "planet", "falloff": [{"side": "edge", "reach": {"h": 0.0026, "min": 1.5}, "strength": 1}],
+     "color": {"across": [
+       {"color": "glow-1", "alpha": 0.25}, {"color": {"mix": ["glow-1", "glow-2"], "by": 0.17}, "alpha": 0.48},
+       {"color": {"mix": ["glow-1", "glow-2"], "by": 0.33}, "alpha": 0.87}, {"mix": [{"mix": ["glow-1", "glow-2"], "by": 0.5}, "sun"], "by": 0.1},
+       {"mix": [{"mix": ["glow-1", "glow-2"], "by": 0.67}, "sun"], "by": 0.37}, {"mix": [{"mix": ["glow-1", "glow-2"], "by": 0.83}, "sun"], "by": 0.78},
+       "sun",
+       {"mix": [{"mix": ["glow-3", "glow-2"], "by": 0.83}, "sun"], "by": 0.78}, {"mix": [{"mix": ["glow-3", "glow-2"], "by": 0.67}, "sun"], "by": 0.37},
+       {"mix": [{"mix": ["glow-3", "glow-2"], "by": 0.5}, "sun"], "by": 0.1}, {"color": {"mix": ["glow-3", "glow-2"], "by": 0.33}, "alpha": 0.87},
+       {"color": {"mix": ["glow-3", "glow-2"], "by": 0.17}, "alpha": 0.48}, {"color": "glow-3", "alpha": 0.25}]},
+     "wrong": {"across": [
+       {"color": "error", "alpha": 0.25}, {"color": "error", "alpha": 0.87}, {"mix": ["error", "red-sun"], "by": 0.37}, "red-sun",
+       {"mix": ["error", "red-sun"], "by": 0.37}, {"color": "error", "alpha": 0.87}, {"color": "error", "alpha": 0.25}]}},
+    {"shape": "sun", "color": {"dark": {"mix": ["glow-2", "white"], "by": 0.25}, "light": "glow-2"}, "outside": "planet",
+     "falloff": [{"curve": "fade", "power": 3, "reach": {"h": 0.34}, "strength": 0.85}],
+     "opacity": {"base": 0, "checking": 0.1, "breath": 0.9, "leaving": 1}}
+  ],
+  "style": {
+    "panel": {"dark": "surface-high", "light": "surface-lowest"}, "panel-opacity": {"dark": 0.72, "light": 0.78},
+    "line": "outline-variant", "line-opacity": 0.8, "field-align": "center"
+  },
+  "edge": {"px": 28},
+  "layout": [
+    {"at": [{"w": 0.5}, {"h": 0.24}], "anchor": "first", "align": "center", "gap": 0.6, "items": ["clock", "date"]},
+    {"at": [{"w": 0.5}, {"h": 1, "px": -72}], "anchor": "bottom", "align": "center", "width": {"px": 288, "max-w": 0.9}, "gap": 1.1,
+     "items": ["title", "accounts", "field", "message"]},
+    {"narrow": {"at": [{"w": 0.5}, {"h": 0.38}], "anchor": "top", "align": "center", "width": {"px": 336, "max-w": 0.9}, "items": ["media"]},
+     "wide": {"at": [{"px": 28}, {"h": 1, "px": -28}], "anchor": "bottom", "align": "left", "width": {"px": 336}, "items": ["media"]}}
+  ],
+  "clock": {"size": {"h": 0.19, "min": 64, "max": 220, "max-w": 0.16}, "weight": 200, "opacity": 0.95},
+  "date": {"size": {"px": 18}, "opacity": 0.85},
+  "title": {"size": {"px": 18}, "weight": 500, "opacity": 0.92}
+}

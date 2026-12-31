@@ -309,6 +309,12 @@ pub struct PersistedMonitor {
     /// Through the CRTC's colour matrix (CTM), percent: 0 grey, 100 none, 200 double.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub saturation_pct: Option<i32>,
+    /// Variable refresh: "games", "always"; unset: off (vrr.rs).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vrr: Option<String>,
+    /// Tearing: "never", "games"; unset: if the game asks (tear.rs).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tearing: Option<String>,
     /// Where it is in the layout: its top-left, logical px, relative to the
     /// main output's top-left (the Settings' arrangement). Unset: in a row
     /// to the right of the others.

@@ -173,6 +173,11 @@ int main() {
                     "invert_colors": true,
                     "saturation_supported": true,
                     "saturation_pct": 140,
+                    "vrr_support": "switch",
+                    "vrr": "games",
+                    "vrr_on": true,
+                    "tearing_support": true,
+                    "tearing": "games",
                     "modes": [
                         {"width": 1920, "height": 1080, "refresh_mhz": 60000, "preferred": true},
                         {"width": 1280, "height": 720, "refresh_mhz": 60000, "preferred": false}
@@ -210,6 +215,10 @@ int main() {
         check(mons[1].transform == "90", "second monitor transform");
         check(!mons[1].colorSupported, "second monitor color unsupported by default");
         check(mons[0].saturationSupported && mons[0].saturationPct == 140, "first monitor saturation 140");
+        check(mons[0].vrrSupport == "switch" && mons[0].vrr == "games" && mons[0].vrrOn && !mons[0].vrrRefused, "first monitor varies in games");
+        check(mons[0].tearingSupport && mons[0].tearing == "games" && !mons[0].tearingOn, "first monitor may tear in games");
+        check(!mons[1].tearingSupport && mons[1].tearing == "asked", "an older core: no tearing");
+        check(mons[1].vrrSupport == "no" && mons[1].vrr == "off" && !mons[1].vrrOn, "an older core: no variable refresh");
         check(!mons[1].saturationSupported && mons[1].saturationPct == 100, "second monitor no colour matrix, saturation 100");
     }
 

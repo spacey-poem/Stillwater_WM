@@ -75,8 +75,7 @@ struct Palette {
 inline constexpr float radiusXs = 4, radiusSm = 8, radiusMd = 12, radiusLg = 16, radiusXl = 28;
 // ── Spacing ── (4 px grid)
 inline constexpr float space1 = 4, space2 = 8, space3 = 12, space4 = 16, space5 = 20, space6 = 24, space8 = 32;
-// ── State layers ──
-inline constexpr float stateHover = 0.08f, stateFocus = 0.10f, statePressed = 0.10f, stateDragged = 0.16f, stateSelected = 0.12f;
+// (State layers: Style::states, ui/style.hpp.)
 inline constexpr float disabledContent = 0.38f, disabledContainer = 0.12f;
 
 // Theme.shapeRadius(h): the window radius, but never past a third of the height.

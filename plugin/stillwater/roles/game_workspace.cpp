@@ -1,4 +1,5 @@
-// The game workspace: a workspace kept for one game, the strip's last (after the numbered ones),
+// The game workspace: a workspace kept for one game, the strip's last (after the numbered ones
+// and the maximized windows'),
 // reached with Super+- and shown only while a game is on it. Super+` goes home (workspace 0).
 //  - Which windows: a window of its own (no xdg parent, not a PiP) that gamePlaceReason calls a
 //    game: the person's list, Steam/Proton, gamescope, GameMode, a Game desktop entry; never a
@@ -15,7 +16,7 @@
 //  - Game mode, while the focused window is such a game: the core sends each key to the plugin
 //    and then to the game (ms_key_modes.game: no core bindings but VT switching, no sentence
 //    gestures, a shortcut-inhibiting game too), and the plugin takes only the workspace keys
-//    (Super+1..0, Super+`, Super+-) and the hardware controls (volume, brightness, media).
+//    (Super+1..0, Super+`, Super+-, Super+=) and the hardware controls (volume, brightness, media).
 // Off with input.conf game_workspace=0 (Settings > Keyboard > Typing, the games card).
 
 #include "interface.hpp"
@@ -30,7 +31,7 @@ bool Interface::gameWorkspaceOn() const {
 }
 
 bool Interface::gameTakes(const Window &w) {
-    if (!gameWorkspaceOn() || w.parent || w.output || pips_.count(w.id)) return false;
+    if (!gameWorkspaceOn() || w.parent || w.output || pips_.count(w.id) || agentBars(w.id)) return false;
     return !gamePlaceReason(w).empty();
 }
 
@@ -50,6 +51,10 @@ void Interface::gameEvict(const Window &game) {
     for (uint64_t id : out) {
         const Window &o = world.windows.at(id);
         const bool tiled = tiledWorkspaceOf(id) != kNoWorkspace;
+        if (tiled && covers(o)) {  // to the maximized ones
+            soloMoveIn(o, false, true);
+            continue;
+        }
         if (to == kNoWorkspace || (tiled && !roomOn(to, id))) {
             uint32_t ins = firstFixed();
             if (!insertWorkspace(ins)) return;
@@ -104,7 +109,7 @@ void Interface::gameCheckAll() {
 bool Interface::gameModeKey(uint32_t sym, uint32_t mods, bool &taken) {
     if (!gameMode_) return false;
     const bool super = (mods & MS_MOD_MAIN) && !(mods & (MS_MOD_CTRL | MS_MOD_ALT | MS_MOD_SHIFT));
-    if (super && ((sym >= '0' && sym <= '9') || sym == '`' || sym == '-')) taken = fixedKey(sym, mods);
+    if (super && ((sym >= '0' && sym <= '9') || sym == '`' || sym == '-' || sym == '=')) taken = fixedKey(sym, mods);
     else taken = mediaKey(sym);  // volume, brightness, media: controls, not shortcuts
     return true;
 }

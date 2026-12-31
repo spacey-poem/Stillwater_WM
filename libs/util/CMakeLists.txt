@@ -11,6 +11,7 @@ add_library(sw_util STATIC
     util/icons.cpp
     util/kbd_backlight.cpp
     util/kit_svg.cpp
+    util/lock_theme.cpp
     util/login_look.cpp
     util/map_provider.cpp
     util/pe_icon.cpp
@@ -20,6 +21,7 @@ add_library(sw_util STATIC
     util/shortcuts.cpp
     util/time_format.cpp
     util/usage.cpp
+    util/window_buttons.cpp
     util/workspace_assignments.cpp
 )
 add_library(sw::util ALIAS sw_util)
@@ -78,6 +80,12 @@ if(BUILD_TESTING OR MYSHELL_TESTS)
     target_compile_options(login_look_test PRIVATE -Wall -Wextra)
     set_target_properties(login_look_test PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON)
     add_test(NAME login_look COMMAND login_look_test)
+
+    add_executable(window_buttons_test tests/window_buttons_test.cpp)
+    target_link_libraries(window_buttons_test PRIVATE sw::util)
+    target_compile_options(window_buttons_test PRIVATE -Wall -Wextra)
+    set_target_properties(window_buttons_test PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON)
+    add_test(NAME window_buttons COMMAND window_buttons_test)
 
     add_executable(i18n_test tests/i18n_test.cpp)
     target_link_libraries(i18n_test PRIVATE sw::util)

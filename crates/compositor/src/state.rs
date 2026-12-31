@@ -213,13 +213,25 @@ pub struct State {
     /// Game mode (ms_key_modes.game): a key goes to the plugin (its workspace keys), else to
     /// the client; the core's own bindings and the sentence gestures stay out, VT switching stays.
     pub game_keys: bool,
+    /// Touchscreens (touch.rs).
+    pub touch: crate::touch::Touch,
+    pub fields: crate::text_field::Fields,
+    pub pen: crate::pen::Pen,
     pub caps_down: Option<Option<u32>>,
     /// Input from a remote desktop session (ms_host.remote_input).
     pub remote: crate::remote_input::Remote,
+    /// The on-screen keyboard's part of the core (osk.rs).
+    pub osk: crate::osk::Osk,
+    /// The switches that tell a machine is folded as a tablet, by device: folded or not.
+    pub folds: std::collections::HashMap<String, bool>,
     /// Input that is the overlay's alone (ms_host.secure_input).
     pub secure: crate::secure_input::SecureInput,
     /// Scroll capture's damage watches (window_probe.rs).
     pub probe: crate::window_probe::WindowProbe,
+    /// Input for a window the person isn't in (window_apart.rs).
+    pub apart: crate::window_apart::WindowApart,
+    /// Something holds the pointer: as of the loop's last turn (ms_now.input; asking takes the pointer's lock).
+    pub pointer_held: bool,
     /// The latched mask last told to the plugin (MS_KEY_LATCHED).
     pub sticky_told: u32,
     /// The primary output's picture level for the plugin (luminance_watch).
@@ -229,6 +241,10 @@ pub struct State {
     pub plugin_gesture_kind: Option<u32>,
     /// Per-monitor color adjustment state (loaded from monitors.json).
     pub monitor_colors: std::collections::HashMap<String, MonitorColorState>,
+    /// Variable refresh, by output name.
+    pub vrr: std::collections::HashMap<String, crate::vrr::Vrr>,
+    /// Tearing, likewise.
+    pub tear: std::collections::HashMap<String, crate::tear::Tear>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -304,6 +320,7 @@ impl State {
         let primary_selection_state = PrimarySelectionState::new::<State>(&dh);
         let xdg_decoration_state = XdgDecorationState::new::<State>(&dh);
         let viewporter_state = ViewporterState::new::<State>(&dh);
+        smithay::wayland::tearing_control::TearingControlState::new::<State>(&dh);
         let presentation_state = PresentationState::new::<State>(&dh, clock.id() as u32);
         let xdg_activation_state = XdgActivationState::new::<State>(&dh);
         let fractional_scale_state = FractionalScaleManagerState::new::<State>(&dh);
@@ -319,6 +336,8 @@ impl State {
             toplevel_icons.add_icon_size(size);
         }
 
+        crate::touch_areas::create_global(&dh);
+        smithay::wayland::tablet_manager::TabletManagerState::new::<State>(&dh);
         let mut seat: Seat<State> = seat_state.new_wl_seat(&dh, "seat0");
         let kb = &config.keyboard;
         let (layout, variant) = kb.effective_layout();
@@ -454,13 +473,22 @@ impl State {
             debounced_buttons: Vec::new(),
             wheel_last: [(0, 0); 2],
             game_keys: false,
+            touch: Default::default(),
+            fields: Default::default(),
+            pen: Default::default(),
             caps_down: None,
             remote: Default::default(),
+            osk: Default::default(),
+            folds: Default::default(),
             probe: Default::default(),
+            apart: Default::default(),
+            pointer_held: false,
             sticky_told: 0,
             secure: Default::default(),
             luminance: crate::luminance::Luminance::default(),
             plugin_gesture_kind: None,
+            vrr: Default::default(),
+            tear: Default::default(),
             monitor_colors: crate::config::load_persisted_monitors()
                 .into_iter()
                 .map(|(k, v)| {
@@ -624,6 +652,7 @@ impl State {
             layer_map_for_output(&o).arrange();
         }
         self.update_usable_area();
+        self.lock_resize();
         self.needs_redraw = true;
     }
 
@@ -633,8 +662,14 @@ impl State {
         let geo = self.output_geometry(&out);
         let mut map = layer_map_for_output(&out);
         map.arrange();
-        let mut zone = map.non_exclusive_zone();
+        let zone = map.non_exclusive_zone();
         drop(map);
+        // Less the on-screen keyboard's room, counted from there (osk.rs).
+        let whole = geo;
+        let left = self.wm.inset_of(Rectangle::from_size(whole.size));
+        let geo = Rectangle::new(whole.loc, left.size);
+        let mut zone = zone.intersection(left).unwrap_or(left);
+        zone.loc -= left.loc;
         // And what the interface layer keeps clear (top, right, bottom, left).
         let [t, r, b, l] = self.wm.reserved;
         zone.loc.x += l;
@@ -849,7 +884,7 @@ impl State {
             dt = dt.min(self.frame_interval().as_secs_f32());
         }
         self.last_tick = at;
-        let moving = self.wm.tick(dt) | self.tick_tile_drag(dt) | self.lock_tick(at);
+        let moving = self.wm.tick(dt) | self.tick_tile_drag(dt) | self.lock_tick(at) | self.turn_tick(at);
         self.was_moving = moving;
         self.plugin_animation_events();
         if moving {
@@ -1012,6 +1047,8 @@ impl State {
                 });
                 let color = self.monitor_colors.get(&o.name()).copied().unwrap_or_default();
                 let color_supported = self.udev_is_color_supported(&o.name());
+                let vrr = self.vrr.get(&o.name());
+                let tear = self.tear.get(&o.name());
                 let saturation_supported = self.udev_is_saturation_supported(&o.name());
                 stillwater_common::ipc::MonitorInfo {
                     name: o.name(),
@@ -1029,6 +1066,13 @@ impl State {
                     invert_colors: color.invert,
                     saturation_supported,
                     saturation_pct: if saturation_supported { color.saturation_pct } else { 100 },
+                    vrr_support: vrr.map_or(crate::vrr::Can::No, |v| v.can).name().into(),
+                    vrr: vrr.map_or(crate::vrr::Choice::Off, |v| v.choice).name().into(),
+                    vrr_on: vrr.is_some_and(|v| v.on),
+                    vrr_refused: vrr.is_some_and(|v| v.refused),
+                    tearing_support: tear.is_some_and(|t| t.can),
+                    tearing: tear.map_or(crate::tear::Choice::Asked, |t| t.choice).name().into(),
+                    tearing_on: tear.is_some_and(|t| t.on),
                     modes,
                     x: o.current_location().x,
                     y: o.current_location().y,
@@ -1078,15 +1122,26 @@ impl State {
         Ok(())
     }
 
-    pub fn set_monitor_transform(&mut self, name: &str, transform_str: &str) -> Result<(), String> {
+    /// `passing`: the machine was turned in the hand (the interface's glue/rotation_glue.cpp): what the person chose stays
+    /// saved, and "saved" is that.
+    pub fn set_monitor_transform(&mut self, name: &str, transform_str: &str, passing: bool) -> Result<(), String> {
+        let chosen = (passing && transform_str == "saved").then(|| crate::config::load_persisted_monitors().remove(name).and_then(|p| p.transform).unwrap_or_else(|| "normal".into()));
+        let transform_str = chosen.as_deref().unwrap_or(transform_str);
         let Some(transform) = parse_transform(transform_str) else {
             return Err(format!("invalid transform: {transform_str}"));
         };
         let Some(o) = self.outputs.iter().find(|o| o.name() == name).cloned() else {
             return Err(format!("unknown monitor: {name}"));
         };
+        if passing && o.current_transform() == transform {
+            return Ok(());
+        }
+        self.turn_begin(&o, transform);
         o.change_current_state(None, Some(transform), None, None);
         self.outputs_changed();
+        if passing {
+            return Ok(());
+        }
         let mut persisted = crate::config::load_persisted_monitors();
         let entry = persisted.entry(name.to_string()).or_default();
         entry.transform = Some(transform_name(transform).to_string());

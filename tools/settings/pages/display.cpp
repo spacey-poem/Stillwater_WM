@@ -203,37 +203,83 @@ void App::display(float x, float &y, float w) {
 
             const float monRowH = 64.f;
             const float monitorsListH = float(monitors_.size()) * monRowH;
-            const float totalH = monitorsListH + 1.f + orientRowH + 1.f + resRowH;
+            // Variable refresh: what was chosen, and under it what the monitor makes of it.
+            const bool vrrCan = activeMon->vrrSupport == "yes" || activeMon->vrrSupport == "switch";
+            const std::vector<Segment> vrrOpts = {{"off", "Off", "", ""}, {"games", "In games", "", ""}, {"always", "Always", "", ""}};
+            const float vrrW = vrrCan ? segmentedWidth(ui_, vrrOpts, 12.f) : 0.f;
+            const std::string vrrNote = !vrrCan                 ? "This monitor doesn't report that it can vary its refresh rate."
+                                        : activeMon->vrrRefused ? "The monitor refused it. It stays at " + formatRefreshHz(activeMon->refreshMhz) + "."
+                                        : activeMon->vrr == "off" ? "Shows each frame when it is ready, up to " + formatRefreshHz(activeMon->refreshMhz) + ". Experimental."
+                                        : activeMon->vrrSupport == "switch" ? "The screen may go dark for a moment as it turns on or off."
+                                        : activeMon->vrrOn                  ? "On now, up to " + formatRefreshHz(activeMon->refreshMhz) + "."
+                                                                            : "Turns on while a game is in full screen.";
+            const float vrrRowH = 68.f;
+            // Tearing: in games only, whatever is chosen.
+            const std::vector<Segment> tearOpts = {{"never", "Never", "", ""}, {"asked", "If the game asks", "", ""}, {"games", "In games", "", ""}};
+            const float tearW = activeMon->tearingSupport ? segmentedWidth(ui_, tearOpts, 12.f) : 0.f;
+            const std::string tearNote = !activeMon->tearingSupport    ? "This monitor's graphics driver can't show a frame before the last one is done."
+                                         : activeMon->tearing == "never" ? "Every frame is shown whole."
+                                         : activeMon->tearingOn          ? "On now."
+                                                                         : "Less delay in games, but a cut can show in the picture.";
+            const float totalH = monitorsListH + 1.f + orientRowH + 1.f + vrrRowH + 1.f + vrrRowH + 1.f + resRowH;
 
             card({x, y, w, totalH});
 
+            const bool hasReal = std::any_of(monitors_.begin(), monitors_.end(), [](const MonitorInfo &x) { return !x.isVirtual; });
+            const PillSpec remSpec{.text = "Remove", .icon = "delete", .variant = PillVariant::Tonal, .compact = true, .zoomHover = true};
+            const float remW = pillWidth(ui_, remSpec);
             for (size_t i = 0; i < monitors_.size(); ++i) {
                 const auto &m = monitors_[i];
                 const bool isSel = (m.name == activeMon->name);
+                const bool isStandIn = m.isVirtual && m.name == "stand-in" && !hasReal;
+                const bool canRemove = m.isVirtual && !isStandIn;
                 std::string title = m.name;
                 if (!m.model.empty() && m.model != m.name) title += " (" + m.model + ")";
                 std::string sub = std::to_string(m.width) + " × " + std::to_string(m.height);
                 if (const std::string hz = formatRefreshHz(m.refreshMhz); !hz.empty()) sub += " · " + hz;
                 sub += " · " + formatTransformLabel(m.transform);
+                if (isStandIn) sub += " · Automatic stand-in";
+                else if (m.isVirtual) sub += " · Virtual";
 
                 listRow(ui_, "display/monitor/" + m.name, {x + 4, y + 4, w - 8, monRowH - 8}, {
-                    .icon = "monitor",
+                    .icon = m.isVirtual ? "cast" : "monitor",
                     .text = title,
                     .supportingText = sub,
                     .selected = isSel && monitors_.size() > 1,
                     .checked = isSel && monitors_.size() > 1,
                     .zoomHover = monitors_.size() > 1,
+                    .trailingWidth = canRemove ? remW + 16.f : 0.f,
                     .flags = monitors_.size() > 1 ? kClick : kNoHover,
                 });
+                if (canRemove) {
+                    pillButton(ui_, "display/removeVirtual/" + m.name, x + w - 16.f - remW, y + 16.f, remSpec);
+                }
                 y += monRowH;
             }
 
             drawDivider(ui_, x, y, w);
             label(ui_, "Orientation", {x + 16.f, y + 18.f, std::max(80.f, w - orientW - 40.f), 24.f},
                   type::titleSmall, p.colorOnSurface);
-            segmented(ui_, "display/orient", x + w - 16.f - orientW, y + 12.f, orientOpts,
-                      activeMon->transform, true, 12.f);
+            if (rotation_.turns && activeMon->name == rotation_.panel)
+                label(ui_, rotation_.locked ? "Locked as it is" : "Turns with the device", {x + w - 16.f - orientW, y + 18.f, orientW, 24.f}, type::bodyMedium, p.colorOnSurfaceVariant, Align::Right);
+            else
+                segmented(ui_, "display/orient", x + w - 16.f - orientW, y + 12.f, orientOpts,
+                          activeMon->transform, true, 12.f);
             y += orientRowH;
+
+            drawDivider(ui_, x, y, w);
+            const float vrrTextW = std::max(80.f, w - 32.f - (vrrCan ? vrrW + 16.f : 0.f));
+            label(ui_, "Variable refresh rate", {x + 16.f, y + 12.f, vrrTextW, 24.f}, type::titleSmall, p.colorOnSurface);
+            label(ui_, vrrNote, {x + 16.f, y + 36.f, vrrTextW, 20.f}, type::bodySmall, p.colorOnSurfaceVariant);
+            if (vrrCan) segmented(ui_, "display/vrr", x + w - 16.f - vrrW, y + 16.f, vrrOpts, activeMon->vrr, true, 12.f);
+            y += vrrRowH;
+
+            drawDivider(ui_, x, y, w);
+            const float tearTextW = std::max(80.f, w - 32.f - (tearW > 0.f ? tearW + 16.f : 0.f));
+            label(ui_, "Tearing", {x + 16.f, y + 12.f, tearTextW, 24.f}, type::titleSmall, p.colorOnSurface);
+            label(ui_, tearNote, {x + 16.f, y + 36.f, tearTextW, 20.f}, type::bodySmall, p.colorOnSurfaceVariant);
+            if (tearW > 0.f) segmented(ui_, "display/tearing", x + w - 16.f - tearW, y + 16.f, tearOpts, activeMon->tearing, true, 12.f);
+            y += vrrRowH;
 
             drawDivider(ui_, x, y, w);
             label(ui_, "Resolution", {x + 16.f, y + 12.f, w - 32.f, 24.f}, type::titleSmall, p.colorOnSurface);
@@ -256,6 +302,59 @@ void App::display(float x, float &y, float w) {
             y += 16.f;
         }
     }
+
+    // Virtual screens card: create offscreen displays for streaming or multi-monitor / unplug testing.
+    {
+        const size_t virtualCount = static_cast<size_t>(
+            std::count_if(monitors_.begin(), monitors_.end(), [](const MonitorInfo &m) { return m.isVirtual; }));
+        const bool canAdd = virtualCount < 8;
+        const std::vector<Segment> hzOpts = {{"60000", "60 Hz", "", ""}, {"120000", "120 Hz", "", ""}};
+        const float hzW = segmentedWidth(ui_, hzOpts, 12.f);
+        const PillSpec addSpec{
+            .text = "Add screen",
+            .icon = "add",
+            .variant = PillVariant::Tonal,
+            .zoomHover = true,
+            .enabled = canAdd,
+        };
+        const float addW = pillWidth(ui_, addSpec);
+        const std::pair<const char *, const char *> presets[] = {
+            {"1920x1080", "1920 × 1080"},
+            {"1600x900", "1600 × 900"},
+            {"1280x720", "1280 × 720"},
+            {"2560x1440", "2560 × 1440"},
+        };
+        const float cardH = 64.f + 1.f + 56.f;
+        card({x, y, w, cardH});
+        const std::string sub = canAdd ? "Add an extra screen with no physical monitor, for streaming or testing."
+                                       : "Maximum of 8 virtual screens reached. Remove one above to add another.";
+        label(ui_, "Virtual screens", {x + 16.f, y + 12.f, std::max(80.f, w - addW - 48.f), 22.f},
+              type::titleSmall, p.colorOnSurface);
+        label(ui_, sub, {x + 16.f, y + 34.f, std::max(80.f, w - addW - 48.f), 20.f},
+              type::bodySmall, p.colorOnSurfaceVariant);
+        pillButton(ui_, "display/addVirtual", x + w - 16.f - addW, y + 16.f, addSpec);
+        y += 64.f;
+        drawDivider(ui_, x, y, w);
+        float cx = x + 16.f;
+        for (const auto &[key, text] : presets) {
+            const ChipSpec cs{
+                .text = text,
+                .checkable = true,
+                .selected = virtualPreset_ == key,
+                .zoomHover = true,
+                .enabled = canAdd,
+            };
+            const float cw = chipWidth(ui_, cs);
+            if (cx + cw > x + w - 16.f - hzW - 12.f) break;
+            chip(ui_, std::string("display/virtualPreset/") + key, cx, y + 12.f, cs);
+            cx += cw + 8.f;
+        }
+        segmented(ui_, "display/virtualHz", x + w - 16.f - hzW, y + 12.f, hzOpts,
+                  std::to_string(virtualRefreshMhz_), canAdd, 12.f);
+        y += 56.f + 16.f;
+    }
+
+    rotationCard(x, y, w);
 
     // Scale card (per-monitor when monitors are reported, else global fallback).
     const MonitorInfo *activeMon = activeMonitor();

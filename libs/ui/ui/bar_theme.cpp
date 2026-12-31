@@ -1,4 +1,5 @@
 #include "ui/bar_theme.hpp"
+#include "ui/style.hpp"
 #include "util/account.hpp"
 
 #include "util/config.hpp"
@@ -100,6 +101,8 @@ private:
 
 const Motion &Theme::curve(const std::string &name) const {
     static const Motion fallback{{0.2f, 0, 0, 1, 1, 1}, {0.2f, 0, 0, 1, 1, 1}, 250, 250};
+    if (style)
+        if (const auto own = style->motion.find(name); own != style->motion.end()) return own->second;
     if (!maps) return fallback;
     auto it = maps->motion.find(name);
     if (it != maps->motion.end()) return it->second;
@@ -142,7 +145,8 @@ int64_t mtimeOf(const std::string &path) {
 // any of its writes the file has lost the settings app's top-bar switch and
 // may hold an old surfaceOpacity. The ini keeps both (QSettings leaves keys
 // it doesn't touch alone): it wins where it has them.
-void applyShellIni(Theme &t) {
+void applyShellIni(Theme &t, bool styled) {
+    std::string style;
     std::ifstream in(shellIniPath());
     std::string line, group;
     while (std::getline(in, line)) {
@@ -155,7 +159,11 @@ void applyShellIni(Theme &t) {
         if (eq == std::string::npos) continue;
         const std::string key = line.substr(0, eq);
         std::string v = line.substr(eq + 1);
-        if (group == "Blur" && key == "bar") {
+        if (group == "Style" && key == "name") {
+            style = v;
+        } else if (group == "WindowButtons" && key == "layout") {
+            t.windowButtons = winbuttons::parse(v);
+        } else if (group == "Blur" && key == "bar") {
             t.glassBar = v == "true" || v == "1";
         } else if (group == "Blur" && (key == "lensBandPx" || key == "lensBendPx" || key == "lensCurveTenths")) {
             // The plugin's ranges (protocols/settings.cpp).
@@ -198,16 +206,17 @@ void applyShellIni(Theme &t) {
             t.barOpacity = bar < 0 ? -1.f : std::clamp(bar / 100.f, 0.f, 1.f);
         }
     }
+    if (styled) t.style = style::load(style);
 }
 }  // namespace
 
 int64_t themeStamp() {
     const int64_t json = mtimeOf(iface::accountConfigPath("app_theme.json"));
     if (json == 0) return 0;
-    return json + mtimeOf(shellIniPath()) + g_overrideGen;
+    return json + mtimeOf(shellIniPath()) + style::stamp() + g_overrideGen;
 }
 
-bool loadTheme(Theme &out) {
+bool loadTheme(Theme &out, bool styled) {
     std::ifstream in(iface::accountConfigPath("app_theme.json"));
     if (!in) return false;
     std::stringstream buf;
@@ -303,7 +312,7 @@ bool loadTheme(Theme &out) {
         }
         r.eat(',');
     }
-    applyShellIni(t);
+    applyShellIni(t, styled);
     // The compositor's light/dark wins when the file has that palette.
     if (g_darkOverride >= 0 && !maps->schemes[g_darkOverride].empty()) {
         t.dark = g_darkOverride == 1;

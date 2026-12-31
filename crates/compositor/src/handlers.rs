@@ -190,7 +190,8 @@ impl CompositorHandler for State {
                         if has_buffer && !mapped {
                             redraw = true;
                             self.introduce_surface(surface);
-                            self.wm.map_window(id);
+                            let quiet = self.apart_opened(id);
+                            self.wm.map_window(id, quiet);
                             self.focus_changed_by_wm();
                         } else if !has_buffer && mapped {
                             // Unmapped by the client (a null buffer): treat as gone until it maps again.
@@ -199,16 +200,21 @@ impl CompositorHandler for State {
                                 w.mapped = false;
                             }
                             self.wm.ipc_dirty = true;
-                        } else if let Some(w) = self.wm.get_mut(id) {
-                            // Floating windows follow their own size.
-                            if w.floating && !w.maximized && !w.fullscreen {
+                        } else if let Some(w) = {
+                            let sid = self.wm.get(id).map(|w| w.surface_id());
+                            let natural_cfg = sid.and_then(|s| self.wm.items.get(&s)).is_some_and(|p| p.configure == Some((0, 0)));
+                            self.wm.get_mut(id).map(|w| (w, natural_cfg))
+                        } {
+                            let (w, natural_cfg) = w;
+                            // Floating windows (and plugin windows configured 0x0) follow their own size.
+                            if (w.floating || natural_cfg) && !w.maximized && !w.fullscreen {
                                 let size = w.window.geometry().size;
                                 // Moved or resized by the person: its own place from now on.
                                 if w.grabbed {
                                     w.keep_centred = false;
                                 }
                                 let keep_centred = w.keep_centred;
-                                if let Some(g) = w.float_geo.as_mut() {
+                                if let Some(g) = w.float_geo.as_mut().filter(|_| w.floating) {
                                     if g.size != size && size.w > 0 && size.h > 0 {
                                         // A dialog the core centred that settles on
                                         // another size: around the same centre.
@@ -231,6 +237,12 @@ impl CompositorHandler for State {
                                         w.rect.w.reset(t[2]);
                                         w.rect.h.reset(t[3]);
                                     }
+                                } else if natural_cfg && !w.floating && w.target.size != size && size.w > 0 && size.h > 0 {
+                                    w.target.size = size;
+                                    let t = crate::wm::rect_f(w.target);
+                                    w.rect.w.reset(t[2]);
+                                    w.rect.h.reset(t[3]);
+                                    self.wm.ipc_dirty = true;
                                 }
                             }
                         }
@@ -304,6 +316,9 @@ impl CompositorHandler for State {
 
         if redraw {
             self.needs_redraw = true;
+            if let Some(id) = self.wm.find_toplevel(&waiter) {
+                self.vrr_feed(id);
+            }
             if !self.frame_waiters.contains(&waiter) {
                 self.frame_waiters.retain(|s| s.is_alive());
                 self.frame_waiters.push(waiter);
@@ -364,6 +379,10 @@ impl SeatHandler for State {
         self.cursor_moved = true;
     }
 
+    fn cursor_refused(&mut self, _seat: &Seat<Self>, serial: Serial, image: CursorImageStatus) {
+        self.apart_cursor(serial, image);
+    }
+
     fn led_state_changed(&mut self, _seat: &Seat<Self>, led_state: smithay::input::keyboard::LedState) {
         if let crate::state::Backend::Udev(u) = &mut self.backend {
             u.set_leds(led_state);
@@ -371,7 +390,14 @@ impl SeatHandler for State {
     }
 }
 
-impl TabletSeatHandler for State {}
+impl TabletSeatHandler for State {
+    fn tablet_tool_image(&mut self, _: &smithay::backend::input::TabletToolDescriptor, image: CursorImageStatus) {
+        if self.pen.has_app() {
+            self.cursor_status = image;
+            self.cursor_moved = true;
+        }
+    }
+}
 
 impl SelectionHandler for State {
     type SelectionUserData = Vec<(String, Vec<u8>)>;
@@ -564,10 +590,14 @@ impl XdgShellHandler for State {
         if self.wm.locked {
             return;  // nothing behind the lock takes the keyboard
         }
+        if self.apart_popup(surface.wl_surface()) {
+            return;  // (nor what an agent's click opened, while the person is elsewhere)
+        }
         let Some(seat) = Seat::<State>::from_resource(&seat) else { return };
         if self.other_desk(surface.wl_surface()).is_some() {
             return;  // (nor from a desk that isn't on screen)
         }
+        let theirs = surface.wl_surface().client().map(|c| c.id());
         let kind = PopupKind::Xdg(surface);
         let Ok(root) = find_popup_root_surface(&kind) else { return };
         let Ok(mut grab) = self.popups.grab_popup(root, kind, &seat, serial) else { return };
@@ -589,6 +619,7 @@ impl XdgShellHandler for State {
                 return;
             }
             pointer.set_grab(self, PopupPointerGrab::new(&grab), serial, Focus::Keep);
+            self.touch.popup = theirs;
         }
     }
 
@@ -596,10 +627,8 @@ impl XdgShellHandler for State {
         let Some(seat) = Seat::<State>::from_resource(&seat) else { return };
         let Some(id) = self.wm.find_toplevel(surface.wl_surface()) else { return };
         let pointer = seat.get_pointer().unwrap();
-        if !pointer.has_grab(serial) {
-            return;
-        }
-        let Some(start) = pointer.grab_start_data() else { return };
+        let start = if pointer.has_grab(serial) { pointer.grab_start_data() } else { self.touch_takes(serial) };
+        let Some(start) = start else { return };
         // The plugin's, if it takes it; else a tiled window is rearranged by
         // its card and a floating one moves.
         if self.ask_move(id, start.clone(), serial) != Some(false) {
@@ -616,10 +645,8 @@ impl XdgShellHandler for State {
         let Some(seat) = Seat::<State>::from_resource(&seat) else { return };
         let Some(id) = self.wm.find_toplevel(surface.wl_surface()) else { return };
         let pointer = seat.get_pointer().unwrap();
-        if !pointer.has_grab(serial) {
-            return;
-        }
-        let Some(start) = pointer.grab_start_data() else { return };
+        let start = if pointer.has_grab(serial) { pointer.grab_start_data() } else { self.touch_takes(serial) };
+        let Some(start) = start else { return };
         // The plugin's, if it takes it (a PiP's resize, say).
         if self.ask_resize(id, start.clone(), serial, edges.into(), edges as u32) {
             return;
@@ -661,6 +688,9 @@ impl XdgShellHandler for State {
             return;
         }
         if let Some(id) = self.wm.find_toplevel(surface.wl_surface()) {
+            if self.wm.get(id).is_some_and(|w| w.page_only) {
+                return; // it is told so already, and stays where it is
+            }
             self.wm.set_fullscreen(id, true);
             let asked = output.and_then(|o| Output::from_resource(&o));
             if let Some(m) = asked.and_then(|o| self.wm.outputs.iter().find(|m| m.name == o.name())) {
@@ -677,6 +707,7 @@ impl XdgShellHandler for State {
             return;
         }
         if let Some(id) = self.wm.find_toplevel(surface.wl_surface()) {
+            self.wm.set_page_only(id, false);
             self.wm.set_fullscreen(id, false);
         }
     }
@@ -762,9 +793,10 @@ impl State {
                 None => return,
             }
         };
-        let mut target = smithay::utils::Rectangle::from_size(og.size);
+        let room = if self.primary_output() == Some(out) { self.wm.inset_of(og) } else { og };
+        let mut target = smithay::utils::Rectangle::new(room.loc - og.loc, room.size);
         target.loc -= get_popup_toplevel_coords(&PopupKind::Xdg(popup.clone()));
-        target.loc -= parent_origin;
+        target.loc -= parent_origin + smithay::desktop::popup_origin(&root);
         popup.with_pending_state(|state| {
             state.geometry = state.positioner.get_unconstrained_geometry(target);
         });
@@ -1025,6 +1057,10 @@ impl XdgActivationHandler for State {
 impl State {
     fn activation_asked(&mut self, token: XdgActivationToken, launch: bool, surface: WlSurface) {
         let Some(id) = self.wm.find_toplevel(&surface) else { return };
+        // A browser raises the window that was clicked in: not when an agent clicked, the person in another of its windows.
+        if !launch && self.apart_opened(id) {
+            return;
+        }
         let kind = if launch { crate::plugin::abi::MS_ACTIVATION_LAUNCH } else { crate::plugin::abi::MS_ACTIVATION_INPUT };
         let ms = MsAsk { what: ASK_ACTIVATION, window: id, arg: kind, token: MsStr::new(&token), ..MsAsk::default() };
         if self.ask(&mut Some(Ask::Activation { id }), &ms) == Some(true) {
@@ -1079,6 +1115,7 @@ impl DrmSyncobjHandler for State {
 }
 smithay::delegate_drm_syncobj!(State);
 delegate_seat!(State);
+smithay::delegate_tablet_manager!(State);
 delegate_data_device!(State);
 delegate_primary_selection!(State);
 delegate_output!(State);
@@ -1086,6 +1123,7 @@ delegate_xdg_shell!(State);
 delegate_layer_shell!(State);
 delegate_xdg_decoration!(State);
 delegate_viewporter!(State);
+smithay::delegate_tearing_control!(State);
 delegate_presentation!(State);
 delegate_xdg_activation!(State);
 delegate_fractional_scale!(State);

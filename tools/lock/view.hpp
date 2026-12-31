@@ -1,6 +1,6 @@
-// The lock's side of stillwater-lock-view (tools/lock-view/protocol.md): a lock screen package drawing in a
-// process of its own. This starts it, hands it messages and holds its frames; what it asks is main.cpp's to
-// decide. Nothing it does can unlock: it ends (any way) and the lock's own look is there.
+// The lock's side of stillwater-lock-view (crates/lock-view; what is said: view.md): the program that draws the lock and login
+// screens, in a process shut off from everything. This starts it, hands it messages and files, and holds its frames; what it
+// asks is main.cpp's to decide. Nothing it does can unlock: it ends (any way) and the lock's own plain screen is there.
 #pragma once
 
 #include <cstdint>
@@ -10,6 +10,7 @@
 #include <memory>
 #include <string>
 #include <sys/types.h>
+#include <utility>
 #include <wayland-client.h>
 
 namespace lock {
@@ -32,10 +33,7 @@ public:
         uint64_t serial = 0;  // of the frame in it
     };
 
-    // The person chose a plugin's lock screen (lock_screen.conf). Started; false: it isn't there.
-    static bool chosen();
-    // `home`: another account's look for a home folder (the login screen, util/login_look.hpp); the view is shut off from all else.
-    bool start(wl_shm *shm, const std::string &home = {});
+    bool start(wl_shm *shm);  // false: it isn't there
     void stop();
     bool running() const { return fd_ >= 0; }
     bool ready() const { return ready_; }
@@ -45,8 +43,9 @@ public:
     // Each loop: pings; false when it hangs.
     bool alive(float now);
 
-    void send(const std::string &message);
-    void output(int id, int w, int h, double scale);
+    // `file`: goes along, open (it can open none itself). Closed here once sent.
+    void send(const std::string &message, int file = -1);
+    void output(int id, int w, int h, double scale, bool main);
     void gone(int id);
     // The newest frame of an output, or null. shown(): attached to its surface; the view hears when it's free.
     Buffer *latest(int id);
@@ -73,7 +72,7 @@ private:
     bool ready_ = false, broken_ = false;
     uint64_t serial_ = 0;
     std::map<int, Output> outputs_;
-    std::deque<std::string> waiting_;
+    std::deque<std::pair<std::string, int>> waiting_;
     float pingAt_ = -100, startedAt_ = -1;
     unsigned ping_ = 0, pong_ = 0;
 };

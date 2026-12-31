@@ -114,6 +114,22 @@ void PolkitPrompt::key(uint32_t sym, uint32_t mods) {
     else if (field_.key(sym, mods, host_.timeMs())) overlay_.damage(id_);
 }
 
+CardWords PolkitPrompt::words() const {
+    CardWords w;
+    w.what = "Authentication required" + (view_.message.empty() ? "" : ". " + view_.message);
+    w.once = "Escape: cancel";
+    w.again = view_.failures + view_.scanMisses;
+    w.note = !view_.errorText.empty() ? view_.errorText : view_.waiting() ? "" : view_.infoText;
+    if (view_.waiting()) {
+        w.at = view_.infoText;
+    } else if (!view_.busy) {
+        w.at = view_.prompt.empty() ? "Password" : view_.prompt;
+        while (!w.at.empty() && (w.at.back() == ' ' || w.at.back() == ':')) w.at.pop_back();
+        if (const size_t i = size_t(view_.identityIndex); i < view_.identities.size()) w.at += ", " + view_.identities[i].realName;
+    }
+    return w;
+}
+
 bool PolkitPrompt::timer(ms_handle t) {
     if (!t) return false;
     if (t == blink_) return overlay_.damage(id_), true;

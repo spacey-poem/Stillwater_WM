@@ -10,7 +10,7 @@
 # if the layout moves (the screenshots show where).
 set -euo pipefail
 root="$(cd "$(dirname "$0")/../.." && pwd)"
-plugin="${1:-$root/build/ext/plugin/stillwater/libstillwater-interface.so}"
+plugin="${1:-$root/build/plugin/stillwater/libstillwater-interface.so}"
 settings="$root/build/tools/settings/stillwater-settings"
 app="$root/build/tools/app-host/stillwater-app"
 for f in "$plugin" "$app"; do

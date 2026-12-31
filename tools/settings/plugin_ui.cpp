@@ -86,6 +86,7 @@ void PluginUi::load(const std::string &page) {
     cfg.permissions = 0;  // its world has nothing that needs one but notifications, which Settings doesn't give
     cfg.memory_mib = m.memoryMiB;
     cfg.deadline_ms = m.callMs ? std::min(m.callMs, 1000u) : kDeadlineMs;
+    swr_set_compiled_dir(S("/var/cache/stillwater-wasm"));  // made ahead by the compile service
     swr_buf err{};
     p = swr_plugin_load(&cfg, &host_, static_cast<draw::Owner *>(this), &err);
     if (!p) return fail(taken(err));

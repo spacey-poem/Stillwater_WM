@@ -152,6 +152,20 @@ void Interface::runShortcutAction(const std::string &id) {
         if (fullscreenShown()) return;
         if (paletteFlag_ && skiaPalette_) paletteToggle();
         else broadcast("EVENT:TOGGLE_LAUNCHER");
+    } else if (id == "control" || id == "notifications" || id == "shortcuts") {
+        popoutByKey(id);
+    } else if (id == "rotation") {
+        rotationClick(shortcutKey(id));
+    } else if (id == "rotation_auto") {
+        rotationAutoToggle();
+    } else if (id.rfind("rotate_", 0) == 0) {
+        static constexpr const char *kSides[] = {"rotate_upright", "rotate_left_up", "rotate_upside_down", "rotate_right_up"};
+        for (int i = 0; i < 4; ++i)
+            if (id == kSides[i]) rotationTurn(i);
+    } else if (id == "keyboard") {
+        oskToggle();
+    } else if (id == "emoji_picker") {
+        oskEmojiToggle();
     } else if (id == "app_grid") {
         if (!fullscreenShown()) skiaToggleStart();
     } else if (id == "overview") {
@@ -165,6 +179,8 @@ void Interface::runShortcutAction(const std::string &id) {
         else focusMonitor(dx, dy);
     } else if (id == "input_next") {
         langNext();
+    } else {
+        speechAct(id);
     }
 }
 

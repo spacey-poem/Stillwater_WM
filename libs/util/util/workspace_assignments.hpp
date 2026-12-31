@@ -25,6 +25,8 @@ inline constexpr uint32_t kMaxAssignedWorkspace = 10;
 // The game workspace (Super+-): kept with the numbered ones as number 11, always the strip's
 // last; shown only while a game is on it. The bars draw a gamepad for it, not the number.
 inline constexpr uint32_t kGameWorkspace = 11;
+// The agent's (plugin/stillwater/roles/agent_workspace.cpp), after that one: there while it works. The bars draw its icon.
+inline constexpr uint32_t kAgentWorkspace = 12;
 
 // Normalize workspace to 1..10, trim fields, drop empty appId entries.
 std::vector<WorkspaceAssignment> sanitizeWorkspaceAssignments(std::vector<WorkspaceAssignment> items);

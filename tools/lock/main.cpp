@@ -30,15 +30,15 @@
 // the plugin takes only from the lock it started). Escape goes back to the
 // account on screen; a failed switch comes back here, still locked.
 //
-// The look (art.cpp): a dawn over the edge of a planet in the theme's three
-// brand colours, the clock and the date in its sky, the field under it. The
-// picture stands still. Each key flashes a stretch of the horizon somewhere, a
-// check lets the sun's glow breathe, a wrong password turns the horizon to the
-// error colour and shakes the field, the right one lets the glow swell.
+// The look is a theme (docs/lock-themes.md), drawn by stillwater-lock-view (view.hpp, view.md), a process shut off from everything:
+// it is told what its parts say (viewSync) and asks for things (viewAct). The keys, the password, the checks and unlocking stay
+// here, so typing and Enter unlock whatever it shows. It is started again when it goes (viewFailed), from the second time with
+// our own theme in place of theirs. Until its first picture (kViewWait), while it is gone, and once Escape was held for kEscapeFor,
+// the lock draws a plain screen itself (draw): the time, the field, the accounts, the power menu. That one must always work.
 //
 // The eye in the field (or Ctrl+R) shows what was typed, until kRevealFor
-// seconds without a key, Enter, or a clear; it is drawn straight from the
-// buffer, in no cached image.
+// seconds without a key, Enter, or a clear; it is in no cached image, and
+// goes to the view only while it is shown.
 //
 // Power (the button at the bottom right, or the power key; the key again
 // sleeps): Sleep, Turn off the screen, Restart, Shut down, the last two asked
@@ -65,19 +65,13 @@
 // A fingerprint unlocks too (util/fprint.hpp: fprintd over the system bus, enrolled in Settings >
 // Lock screen): for this account's own lock only (not the greeter, not a switch to another
 // account), once the screen is locked. The hint line says to touch the reader; a match unlocks as
-// the password does, a miss turns the horizon red, and after kFingerTries misses the password is
+// the password does, a miss says so, and after kFingerTries misses the password is
 // asked (the reader stays claimed, so a pam_fprintd in the PAM stack the password goes through finds it busy and lets it by).
 //
 // A face unlocks too (util/face.hpp: Visage's visaged over the system bus, its IR camera), on the
 // same terms as the fingerprint: a look only on a key press (never when the screen locks: the face would undo the lock before you are gone; the pre-dim check is tools/face-presence), kFaceTries
 // misses and then only the password. No daemon (or one restarting after a resume): tried again
 // every kFaceRetry seconds for a minute, then on a key press. No faces enrolled: not tried again.
-//
-// A plugin's look (view.hpp, lock_screen.conf; docs/plugins.md "Lock screens"): a package's lock part, in a process
-// of its own, draws the screen in place of all the above. Only the drawing is its: the keys, the password, the checks
-// and unlocking stay here, so typing and Enter unlock whatever it shows. It's told what its parts say (viewSync) and
-// asks for things (viewAct). It isn't used for a switch prompt; the greeter has the one of whoever is picked, shut off by the kernel too. Gone, stuck, late (kViewWait) or sent away by
-// Escape held for kEscapeFor: the horizon, with what was typed kept.
 //
 // Past the password with "which apps" asked for (show-apps), the phase is Open: still locked, the apps by name, until
 // Enter or `unlock`; Escape, the screens going off, sleep or kOpenFor seconds without input lock it again.
@@ -87,6 +81,9 @@
 
 #include "art.hpp"
 #include "glyphs.hpp"
+#include "keyboard.hpp"
+#include "lock_words.hpp"
+#include "look.hpp"
 #include "pin.hpp"
 #include "status.hpp"
 #include "view.hpp"
@@ -94,8 +91,9 @@
 #include "util/fprint.hpp"
 #include "util/account.hpp"
 #include "util/json.hpp"
+#include "util/config.hpp"
 #include "util/login_look.hpp"
-#include "util/qsettings_ini.hpp"
+#include "util/machine_config.hpp"
 #include "util/time_format.hpp"
 
 #include "ext-session-lock-v1-client-protocol.h"
@@ -110,10 +108,13 @@
 #include <cstring>
 #include <ctime>
 #include <fcntl.h>
+#include <fstream>
+#include <linux/input-event-codes.h>
 #include <map>
 #include <memory>
+#include <optional>
 #include <poll.h>
-#include <random>
+#include <set>
 #include <string>
 #include <sys/prctl.h>
 #include <sys/mman.h>
@@ -135,13 +136,9 @@ namespace {
 
 // Timeline, in seconds (lock_screen.cpp's). The intro, the exit and the
 // reveal run on the theme's curve and duration (palette().duration).
-constexpr float kFlashLife = 0.6f;
 constexpr float kClearDip = 0.35f;
-constexpr float kGlowFade = 0.3f;
 constexpr float kShake = 0.5f;
 constexpr float kWrongDuration = 1.6f;
-constexpr float kWearFade = 0.45f;  // the login screen from one person's look to another's
-constexpr float kPageFade = 0.28f;   // between the people page and somebody's login screen
 constexpr float kPageAfter = 60.0f;  // nothing typed there: the page again
 constexpr float kStatusFade = 0.25f;
 constexpr float kStatusAlpha = 0.8f;
@@ -152,15 +149,14 @@ constexpr float kScreenOffDelay = 0.7f;  // from asking: the click's own release
 constexpr float kAskAgainFor = 4.0f;     // Restart / Shut down wait for their second press
 constexpr float kPowerKeyGap = 0.4f;     // a bounce of the power key
 constexpr float kFailHold = 2.5f;        // a switch that failed: its message, then back
-constexpr float kViewWait = 0.7f;         // for a plugin's first frame; then the horizon
+constexpr float kViewWait = 0.7f;         // for the view's first frame; then the plain screen
+constexpr float kUsersWait = 0.4f;        // for who there is
 constexpr float kCovered = 1.35f;        // the opening reveal is over by then (the core waits 1.5 s)
-constexpr float kEscapeFor = 3.0f;       // held: the horizon again
+constexpr float kEscapeFor = 3.0f;       // held: the plain screen
 constexpr float kOpenFor = 60.0f;        // Open without input: locked again
-constexpr float kOldMinute = 0.12f;      // after a wake, a plugin's frame of an earlier minute is covered by then
+constexpr float kOldMinute = 0.12f;      // after a wake, the view's frame of an earlier minute is covered by then
 constexpr size_t kMaxPassword = 1024;
 constexpr size_t kMaxPin = 8;
-constexpr int kFlashSlots = 24;          // places along the horizon
-constexpr int kMaxFlashes = 8;
 constexpr int kPinTries = 2;
 constexpr int kFingerTries = 5;
 constexpr int kFaceTries = 3;
@@ -168,7 +164,7 @@ constexpr float kFaceRetry = 5.0f;
 constexpr float kFaceRetryFor = 60.0f;
 constexpr int kUnlockTimeoutMs = 120000;  // the helper may open their session
 
-// Layout, logical px: the clock and the date in the sky, and under the horizon (art.hpp) the
+// Layout, logical px: the clock and the date in the sky, and at the bottom the
 // title, the field, the hint line.
 constexpr float kClockMid = 0.24f;       // the clock's middle, of the height
 constexpr float kDatePx = 18.0f;
@@ -183,14 +179,6 @@ constexpr float kHintGap = 14.0f;        // field to hint line
 constexpr float kHintPx = 13.0f;
 
 enum class Phase { Input, Verifying, Waiting, Unlocking, Open };
-enum PaletteIdx { PaletteKey, PaletteCaps, PaletteBackspace, PaletteCount };
-
-struct Flash {
-    int slot;
-    PaletteIdx palette;
-    float start;
-};
-
 struct Buffer {
     wl_buffer *wl = nullptr;
     void *data = nullptr;
@@ -206,12 +194,11 @@ struct Box {
 // What a click (or the menu's keys) can act on.
 enum HitId {
     HitNone = -1,
-    HitPower = 1, HitEye, HitPrevious, HitPlay, HitNext, HitQueue, HitCard,
+    HitPower = 1, HitEye, HitField,
     HitSwitch,         // to the login screen, which has everybody (g.canSwitch)
     HitBack,           // the people page's: to the desk it was opened from
     HitMenu,           // the menu's own ground: a click there does nothing
     HitMenuRow = 10,   // + PowerRow
-    HitTrack = 20,     // + the queue's row
     HitAccount = 100,  // + the account's index
 };
 enum PowerRow { RowSleep, RowScreenOff, RowRestart, RowOff, PowerRows };
@@ -240,15 +227,13 @@ struct Output {
     bool redraw = false;   // a redraw was asked for while `frame` was out: drawn when it comes back
     Buffer buffers[2];
     bool opaque = false;   // the opaque region set: the surface covers the output
-    uint64_t viewSerial = 0;  // the plugin's frame on it (0: the lock's own drawing)
-    bool viewTold = false;    // the plugin has this output's size
-    bool plain = false;       // the plain clock is up, waiting for the plugin's next frame
+    uint64_t viewSerial = 0;  // the view's frame on it (0: the lock's own drawing)
+    bool viewTold = false;    // the view has this output's size
+    float viewTurned = -100;  // the keyboard came or went: the last picture stays until the view has one that fits
+    bool plain = false;       // the plain clock is up, waiting for the view's next frame
     // Rendered at `artScale` with the theme of `artGen`.
     float artScale = 0;
     int artGen = -1;
-    cairo_surface_t *bg = nullptr, *wrongBg = nullptr;
-    cairo_surface_t *lastBg = nullptr;  // the look before this one (wearLook): it fades out
-    Piece sunGlow;
     struct Text {
         cairo_surface_t *img = nullptr;
         int w = 0, h = 0;
@@ -257,7 +242,6 @@ struct Output {
     Text clock, date, title, placeholder, status[3];
     std::map<std::string, Text> labels;  // the controls' texts, by what they are (label())
     std::vector<Text> tiles;  // per account: its initial, then its name
-    Piece flashes[PaletteCount][kFlashSlots] = {};
     std::vector<Hit> hits;  // what takes clicks, as last drawn; a later one is on top
 
     double scale() const { return fracScale > 0 ? fracScale : intScale; }
@@ -317,19 +301,15 @@ struct Lock {
     uint32_t worn = 0;       // 0: nobody's
     std::string wornFile;    // which file of theirs
     int wornDark = -1;       // light or dark, as they have it
-    float wornAt = -100;
     int darkNow() const { return wornDark >= 0 ? wornDark : dark; }
     std::string wornHome;    // their small home folder ("": there is no look of theirs)
-    bool viewBad = false;    // their plugin's lock screen failed: the built-in one
     // --people: the people page (drawPage), everybody on this computer. It is what the core that is the display manager shows
     // first; picking somebody who isn't signed in goes on to their login screen, somebody who is to their desk.
     bool people = false;
     bool page = false;       // it is up
     bool pageKnown = false;  // the first EVENT:USERS has come
-    float pageLevel = 0, pageT = 0;
     int pageAt = 0;          // the card the keys are on
     uint32_t from = 0;       // whose desk was on screen last
-    float leftAt = -100;     // it went for a login screen
     std::string picturesTold;
     bool canPage() const {
         return people && !accounts.empty() && (accounts.size() > 1 || std::any_of(accounts.begin(), accounts.end(), [](const Account &a) { return a.here; }));
@@ -352,7 +332,7 @@ struct Lock {
     float wokeAt = -100;
     // EVENT:LOCK_MEDIA.
     struct Media {
-        std::string bus, title, artist, art;
+        std::string bus, title, artist, art;  // art: its cover's file
         std::string album, app;
         bool playing = false, previous = false, next = false, toggle = false, seek = false;
         int64_t positionUs = 0, lengthUs = 0;
@@ -360,10 +340,40 @@ struct Lock {
         struct Next { std::string id, title, artist; };
         std::vector<Next> upNext;
     } media;
-    // A plugin's look, and what it was last told.
+    // What draws the screen, and what it was last told.
     View view;
     bool viewOn = false;      // it was started and hasn't failed
     float viewSince = 0;      // when it was
+    int viewFails = 0;
+    float viewAgainAt = -1;   // it is started again then
+    bool viewPlain = false;   // their theme failed: ours, in their colours
+    bool viewSent = false;    // sent away by Escape
+    int viewMenu = -1;        // the output its open menu is on: that has the keys
+    std::string viewRowOf;    // "power", "apps": which menu it is, and the entry the keys are on, from 1
+    int viewRow = 0;
+    // The keyboard on the screen (keyboard.hpp): on one output, which the rest makes room for.
+    std::unique_ptr<Keyboard> keys;
+    uint32_t keysOn = 0;     // that output's name, 0: it isn't there
+    bool keysByMouse = false, keysShow = false, keysLeft = false, keysTop = false;  // input.conf
+    bool ptrOnKeys = false, keysPad = false;
+    // Fingers: one that isn't on the keyboard is a tap, or scrolls, or drags, as it goes.
+    wl_touch *touch = nullptr;
+    struct Finger { int id; uint32_t on; double x, y, lastY; enum { Down, Scrolls, Drags } does; };
+    std::optional<Finger> finger1;
+    std::map<int, uint32_t> keyFingers;
+    std::map<int, std::pair<double, double>> keyAt;
+    Output *mouseOn = nullptr;     // the mouse alone: pointerOn is whoever points
+    double rawX = 0, rawY = 0;     // where it is on the keyboard
+    bool byFinger = false;   // the last press was one
+    uint32_t pressOn = 0;    // and on this output
+
+    // The screen reader (lock_words.hpp): EVENT:READER.
+    bool reader = false;
+    int sayAgain = 0;         // counts: all of it is said again
+    lockwords::Words words;
+    std::string viewLook, viewFont, viewPage;
+    std::set<std::string> viewArt;           // the pictures it has
+    std::map<uint32_t, std::string> viewCards;  // whose look for their card, and which
     std::map<std::string, std::string> viewParts;
     bool appsWanted = false;  // the right password opens the list of apps
     struct Apps {
@@ -373,15 +383,14 @@ struct Lock {
     } apps;
     std::string armed;        // what waits for its second act: "<action> <target>"
     float armedUntil = 0;
-    int presses = 0, tries = 0, powerKeys = 0;  // counted for the plugin: a change is an event
+    int presses = 0, tries = 0, powerKeys = 0;  // counted for the view: a change is an event
     float escapeAt = -1;      // Escape went down then
     float wantMinuteAt = -1;  // awake again: a frame of this minute is due
     std::string pausedHere;  // the player that was paused from the lock: its card stays
-    bool queueOpen = false;
-    cairo_surface_t *art = nullptr;
-    int mediaPx = -1;        // the seek bar's filled width, as last drawn
     // Someone's session is behind this lock (the greeter is also a person's lock while they're signed in).
     bool person() const { return !greeter || activeUid != getuid(); }
+    bool appsOpen() const { return person() || std::any_of(accounts.begin(), accounts.end(), [](const auto &a) { return a.here || a.kept; }); }
+    bool switchOffered() const { return canSwitch || (!page && canPage()); }
     bool mediaShown() const { return !media.bus.empty() && person() && (media.playing || media.bus == pausedHere); }
     wl_pointer *pointer = nullptr;
     Output *pointerOn = nullptr;
@@ -422,9 +431,6 @@ struct Lock {
     int64_t themeStamp = 0;
     float failAt = -1;  // a failed switch unlocks at this time
     int exitCode = 0;
-    std::vector<Flash> flashes;
-    int lastSlot = -1;
-    std::mt19937 rng{std::random_device{}()};
     std::string password;
 
     std::thread authThread;
@@ -528,8 +534,6 @@ Buffer *freeBuffer(Output &o, int w, int h) {
 }
 
 void Output::freeArt() {
-    for (cairo_surface_t **s : {&bg, &wrongBg, &sunGlow.image})
-        if (*s) cairo_surface_destroy(*s), *s = nullptr;
     for (Text *x : {&clock, &date, &title, &placeholder, &status[0], &status[1], &status[2]}) {
         if (x->img) cairo_surface_destroy(x->img);
         *x = Text{};
@@ -540,15 +544,11 @@ void Output::freeArt() {
     for (auto &[k, x] : labels)
         if (x.img) cairo_surface_destroy(x.img);
     labels.clear();
-    for (auto &row : flashes)
-        for (auto &f : row)
-            if (f.image) cairo_surface_destroy(f.image), f = Piece{};
     artScale = 0;
 }
 
 Output::~Output() {
     freeArt();
-    if (lastBg) cairo_surface_destroy(lastBg);
     for (Buffer &b : buffers) destroyBuffer(b);
     if (frame) wl_callback_destroy(frame);
     if (fractional) wp_fractional_scale_v1_destroy(fractional);
@@ -573,23 +573,6 @@ void blit(cairo_t *cr, cairo_surface_t *img, double x, double y, double w, doubl
     cairo_restore(cr);
 }
 
-const Piece &flashFor(Output &o, PaletteIdx p, int slot) {
-    Piece &f = o.flashes[p][slot];
-    if (!f.image) {
-        const Rgb colors[] = {palette().flashKey, palette().flashCaps, palette().flashBackspace};
-        const float at = 0.06f + 0.88f * static_cast<float>(slot) / (kFlashSlots - 1);
-        f = renderFlash(cairo_image_surface_get_width(o.bg), cairo_image_surface_get_height(o.bg), at, colors[p]);
-    }
-    return f;
-}
-
-// One of the picture's pieces, where it belongs.
-void blitPiece(cairo_t *cr, const Output &o, const Piece &f, float alpha) {
-    if (!f.image) return;
-    const double kx = o.w / double(cairo_image_surface_get_width(o.bg)), ky = o.h / double(cairo_image_surface_get_height(o.bg));
-    blit(cr, f.image, f.x * kx, f.y * ky, f.w * kx, f.h * ky, alpha);
-}
-
 void ensureText(Output::Text &x, float scale, const std::string &text, float px, int weight, Rgb color, float maxW = 0) {
     if (x.img && x.text == text) return;
     if (x.img) cairo_surface_destroy(x.img);
@@ -609,18 +592,21 @@ void blitText(cairo_t *cr, const Output::Text &x, float left, float midY, float 
 
 float clockPx(const Output &o) { return std::clamp(std::min(o.h * 0.19f, o.w * 0.16f), 64.0f, 220.0f); }
 
-void ensureArt(Output &o, int pw, int ph) {
+std::string initialOf(const std::string &name) {
+    size_t n = name.empty() ? 0 : 1;
+    while (n < name.size() && (static_cast<unsigned char>(name[n]) & 0xC0) == 0x80) ++n;
+    std::string i = name.substr(0, n);
+    if (n == 1 && i[0] >= 'a' && i[0] <= 'z') i[0] = static_cast<char>(i[0] - 32);
+    return i;
+}
+
+void ensureArt(Output &o) {
     const float s = static_cast<float>(o.scale());
-    if (o.artScale != s || o.artGen != g.themeGen || !o.bg || cairo_image_surface_get_width(o.bg) != pw ||
-        cairo_image_surface_get_height(o.bg) != ph) {
+    if (o.artScale != s || o.artGen != g.themeGen) {
         o.freeArt();
         o.artScale = s;
         o.artGen = g.themeGen;
-        o.bg = renderBackground(pw, ph, false);
     }
-    // The red one when it's first needed: the check that may refuse has begun, or something else did.
-    if (!o.wrongBg && (g.phase == Phase::Verifying || g.wrongStart > -100)) o.wrongBg = renderBackground(pw, ph, true);
-    if (!o.sunGlow.image && g.verifyStart > -100) o.sunGlow = renderSunGlow(pw, ph);
     const Palette &p = palette();
     ensureText(o.clock, s, g.clockText, clockPx(o), kClockWeight, p.text);
     ensureText(o.date, s, g.dateText, kDatePx, 400, p.text);
@@ -633,9 +619,7 @@ void ensureArt(Output &o, int pw, int ph) {
         o.tiles.resize(g.accounts.size() * 2);
         for (size_t i = 0; i < g.accounts.size(); ++i) {
             const std::string &d = g.accounts[i].display.empty() ? g.accounts[i].name : g.accounts[i].display;
-            std::string initial = d.substr(0, 1);
-            if (!initial.empty() && initial[0] >= 'a' && initial[0] <= 'z') initial[0] = static_cast<char>(initial[0] - 32);
-            ensureText(o.tiles[i * 2], s, initial, 22.0f, 500, p.text);
+            ensureText(o.tiles[i * 2], s, initialOf(d), 22.0f, 500, p.text);
             ensureText(o.tiles[i * 2 + 1], s, d, kHintPx, static_cast<int>(i) == g.selected ? 600 : 400, p.text);
         }
     }
@@ -668,9 +652,8 @@ void drawTiles(cairo_t *cr, Output &o, float titleY, float content) {
     }
 }
 
-// The corners: the power button and its menu, the media card, the battery. Logical px.
+// The corner: the power button and its menu. Logical px.
 constexpr float kEdge = 28.0f, kPowerD = 46.0f, kMenuW = 248.0f, kMenuRow = 44.0f, kMenuPad = 7.0f;
-constexpr float kCardW = 336.0f, kCardPad = 12.0f, kArtD = 56.0f, kCardR = 20.0f, kTrackRow = 30.0f;
 
 void panel(cairo_t *cr, const Box &b, float r, float alpha) {
     const Palette &p = palette();
@@ -681,13 +664,6 @@ void panel(cairo_t *cr, const Box &b, float r, float alpha) {
     cairo_set_line_width(cr, 1.0);
     cairo_stroke(cr);
 }
-void disc(cairo_t *cr, float cx, float cy, float d, Rgb c, float alpha) {
-    cairo_new_path(cr);
-    cairo_arc(cr, cx, cy, d * 0.5f, 0, kTau);
-    setSource(cr, c, alpha);
-    cairo_fill(cr);
-}
-
 void drawPower(cairo_t *cr, Output &o, float content) {
     const Palette &p = palette();
     const Box btn{o.w - kEdge - kPowerD, o.h - kEdge - kPowerD, kPowerD, kPowerD};
@@ -703,7 +679,7 @@ void drawPower(cairo_t *cr, Output &o, float content) {
     }
     glyph(cr, Glyph::Power, cx, cy, 22.0f, hot ? p.focus : p.text, content);
     o.hits.push_back({btn, HitPower});
-    if (g.canSwitch || (!g.page && g.canPage())) {
+    if (g.switchOffered()) {
         const std::string words = "Switch user";
         const Output::Text &t = label(o, "switch", words, 13.5f, 500, p.text, 200.0f);
         const Box sw{btn.x - 12.0f - (t.w + 60.0f), btn.y, t.w + 60.0f, kPowerD};
@@ -721,8 +697,7 @@ void drawPower(cairo_t *cr, Output &o, float content) {
     }
     if (!g.powerOpen) return;
 
-    const bool open = g.person() || std::any_of(g.accounts.begin(), g.accounts.end(), [](const auto &a) { return a.here || a.kept; });
-    const Output::Text *note = !open ? nullptr : &label(o, "power:note", "Restarting closes any open apps.", 12.5f, 400, p.textDim, kMenuW - 36.0f);
+    const Output::Text *note = !g.appsOpen() ? nullptr : &label(o, "power:note", "Restarting closes any open apps.", 12.5f, 400, p.textDim, kMenuW - 36.0f);
     const float noteH = note ? note->h + 12.0f : 0.0f;
     const float h = PowerRows * kMenuRow + 2 * kMenuPad + noteH;
     const Box m{btn.x + btn.w - kMenuW, btn.y - 12.0f - h, kMenuW, h};
@@ -750,26 +725,10 @@ void drawPower(cairo_t *cr, Output &o, float content) {
 
 // ---- the people page (g.page) ----
 
-// Somebody's login screen as a small picture: their colours, their clock. The theme's reader has one account at a time, so
-// theirs is put in place for it.
-struct Mini {
-    std::string which, clock;
-    int w = 0, h = 0, dark = -1;
-    bool has = false;
-    cairo_surface_t *image = nullptr;
-    float radius = 18;
-};
-std::map<uint32_t, Mini> g_minis;
-
 Output *mainOutput() {
     for (auto &o : g.outputs)
         if (o->atX == 0 && o->atY == 0) return o.get();
     return g.outputs.empty() ? nullptr : g.outputs.front().get();
-}
-
-float cornerRadius() {
-    const auto v = stillwater::qs::rawValue(stillwater::qs::shellConfPath(), "Frame", "radiusPx");
-    return v ? std::clamp(static_cast<float>(atof(v->c_str())), 0.0f, 32.0f) : 18.0f;
 }
 
 std::string lookStamp(uint32_t uid) {
@@ -785,32 +744,6 @@ void wearAccount() {
     namespace acc = stillwater::account;
     acc::setCurrent(g.wornHome.empty() ? acc::primary() : acc::mirrored(g.worn, g.wornHome));
     setDarkOverride(g.darkNow());
-}
-
-const Mini &miniFor(const Output &o, uint32_t uid, int w, int h) {
-    namespace acc = stillwater::account;
-    Mini &m = g_minis[uid];
-    const std::string which = lookStamp(uid) + (g.dark ? " d" : " l"), home = looksDir(uid, "-small");
-    if (m.image && m.which == which && m.clock == g.clockText && m.w == w && m.h == h) return m;
-    if (m.which != which) m.dark = -1, m.has = stillwater::look::layOut(stillwater::look::pathOf(uid), home, m.dark);
-    acc::setCurrent(m.has ? acc::mirrored(uid, home) : acc::primary());
-    setDarkOverride(m.dark >= 0 ? m.dark : g.dark);
-    loadTheme();
-    if (m.image) cairo_surface_destroy(m.image);
-    m.which = which, m.clock = g.clockText, m.w = w, m.h = h;
-    m.image = renderBackground(w, h, false);
-    const float k = static_cast<float>(h) / o.h;
-    int tw = 0, th = 0;
-    cairo_t *cr = cairo_create(m.image);
-    if (cairo_surface_t *t = renderText(stillwater::timefmt::formatTimeNow(), k, clockPx(o), kClockWeight, palette().text, &tw, &th)) {
-        cairo_set_source_surface(cr, t, std::lround(w * 0.5 - cairo_image_surface_get_width(t) * 0.5), std::lround(h * kClockMid - cairo_image_surface_get_height(t) * 0.5));
-        cairo_paint_with_alpha(cr, 0.95);
-        cairo_surface_destroy(t);
-    }
-    cairo_destroy(cr);
-    wearAccount();
-    loadTheme();
-    return m;
 }
 
 constexpr float kCardGap = 36.0f, kCardLabel = 58.0f, kPageMargin = 72.0f;
@@ -864,26 +797,24 @@ void picturesTell() {
 
 void drawPage(cairo_t *cr, Output &o, float content) {
     if (&o != mainOutput()) return;
-    const Palette p = palette();  // (a copy: miniFor has others in its place for a moment)
+    const Palette &p = palette();
     const std::vector<Box> cards = pageCards(o);
-    const double s = o.scale();
     for (size_t i = 0; i < cards.size(); ++i) {
         const Box &c = cards[i];
         const auto &a = g.accounts[i];
         const bool sel = static_cast<int>(i) == g.pageAt;
         const float r = cardRadius(c);
-        const Mini &m = miniFor(o, a.uid, std::max(1, static_cast<int>(std::lround(c.w * s))), std::max(1, static_cast<int>(std::lround(c.h * s))));
-        cairo_save(cr);
+        const std::string who = a.display.empty() ? a.name : a.display, k = "page:" + std::to_string(a.uid);
         roundedRect(cr, c.x, c.y, c.w, c.h, r);
-        cairo_clip(cr);
-        blit(cr, m.image, c.x, c.y, c.w, c.h, content);
-        cairo_restore(cr);
+        setSource(cr, p.field, content);
+        cairo_fill(cr);
+        const Output::Text &big = label(o, k + "*", initialOf(who), std::max(22.0f, c.h * 0.32f), 300, p.textDim);
+        blitText(cr, big, c.x + (c.w - big.w) * 0.5f, c.y + c.h * 0.5f, content);
         const float gap = sel ? 5.0f : 0.5f;
         roundedRect(cr, c.x - gap, c.y - gap, c.w + 2 * gap, c.h + 2 * gap, r > 0 ? r + gap : 0);
         setSource(cr, sel ? p.focus : p.fieldEdge, content);
         cairo_set_line_width(cr, sel ? 3.0 : 1.0);
         cairo_stroke(cr);
-        const std::string who = a.display.empty() ? a.name : a.display, k = "page:" + std::to_string(a.uid);
         const Output::Text &name = label(o, k + (sel ? "!" : ""), who, 16.0f, sel ? 600 : 500, p.text, c.w + kCardGap - 8.0f);
         blitText(cr, name, c.x + (c.w - name.w) * 0.5f, c.y + c.h + 25.0f, content);
         const Output::Text &in = label(o, k + "?", a.here || a.kept ? "Signed in" : "Signed out", kHintPx, 400, p.textDim);
@@ -908,130 +839,6 @@ void drawPage(cairo_t *cr, Output &o, float content) {
     const bool wrong = g.showWrong;
     const Output::Text &h = label(o, wrong ? "page:wrong" : "page:hint", wrong ? g.wrongText : "Choose who is using this computer", kHintPx, wrong ? 500 : 400, wrong ? p.error : p.textDim, o.w * 0.45f);
     blitText(cr, h, (o.w - h.w) * 0.5f, midY, content);
-}
-
-// How much of the seek bar has played, in whole logical px.
-constexpr float kSeekW = kCardW - 2 * kCardPad;
-int mediaPlayedPx() {
-    const auto &m = g.media;
-    if (m.lengthUs <= 0) return 0;
-    timespec t;
-    clock_gettime(CLOCK_MONOTONIC, &t);
-    const int64_t now = t.tv_sec * 1000 + t.tv_nsec / 1000000;
-    const int64_t at = m.positionUs + (m.playing ? std::max<int64_t>(0, now - static_cast<int64_t>(m.stampMs)) * 1000 : 0);
-    return static_cast<int>(std::lround(clamp01(static_cast<float>(at / double(m.lengthUs))) * kSeekW));
-}
-
-// The one player that's on: at the bottom left, or in the sky where that would meet the field.
-void drawMedia(cairo_t *cr, Output &o, float underDate, float content) {
-    if (!g.mediaShown()) return;
-    const Palette &p = palette();
-    const auto &m = g.media;
-    const size_t tracks = g.queueOpen ? std::min<size_t>(m.upNext.size(), 4) : 0;
-    const bool queue = !m.upNext.empty();
-    const float h = kCardPad + kArtD + 12.0f + 4.0f + (queue ? 32.0f : kCardPad) + tracks * kTrackRow + (tracks ? 8.0f : 0.0f);
-    const bool corner = o.w * 0.5f - kFieldW * 0.5f - 24.0f >= kEdge + kCardW;
-    const Box c{corner ? kEdge : o.w * 0.5f - kCardW * 0.5f, corner ? o.h - kEdge - h : underDate + 20.0f, kCardW, h};
-    panel(cr, c, kCardR, content * std::max(p.fieldAlpha, 0.8f));
-    o.hits.push_back({c, HitCard});
-
-    const float midY = c.y + kCardPad + kArtD * 0.5f, ax = c.x + kCardPad, ay = c.y + kCardPad;
-    cairo_save(cr);
-    roundedRect(cr, ax, ay, kArtD, kArtD, 12.0f);
-    cairo_clip(cr);
-    if (g.art) {
-        blit(cr, g.art, ax, ay, kArtD, kArtD, content);
-    } else {  // no cover: the theme's colours
-        cairo_pattern_t *grad = cairo_pattern_create_linear(ax, ay, ax + kArtD, ay + kArtD);
-        for (int i = 0; i < 3; ++i)
-            cairo_pattern_add_color_stop_rgba(grad, i * 0.5, p.sweep[i].r / 255, p.sweep[i].g / 255, p.sweep[i].b / 255, content);
-        cairo_set_source(cr, grad);
-        cairo_paint(cr);
-        cairo_pattern_destroy(grad);
-    }
-    cairo_restore(cr);
-
-    // The buttons, from the right.
-    const float right = c.x + c.w - kCardPad;
-    auto button = [&](float cx, int id, Glyph gl, bool on) {
-        const bool play = id == HitPlay;
-        if (play) disc(cr, cx, midY, 40.0f, p.focus, content);
-        else if (on && g.hover == id) disc(cr, cx, midY, 36.0f, p.fieldEdge, content);
-        const Rgb ink = play ? (p.dark ? p.base : Rgb{255, 255, 255}) : p.text;
-        glyph(cr, gl, cx, midY, 22.0f, ink, content * (on ? 1.0f : 0.35f));
-        if (on) o.hits.push_back({{cx - 20.0f, midY - 20.0f, 40.0f, 40.0f}, id});
-    };
-    button(right - 16.0f, HitNext, Glyph::Next, m.next);
-    button(right - 56.0f, HitPlay, m.playing ? Glyph::Pause : Glyph::Play, true);
-    button(right - 96.0f, HitPrevious, Glyph::Previous, m.previous);
-    const float tx = ax + kArtD + 12.0f, tw = right - 118.0f - tx;
-    const Output::Text &title = label(o, "media:title", m.title.empty() ? "Playing" : m.title, 14.5f, 600, p.text, tw);
-    if (m.artist.empty()) {
-        blitText(cr, title, tx, midY, content);
-    } else {
-        blitText(cr, title, tx, midY - 10.0f, content);
-        blitText(cr, label(o, "media:artist", m.artist, 13.0f, 400, p.textDim, tw), tx, midY + 11.0f, content);
-    }
-
-    const float barY = ay + kArtD + 12.0f;
-    roundedRect(cr, ax, barY, kSeekW, 4.0f, 2.0f);
-    setSource(cr, p.fieldEdge, content);
-    cairo_fill(cr);
-    g.mediaPx = mediaPlayedPx();
-    if (g.mediaPx > 0) {
-        roundedRect(cr, ax, barY, std::max(4, g.mediaPx), 4.0f, 2.0f);
-        setSource(cr, p.focus, content);
-        cairo_fill(cr);
-    }
-    if (!queue) return;
-    const Box q{c.x, barY + 6.0f, c.w, 32.0f};
-    const Rgb qc = g.hover == HitQueue ? p.focus : p.textDim;
-    const std::string next = g.queueOpen ? "Up next" : "Up next: " + m.upNext.front().title;
-    blitText(cr, label(o, g.hover == HitQueue ? "media:queue!" : "media:queue", next, 13.0f, 400, qc, kSeekW - 28.0f), ax + 2.0f, q.y + q.h * 0.5f, content);
-    glyph(cr, g.queueOpen ? Glyph::Down : Glyph::Up, right - 10.0f, q.y + q.h * 0.5f, 18.0f, qc, content);
-    o.hits.push_back({q, HitQueue});
-    for (size_t i = 0; i < tracks; ++i) {
-        const Box row{ax - 4.0f, q.y + q.h + i * kTrackRow, kSeekW + 8.0f, kTrackRow};
-        const int id = HitTrack + static_cast<int>(i);
-        if (g.hover == id) {
-            roundedRect(cr, row.x, row.y, row.w, row.h, 9.0f);
-            setSource(cr, p.focus, content * 0.18f);
-            cairo_fill(cr);
-        }
-        const auto &n = m.upNext[i];
-        const std::string who = n.artist.empty() ? n.title : n.title + " \xc2\xb7 " + n.artist;
-        blitText(cr, label(o, "media:next" + std::to_string(i), who, 13.5f, 400, p.text, kSeekW - 8.0f), ax + 2.0f, row.y + row.h * 0.5f, content);
-        o.hits.push_back({row, id});
-    }
-}
-
-// The top right: staying awake, the battery, and on the greeter the network.
-void drawStatus(cairo_t *cr, Output &o, float content) {
-    const Palette &p = palette();
-    const float midY = kEdge + 8.0f, gap = 7.0f, sep = 20.0f, a = content * 0.9f;
-    float x = o.w - kEdge;
-    if (g.sys.hasBattery) {
-        const Output::Text &t = label(o, "battery", g.sys.text(), kHintPx, 500, p.text);
-        blitText(cr, t, x - t.w, midY, a);
-        x -= t.w + gap + 25.0f;
-        batteryGlyph(cr, x, midY - 5.5f, g.sys, p, a);
-        x -= sep;
-    }
-    if (g.greeter) {
-        const std::string net = g.sys.net == lockstatus::Status::Wired ? "Wired"
-                              : g.sys.net == lockstatus::Status::Wifi ? (g.sys.netName.empty() ? "Wi-Fi" : g.sys.netName)
-                                                                      : "Offline";
-        const Output::Text &t = label(o, "network", net, kHintPx, 500, p.text, 220.0f);
-        blitText(cr, t, x - t.w, midY, a);
-        x -= t.w + gap + 18.0f;
-        networkGlyph(cr, x, midY - 7.5f, g.sys.net, p, a);
-        x -= sep;
-    }
-    if (g.awake) {
-        const Output::Text &t = label(o, "awake", "Staying awake", kHintPx, 500, p.text);
-        blitText(cr, t, x - t.w, midY, a);
-        glyph(cr, Glyph::Cup, x - t.w - gap - 9.0f, midY - 1.0f, 18.0f, p.text, a);
-    }
 }
 
 void requestFrame(Output &o);
@@ -1099,6 +906,7 @@ void drawField(cairo_t *cr, Output &o, float t, float x, float y, float content,
         blit(cr, o.placeholder.img, std::lround(x + kFieldW * 0.5f - o.placeholder.w * 0.5f), std::lround(y + kFieldH * 0.5f - o.placeholder.h * 0.5f),
              o.placeholder.w, o.placeholder.h, content * g.placeholderLevel * 0.8f);
 
+    if (g.prompt) o.hits.push_back({{x, y, kFieldW, kFieldH}, HitField});
     const bool eye = !g.password.empty() && g.phase == Phase::Input;
     if (eye) {
         const Box b{x + kFieldW - kEyeW - 2.0f, y, kEyeW, kFieldH};
@@ -1185,12 +993,17 @@ constexpr float kFrameStale = 1.0f;
 
 bool frameStale(const Output &o) { return o.frame && g.now() - o.frameAt >= kFrameStale; }
 
-// The plugin's frame for this output, when it's the one to show.
-View::Buffer *viewFrame(Output &o) { return g.viewOn && !g.page ? g.view.latest(static_cast<int>(o.name)) : nullptr; }
+// The view's frame for this output, when it's the one to show.
+View::Buffer *viewFrame(Output &o) { return g.viewOn ? g.view.latest(static_cast<int>(o.name)) : nullptr; }
 
 void present(Output &o, float hole, wl_buffer *b, int pw, int ph);
 
-// A frame of the plugin's, as it is, or with the reveal's hole cut in a copy of it. False: no buffer free.
+// What of an output isn't the keyboard's.
+Keyboard::Look keysLookFor(const Output &o) { return {g.pinMode, g.keysLeft, g.keysTop, g.keysShow, g.reader, o.w, o.h}; }
+bool keysAre(const Output &o) { return g.keysOn && g.keysOn == o.name; }
+Keyboard::Area seen(const Output &o) { return keysAre(o) ? Keyboard::left(keysLookFor(o)) : Keyboard::Area{0, 0, o.w, o.h}; }
+
+// A frame of the view's, as it is, or with the reveal's hole cut in a copy of it. False: no buffer free.
 bool drawView(Output &o, float t, View::Buffer &f) {
     if (g.introStart < 0) g.introStart = t = g.now();
     const float hole = holeAt(t);
@@ -1198,17 +1011,19 @@ bool drawView(Output &o, float t, View::Buffer &f) {
     const bool plain = old && t - g.wantMinuteAt >= kOldMinute;
     if (!old) g.wantMinuteAt = -1;
     o.hits.clear();
-    if (hole <= 0 && g.phase != Phase::Unlocking && !plain) {
+    const bool keys = keysAre(o) && !plain;
+    if (hole <= 0 && g.phase != Phase::Unlocking && !plain && !keys) {
         if (o.viewSerial == f.serial && o.opaque) return true;  // it's up
         o.viewSerial = f.serial;
         g.view.shown(f);
         present(o, hole, f.wl, f.w, f.h);
         return true;
     }
-    Buffer *b = freeBuffer(o, f.w, f.h);
+    const int pw = keys ? std::max(1, static_cast<int>(std::ceil(o.w * o.scale()))) : f.w, ph = keys ? std::max(1, static_cast<int>(std::ceil(o.h * o.scale()))) : f.h;
+    Buffer *b = freeBuffer(o, pw, ph);
     if (!b) return false;
     o.viewSerial = 0;
-    cairo_surface_t *to = cairo_image_surface_create_for_data(static_cast<unsigned char *>(b->data), CAIRO_FORMAT_ARGB32, f.w, f.h, f.w * 4);
+    cairo_surface_t *to = cairo_image_surface_create_for_data(static_cast<unsigned char *>(b->data), CAIRO_FORMAT_ARGB32, pw, ph, pw * 4);
     cairo_surface_t *from = cairo_image_surface_create_for_data(const_cast<unsigned char *>(f.data), CAIRO_FORMAT_RGB24, f.w, f.h, f.w * 4);
     cairo_t *cr = cairo_create(to);
     cairo_set_operator(cr, CAIRO_OPERATOR_SOURCE);
@@ -1222,15 +1037,20 @@ bool drawView(Output &o, float t, View::Buffer &f) {
         blit(cr, c.img, std::lround(o.w * 0.5f - c.w * 0.5f), std::lround(o.h * 0.5f - c.h * 0.5f), c.w, c.h, 0.95);
         o.artScale = 0;
     } else {
-        cairo_set_source_surface(cr, from, 0, 0);
-        cairo_paint(cr);
-        cairo_scale(cr, f.w / static_cast<double>(o.w), f.h / static_cast<double>(o.h));
+        const Keyboard::Area a = seen(o);
+        if (keys) setSource(cr, palette().base, 1.0f), cairo_paint(cr);
+        cairo_set_source_surface(cr, from, std::round(a.x * o.scale()), std::round(a.y * o.scale()));
+        if (keys) cairo_rectangle(cr, std::round(a.x * o.scale()), std::round(a.y * o.scale()), f.w, f.h), cairo_fill(cr);
+        else cairo_paint(cr);
+        cairo_set_operator(cr, CAIRO_OPERATOR_OVER);
+        cairo_scale(cr, pw / static_cast<double>(o.w), ph / static_cast<double>(o.h));
+        if (keys) g.keys->draw(cr);
         cutHole(cr, o, hole);
     }
     cairo_destroy(cr);
     cairo_surface_destroy(from);
     cairo_surface_destroy(to);
-    present(o, hole, b->wl, f.w, f.h);
+    present(o, hole, b->wl, pw, ph);
     b->busy = true;
     return true;
 }
@@ -1250,6 +1070,7 @@ void draw(Output &o, float t) {
         return;
     }
     if (g.viewOn && g.introStart < 0 && g.now() < kViewWait) return;  // its first frame may still come
+    if (g.viewOn && g.now() - o.viewTurned < 0.5f) return void(o.redraw = true);
     const double s = o.scale();
     o.viewSerial = 0;
     const int pw = std::max(1, static_cast<int>(std::ceil(o.w * s))), ph = std::max(1, static_cast<int>(std::ceil(o.h * s)));
@@ -1258,12 +1079,12 @@ void draw(Output &o, float t) {
         o.redraw = true;  // both buffers still the compositor's: the main loop tries again
         return;
     }
-    ensureArt(o, pw, ph);
-    // The intro starts with the first frame shown, after its art is made
-    // (the full-screen gradient alone takes a good part of the intro).
+    const int fullW = o.w, fullH = o.h;
+    const Keyboard::Area area = seen(o);
+    o.w = area.w, o.h = area.h;  // everything but the keyboard and the hole goes there
+    ensureArt(o);
     if (g.introStart < 0) g.introStart = t = g.now();
     const Palette &p = palette();
-    const float dur = p.duration;
     const float hole = holeAt(t);
 
     cairo_surface_t *target = cairo_image_surface_create_for_data(static_cast<unsigned char *>(b->data), CAIRO_FORMAT_ARGB32, pw, ph, pw * 4);
@@ -1274,20 +1095,17 @@ void draw(Output &o, float t) {
         cairo_set_operator(cr, CAIRO_OPERATOR_CLEAR);
         cairo_paint(cr);
     } else {
-        cairo_set_source_surface(cr, o.bg, 0, 0);
+        setSource(cr, p.base, 1.0f);
         cairo_paint(cr);
         cairo_set_operator(cr, CAIRO_OPERATOR_OVER);
-        cairo_scale(cr, pw / static_cast<double>(o.w), ph / static_cast<double>(o.h));
-        if (const float in = (t - g.wornAt) / kWearFade; o.lastBg && in < 1.0f) blit(cr, o.lastBg, 0, 0, o.w, o.h, 1.0f - easeInOutCubic(clamp01(in)));
-        else if (o.lastBg) cairo_surface_destroy(o.lastBg), o.lastBg = nullptr;
+        cairo_scale(cr, pw / static_cast<double>(fullW), ph / static_cast<double>(fullH));
+        cairo_save(cr);
+        cairo_translate(cr, area.x, area.y);
 
         // lock_screen.cpp's layout(), every motion on the theme's curve.
         float intro = ease((t - g.introStart) / introDuration());
-        float content = intro, out = 0.0f;
-        if (g.phase == Phase::Unlocking) {
-            out = g.revealStart >= 0 ? ease((t - g.revealStart) / dur) : 0.0f;
-            content *= 1.0f - out;
-        }
+        float content = intro;
+        if (g.phase == Phase::Unlocking && g.revealStart >= 0) content *= 1.0f - ease((t - g.revealStart) / p.duration);
         float w = t - g.wrongStart, shakeX = 0, wrongGlow = 0;
         if (w >= 0 && w < kShake) {
             float decay = 1.0f - w / kShake;
@@ -1296,18 +1114,6 @@ void draw(Output &o, float t) {
         if (w >= 0 && w < kWrongDuration) wrongGlow = w < 0.12f ? w / 0.12f : 1.0f - easeInOutCubic((w - 0.6f) / (kWrongDuration - 0.6f));
         const bool busy = g.phase == Phase::Verifying || g.phase == Phase::Waiting;
         const float breath = busy ? 0.8f + 0.2f * std::sin((t - g.verifyStart) * kTau / 1.2f) : 1.0f;
-
-        // The horizon: red while a wrong answer shows, the sun's glow breathing over a check (it
-        // stays where it is) and swelling as the reveal opens, the keys' flashes.
-        if (wrongGlow > 0) blit(cr, o.wrongBg, 0, 0, o.w, o.h, wrongGlow);
-        const float glow = busy ? easeOutCubic((t - g.verifyStart) / kGlowFade) * (0.55f - 0.45f * std::cos((t - g.verifyStart) * kTau / 1.6f))
-                         : g.phase == Phase::Unlocking ? 0.5f + 0.5f * out
-                                                       : 0.5f * (1.0f - easeOutCubic((t - g.verifyEnd) / kGlowFade));
-        if (glow > 0) blitPiece(cr, o, o.sunGlow, glow * (1.0f - wrongGlow));
-        for (const Flash &f : g.flashes) {
-            const float age = t - f.start, fade = 1.0f - clamp01(age / kFlashLife);
-            blitPiece(cr, o, flashFor(o, f.palette, f.slot), clamp01(std::min(1.0f, age / 0.04f) * fade * fade * content));
-        }
 
         // The intro settles everything a little into place: the clock down, the bottom group up.
         o.hits.clear();
@@ -1319,31 +1125,28 @@ void draw(Output &o, float t) {
         const float hintY = o.h - kBottomPad - lineH + rise;
         const float fieldY = hintY - kHintGap - kFieldH;
         const float titleY = fieldY - kFieldGap - o.title.h;
-        // Somebody's login screen, and the people page: one, the other, or on the way.
-        const float paged = easeInOutCubic(g.pageLevel);
-        const auto login = [&](float content) {
+        if (g.page) {
+            drawPage(cr, o, content);
+        } else {
             blit(cr, o.title.img, std::lround(o.w * 0.5f - o.title.w * 0.5f), std::lround(titleY), o.title.w, o.title.h, content * 0.92f);
             drawTiles(cr, o, titleY, content);
-            drawMedia(cr, o, dateY + o.date.h, content);
             drawField(cr, o, t, o.w * 0.5f - kFieldW * 0.5f + shakeX, fieldY, content, wrongGlow, busy ? 0.35f + 0.35f * breath : 1.0f);
             for (int i = 0; i < 3; ++i) {
                 const Output::Text &x = o.status[i];
-                float alpha = clamp01(content * g.statusLevel[i] * kStatusAlpha);
-                blit(cr, x.img, std::lround(o.w * 0.5f - x.w * 0.5f), std::lround(hintY), x.w, x.h, alpha);
+                blit(cr, x.img, std::lround(o.w * 0.5f - x.w * 0.5f), std::lround(hintY), x.w, x.h, clamp01(content * g.statusLevel[i] * kStatusAlpha));
             }
-        };
-        if (g.page && paged < 0.997f) login(content * (1.0f - paged)), o.hits.clear();
-        if (paged > 0.003f) drawPage(cr, o, content * paged);
-        if (!g.page) o.hits.clear(), login(content * (1.0f - paged));
-        drawStatus(cr, o, content);
-
+        }
         drawPower(cr, o, content);  // last: its menu is over the rest
+        cairo_restore(cr);
+        o.w = fullW, o.h = fullH;
+        if (keysAre(o)) g.keys->draw(cr);
 
         // The reveal: the desktop shows through the hole (the core draws it
         // under us), its edge lit while it moves.
         cutHole(cr, o, hole);
     }
 
+    o.w = fullW, o.h = fullH;
     cairo_destroy(cr);
     cairo_surface_flush(target);
     cairo_surface_destroy(target);
@@ -1375,10 +1178,8 @@ void present(Output &o, float hole, wl_buffer *b, int pw, int ph) {
     wl_surface_commit(o.surface);
 }
 
-// One tick: the status crossfade and expired flashes; true while anything moves.
+// One tick: the plain screen's crossfades; true while anything moves.
 bool tick(float t) {
-    g.flashes.erase(std::remove_if(g.flashes.begin(), g.flashes.end(), [t](const Flash &f) { return t - f.start >= kFlashLife; }),
-                    g.flashes.end());
     const bool busy = g.phase == Phase::Verifying || g.phase == Phase::Waiting;
     const float wants[3] = {!busy && !g.showWrong ? 1.0f : 0.0f, busy ? 1.0f : 0.0f, !busy && g.showWrong ? 1.0f : 0.0f};
     const float step = std::clamp((t - g.statusT) / kStatusFade, 0.0f, 1.0f);
@@ -1395,27 +1196,27 @@ bool tick(float t) {
     const bool pinSlots = g.pinMode && g.pinLength > 0;
     approach(g.placeholderLevel,
              !busy && !pinSlots && g.dots.empty() && t - g.clearStart >= kClearDip * 0.5f && t - g.poppedAt >= kDotPop ? 1.0f : 0.0f);
-    // The page's coming and going. It stays for a plugin's login screen whose first frame isn't there yet.
-    const bool hold = !g.page && g.viewOn && t - g.leftAt < kViewWait && std::any_of(g.outputs.begin(), g.outputs.end(), [](auto &o) { return !viewFrame(*o); });
-    const float want = g.page || hold ? 1.0f : 0.0f, by = std::clamp((t - g.pageT) / kPageFade, 0.0f, 1.0f);
-    g.pageT = t;
-    g.pageLevel = std::fabs(want - g.pageLevel) <= by ? want : g.pageLevel + (want > g.pageLevel ? by : -by);
-    statusMoving |= g.pageLevel != want || hold;
     const bool dotsMoving = (!g.dots.empty() && t - g.dots.back() < kDotPop) || t - g.poppedAt < kDotPop;
     // The opening reveal's last frame (the one that says opaque, so the core
     // covers the screen and confirms the lock) must be drawn, not skipped.
     const bool opening = g.phase != Phase::Unlocking &&
                          std::any_of(g.outputs.begin(), g.outputs.end(), [](const auto &o) { return o->configured && !o->opaque; });
     if (g.viewOn && std::all_of(g.outputs.begin(), g.outputs.end(), [](auto &o) { return viewFrame(*o) != nullptr; }))
-        return opening || g.introStart < 0 || t - g.introStart < introDuration() || g.phase == Phase::Unlocking;  // the reveal: the rest is the plugin's
+        return opening || g.introStart < 0 || t - g.introStart < introDuration() || g.phase == Phase::Unlocking;  // the reveal: the rest is the view's
     return statusMoving || dotsMoving || opening || g.introStart < 0 || t - g.introStart < introDuration() || g.phase != Phase::Input ||
-           !g.flashes.empty() || t - g.wornAt < kWearFade || t - g.wrongStart < kWrongDuration || t - g.clearStart < kClearDip || t - g.verifyEnd < kGlowFade;
+           t - g.wrongStart < kWrongDuration || t - g.clearStart < kClearDip;
 }
 
 void viewSync();
+void viewLook();
+void viewOutput(Output &o);
+void keysSync();
 
 void redrawAll() {
+    keysSync();
     viewSync();
+    for (auto &o : g.outputs)
+        if (!o->viewTold) viewOutput(*o);
     const float t = g.now();
     tick(t);
     for (auto &o : g.outputs) draw(*o, t);
@@ -1494,6 +1295,8 @@ void reloadTheme() {
     g.clockText = clockNow();
     g.dateText = dateNow();
     ++g.themeGen;
+    if (g.keys) g.keys->themed();
+    viewLook();
     redrawAll();
 }
 
@@ -1579,7 +1382,7 @@ void startAuth() {
     const std::string pinUser = g.pinUser();
     const bool hasPin = g.pinLength > 0;
 #ifdef MYSHELL_DEV_OVERRIDES
-    // Developer builds only: a run without the system's PAM (scripts/probe/plugin_lock.sh).
+    // Developer builds only: a run without the system's PAM (scripts/probe/lock_screen.sh).
     if (const char *test = getenv("STILLWATER_LOCK_TEST_PASSWORD"); test && *test && own && !pin) {
         g.authThread = std::thread([password = std::move(password), want = std::string(test), fd] {
             usleep(700 * 1000);
@@ -1664,7 +1467,6 @@ void fingerStatus(const std::string &r) {
         g.fingerScanning = false;
         g.showWrong = false;
         g.verifyStart = g.verifyEnd = g.now();
-        g.flashes.clear();
         authenticated();
         return;
     }
@@ -1764,7 +1566,6 @@ void faceEvents() {
             if (!faceEligible()) break;
             g.showWrong = false;
             g.verifyStart = g.verifyEnd = g.now();
-            g.flashes.clear();
             authenticated();
             return;
         case face::Event::Miss:
@@ -1795,24 +1596,10 @@ void faceEvents() {
     redrawAll();
 }
 
-void addFlash(PaletteIdx p) {
-    std::uniform_int_distribution<int> dist(0, kFlashSlots - 1);
-    int slot = dist(g.rng);
-    for (int tries = 0; g.lastSlot >= 0 && tries < 8; ++tries) {
-        int gap = std::abs(slot - g.lastSlot);
-        if (gap > 3) break;
-        slot = dist(g.rng);
-    }
-    g.lastSlot = slot;
-    if (g.flashes.size() >= kMaxFlashes) g.flashes.erase(g.flashes.begin());
-    g.flashes.push_back({slot, p, g.now()});
-}
-
 void clearPassword() {
     if (!g.password.empty()) explicit_bzero(g.password.data(), g.password.size());
     g.password.clear();
     g.showWrong = false;
-    g.flashes.clear();
     clearDots();
 }
 
@@ -1844,7 +1631,6 @@ void submit() {
     g.reveal = false;
     g.powerOpen = false;
     g.verifyStart = g.now();
-    g.flashes.clear();
     startAuth();
 }
 
@@ -1863,6 +1649,7 @@ void noteInput() {
     g.inputAt = g.now();
     if (g.screenOffAt >= 0 && g.inputAt - g.screenOffAt > kScreenOffDelay) {
         g.screenOffAt = -1;
+        ++g.sayAgain;
         ipcSend("SCREEN_ON");
     }
 }
@@ -1921,7 +1708,7 @@ void powerKey(bool screenWasOff) {
     noteSleep();
     if (bounce || screenWasOff || t - g.wokeAt < 2.0f) return;
     if (g.viewOn) {  // its own menu opens on the first press
-        if (t - g.powerMenuAt < 6.0f) g.powerMenuAt = -100, suspendNow();
+        if (g.viewMenu >= 0 && t - g.powerMenuAt < 6.0f) g.powerMenuAt = -100, suspendNow();
         else g.powerMenuAt = t, ++g.powerKeys;
         return;
     }
@@ -1945,7 +1732,7 @@ uint32_t viewMods() {
     auto on = [](const char *m) { return g.xkbState && xkb_state_mod_name_is_active(g.xkbState, m, XKB_STATE_MODS_EFFECTIVE) > 0; };
     return (on(XKB_MOD_NAME_SHIFT) ? 1u : 0u) | (on(XKB_MOD_NAME_CTRL) ? 2u : 0u) | (on(XKB_MOD_NAME_ALT) ? 4u : 0u);
 }
-// A key with nothing to do here: the plugin's, on the monitor the pointer is on (else the first). Never one that types.
+// A key with nothing to do here: the view's, on the monitor the pointer is on (else the first). Never one that types.
 bool viewKey(xkb_keysym_t sym) {
     static const xkb_keysym_t keys[] = {XKB_KEY_Escape, XKB_KEY_Return, XKB_KEY_KP_Enter, XKB_KEY_Tab, XKB_KEY_ISO_Left_Tab, XKB_KEY_Up, XKB_KEY_Down,
                                         XKB_KEY_Left, XKB_KEY_Right, XKB_KEY_Page_Up, XKB_KEY_Page_Down, XKB_KEY_Home, XKB_KEY_End};
@@ -1956,12 +1743,17 @@ bool viewKey(xkb_keysym_t sym) {
     return true;
 }
 
+void typeText(const char *buf, int len, int most);
+constexpr xkb_keysym_t kMenuKeys[] = {XKB_KEY_Up, XKB_KEY_Down, XKB_KEY_Return, XKB_KEY_KP_Enter, XKB_KEY_Escape};
+
 void handleKey(uint32_t keycode) {
     if (!g.xkbState) return;
     const xkb_keysym_t sym = xkb_state_key_get_one_sym(g.xkbState, keycode);
     const bool screenWasOff = g.screenOffAt >= 0;
     noteInput();
     if (g.phase == Phase::Unlocking) return;
+    const auto held = [](const char *mod) { return xkb_state_mod_name_is_active(g.xkbState, mod, XKB_STATE_MODS_EFFECTIVE) > 0; };
+    if ((sym == XKB_KEY_s || sym == XKB_KEY_S) && held(XKB_MOD_NAME_LOGO) && held(XKB_MOD_NAME_ALT)) return ipcSend("LOCK_READER");  // the screen reader, as on the desktop
     switch (sym) {
     case XKB_KEY_XF86PowerOff: powerKey(screenWasOff); return;
     case XKB_KEY_XF86AudioPlay:
@@ -1971,6 +1763,12 @@ void handleKey(uint32_t keycode) {
     default: break;
     }
     if (sym == XKB_KEY_Escape && g.viewOn) g.escapeAt = g.now();
+    if (g.viewOn && g.viewMenu >= 0) {
+        if (std::find(std::begin(kMenuKeys), std::end(kMenuKeys), sym) != std::end(kMenuKeys))
+            return g.view.send("KEY " + std::to_string(g.viewMenu) + ' ' + std::to_string(sym) + " 0");
+        char c[8];
+        if (xkb_state_key_get_utf8(g.xkbState, keycode, c, sizeof c) > 0) g.view.send("CLOSE");  // typing goes on in the field
+    }
     if (g.phase == Phase::Open) {
         if (sym == XKB_KEY_Return || sym == XKB_KEY_KP_Enter) beginUnlock(0);
         else if (sym == XKB_KEY_Escape) lockAgain();
@@ -2011,6 +1809,7 @@ void handleKey(uint32_t keycode) {
         default: return;
         }
     }
+    if (sym == XKB_KEY_Escape && g.password.empty() && !g.showWrong && !g.switching) ++g.sayAgain;  // where am I
     nudgeFace();
     const bool ctrl = xkb_state_mod_name_is_active(g.xkbState, XKB_MOD_NAME_CTRL, XKB_STATE_MODS_EFFECTIVE) > 0;
     if (g.password.empty() && !(g.tilesShown() && (sym == XKB_KEY_Left || sym == XKB_KEY_Right)) && !((sym == XKB_KEY_Tab || sym == XKB_KEY_ISO_Left_Tab) && (g.pinOffered() || g.pinMode)) &&
@@ -2032,7 +1831,6 @@ void handleKey(uint32_t keycode) {
             if (g.password.empty()) g.reveal = false;
             g.showWrong = false;
             ++g.presses;
-            addFlash(PaletteBackspace);
         }
         return;
     case XKB_KEY_Tab:
@@ -2079,10 +1877,14 @@ void handleKey(uint32_t keycode) {
         return;
     }
     char buf[64];
-    int len = xkb_state_key_get_utf8(g.xkbState, keycode, buf, sizeof(buf));
-    const bool typed = len > 0 && len < static_cast<int>(sizeof(buf)) && static_cast<unsigned char>(buf[0]) >= 0x20 && buf[0] != 0x7f;
+    typeText(buf, xkb_state_key_get_utf8(g.xkbState, keycode, buf, sizeof(buf)), sizeof buf);
+    explicit_bzero(buf, sizeof(buf));
+}
+
+// What a key types, into the field.
+void typeText(const char *buf, int len, int most) {
+    const bool typed = len > 0 && len < most && static_cast<unsigned char>(buf[0]) >= 0x20 && buf[0] != 0x7f;
     if (typed && g.pinMode && (len != 1 || buf[0] < '0' || buf[0] > '9' || g.password.size() >= kMaxPin)) {
-        explicit_bzero(buf, sizeof(buf));
         g.clearedDots = 0;  // nothing to take; the dots stay
         g.clearStart = g.now();
         return;
@@ -2093,11 +1895,126 @@ void handleKey(uint32_t keycode) {
         g.typedAt = g.now();
         g.showWrong = false;
         ++g.presses;
-        const bool caps = xkb_state_mod_name_is_active(g.xkbState, XKB_MOD_NAME_CAPS, XKB_STATE_MODS_LOCKED) > 0;
-        addFlash(caps ? PaletteCaps : PaletteKey);
         if (g.pinMode && g.pinLength && g.password.size() == g.pinLength) submit();
     }
-    explicit_bzero(buf, sizeof(buf));
+}
+
+// ---- the keyboard on the screen (keyboard.hpp) ------------------------------------------
+
+// input.conf's part of it: the person's (on the login screen what their look says), else the machine's.
+void keysConf() {
+    std::ifstream in(stillwater::iface::accountConfigPath("input.conf"));
+    if (!in) in.open(stillwater::machineDir() + "/input.conf");
+    g.keysByMouse = g.keysShow = g.keysLeft = g.keysTop = false;
+    for (std::string l; std::getline(in, l);) {
+        if (l == "osk_auto=2") g.keysByMouse = true;
+        if (l == "osk_secret=1") g.keysShow = true;
+        if (l == "osk_left=1") g.keysLeft = true;
+        if (l == "osk_top=1") g.keysTop = true;
+    }
+}
+
+Output *outputNamed(uint32_t name) {
+    for (auto &o : g.outputs)
+        if (o->name == name) return o.get();
+    return nullptr;
+}
+
+void keysClose() {
+    if (!g.keysOn) return;
+    Output *o = outputNamed(g.keysOn);
+    g.keys->off();
+    g.keysOn = 0, g.ptrOnKeys = false;
+    g.keyFingers.clear();
+    if (o) o->viewTurned = g.now(), viewOutput(*o);
+}
+
+// A key of it, as if it were a keyboard's. (What the real one says next, kbModifiers, goes over it.)
+void keysKey(uint32_t code, bool down) {
+    if (!g.xkbState) return;
+    if (down) handleKey(code + 8);
+    else if (code == KEY_ESC) g.escapeAt = -1;
+    xkb_state_update_key(g.xkbState, code + 8, down ? XKB_KEY_DOWN : XKB_KEY_UP);
+}
+
+// Each key's faces, as the core tells the desktop's (crates/compositor/src/osk.rs).
+std::string keysFaces() {
+    if (!g.keymap || !g.xkbState) return {};
+    const xkb_layout_index_t layout = xkb_state_serialize_layout(g.xkbState, XKB_STATE_LAYOUT_EFFECTIVE);
+    std::string out = std::string("caps ") + (g.capsLock() ? "1\n" : "0\n");
+    for (uint32_t code = 2; code <= 86; ++code) {
+        uint32_t f[4] = {};
+        for (xkb_level_index_t l = 0; l < 4; ++l) {
+            const xkb_keysym_t *syms = nullptr;
+            if (xkb_keymap_key_get_syms_by_level(g.keymap, code + 8, layout, l, &syms) < 1) continue;
+            static constexpr uint32_t kDead[] = {'`', 0xb4, '^', '~', 0xaf, 0x2d8, 0x2d9, 0xa8, 0x2da, 0x2dd, 0x2c7, 0xb8, 0x2db, 0x345};
+            f[l] = syms[0] >= 0xfe50 && syms[0] <= 0xfe5d ? kDead[syms[0] - 0xfe50] : xkb_keysym_to_utf32(syms[0]);
+            if (f[l] < 0x20 || (f[l] >= 0x7f && f[l] < 0xa0)) f[l] = 0;
+        }
+        if (f[0] | f[1] | f[2] | f[3]) {
+            out += std::to_string(code);
+            for (uint32_t c : f) out += ' ' + std::to_string(c);
+            out += '\n';
+        }
+    }
+    return out;
+}
+
+void keysSay(const std::string &s) {
+    if (g.reader && g.ipc >= 0) ipcSend("LOCK_SAYS now " + s);
+}
+
+// Before anything is drawn: it is as things are now, or goes.
+void keysSync() {
+    if (!g.keysOn) return;
+    const Output *o = outputNamed(g.keysOn);
+    if (g.phase == Phase::Unlocking && o) return;  // it goes with the rest
+    if (!o || !g.prompt || g.page || g.away || g.phase == Phase::Open) return keysClose();
+    const bool pad = g.keysPad;
+    g.keysPad = g.pinMode;
+    g.keys->set(keysLookFor(*o));
+    g.keys->faces(keysFaces());
+    if (pad != g.keysPad) {  // it isn't as deep
+        Output *at = outputNamed(g.keysOn);
+        at->viewTurned = g.now(), viewOutput(*at);
+        keysSay(g.pinMode ? "Number pad" : "Keyboard");
+    }
+}
+
+// The field was pressed.
+void fieldPressed() {
+    Output *o = outputNamed(g.pressOn);
+    if (!o || g.keysOn == o->name || !g.prompt || g.page || g.phase != Phase::Input) return;
+    keysConf();
+    if (!g.byFinger && !g.keysByMouse) return;
+    keysClose();
+    if (!g.keys)
+        g.keys = std::make_unique<Keyboard>(Keyboard::Hooks{
+            keysKey,
+            [](char c) {
+                noteInput();
+                if (g.phase == Phase::Input && g.failAt < 0) typeText(&c, 1, 2);
+            },
+            [] {
+                if (g.phase == Phase::Input && g.failAt < 0) g.pinMode = false, clearPassword();
+            },
+            keysClose,
+            keysSay,
+        });
+    g.keysOn = o->name;
+    g.keysPad = g.pinMode;
+    g.keys->set(keysLookFor(*o));
+    o->viewTurned = g.now();
+    viewOutput(*o);
+    keysSay(std::string(g.pinMode ? "Number pad" : "Keyboard") + (g.keysShow ? "" : ". Its keys aren't said. The on-screen keyboard's settings can turn that on"));
+    redrawAll();
+    if (getenv("STILLWATER_LOCK_TEST_PASSWORD")) fprintf(stderr, "stillwater-lock: keyboard %s\n", g.keys->describe().c_str());
+}
+
+bool keysAt(const Output *o, double x, double y) {
+    if (!o || !keysAre(*o) || g.phase == Phase::Unlocking) return false;
+    const Keyboard::Area a = g.keys->area();
+    return x >= a.x && y >= a.y && x < a.x + a.w && y < a.y + a.h;
 }
 
 // The account tiles from EVENT:USERS (the plugin's usersJson()).
@@ -2134,7 +2051,7 @@ void usersLine(const std::string &json) {
         const std::string at = g.pageAt < static_cast<int>(names.size()) ? names[static_cast<size_t>(g.pageAt)] : "";
         g.from = static_cast<uint32_t>(v.num("from"));
         const bool first = !std::exchange(g.pageKnown, true);
-        if (first && g.canPage()) g.page = true, g.pageLevel = 1.0f;
+        if (first && g.canPage()) g.page = true;
         if (g.page && !g.canPage()) g.page = false;
         if (g.page) {
             // In the look of whoever was there last, whose card it starts on.
@@ -2169,7 +2086,6 @@ void usersLine(const std::string &json) {
 }
 
 // A tile picked: the account on screen unlocks, another is switched to.
-void viewStop();
 void selectAccount(int i) {
     if (i < 0 || i >= static_cast<int>(g.accounts.size())) return;
     g.selected = i;
@@ -2201,7 +2117,6 @@ void pageOpen() {
     if (!g.canPage() || g.page || g.phase != Phase::Input) return;
     clearPassword();
     powerMenu(false);
-    if (g.viewOn) viewStop(), g.pageLevel = 1.0f;
     g.page = true;
     g.pageAt = std::max(0, g.selected);
     redrawAll();
@@ -2210,7 +2125,7 @@ void pageOpen() {
 void pagePick(int i) {
     if (!g.page || g.phase != Phase::Input || i < 0 || i >= static_cast<int>(g.accounts.size())) return;
     g.pageAt = i;
-    if (!g.accounts[static_cast<size_t>(i)].here) g.page = false, g.leftAt = g.inputAt = g.now();
+    if (!g.accounts[static_cast<size_t>(i)].here) g.page = false, g.inputAt = g.now();
     selectAccount(i);
     if (g.page) submit(), redrawAll();
 }
@@ -2241,12 +2156,6 @@ void mediaLine(const std::string &json) {
     if (const auto *n = v.get("upNext"); n && n->isArray())
         for (const auto &e : n->a) m.upNext.push_back({e.str("id"), e.str("title"), e.str("artist")});
     if (m.playing) g.pausedHere.clear();
-    if (m.upNext.empty()) g.queueOpen = false;
-    if (m.art != g.media.art) {
-        if (g.art) cairo_surface_destroy(g.art);
-        g.art = m.art.empty() ? nullptr : cairo_image_surface_create_from_png(m.art.c_str());
-        if (g.art && cairo_surface_status(g.art) != CAIRO_STATUS_SUCCESS) cairo_surface_destroy(g.art), g.art = nullptr;
-    }
     g.media = std::move(m);
     redrawAll();
 }
@@ -2264,23 +2173,13 @@ void appsLine(const std::string &json) {
     redrawAll();
 }
 
-// ---- a plugin's look ------------------------------------------------------------------------------
+// ---- the view (view.md) -------------------------------------------------------------------------------
 
-std::string quoted(const std::string &s) {
-    std::string o = "\"";
-    char b[8];
-    for (unsigned char c : s) {
-        if (c == '"' || c == '\\') o += '\\', o += static_cast<char>(c);
-        else if (c < 0x20) snprintf(b, sizeof b, "\\u%04x", c), o += b;
-        else o += static_cast<char>(c);
-    }
-    return o + '"';
-}
 // One item of a part.
 struct ViewItem {
     std::string json;
     bool any = false;
-    explicit ViewItem(const std::string &id, const std::string &art = "") { json = "{\"id\":" + quoted(id) + (art.empty() ? "" : ",\"art\":" + quoted(art)) + ",\"f\":["; }
+    explicit ViewItem(const std::string &id) { json = "{\"id\":" + quoted(id) + ",\"f\":["; }
     void add(const char *k, const std::string &v) { json += (any ? ",[" : "[") + quoted(k) + ',' + quoted(v) + ']', any = true; }
     void flag(const char *k, bool v) { add(k, v ? "true" : "false"); }
     void num(const char *k, double v) {
@@ -2300,22 +2199,77 @@ void viewPart(const char *name, const std::vector<ViewItem> &items, uint64_t sta
     g.view.send(m);
 }
 std::string viewId(const std::string &real) { return std::to_string(std::hash<std::string>{}(real)); }
-std::string viewHex(Rgb c) {
-    char b[8];
-    snprintf(b, sizeof b, "#%02x%02x%02x", static_cast<unsigned>(c.r + 0.5f) & 255, static_cast<unsigned>(c.g + 0.5f) & 255, static_cast<unsigned>(c.b + 0.5f) & 255);
-    return b;
+// A cover or an app's icon goes along open, once: the view can open nothing, and we decode nothing. Answered: what it is called there.
+std::string viewPicture(const std::string &file) {
+    if (file.empty()) return "";
+    const std::string id = viewId(file);
+    if (!g.viewArt.insert(id).second) return id;
+    const int fd = open(file.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOCTTY);
+    struct stat st{};
+    if (fd >= 0 && fstat(fd, &st) == 0 && S_ISREG(st.st_mode)) g.view.send("ART " + id, fd);
+    else if (fd >= 0) close(fd);
+    return id;
 }
 
-// Tells the plugin what changed. The typed text goes along only while it is shown, and only for this account.
+// The look on: theirs, or the one of whoever is picked. Again whenever something in it changed.
+void viewLook() {
+    if (!g.viewOn) return;
+    if (palette().font != g.viewFont) g.viewFont = palette().font, sendFonts(g.view);
+    if (std::string l = "LOOK 0 " + lookJson(g.viewPlain); l != g.viewLook) g.view.send(g.viewLook = std::move(l));
+}
+
+// The people page: where the cards are, and everybody's look for theirs. The theme's reader has one account at a time, so
+// each is put in place for it.
+void viewPageSync() {
+    namespace acc = stillwater::account;
+    if (!g.people || !g.pageKnown) return;
+    std::string m = std::string("PAGE {\"on\":") + (g.page ? "true" : "false");
+    if (const Output *o = mainOutput(); g.page && o) {
+        bool other = false;
+        for (const auto &a : g.accounts) {
+            const std::string which = lookStamp(a.uid) + (g.dark ? " d" : " l"), home = looksDir(a.uid, "-small");
+            std::string &told = g.viewCards[a.uid];
+            if (told == which) continue;
+            told = which, other = true;
+            int dark = -1;
+            const bool has = stillwater::look::layOut(stillwater::look::pathOf(a.uid), home, dark);
+            acc::setCurrent(has ? acc::mirrored(a.uid, home) : acc::primary());
+            setDarkOverride(dark >= 0 ? dark : g.dark);
+            g.view.send("LOOK " + std::to_string(a.uid) + ' ' + lookJson(false));
+        }
+        if (other) wearAccount();
+        const std::vector<Box> cards = pageCards(*o);
+        const int from = g.fromAt();
+        const auto name = [](const Lock::Account &a) { return a.display.empty() ? a.name : a.display; };
+        const auto flag = [](bool v) { return v ? "true" : "false"; };
+        m += ",\"at\":" + std::to_string(g.accounts[static_cast<size_t>(g.pageAt)].uid) + ",\"radius\":" + std::to_string(cards.empty() ? 0.0f : cardRadius(cards[0])) +
+             ",\"back\":" + quoted(from >= 0 ? name(g.accounts[static_cast<size_t>(from)]) : "") +
+             ",\"hint\":" + quoted(g.showWrong ? g.wrongText : "Choose who is using this computer") + ",\"wrong\":" + flag(g.showWrong) + ",\"cards\":[";
+        for (size_t i = 0; i < cards.size(); ++i) {
+            const auto &a = g.accounts[i];
+            const Box &c = cards[i];
+            char at[96];
+            snprintf(at, sizeof at, "\"x\":%d,\"y\":%d,\"w\":%d,\"h\":%d}", static_cast<int>(c.x), static_cast<int>(c.y), static_cast<int>(c.w), static_cast<int>(c.h));
+            m += std::string(i ? "," : "") + "{\"uid\":" + std::to_string(a.uid) + ",\"name\":" + quoted(name(a)) + ",\"in\":" + flag(a.here || a.kept) + ",\"live\":" + flag(a.here) + ',' + at;
+        }
+        m += ']';
+    }
+    m += '}';
+    if (m != g.viewPage) g.view.send(g.viewPage = m);
+}
+
+// Tells the view what changed. The typed text goes along only while it is shown.
 void viewSync() {
     if (!g.viewOn) return;
+    if (g.viewArt.size() > 80) g.viewArt.clear(), g.view.send("ART ");
+    viewPageSync();
     const bool busy = g.phase == Phase::Verifying || g.phase == Phase::Waiting;
     ViewItem l("lock");
     l.add("phase", g.phase == Phase::Unlocking ? "unlocking" : g.phase == Phase::Open ? "open" : busy ? "checking" : g.showWrong ? "wrong" : "idle");
     l.num("length", static_cast<double>(g.dots.size()));
     l.num("presses", g.presses);
     l.num("tries", g.tries);
-    const bool mayReveal = g.ownAccount() && !g.switching && !g.password.empty() && g.phase == Phase::Input;
+    const bool mayReveal = !g.password.empty() && g.phase == Phase::Input;
     l.flag("can-reveal", mayReveal);
     if (mayReveal && g.reveal) l.add("text", g.password);
     l.add("message", busy ? g.busyText : g.showWrong ? g.wrongText : g.hintLine());
@@ -2328,12 +2282,21 @@ void viewSync() {
     l.flag("face", g.faceLooking);
     l.add("title", g.title);
     l.flag("awake", g.awake);
-    l.flag("can-switch", g.canSwitch || g.canPage());
+    l.flag("can-switch", g.switchOffered());
+    l.flag("closes-apps", g.appsOpen());
     l.add("armed", g.armed);
     l.num("power-key", g.powerKeys);
     l.flag("wants-apps", g.appsWanted);
-    l.flag("clock-12h", stillwater::timefmt::is12Hour());
-    for (int i = 0; i < 3; ++i) l.add(i == 0 ? "glow-1" : i == 1 ? "glow-2" : "glow-3", viewHex(palette().sweep[i]));
+    const size_t half = g.clockText.find(' ');
+    l.add("clock", g.clockText.substr(0, half));
+    l.add("half", half == std::string::npos ? "" : g.clockText.substr(half + 1));
+    l.add("date", g.dateText);
+    l.num("minute", static_cast<double>(time(nullptr) / 60));
+    if (g.greeter) {
+        const auto &n = g.sys;
+        l.add("network", n.net == lockstatus::Status::Wired ? "Wired" : n.net == lockstatus::Status::Wifi ? (n.netName.empty() ? "Wi-Fi" : n.netName) : "Offline");
+        l.add("network-kind", n.net == lockstatus::Status::Wired ? "wired" : n.net == lockstatus::Status::Wifi ? "wifi" : "other");
+    }
     viewPart("lock", {l});
 
     std::vector<ViewItem> items;
@@ -2354,14 +2317,14 @@ void viewSync() {
     const auto &m = g.media;
     if (g.mediaShown()) {
         const std::string id = viewId(m.bus);
-        ViewItem v(id, m.art);
+        ViewItem v(id);
         v.add("title", m.title), v.add("artist", m.artist), v.add("album", m.album), v.add("app", m.app);
         v.flag("playing", m.playing), v.flag("active", true), v.flag("can-toggle", m.toggle), v.flag("can-next", m.next), v.flag("can-previous", m.previous);
         v.flag("can-seek", m.seek);
         v.num("length", static_cast<double>(m.lengthUs) / 1e6);
         v.num("position", static_cast<double>(m.positionUs) / 1e6);
         v.num("rate", 1);
-        v.add("cover", m.art.empty() ? "" : viewId(m.art));
+        v.add("cover", viewPicture(m.art));
         items.push_back(v);
         for (const auto &n : m.upNext) {
             ViewItem t(viewId(n.id));
@@ -2385,86 +2348,91 @@ void viewSync() {
     if (g.phase == Phase::Open)
         for (const auto &a : g.apps.list) {
             ViewItem v(a.id);
-            v.add("name", a.name), v.add("icon", a.icon.empty() ? "" : "app:" + a.icon), v.num("windows", a.windows);
+            v.add("name", a.name), v.add("icon", viewPicture(a.icon)), v.num("windows", a.windows);
             items.push_back(v);
         }
     viewPart("open-apps", items);
 }
 
 void viewOutput(Output &o) {
-    if (g.viewOn && o.configured && o.w > 0 && o.h > 0) g.view.output(static_cast<int>(o.name), o.w, o.h, o.scale()), o.viewTold = true;
+    if (g.people && !g.pageKnown && g.now() < kUsersWait) return;  // the page, or somebody's login screen: not one and then the other
+    if (g.viewOn && o.configured && o.w > 0 && o.h > 0) {
+        const Keyboard::Area a = seen(o);
+        g.view.output(static_cast<int>(o.name), a.w, a.h, o.scale(), &o == mainOutput()), o.viewTold = true;
+    }
 }
 
 void viewStop();
 
-// The horizon, for the rest of this lock. What was typed stays; past the password, it's asked again.
+// The plain screen until it is back. What was typed stays; past the password, it's asked again.
 void viewFailed(const char *why) {
     if (!g.viewOn) return;
-    fprintf(stderr, "stillwater-lock: the plugin's lock screen is gone (%s): the built-in one\n", why);
+    fprintf(stderr, "stillwater-lock: the lock screen's drawing is gone (%s): the plain one\n", why);
+    const bool good = g.now() - g.viewSince > 60.0f;
     viewStop();
-    g.viewBad = true;
+    g.viewFails = good ? 1 : g.viewFails + 1;
+    static constexpr float kAgain[] = {1, 5, 30, 60, 120};
+    g.viewAgainAt = !g.viewSent && g.viewFails <= static_cast<int>(std::size(kAgain)) ? g.now() + kAgain[g.viewFails - 1] : -1;
+    if (g.viewFails >= 2) g.viewPlain = true;
     lockAgain();
-    ipcSend("LOCK_APPS off");
     redrawAll();
 }
 
 void viewAct(const std::string &action, const std::string &target, double value);
-void viewStart(const std::string &home) {
+void viewStart() {
     g.view.onAct = viewAct;
     g.view.onFrame = [](int id) {
         for (auto &o : g.outputs)
             if (static_cast<int>(o->name) == id) draw(*o, g.now());
     };
-    g.viewOn = g.view.start(g.shm, home);
-    if (!g.viewOn) return void(fprintf(stderr, "stillwater-lock: no stillwater-lock-view: the built-in look\n"));
+    g.viewAgainAt = -1;
+    g.viewSince = g.now();
+    g.viewOn = g.view.start(g.shm);
+    if (!g.viewOn) return void(fprintf(stderr, "stillwater-lock: no stillwater-lock-view: the plain screen\n"));
+    viewLook();
     viewSync();
+    for (auto &o : g.outputs) viewOutput(*o);
+    ipcSend("LOCK_APPS count");
 }
 void viewStop() {
     g.viewOn = false;
     g.view.stop();
     for (auto &[k, v] : g.viewParts) explicit_bzero(v.data(), v.size());
     g.viewParts.clear();
+    g.viewLook.clear(), g.viewFont.clear(), g.viewPage.clear();
+    g.viewArt.clear(), g.viewCards.clear();
+    g.viewMenu = -1;
     g.appsWanted = false;
     g.escapeAt = g.wantMinuteAt = -1;
     for (auto &o : g.outputs) {
         o->viewSerial = 0;
+        o->viewTold = false;
         if (o->frame) wl_callback_destroy(o->frame), o->frame = nullptr;
     }
+}
+// Another theme: whatever was wrong with the last one is over.
+void viewForgive() {
+    g.viewFails = 0;
+    g.viewPlain = false;
+    if (!g.viewOn && !g.viewSent && g.shm) viewStart();
 }
 
 // The greeter as the lock screen of whoever is picked: from here on everything that reads a setting reads theirs, out of what
 // their interface left with the core. Nobody's yet: the look as shipped.
 void wearLook(uint32_t uid) {
     const std::string which = lookStamp(uid);
-    const uint32_t before = g.worn;
     g.worn = uid;
-    const bool fresh = which != g.wornFile;
-    if (fresh) {
-        if (g.viewOn) viewStop();
-        g.viewBad = false;
-        g.wornFile = which;
-        g.wornDark = -1;
-        g.wornHome = looksDir(uid, "");
-        if (!stillwater::look::layOut(stillwater::look::pathOf(uid), g.wornHome, g.wornDark)) g.wornHome.clear();
-        wearAccount();
-        if (before || g.introStart >= 0) {
-            g.wornAt = g.now();
-            for (auto &o : g.outputs) {
-                if (o->lastBg) cairo_surface_destroy(o->lastBg);
-                o->lastBg = std::exchange(o->bg, nullptr);
-            }
-        }
-    }
-    // (The people page is ours in any look.)
-    if (!g.page && !g.viewOn && !g.viewBad && !g.wornHome.empty() && View::chosen()) {
-        viewStart(g.wornHome);
-        if (g.viewOn && g.dark >= 0) g.view.send("DARK " + std::to_string(g.darkNow()));
-        for (auto &o : g.outputs) viewOutput(*o);
-    }
-    if (fresh) reloadTheme();
+    if (which == g.wornFile) return;
+    g.wornFile = which;
+    g.wornDark = -1;
+    g.wornHome = looksDir(uid, "");
+    if (!stillwater::look::layOut(stillwater::look::pathOf(uid), g.wornHome, g.wornDark)) g.wornHome.clear();
+    wearAccount();
+    viewForgive();
+    reloadTheme();
 }
 
-// Restart, Shut down, closing: the first act only asks (the plugin is told: `armed`), a second one does it.
+// Restart, Shut down, closing: the first act only asks (the view is told: `armed`), a second one does it.
 bool secondTime(const std::string &what) {
     if (g.armed == what && g.now() <= g.armedUntil) return g.armed.clear(), true;
     g.armed = what;
@@ -2472,13 +2440,36 @@ bool secondTime(const std::string &what) {
     return false;
 }
 
-// What the plugin asked, in answer to a click or a key (it checked that; the runtime's host did, not the plugin).
+// What the view asked, in answer to a click or a key.
 void viewAct(const std::string &action, const std::string &target, double value) {
     if (!g.viewOn || g.phase == Phase::Unlocking) return;
+    if (action == "menu") {
+        const int id = atoi(target.c_str());
+        if (value != 0) g.viewMenu = id;
+        else if (g.viewMenu == id) g.viewMenu = -1;
+        return;
+    }
+    if (action == "menu-row") {
+        g.viewRowOf = target == "power" || target == "apps" ? target : "";
+        g.viewRow = std::clamp(static_cast<int>(value), 0, 9);
+        return;
+    }
+    if (action == "page-hover" || action == "page-pick") {
+        for (size_t i = 0; g.page && g.phase == Phase::Input && i < g.accounts.size(); ++i)
+            if (std::to_string(g.accounts[i].uid) == target) {
+                if (action == "page-pick") return pagePick(static_cast<int>(i));
+                g.pageAt = static_cast<int>(i);
+                return redrawAll();
+            }
+        return;
+    }
+    if (action == "page-back") return pageBack();
     noteInput();
     const bool input = g.phase == Phase::Input && g.failAt < 0;
-    if (action == "reveal") {
-        if (input && g.ownAccount() && !g.switching) toggleReveal();
+    if (action == "field") {
+        if (input) fieldPressed();
+    } else if (action == "reveal") {
+        if (input) toggleReveal();
     } else if (action == "submit") {
         if (input) submit();
     } else if (action == "clear") {
@@ -2490,6 +2481,7 @@ void viewAct(const std::string &action, const std::string &target, double value)
             if (std::to_string(g.accounts[i].uid) == target && static_cast<int>(i) != g.selected) {
                 g.appsWanted = false;
                 selectAccount(static_cast<int>(i));
+                if (g.greeter && g.switching && !g.prompt) submit();  // signed in: their own lock asks, or nobody
                 break;
             }
     } else if (action == "show-apps") {
@@ -2526,19 +2518,50 @@ void viewAct(const std::string &action, const std::string &target, double value)
     redrawAll();
 }
 
+// What the screen reader says now, if anything (parts/speech_part.* passes it on). The password isn't handed to what makes the words.
+void speak() {
+    lockwords::Scene s;
+    s.on = g.reader && g.ipc >= 0 && g.locked && !g.away && !g.page && g.phase != Phase::Unlocking;
+    if (s.on) {
+        const bool busy = g.phase == Phase::Verifying || g.phase == Phase::Waiting;
+        s.title = g.title, s.time = g.clockText, s.date = g.dateText, s.hint = g.hintLine();
+        s.asks = g.prompt, s.pin = g.pinMode, s.pinLength = static_cast<int>(g.pinLength);
+        s.empty = g.dots.empty(), s.shown = g.reveal, s.caps = g.capsLock() && !g.pinMode;
+        if (g.fingerScanning) s.finger = g.fingerSwipe ? "Swipe your finger" : "Touch the fingerprint reader";
+        s.message = busy ? g.busyText : g.showWrong ? g.wrongText : "";
+        s.tries = g.tries, s.past = g.phase == Phase::Open, s.asked = g.sayAgain;
+        // The menu's entries, in the words both screens draw.
+        static const char *kPower[] = {"Sleep", "Turn off the screen", "Restart", "Shut down", "Switch user"}, *kApps[] = {"See which apps are open", "Close all"};
+        const bool view = g.viewOn && g.viewMenu >= 0, apps = view && g.viewRowOf == "apps";
+        if (g.powerOpen || view) {
+            const int rows = apps ? 2 : view && g.switchOffered() ? 5 : PowerRows, row = view ? g.viewRow - 1 : g.powerRow;
+            s.menu = apps ? "Open apps, menu" : "Power menu";
+            if (row >= 0 && row < rows) s.row = std::string(apps ? kApps[row] : kPower[row]) + ", " + std::to_string(row + 1) + " of " + std::to_string(rows);
+            const std::string armed = view ? g.armed : g.powerAsk == RowRestart ? "restart" : g.powerAsk == RowOff ? "shut-down" : "";
+            if (!armed.empty())
+                s.armed = std::string("Press Enter again to ") + (armed == "restart" ? "restart" : armed == "shut-down" ? "shut down" : "close them all") +
+                          (armed != "close-all" && g.appsOpen() ? ". Open apps are closed" : "");
+        }
+    }
+    const lockwords::Say say = g.words.look(s);
+    if (!say.words.empty()) ipcSend((say.after ? "LOCK_SAYS after " : "LOCK_SAYS now ") + say.words);
+}
+
 void ipcLine(const std::string &line) {
     if (line.rfind("EVENT:USERS ", 0) == 0) {
         usersLine(line.substr(12));
+    } else if (line.rfind("EVENT:READER ", 0) == 0) {
+        g.reader = line == "EVENT:READER on";
     } else if (line.rfind("EVENT:DARK ", 0) == 0) {
         g.dark = line.size() > 11 && line[11] == '1' ? 1 : 0;
         setDarkOverride(g.darkNow());
-        if (g.viewOn) g.view.send("DARK " + std::to_string(g.darkNow()));
         reloadTheme();
     } else if (line.rfind("EVENT:ON_SCREEN ", 0) == 0 && !g.greeter) {
         g.away = line[16] == '0';
         // Nothing half done is waiting on return: no menu, no half of a password, no list of apps.
         if (g.away && g.phase == Phase::Open) lockAgain();
         powerMenu(false);
+        if (g.viewOn) g.view.send("CLOSE");
         if (g.phase == Phase::Input) clearPassword();
         if (!g.away) {
             g.backAt = g.now(), g.fingerRetryAt = g.faceRetryAt = 0;
@@ -2615,7 +2638,7 @@ void kbModifiers(void *, wl_keyboard *, uint32_t, uint32_t dep, uint32_t lat, ui
 void kbRepeat(void *, wl_keyboard *, int32_t, int32_t) {}
 const wl_keyboard_listener kKeyboardListener = {kbKeymap, kbEnter, kbLeave, kbKey, kbModifiers, kbRepeat};
 
-// The pointer over a plugin's frame is the plugin's. False: the lock's own.
+// The pointer over the view's frame is the view's. False: the lock's own.
 bool viewPointer(char kind, uint32_t button = 0, double dy = 0, double dx = 0) {
     if (!g.pointerOn || !viewFrame(*g.pointerOn) || g.phase == Phase::Unlocking) return false;
     char m[128];
@@ -2634,25 +2657,50 @@ void pointerHover() {
     if (g.page && g.phase == Phase::Input && g.hover != was && g.hover >= HitAccount) g.pageAt = g.hover - HitAccount;
     if (g.hover != was) redrawAll();
 }
+// Where the pointer (or a finger) is: on an output, less what the keyboard has of it.
+void pointAt(Output *o, double x, double y) {
+    const Keyboard::Area a = o ? seen(*o) : Keyboard::Area{};
+    g.pointerOn = o;
+    g.px = x - a.x, g.py = y - a.y;
+}
+constexpr int kMouseFinger = -1;
+// The mouse over the keyboard is a finger of its. True: it has it.
+bool pointerOnKeys(Output *o, double x, double y) {
+    if (g.keysOn && g.keys->has(kMouseFinger)) return g.keys->finger(kMouseFinger, Keyboard::Moved, x, y), redrawAll(), true;
+    const bool was = g.ptrOnKeys;
+    g.ptrOnKeys = keysAt(o, x, y);
+    if (g.ptrOnKeys) g.rawX = x, g.rawY = y;
+    if (g.ptrOnKeys && !was) viewPointer('l'), g.pointerOn = nullptr, pointerHover();
+    if (!g.ptrOnKeys && was) pointAt(o, x, y), viewPointer('e');
+    return g.ptrOnKeys;
+}
 void ptrEnter(void *, wl_pointer *, uint32_t, wl_surface *s, wl_fixed_t x, wl_fixed_t y) {
-    g.pointerOn = nullptr;
+    g.mouseOn = nullptr;
     for (auto &o : g.outputs)
-        if (o->surface == s) g.pointerOn = o.get();
-    g.px = wl_fixed_to_double(x), g.py = wl_fixed_to_double(y);
+        if (o->surface == s) g.mouseOn = o.get();
+    const double px = wl_fixed_to_double(x), py = wl_fixed_to_double(y);
+    if (pointerOnKeys(g.mouseOn, px, py)) return;
+    pointAt(g.mouseOn, px, py);
     viewPointer('e');
     pointerHover();
 }
 void ptrLeave(void *, wl_pointer *, uint32_t, wl_surface *) {
+    if (g.keysOn && g.keys->has(kMouseFinger)) g.keys->finger(kMouseFinger, Keyboard::Cancel, 0, 0);
+    g.ptrOnKeys = false;
+    g.mouseOn = nullptr;
     viewPointer('l');
     g.pointerOn = nullptr;
     pointerHover();
 }
 void ptrMotion(void *, wl_pointer *, uint32_t, wl_fixed_t x, wl_fixed_t y) {
-    g.px = wl_fixed_to_double(x), g.py = wl_fixed_to_double(y);
+    const double px = wl_fixed_to_double(x), py = wl_fixed_to_double(y);
     noteInput();
+    if (pointerOnKeys(g.mouseOn, px, py)) return;
+    pointAt(g.mouseOn, px, py);
     if (!viewPointer('m')) pointerHover();
 }
-void ptrButton(void *, wl_pointer *, uint32_t, uint32_t, uint32_t button, uint32_t state) {
+void press(uint32_t button, uint32_t state) {
+    if (g.pointerOn && state == WL_POINTER_BUTTON_STATE_PRESSED) g.pressOn = g.pointerOn->name;
     if (viewPointer(state == WL_POINTER_BUTTON_STATE_PRESSED ? 'p' : 'r', button)) return noteInput();
     if (state != WL_POINTER_BUTTON_STATE_PRESSED) return;
     noteInput();
@@ -2668,17 +2716,8 @@ void ptrButton(void *, wl_pointer *, uint32_t, uint32_t, uint32_t button, uint32
         powerAction(h - HitMenuRow);
     } else if (h == HitEye) {
         toggleReveal();
-    } else if (h == HitPlay) {
-        mediaDo("play");
-    } else if (h == HitNext) {
-        mediaDo("next");
-    } else if (h == HitPrevious) {
-        mediaDo("previous");
-    } else if (h == HitQueue) {
-        g.queueOpen = !g.queueOpen;
-    } else if (h >= HitTrack && h < HitAccount) {
-        const size_t i = static_cast<size_t>(h - HitTrack);
-        if (i < g.media.upNext.size() && !g.media.upNext[i].id.empty()) mediaDo("goto " + g.media.upNext[i].id);
+    } else if (h == HitField) {
+        fieldPressed();
     } else if (h == HitBack) {
         pageBack();
     } else if (h == HitSwitch) {
@@ -2693,6 +2732,97 @@ void ptrButton(void *, wl_pointer *, uint32_t, uint32_t, uint32_t button, uint32
     redrawAll();
     pointerHover();  // what's under it now (a menu opened or closed)
 }
+void ptrButton(void *, wl_pointer *, uint32_t, uint32_t, uint32_t button, uint32_t state) {
+    const bool down = state == WL_POINTER_BUTTON_STATE_PRESSED, held = g.keysOn && g.keys->has(kMouseFinger);
+    if (g.ptrOnKeys || held) {
+        noteInput();
+        if (button == BTN_LEFT && down != held) g.keys->finger(kMouseFinger, down ? Keyboard::Down : Keyboard::Up, float(g.rawX), float(g.rawY)), redrawAll();
+        return;
+    }
+    if (down) g.byFinger = false;
+    press(button, state);
+}
+
+// Fingers. The core gives them as they are (we have a wl_touch): on the keyboard each is a finger of its; elsewhere one counts, and
+// is the pointer: a tap presses, moved up or down it turns the wheel, sideways it drags (the media card's line).
+void touchDown(void *, wl_touch *, uint32_t, uint32_t, wl_surface *s, int32_t id, wl_fixed_t fx, wl_fixed_t fy) {
+    Output *o = nullptr;
+    for (auto &out : g.outputs)
+        if (out->surface == s) o = out.get();
+    const bool dark = g.screenOffAt >= 0;
+    noteInput();
+    if (!o || dark) return;  // it only woke the screen
+    const double x = wl_fixed_to_double(fx), y = wl_fixed_to_double(fy);
+    if (keysAt(o, x, y)) {
+        g.keyFingers[id] = o->name;
+        g.keys->finger(id, Keyboard::Down, float(x), float(y));
+        g.keyAt[id] = {x, y};
+        redrawAll();
+    } else if (!g.finger1) {
+        g.finger1 = Lock::Finger{id, o->name, x, y, y, Lock::Finger::Down};
+    }
+}
+void touchMotion(void *, wl_touch *, uint32_t, int32_t id, wl_fixed_t fx, wl_fixed_t fy) {
+    const double x = wl_fixed_to_double(fx), y = wl_fixed_to_double(fy);
+    if (g.keyFingers.count(id)) {
+        g.keyAt[id] = {x, y};
+        g.keys->finger(id, Keyboard::Moved, float(x), float(y));
+        return redrawAll();
+    }
+    auto &f = g.finger1;
+    Output *o = f && f->id == id ? outputNamed(f->on) : nullptr;
+    if (!o) return;
+    noteInput();
+    if (f->does == Lock::Finger::Down && std::hypot(x - f->x, y - f->y) > 10) {
+        f->does = std::fabs(y - f->y) >= std::fabs(x - f->x) ? Lock::Finger::Scrolls : Lock::Finger::Drags;
+        g.byFinger = true;
+        pointAt(o, f->x, f->y);
+        viewPointer('e');
+        if (f->does == Lock::Finger::Drags) pointerHover(), press(BTN_LEFT, WL_POINTER_BUTTON_STATE_PRESSED);
+    }
+    if (f->does == Lock::Finger::Scrolls) viewPointer('s', 0, f->lastY - y, 0), f->lastY = y;
+    if (f->does == Lock::Finger::Drags) {
+        pointAt(o, x, y);
+        if (!viewPointer('m')) pointerHover();
+    }
+}
+void fingerGone(bool tap) {
+    const Lock::Finger f = *g.finger1;
+    g.finger1.reset();
+    if (Output *o = outputNamed(f.on)) {
+        if (tap && f.does == Lock::Finger::Down) {
+            g.byFinger = true;
+            pointAt(o, f.x, f.y);
+            viewPointer('e');
+            pointerHover();
+            press(BTN_LEFT, WL_POINTER_BUTTON_STATE_PRESSED);
+        }
+        if (f.does != Lock::Finger::Scrolls) press(BTN_LEFT, WL_POINTER_BUTTON_STATE_RELEASED);
+        viewPointer('l');
+    }
+    g.pointerOn = nullptr;
+    pointerHover();
+}
+void touchUp(void *, wl_touch *, uint32_t, uint32_t, int32_t id) {
+    if (g.keyFingers.erase(id)) {
+        g.keys->finger(id, Keyboard::Up, float(g.keyAt[id].first), float(g.keyAt[id].second));
+        g.keyAt.erase(id);
+        redrawAll();
+    } else if (g.finger1 && g.finger1->id == id) {
+        fingerGone(true);
+    }
+}
+void touchFrame(void *, wl_touch *) {}
+void touchCancel(void *, wl_touch *) {
+    for (const auto &[id, on] : std::exchange(g.keyFingers, {})) g.keys->finger(id, Keyboard::Cancel, 0, 0);
+    g.keyAt.clear();
+    if (g.finger1) fingerGone(false);
+    redrawAll();
+}
+void touchShape(void *, wl_touch *, int32_t, wl_fixed_t, wl_fixed_t) {}
+void touchOrientation(void *, wl_touch *, int32_t, wl_fixed_t) {}
+const wl_touch_listener kTouchListener = {touchDown, touchUp, touchMotion, touchFrame, touchCancel, touchShape, touchOrientation};
+
 void ptrAxis(void *, wl_pointer *, uint32_t, uint32_t axis, wl_fixed_t value) {
     const double d = wl_fixed_to_double(value) * 2;
     noteInput();
@@ -2709,6 +2839,10 @@ void seatCaps(void *, wl_seat *seat, uint32_t caps) {
         g.pointer = wl_seat_get_pointer(seat);
         wl_pointer_add_listener(g.pointer, &kPointerListener, nullptr);
     }
+    if ((caps & WL_SEAT_CAPABILITY_TOUCH) && !g.touch) {
+        g.touch = wl_seat_get_touch(seat);
+        wl_touch_add_listener(g.touch, &kTouchListener, nullptr);
+    }
     if ((caps & WL_SEAT_CAPABILITY_KEYBOARD) && !g.keyboard) {
         g.keyboard = wl_seat_get_keyboard(seat);
         wl_keyboard_add_listener(g.keyboard, &kKeyboardListener, nullptr);
@@ -2717,7 +2851,11 @@ void seatCaps(void *, wl_seat *seat, uint32_t caps) {
 void seatName(void *, wl_seat *, const char *) {}
 const wl_seat_listener kSeatListener = {seatCaps, seatName};
 
-void outGeometry(void *data, wl_output *, int32_t x, int32_t y, int32_t, int32_t, int32_t, const char *, const char *, int32_t) { static_cast<Output *>(data)->atX = x, static_cast<Output *>(data)->atY = y; }
+void outGeometry(void *data, wl_output *, int32_t x, int32_t y, int32_t, int32_t, int32_t, const char *, const char *, int32_t) { 
+    auto *o = static_cast<Output *>(data);
+    o->atX = x, o->atY = y;
+    for (auto &other : g.outputs) other->viewTold = false;  // which is the main one may have changed
+}
 void outMode(void *, wl_output *, uint32_t, int32_t, int32_t, int32_t) {}
 void outDone(void *, wl_output *) {}
 void outScale(void *data, wl_output *, int32_t factor) { static_cast<Output *>(data)->intScale = std::max(1, factor); }
@@ -2826,8 +2964,11 @@ void registryGlobal(void *, wl_registry *r, uint32_t name, const char *iface, ui
 }
 void registryRemove(void *, wl_registry *, uint32_t name) {
     if (g.pointerOn && g.pointerOn->name == name) g.pointerOn = nullptr;
+    if (g.mouseOn && g.mouseOn->name == name) g.mouseOn = nullptr;
+    if (g.keysOn == name) keysClose();
     g.view.gone(static_cast<int>(name));
     g.outputs.erase(std::remove_if(g.outputs.begin(), g.outputs.end(), [name](const auto &o) { return o->name == name; }), g.outputs.end());
+    for (auto &o : g.outputs) o->viewTold = false;
 }
 const wl_registry_listener kRegistryListener = {registryGlobal, registryRemove};
 
@@ -2934,13 +3075,11 @@ int main(int argc, char **argv) {
         fprintf(stderr, "myshell-lock: the compositor offers no ext-session-lock (or no shm)\n");
         return 1;
     }
-    // The look of a plugin's: for this account's own lock (a switch prompt and the shared sign-in screen keep ours).
-    if (!g.greeter && !g.switchArg && View::chosen()) viewStart("");
     ipcSend("HELLO lock " + std::to_string(getpid()));
     ipcSend("GET_DARK");  // EVENT:DARK: the compositor's light/dark
     if (!g.switchArg) ipcSend("LIST_USERS");  // EVENT:USERS: the account tiles
     ipcSend("GET_LOCK_MEDIA");
-    if (g.viewOn) ipcSend("LOCK_APPS count");
+    viewStart();
 
     g.session = ext_session_lock_manager_v1_lock(g.manager);
     ext_session_lock_v1_add_listener(g.session, &kSessionListener, nullptr);
@@ -2964,8 +3103,11 @@ int main(int argc, char **argv) {
         syncFinger();
         syncFace();
         if (g.viewOn && !g.view.alive(t)) viewFailed("it doesn't answer");
-        if (g.viewOn && g.escapeAt >= 0 && t - g.escapeAt >= kEscapeFor) viewFailed("Escape held");
-        if (g.viewOn && g.introStart < 0 && t >= kViewWait) redrawAll();  // too long: the horizon first
+        if (g.viewOn && g.escapeAt >= 0 && t - g.escapeAt >= kEscapeFor) g.viewSent = true, viewFailed("Escape held");
+        // (The login screen goes on for days: it isn't sent away for good.)
+        if (g.viewSent && g.greeter && t - g.inputAt >= kPageAfter) g.viewSent = false, viewStart(), redrawAll();
+        if (!g.viewOn && g.viewAgainAt >= 0 && t >= g.viewAgainAt) viewStart(), redrawAll();
+        if (g.viewOn && g.introStart < 0 && t >= kUsersWait) redrawAll();  // too long, past kViewWait: the plain screen first
         if (g.people && !g.page && g.phase == Phase::Input && g.password.empty() && t - g.inputAt >= kPageAfter) pageOpen();
         if (g.phase == Phase::Open && t - g.inputAt >= kOpenFor) lockAgain(), redrawAll();
         if (!g.armed.empty() && t > g.armedUntil) g.armed.clear(), redrawAll();
@@ -2974,7 +3116,7 @@ int main(int argc, char **argv) {
         if (g.phase == Phase::Unlocking && g.unlocked && t - g.revealStart >= palette().duration + 0.02f) break;
         if (t - themeCheck >= 1.0f) {
             themeCheck = t;
-            if (themeStamp() != g.themeStamp) reloadTheme();
+            if (themeStamp() != g.themeStamp) viewForgive(), reloadTheme();
         }
         if (g.reveal && t - g.typedAt >= kRevealFor) {
             g.reveal = false;
@@ -2985,7 +3127,6 @@ int main(int argc, char **argv) {
             redrawAll();
         }
         if (g.awake && g.locked && g.phase == Phase::Input && t - g.inputAt >= kAwakeScreenOff) screenOff();
-        if (g.screenOffAt < 0 && g.mediaShown() && g.media.playing && mediaPlayedPx() != g.mediaPx) redrawAll();
         if (t - g.sysReadAt >= 5.0f) {  // the battery; the network is the greeter's
             g.sysReadAt = t;
             if (lockstatus::Status st = lockstatus::read(g.greeter); !(st == g.sys)) {
@@ -2999,6 +3140,7 @@ int main(int argc, char **argv) {
             redrawAll();
         }
 
+        speak();
         while (wl_display_prepare_read(g.display) != 0) wl_display_dispatch_pending(g.display);
         wl_display_flush(g.display);
         pollfd fds[7] = {{wlFd, POLLIN, 0}, {g.authPipe[0], POLLIN, 0}, {g.ipc, POLLIN, 0}, {g.finger.fd(), POLLIN, 0}, {g.face.fd(), POLLIN, 0},
@@ -3006,7 +3148,10 @@ int main(int argc, char **argv) {
         // Frame callbacks pace the animation; the timeout covers deadlines
         // (a failed switch's hold, the exit) and outputs without frames.
         const bool soon = g.viewOn && (g.introStart < 0 || g.wantMinuteAt >= 0 || g.escapeAt >= 0);
-        const int timeout = g.phase == Phase::Unlocking || g.failAt >= 0 ? 16 : soon ? 50 : 1000;
+        timespec wall;
+        clock_gettime(CLOCK_REALTIME, &wall);
+        const int minute = static_cast<int>((60 - wall.tv_sec % 60) * 1000 - wall.tv_nsec / 1000000) + 5;
+        const int timeout = g.phase == Phase::Unlocking || g.failAt >= 0 ? 16 : soon ? 50 : std::clamp(minute, 1, 1000);
         const int n = poll(fds, 7, timeout);
         if (n < 0 && errno != EINTR) {
             wl_display_cancel_read(g.display);
@@ -3081,8 +3226,6 @@ int main(int argc, char **argv) {
     if (g.awake) holdSuspend(false);
     if (g.screenOffAt >= 0) ipcSend("SCREEN_ON");  // a finger or a face unlocked it in the dark
     g.view.stop();
-    for (auto &[uid, m] : g_minis)
-        if (m.image) cairo_surface_destroy(m.image);
     g.outputs.clear();  // our surfaces go: the core stops drawing them
     wl_display_roundtrip(g.display);
     return g.exitCode;

@@ -49,6 +49,7 @@
 #include <fcntl.h>
 #include <fstream>
 #include <poll.h>
+#include <sys/eventfd.h>
 #include <sstream>
 #include <unistd.h>
 #if defined(MYSHELL_HAVE_SDBUS)
@@ -478,7 +479,8 @@ void Interface::kbdHwWatchStart() {
         return;
     }
     kbdHwStop_ = false;
-    kbdHwPollTimer_ = host.timerStart(250, true);
+    kbdHwFd_ = ::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    if (kbdHwFd_ >= 0) kbdHwWatch_ = host.fdWatch(kbdHwFd_);
     kbdHwThread_ = std::thread([this, targets = std::move(targets)]() mutable {
         std::vector<int> fds;
         std::vector<pollfd> pfds;
@@ -518,6 +520,7 @@ void Interface::kbdHwWatchStart() {
                     kbdHwUp_ = up;
                 }
                 kbdHwSeq_.fetch_add(1, std::memory_order_relaxed);
+                (void)!::eventfd_write(kbdHwFd_, 1);
             }
         }
         for (int fd : fds) ::close(fd);
@@ -525,10 +528,7 @@ void Interface::kbdHwWatchStart() {
 }
 
 void Interface::kbdHwWatchStop() {
-    if (kbdHwPollTimer_) {
-        host.timerCancel(kbdHwPollTimer_);
-        kbdHwPollTimer_ = 0;
-    }
+    if (kbdHwWatch_) host.fdUnwatch(std::exchange(kbdHwWatch_, 0));
     if (kbdFnSyncTimer_) {
         host.timerCancel(kbdFnSyncTimer_);
         kbdFnSyncTimer_ = 0;
@@ -539,13 +539,17 @@ void Interface::kbdHwWatchStop() {
         (void)::write(kbdHwWakePipe_[1], &b, 1);
     }
     if (kbdHwThread_.joinable()) kbdHwThread_.join();
+    if (kbdHwFd_ >= 0) ::close(std::exchange(kbdHwFd_, -1));
     for (int &fd : kbdHwWakePipe_) {
         if (fd >= 0) { ::close(fd); fd = -1; }
     }
 }
 
-bool Interface::kbdHwWatchTimer(ms_handle t) {
-    if (!t || t != kbdHwPollTimer_) return false;
+// The thread saw the keyboard's own keys change its light.
+bool Interface::kbdHwFdReady(ms_handle watch) {
+    if (!watch || watch != kbdHwWatch_) return false;
+    eventfd_t n = 0;
+    (void)::eventfd_read(kbdHwFd_, &n);
     const uint64_t seq = kbdHwSeq_.load(std::memory_order_relaxed);
     if (seq == kbdHwHandledSeq_) return true;
     kbdHwHandledSeq_ = seq;

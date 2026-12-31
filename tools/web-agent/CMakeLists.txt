@@ -1,0 +1,35 @@
+cmake_minimum_required(VERSION 3.20)
+project(stillwater-web-agent LANGUAGES C CXX)
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+if(NOT CMAKE_BUILD_TYPE)
+    set(CMAKE_BUILD_TYPE RelWithDebInfo)
+endif()
+
+# Shared with the plugin: the JSON reader and writer; the way out to a model's server (libs/net).
+if(NOT TARGET sw_util)
+    add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/../../libs ${CMAKE_CURRENT_BINARY_DIR}/libs)
+endif()
+
+find_package(PkgConfig REQUIRED)
+pkg_check_modules(WAYLAND_AGENT REQUIRED IMPORTED_TARGET wayland-client libcurl libsecret-1)
+pkg_get_variable(WAYLAND_PROTOCOLS_DIR wayland-protocols pkgdatadir)
+find_program(WAYLAND_SCANNER wayland-scanner REQUIRED)
+set(xml ${WAYLAND_PROTOCOLS_DIR}/staging/security-context/security-context-v1.xml)
+set(gen ${CMAKE_CURRENT_BINARY_DIR}/gen)
+file(MAKE_DIRECTORY ${gen})
+add_custom_command(OUTPUT ${gen}/security-context-v1.h COMMAND ${WAYLAND_SCANNER} client-header ${xml} ${gen}/security-context-v1.h DEPENDS ${xml})
+add_custom_command(OUTPUT ${gen}/security-context-v1.c COMMAND ${WAYLAND_SCANNER} private-code ${xml} ${gen}/security-context-v1.c DEPENDS ${xml})
+
+add_executable(stillwater-web-agent main.cpp browser.cpp brain.cpp reading.cpp openai.cpp ${gen}/security-context-v1.c ${gen}/security-context-v1.h)
+target_include_directories(stillwater-web-agent PRIVATE ${gen})
+target_link_libraries(stillwater-web-agent PRIVATE sw::plugins sw::net sw::util PkgConfig::WAYLAND_AGENT)
+target_compile_options(stillwater-web-agent PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-Wall -Wextra>)
+# The installed rpath (none), not the build machine's library folder (docs/distribution.md).
+set_target_properties(stillwater-web-agent PROPERTIES BUILD_WITH_INSTALL_RPATH ON)
+install(TARGETS stillwater-web-agent RUNTIME DESTINATION bin)
+
+add_executable(web_agent_shortcuts_test EXCLUDE_FROM_ALL tests/shortcuts_test.cpp)
+target_link_libraries(web_agent_shortcuts_test PRIVATE sw::util)
+add_executable(web_agent_reading_test EXCLUDE_FROM_ALL tests/reading_test.cpp reading.cpp)
+target_link_libraries(web_agent_reading_test PRIVATE sw::util)

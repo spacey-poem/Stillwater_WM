@@ -25,6 +25,7 @@ mod scene;
 mod luminance;
 mod output_power;
 mod record;
+mod osk;
 mod remote_input;
 mod screencopy;
 mod secure_input;
@@ -35,9 +36,17 @@ mod sticky;
 mod plugin;
 mod protocols;
 mod tile_drag;
+mod text_field;
+mod touch;
+mod pen;
+mod touch_areas;
+mod tear;
 mod users;
+mod vrr;
 mod watchdog;
 mod crash;
+mod window_apart;
+mod window_input;
 mod window_probe;
 mod wm;
 
@@ -346,6 +355,17 @@ fn msg(args: &[String]) -> anyhow::Result<()> {
                     Request::RealKey { code, pressed: false, made_up: false }
                 }
             }
+        }
+        "touch" => {
+            // touch <down|move|up|cancel> [id] [x] [y]: a finger, for testing.
+            let num = |i: usize| args.get(i).and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
+            Request::TestTouch { what: args.get(1).cloned().unwrap_or_default(), id: num(2) as u32, x: num(3), y: num(4) }
+        }
+        "fold" => Request::TestFold { what: args.get(1).cloned().unwrap_or_default() },
+        "pen" => {
+            // pen <move|down|up|press|release|gone> [x] [y] [pressure] [button code] [eraser], for testing.
+            let num = |i: usize| args.get(i).and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
+            Request::TestPen { what: args.get(1).cloned().unwrap_or_default(), x: num(2), y: num(3), pressure: num(4), code: num(5) as u32, eraser: args.get(6).is_some() }
         }
         "pointer" => {
             // pointer <x> <y> [press|release [right]]: real input, for testing.

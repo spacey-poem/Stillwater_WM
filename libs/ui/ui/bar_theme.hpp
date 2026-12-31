@@ -5,6 +5,8 @@
 // (sdk/include/myshell/themesource.h in the MyShell repo).
 #pragma once
 
+#include "util/window_buttons.hpp"
+
 #include <cstdint>
 #include <map>
 #include <memory>
@@ -54,6 +56,8 @@ inline std::shared_ptr<const ThemeMaps> emptyThemeMaps() {
     return empty;
 }
 
+struct Style;  // ui/style.hpp
+
 struct Theme {
     uint64_t stamp = 0;
     bool dark = false;
@@ -68,6 +72,7 @@ struct Theme {
     float barOpacity = -1;    // surfaceOpacity.bar / 100: a window's titlebar over its glass; -1 not set (titlebarOpacity())
     float titlebarOpacity() const { return barOpacity >= 0 ? barOpacity : 0.65f; }  // Settings' default
     std::string font = "Sans Serif";
+    winbuttons::Layout windowButtons;  // [WindowButtons] layout: which buttons a window has, and at which end (kit/window_chrome.hpp)
     // The glass lens (TelemetryService.conf [Blur] lens*, Settings > Windows > Glass lens: what the
     // compositor's glass uses), for glass an app draws itself (ui/glass_panel.hpp).
     float lensBand = 14.f;    // px from the edge the bend reaches
@@ -81,12 +86,20 @@ struct Theme {
     float ringLight() const { return bloomStrength[dark ? 1 : 0] * bloomReflect[dark ? 1 : 0]; }
 
     std::shared_ptr<const ThemeMaps> maps = emptyThemeMaps();
+    // How the kit's controls look and move ([Style] name): null is the built-in one.
+    std::shared_ptr<const Style> style;
+    // Without one: for what asks for a password or a yes, which has to look as people know it.
+    Theme plain() const {
+        Theme t = *this;
+        t.style = nullptr;
+        return t;
+    }
 
     const std::map<std::string, Motion> &motion() const {
         return maps ? maps->motion : emptyThemeMaps()->motion;
     }
 
-    // A curve by name ("standard" if there's no such one, else a 250 ms ease).
+    // A curve by name, the style's before the theme's ("standard" if there's no such one, else a 250 ms ease).
     const Motion &curve(const std::string &name) const;
 
     // A scheme role ("primary", "colorOnSurface", ...); `fallback` if the
@@ -120,7 +133,7 @@ struct Theme {
             lensCurve != o.lensCurve ||
             lensRgbSplit != o.lensRgbSplit ||
             ringLight() != o.ringLight() ||
-            font != o.font) {
+            font != o.font || windowButtons != o.windowButtons || style != o.style) {
             return false;
         }
         if (maps == o.maps) return true;
@@ -130,8 +143,9 @@ struct Theme {
 };
 
 // Reads ~/.config/stillwater/app_theme.json (configPath). False if it isn't
-// there or didn't parse; `out` keeps its defaults then.
-bool loadTheme(Theme &out);
+// there or didn't parse; `out` keeps its defaults then. `styled` false: no style
+// is read (the lock).
+bool loadTheme(Theme &out, bool styled = true);
 // The file's modification stamp (0 if none), to poll for changes.
 int64_t themeStamp();
 // The compositor's light/dark (-1: follow the file's isDarkMode). With the

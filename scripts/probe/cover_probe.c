@@ -1,6 +1,6 @@
 // A "game" for scripts/probe/full_screen.sh: a window that asks for full screen at once and draws a pattern
 // at the size it is given, or always at PROBE_SIZE=WxH; every frame anew with PROBE_FRAMES=1. PROBE_OUTPUT=NAME
-// asks for that monitor, PROBE_THEN=NAME for another one 4 s later. PROBE_FIXED=1: can't be resized (it floats). Lines: "size W H", "frames N" (each second), "ptr X Y" (surface coordinates),
+// asks for that monitor, PROBE_THEN=NAME for another one 4 s later. PROBE_MS=20,24: a frame every so many ms by its own clock, in turn. PROBE_TEAR=1: asks to tear (tearing-control-v1). PROBE_FIXED=1: can't be resized (it floats). Lines: "size W H", "frames N" (each second), "ptr X Y" (surface coordinates),
 // "formats N": answers to its questions for a surface's own formats, as every EGL and Vulkan program asks them (before it is shown, 2 s later, and
 // for a child surface then).
 //   cover_probe SECONDS     (PROBE_APP_ID, PROBE_ALPHA=1: half see-through, PROBE_WINDOWED=1: no full screen)
@@ -13,6 +13,7 @@
 #include <unistd.h>
 #include <wayland-client.h>
 #include "linux-dmabuf-v1.h"
+#include "tearing-control-v1.h"
 #include "xdg-shell.h"
 
 static struct wl_compositor *comp;
@@ -36,10 +37,12 @@ static void o_name(void *d, struct wl_output *o, const char *n) { snprintf(d, 64
 static void o_desc(void *d, struct wl_output *o, const char *n) {}
 static const struct wl_output_listener out_l = {o_none, o_mode, o_done, o_scale, o_name, o_desc};
 
+static struct wp_tearing_control_manager_v1 *tearing;
 static void global(void *d, struct wl_registry *r, uint32_t name, const char *i, uint32_t v) {
     if (!strcmp(i, "wl_compositor")) comp = wl_registry_bind(r, name, &wl_compositor_interface, 4);
     else if (!strcmp(i, "wl_subcompositor")) subs = wl_registry_bind(r, name, &wl_subcompositor_interface, 1);
     else if (!strcmp(i, "zwp_linux_dmabuf_v1") && v >= 4) dmabuf = wl_registry_bind(r, name, &zwp_linux_dmabuf_v1_interface, 4);
+    else if (!strcmp(i, "wp_tearing_control_manager_v1")) tearing = wl_registry_bind(r, name, &wp_tearing_control_manager_v1_interface, 1);
     else if (!strcmp(i, "wl_shm")) shm = wl_registry_bind(r, name, &wl_shm_interface, 1);
     else if (!strcmp(i, "wl_seat")) seat = wl_registry_bind(r, name, &wl_seat_interface, 1);
     else if (!strcmp(i, "xdg_wm_base")) wm = wl_registry_bind(r, name, &xdg_wm_base_interface, 1);
@@ -89,9 +92,9 @@ static void draw(void) {
         fflush(stdout);
     }
     const int i = tick++ & 1;
-    if (getenv("PROBE_FRAMES")) {
+    if (getenv("PROBE_FRAMES") || getenv("PROBE_MS")) {
         for (int k = 0; k < 64 * 64; ++k) px[i][(k / 64) * cw + k % 64] = 0xff000000u | (uint32_t)(tick * 4 & 255);
-        wl_callback_add_listener(wl_surface_frame(surf), &frame_l, NULL);
+        if (!getenv("PROBE_MS")) wl_callback_add_listener(wl_surface_frame(surf), &frame_l, NULL);
     }
     wl_surface_attach(surf, buf[i], 0, 0);
     wl_surface_damage_buffer(surf, 0, 0, cw, ch);
@@ -134,6 +137,8 @@ int main(int argc, char **argv) {
     wl_pointer_add_listener(wl_seat_get_pointer(seat), &ptr_l, NULL);
     surf = wl_compositor_create_surface(comp);
     ask(surf);
+    if (tearing && getenv("PROBE_TEAR"))
+        wp_tearing_control_v1_set_presentation_hint(wp_tearing_control_manager_v1_get_tearing_control(tearing, surf), WP_TEARING_CONTROL_V1_PRESENTATION_HINT_ASYNC);
     struct xdg_surface *xs = xdg_wm_base_get_xdg_surface(wm, surf);
     xdg_surface_add_listener(xs, &surf_l, NULL);
     struct xdg_toplevel *tl = xdg_surface_get_toplevel(xs);
@@ -148,11 +153,22 @@ int main(int argc, char **argv) {
     const char *then = getenv("PROBE_THEN");
     const double at = now() + 4, again = now() + 2;
     int asked = 0;
-    double tell = now() + 1;
+    double tell = now() + 1, due = now();
+    int steps[8], nsteps = 0, step = 0;
+    for (const char *m = getenv("PROBE_MS"); m && *m && nsteps < 8; m = strchr(m, ',') ? strchr(m, ',') + 1 : NULL) steps[nsteps++] = atoi(m) > 0 ? atoi(m) : 1;
     while (now() < end) {
         wl_display_dispatch_pending(dpy);
         wl_display_flush(dpy);
         struct timespec ts = {0, 100000000};
+        if (nsteps && ready) {
+            if (now() >= due) {
+                draw(), frames++;
+                wl_display_flush(dpy);
+                due = (now() > due + 0.1 ? now() : due) + steps[step++ % nsteps] / 1000.0;
+            }
+            const double left = due - now();
+            ts.tv_nsec = left <= 0 ? 0 : left < 0.1 ? (long)(left * 1e9) : 100000000;
+        }
         if (wl_display_dispatch_timeout(dpy, &ts) < 0) return 1;
         if (!asked && now() >= again) {
             asked = 1;

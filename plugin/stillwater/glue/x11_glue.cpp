@@ -53,13 +53,9 @@ void Interface::xPidFix(uint32_t what, const Window &w) {
     if (!w.pid || w.appId.empty() || !isWindowServer(w.pid)) return;
     int &tries = xTries_[w.id];
     if (tries >= kMaxTries) return;
-    if (!x11_) {
-        const char *display = std::getenv("DISPLAY");  // the core set it for satellite
-        x11_ = std::make_unique<X11Clients>(display ? display : "");
-    }
     const uint32_t satellite = w.pid;
     const auto t0 = std::chrono::steady_clock::now();
-    const uint32_t pid = x11_->pidFor(w.appId, w.title);
+    const uint32_t pid = xServer().pidFor(w.appId, w.title);
     const std::string took = " (" + std::to_string(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count()) + " us)";
     if (!pid || pid == satellite) {
         ++tries;

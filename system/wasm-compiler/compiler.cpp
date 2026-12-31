@@ -49,7 +49,7 @@ namespace {
 
 constexpr size_t kMaxWasm = 32u << 20;
 constexpr size_t kMaxOutput = 256u << 20;
-constexpr uint64_t kMaxCache = 512ull << 20;
+constexpr uint64_t kMaxCache = 2048ull << 20;
 constexpr int kReadMs = 10000;      // the whole request
 constexpr int kCompileMs = 60000;   // the worker, by the clock
 constexpr rlim_t kCompileCpu = 120; // and in CPU seconds, over its threads

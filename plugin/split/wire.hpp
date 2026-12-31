@@ -89,7 +89,7 @@ constexpr uint32_t kBuild = [] {
 constexpr bool isCall(uint32_t fn) {
     switch (fn) {
     case h_request_json: case h_socket_listen: case h_socket_listen_fd: case h_process_spawn: case h_surface_capture: case h_icon_rgba:
-    case h_output_capture: case h_record_size: case h_activation_token_new: case h_window_damage: case h_window_read: case h_window_scroll:
+    case h_output_capture: case h_record_size: case h_activation_token_new: case h_window_damage: case h_window_read: case h_window_read_open: case h_window_scroll:
     case h_pid_uid: case h_canvas_device: case h_node_share: case h_now: case h_gpu_time: return true;
     default: return false;
     }

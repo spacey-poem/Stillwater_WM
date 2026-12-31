@@ -32,10 +32,11 @@ public:
     // A frame of the core's shows this canvas (Plugin::onCanvasShown).
     void shown(ms_handle node);
 
-    // The health check, asked every 2 s: a bar that hasn't been seen for kLooks looks since it was made draws into nothing.
+    // The health check, asked every second while waiting(): a bar that hasn't been seen for kUnseen since it was made draws into nothing.
     // Only the first time counts: later paints may rightly stay away (nothing changes, a screen that is off).
     // mayDraw: nothing keeps it from being seen now.
-    bool dead(bool mayDraw);
+    bool dead(bool mayDraw, uint64_t nowMs);
+    bool waiting() const { return view_ && !drawn_ && told_ && tries_ < kTries; }
     // One more try at making it again: false after kTries that drew nothing, until one draws.
     bool again();
 
@@ -45,11 +46,13 @@ public:
 
 private:
     void seen();
-    static constexpr int kLooks = 3, kTries = 3;
+    static constexpr uint64_t kUnseen = 6000;
+    static constexpr int kTries = 3;
     ui::BarView *view_ = nullptr;
     bool drawn_ = false;
     bool told_ = false;  // that a canvas was seen is said here (a process older than this version doesn't)
-    int looks_ = 0, tries_ = 0;
+    int tries_ = 0;
+    uint64_t since_ = 0;  // unseen since, 0: not counting
     unsigned remade_ = 0;
 };
 

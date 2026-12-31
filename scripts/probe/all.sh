@@ -9,12 +9,13 @@ out="${OUT:-$root/build/probe/all}"; mkdir -p "$out"
 jobs="${JOBS:-3}"
 limit="${LIMIT:-600}"  # seconds one may take
 # Not tests, or not by themselves: they need root, podman, a staged install, a token, or run the others.
-skip=" all in_session build plugin_pkg scenario first_start split_session split_count plugin_watchlist "
+skip=" all in_session build plugin_pkg scenario first_start split_session split_count plugin_watchlist web_agent_live "
 # Several sessions of their own at once: one after another, at the end.
-alone=" display palette_controls scroll_capture scroll_capture_ui plugin_maclike_menus app_menu plugin_lock plugin_tidebar_desk
+alone=" display palette_controls scroll_capture scroll_capture_ui plugin_maclike_menus app_menu plugin_tidebar_desk
  plugin_tidebar_motion plugin_tidebar_place plugin_tidebar_popouts plugin_tidebar_pour split_drawing "
 # Those that start a session for each of their parts: by themselves, a few parts at a time ("name:parts" is one entry).
 declare -A parts=(
+    [lock_screen]="look backlit power|switch two faults|settings superl corner"
     [plugin_maclike]="look act cover host|float summon carry settings|media dock hide|flight redraw"
     [plugin_maclike_popouts]="control panels launcher|menus notes motion"
     [video_player]="window full|small life mpris"

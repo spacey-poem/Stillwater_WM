@@ -83,6 +83,7 @@ public:
 
     void update(const BarModel &model, const Theme &theme) override;
     void tick() override;
+    bool graceOver(ms_handle t) override;
     void pointer(double x, double y) override;
     void button(bool) override {}  // takeButton() has it
     bool takeButton(uint32_t button, bool pressed) override;
@@ -93,6 +94,15 @@ public:
     const std::string &hovered() const override { return hovered_; }
     bool full() const override { return true; }
     bool catchesInput() const override { return model_.catchInput; }
+    bool away() const override { return canvas_ && !revealed_; }
+    bool out(const std::string &) const override { return !canvas_ || (revealed_ && !sliding_); }
+    void slideFrame() override;
+    bool slid(float &dx, float &dy) const override { return dx = slidX(), dy = slidY(), canvas_ != 0; }
+    uint32_t touchEdge() const override {
+        if (!canvas_ || !model_.catchInput || revealed_ || model_.fullscreenActive) return 0;
+        return edge() == 2 ? MS_SIDE_BOTTOM : edge() == 1 ? MS_SIDE_LEFT : MS_SIDE_RIGHT;
+    }
+    void touchDrag(uint32_t phase, float inward) override;
     std::string stash() const override;
     void adopt(std::string_view stash) override;
     void release() override { canvas_ = 0; }
@@ -152,7 +162,7 @@ private:
     };
     // Everything placed, at one moment: the eased values (paint) or where they are going (update).
     struct Frame {
-        float slide = 0, left = 0, ring = 0, full = 0;
+        float left = 0, ring = 0, full = 0;
         Box clock, status, media, start;
         Box face;       // the clock's own part of its island (the islands: the bell is under it)
         Box shortcuts;  // the shortcuts and the button of them all, over the start tile (not the bottom bar's)
@@ -193,6 +203,7 @@ private:
             float homeY = -1;
         };
         std::vector<RowAt> rows;
+        float arrangeH = 0;  // full UI mode's button, first in the icon area (BarModel::arrange)
         float wellY = 0, wellH = 0;
         float mid = 0;  // the dock's resting middle along the column: the bottom bar mirrors its contents about it
         struct TileAt {
@@ -317,7 +328,18 @@ private:
     // The reveal (FloatingDock.revealed).
     double px_ = -1e4, py_ = -1e4;
     bool revealed_ = true, keepOut_ = false;
+    // The whole node goes, past its edge (nothing is painted for it).
+    BarSlide slide_;
+    float slidPx_ = 0;      // how far, as last sent
+    bool sliding_ = false;  // on its way, or under a finger
+    bool pinned_ = false;   // drawn out by a finger, or tapped: out until something else is touched
+    float awayPx() const { return std::max(boxW(), cw_ - colX()) + 20; }
+    float slidX() const { return edge() == 2 ? 0.f : edge() == 1 ? -slidPx_ : slidPx_; }
+    float slidY() const { return edge() == 2 ? slidPx_ : 0.f; }
+    void show(bool on);
+    void syncAway();
     uint64_t keepUntil_ = 0;
+    ms_handle keepTimer_ = 0;  // looks again then: the pointer may lie still
 
     // The menu.
     DockMenu dock_;

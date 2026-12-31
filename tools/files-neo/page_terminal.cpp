@@ -3,7 +3,7 @@
 // (page_perms.cpp). Each page opens with it folded; only a command it is given unfolds it.
 //
 //   ┌ >_ Terminal   ~/Downloads                              ⤢  ⌄ ┐   the bar: a click folds/unfolds
-//   │ akhil@host ~/Downloads $ _                                     │   kit::Terminal (libvterm)
+//   │ user@host ~/Downloads $ _                                      │   kit::Terminal (libvterm)
 //   └────────────────────────────────────────────────────────────────┘
 //
 // One shell for the window, started the first time it unfolds, in the folder shown. Stepping to

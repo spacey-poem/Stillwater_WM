@@ -72,6 +72,7 @@ struct PlayerBusImpl {
             else if (k == "volume") o.volume = number(v);
             else if (k == "paused") o.paused = v.b();
             else if (k == "fullscreen") o.fullscreen = v.b();
+            else if (k == "detached") o.detached = v.b();
             else if (k == "mpvOptions") o.mpvOptions = v.strs;
         });
     }

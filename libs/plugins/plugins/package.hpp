@@ -53,8 +53,6 @@ constexpr uint32_t kPermExits = PermNotify | PermLaunch | PermFiles | PermNet | 
 // What a bar style needs to draw the system's popout `kind`, and what a system part needs (0: no such one).
 uint32_t popoutNeeds(std::string_view kind);
 uint32_t systemPartNeeds(std::string_view part);
-// Whether system.act's `action` is one a lock screen has, and `perms` holds what it needs. The lock has the last word.
-bool lockActionAllowed(uint32_t perms, std::string_view action);
 // "desktop.read" or "wm.read" -> PermWmRead; 0 for an unknown name.
 uint32_t permFromName(std::string_view name);
 std::vector<std::string> permNames(uint32_t perms);
@@ -112,6 +110,7 @@ struct FramePage {
 struct FrameDecl {
     bool sheet = false;             // the whole window glass (a top bar over shelf glass)
     bool top = false;               // a glass top bar: the title, the window buttons
+    bool split = false;             // the left pane goes up to the window's top, the bar over the content alone
     bool left = false;              // a glass pane on the left: the pages, then the app's own
     float leftWidth = 240;          // open; folded it is a 68 px rail
     bool leftFolded = false;        // starts as a rail (the person's choice is remembered after)
@@ -155,8 +154,21 @@ struct DesktopWidgetDecl {
     int cellsW = 3, cellsH = 2, minW = 2, minH = 2;
 };
 
+// A style for the kit's controls (docs/styles.md) the package brings: a JSON file under its assets/. Data the system checks, so no
+// code and no permission; in force only once the person says yes on the system's card (glue/package_style_glue.cpp).
+struct StyleDecl {
+    std::string id, title, description, file;
+};
+constexpr size_t kMaxStyleBytes = 64 * 1024;  // ui::style::kMost
+
+// Somebody else's work in the package, as its page in Settings says it.
+struct CreditDecl {
+    std::string what, author, license, licenseUrl, source;  // the addresses https, or ""
+};
+
 struct BarStyleDecl {
     std::string id, title, description, edge = "top", frame = "island";
+    std::string style;  // the package's own StyleDecl that goes with it: offered as the bar is chosen ("" none)
     bool horizontalWorkspaces = true;
     bool mirrorable = false;  // left / right: the bar follows Settings' bar edge
     float thickness = 32;
@@ -212,13 +224,10 @@ struct BarStyleDecl {
         // The host still draws them, in its own cells.
         struct Pair { std::string light, dark; };
         std::map<std::string, Pair> statusIcons;
+        // Icons for the apps, while this bar is in use, wherever the shell shows an app: a list in the package's assets/ (parts/icon_pack.hpp),
+        // and a yes-or-no setting of the package they go by ("": always).
+        std::string appIcons, appIconsSetting;
     } hints;
-};
-
-// contributes.lockScreens: a look for the lock screen (parts.lock, run by stillwater-lock-view while the
-// screen is locked; sdk/wit/lock.wit, docs/plugins.md "Lock screens").
-struct LockScreenDecl {
-    std::string id, title, description;
 };
 
 struct CommandDecl {
@@ -388,13 +397,13 @@ struct Manifest {
     std::string id, name, version, sdk, author, description;
     std::string icon;                     // a kit glyph, or "assets/<file>"; "" : see preview::icon
     std::vector<PreviewShape> preview;    // its square picture; empty: its icon on a tile
-    std::string shellPart, settingsPart, appPart, imePart, filesPart, lockPart, correctorPart, archivePart;  // file names in the package; "" none
+    std::string shellPart, settingsPart, appPart, imePart, filesPart, correctorPart, archivePart, spatialPart;  // file names in the package; "" none
     uint32_t permissions = 0;             // Perm bits asked for
     uint32_t events = 0;                  // Event bits
     std::vector<BarWidgetDecl> barWidgets;
     std::vector<DesktopWidgetDecl> desktopWidgets;
     std::vector<BarStyleDecl> barStyles;
-    std::vector<LockScreenDecl> lockScreens;
+    std::vector<StyleDecl> styles;
     std::vector<CommandDecl> commands;
     std::vector<RuleDecl> windowRules;
     std::vector<PageDecl> settingsPages;
@@ -405,7 +414,10 @@ struct Manifest {
     std::vector<FileActionDecl> fileActions;  // entries in Files' menu (need an app part)
     std::vector<NetRule> net;            // with the net permission
     std::vector<EndpointDecl> endpoints; // with the sockets permission
+    std::string spatialPage;             // contributes.spatial.settingsPage: what its spatial engine draws in Settings > Sound
     std::vector<LanguageDecl> languages; // contributes.languages
+    std::string license, licenseUrl;     // its own
+    std::vector<CreditDecl> credits;     // others' work in it
     std::vector<DownloadDecl> downloads; // with a corrector or an input method
     std::vector<std::string> publishes;  // feed kinds its shell or app part may publish (plugins/feeds.hpp)
     std::optional<BackgroundDecl> background;
@@ -415,6 +427,7 @@ struct Manifest {
     std::vector<std::string> warnings;   // fields ignored (unknown permission, bad entry): shown in Settings
 
     const SettingDecl *setting(std::string_view key) const;
+    const StyleDecl *style(std::string_view id) const;
     const BarWidgetDecl *barWidget(std::string_view id) const;
     const DesktopWidgetDecl *desktopWidget(std::string_view id) const;
     const CommandDecl *command(std::string_view id) const;
@@ -434,6 +447,8 @@ bool validLocalId(std::string_view id);
 // absolute path of a regular file under the package's own assets/ folder (symlinks resolved, so
 // none leads out), at most 1 MiB; "" for anything else. kit::glyph draws such a path.
 std::string iconFile(const std::string &packageDir, const std::string &icon);
+// A declared style's text, from under the package's assets/ ("" with a reason). What it says is for ui::style::parse to check.
+std::string styleText(const std::string &packageDir, const StyleDecl &d, std::string &err);
 
 // False with a reason for a manifest that can't be used (bad JSON, bad id, no parts). Smaller
 // problems are kept as warnings and the entry is skipped.
@@ -465,26 +480,19 @@ std::vector<Package> discover();
 // The folders discover() reads, the user's first (for watching): the user's, the system's, the preinstalled.
 std::vector<std::string> packageRoots();
 std::vector<std::string> systemRoots();        // trusted packages (STILLWATER_SYSTEM_PLUGINS in dev builds first)
-// The lock screen in use, this account's (<config home>/stillwater/lock_screen.conf, "screen=<package>/<id>").
-struct LockChoice {
-    std::string package, screen;  // "" the built-in one
-    bool operator==(const LockChoice &) const = default;
-};
-std::string lockChoicePath();
-LockChoice lockChoice();
-bool setLockChoice(const LockChoice &c);
 // Why a third party's manifest asks for both sides ("" it doesn't): an observing scope, and a way out (a
 // permission in kPermExits, any part but the shell's, a widget that shares with bars, a published feed). Such a package is
 // neither installed nor run (discover()'s error, image::pack/claim/install). The system's own are exempt.
-// A lock screen (parts.lock) may be told what is typed on it: whatever it asks for it is confined, and its
-// package holds no other part (it has no storage either). An input method (parts.ime or an input with
-// ime.kind == "wasm") likewise receives what you type: it is confined and holds no other code part or exits.
+// An input method (parts.ime or an input with
+// ime.kind == "wasm") receives what you type: it is confined and holds no other code part or exits.
 bool hasImePart(const Manifest &m);
 // A corrector (parts.corrector or an input with autocorrect.kind == "wasm") receives the words typed: the same goes for it.
 // `context`: whether one asks for the sentence too.
 bool hasCorrector(const Manifest &m, bool *context = nullptr);
+// A spatial sound engine (parts.spatial) is given what every app plays: the same, but for its settings page.
+bool hasSpatial(const Manifest &m);
 std::string classConflict(const Manifest &m);
-// Confined: a third party's usable package that asks for an observing scope, is a lock screen, or is an input method.
+// Confined: a third party's usable package that asks for an observing scope, or is an input method.
 // As it can have no way out, it is shown what its scopes name and the real theme. From the manifest, not from what was granted.
 bool confined(const Package &pkg);
 // "confined" or "connected" for third-party usable packages ("" for system or invalid packages).
@@ -502,7 +510,7 @@ std::string placesPath();                        // <state home>/stillwater/app-
 // What the interface layer says of each plugin it was asked to run (plugin-status.json, written by
 // it, read by Settings): running or why not, its last log lines, its commands' keys.
 struct PluginStatus {
-    std::string state;  // "running", "stopped" (trapped / init failed: `error`), "loading"
+    std::string state;  // "running", "stopped" (trapped / init failed: `error`), "loading", "asleep" (only bars, none in use)
     std::string error;
     uint64_t loadMs = 0;
     std::vector<std::string> log;                     // newest last
@@ -522,9 +530,6 @@ uint64_t dataSize(const std::string &id);
 // A permission bit (one Perm*) in words: its title ("Play audio"), what it allows, a glyph name.
 const char *permTitle(uint32_t bit);
 const char *permDetail(uint32_t bit);
-// The same for one package: on a lock screen a permission gives less (lockActionAllowed, stillwater-lock-view).
-const char *permTitle(uint32_t bit, const Manifest &m);
-const char *permDetail(uint32_t bit, const Manifest &m);
 const char *permIcon(uint32_t bit);
 
 class EnabledList {

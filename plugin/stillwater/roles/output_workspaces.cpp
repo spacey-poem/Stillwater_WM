@@ -226,8 +226,8 @@ bool Interface::onFullscreenMonitor(uint64_t id, uint32_t output) {
         if (here) host.pointerWarp(o->rect.x + o->rect.w / 2.0, o->rect.y + o->rect.h / 2.0);
         return true;
     }
-    uint32_t at = firstFixed();
-    if (!insertWorkspace(at)) return false;
+    const uint32_t at = tiles(w) ? insertSolo() : insertFor(w);
+    if (at == kNoWorkspace) return false;
     outputToWorkspace(id, at);
     if (here) {
         host.activateWorkspace(at);
@@ -243,8 +243,8 @@ bool Interface::moveToNumberedOutput(uint64_t id, const OutputInfo &o) {
     const uint32_t from = extraOutputOf(w), to = o.id;
     if (from == to) {
         // Already there: the toggle, as a numbered workspace's.
-        uint32_t at = firstFixed();
-        if (!insertWorkspace(at)) return false;
+        const uint32_t at = insertFor(w);
+        if (at == kNoWorkspace) return false;
         outputToWorkspace(id, at);
         host.activateWorkspace(at);
         host.activate(id);
@@ -298,7 +298,7 @@ void Interface::focusMonitor(int dx, int dy) {
 
 bool Interface::moveToMonitor(int dx, int dy) {
     const Window *f = world.focused();
-    if (!f || !f->mapped() || f->minimized() || pips_.count(f->id) || drag_.phase != Drag::Idle) return false;
+    if (!f || !f->mapped() || f->minimized() || pips_.count(f->id) || agentBars(f->id) || drag_.phase != Drag::Idle) return false;
     const uint64_t id = f->id;
     const OutputInfo *o = outputBeside(extraOutputOf(*f), dx, dy);
     if (!o) return false;
@@ -312,8 +312,10 @@ bool Interface::moveToMonitor(int dx, int dy) {
     }
     // The main one: the workspace in view if it has room, else a new one after it.
     uint32_t at = world.workspaces.active;
-    const bool alone = f->fullscreen() || f->maximized();
-    if (at == 0 || fixedOf(at) == kGameFixed || (tiles(*f) && (alone ? !tiles_[at].empty() : !roomOn(at, id)))) {
+    if (covers(*f) && tiles(*f)) {
+        at = insertSolo();
+        if (at == kNoWorkspace) return false;
+    } else if (at == 0 || fixedOf(at) > kFixedCount || isSolo(at) || (tiles(*f) && !roomOn(at, id))) {
         ++at;
         if (!insertWorkspace(at)) return false;
     }

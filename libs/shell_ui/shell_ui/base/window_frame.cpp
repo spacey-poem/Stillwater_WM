@@ -1,6 +1,7 @@
 #include "shell_ui/base/window_frame.hpp"
 
 #include "ui/kit/controls.hpp"
+#include "ui/kit/window_chrome.hpp"
 #include "ui/kit/paint.hpp"
 #include "ui/skia_gpu.hpp"
 #include "util/icons.hpp"
@@ -28,7 +29,7 @@ struct WindowFrame::State {
     sk_sp<SkImage> icon;
     std::string iconFor;  // the appId `icon` was loaded for
     bool iconTried = false;
-    uint64_t iconEpoch = 0;  // iface::iconEpoch() at the try: a miss looks again after an agent's answer
+    uint64_t iconEpoch = 0;  // iface::iconEpoch() at the try: looked for again when that moves
     bool painted = false;
 };
 
@@ -163,13 +164,16 @@ void WindowFrame::draw(State &s) {
     const float W = float(f.width), H = float(frame::kBar);
     const float ink = f.focused ? 1.f : 0.7f;
 
-    fill(ui, {0, 0, W, H}, 0, fade(P.windowBar, f.glass ? theme_.titlebarOpacity() : 1.f));
-    fill(ui, {0, H - 1, W, 1}, 0, fade(P.outlineVariant, 0.35f));
+    fill(ui, {0, 0, W, H}, 0, barMaterial(ui, f.focused, f.glass ? theme_.titlebarOpacity() : 1.f));
+    fill(ui, {0, H - 1, W, 1}, 0, barSeam(ui, 0.35f));
 
-    // The app's icon at the left.
-    if (!s.iconTried || (!s.icon && s.iconEpoch != iface::iconEpoch())) {
+    // The app's icon at the left, after the buttons there.
+    const float lead = windowButtonsEnd(theme_, true), trail = windowButtonsEnd(theme_, false);
+    const float iconX = lead > 0 ? lead + 12 : float(frame::kIconX);
+    if (!s.iconTried || s.iconEpoch != iface::iconEpoch()) {
         s.iconTried = true;
         s.iconEpoch = iface::iconEpoch();
+        s.icon.reset();
         const std::string path = iface::iconPathFor(f.appId);
         if (!path.empty()) {
             SkBitmap bm;
@@ -180,21 +184,18 @@ void WindowFrame::draw(State &s) {
     if (s.icon) {
         SkPaint paint;
         paint.setAlphaf(ink);
-        cv->drawImageRect(s.icon, SkRect::MakeXYWH(float(frame::kIconX), (H - frame::kIcon) / 2, frame::kIcon, frame::kIcon),
+        cv->drawImageRect(s.icon, SkRect::MakeXYWH(iconX, (H - frame::kIcon) / 2, frame::kIcon, frame::kIcon),
                           SkSamplingOptions(SkFilterMode::kLinear, SkMipmapMode::kLinear), &paint);
     }
 
-    // The title, from the icon to the buttons.
-    const float tx0 = float(s.icon ? frame::kTitleX : frame::kIconX), tx1 = W - frame::kMinimizeRight - 8;
-    if (!f.title.empty() && tx1 > tx0) label(ui, f.title, {tx0, 0, tx1 - tx0, H}, type::titleMedium, fade(P.colorOnSurface, ink));
+    // The title, in the window's middle; beside it where there's no room for that.
+    const float x0 = s.icon ? iconX + frame::kIcon + 10 : iconX, x1 = W - std::max(trail, 4.f) - 12;
+    if (!f.title.empty() && x1 > x0) {
+        const float w = std::min(textWidth(ui, f.title, type::titleMedium) + 1, x1 - x0);
+        label(ui, f.title, {std::clamp((W - w) / 2, x0, x1 - w), 0, w, H}, type::titleMedium, fade(P.colorOnSurface, ink));
+    }
 
-    // The window's buttons, as our own apps have them.
-    auto button = [&](const char *id, const char *icon, int right) {
-        iconButton(ui, id, W - float(right), float(frame::kButtonY), {.icon = icon, .size = float(frame::kButton), .zoomHover = true});
-    };
-    button("minimize", "remove", frame::kMinimizeRight);
-    button("maximize", f.maximized ? "filter_none" : "crop_square", frame::kMaximizeRight);
-    button("close", "close", frame::kCloseRight);
+    windowButtons(ui, W, {.maximized = f.maximized, .focused = f.focused});
 }
 
 }  // namespace stillwater::ui

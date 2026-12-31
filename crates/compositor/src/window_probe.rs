@@ -17,6 +17,7 @@ use smithay::backend::input::{Axis, AxisSource};
 use smithay::reexports::wayland_server::backend::ObjectId;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::reexports::wayland_server::Resource;
+use smithay::desktop::{find_popup_root_surface, get_popup_toplevel_coords};
 use smithay::utils::{Logical, Point, Rectangle, Size};
 use smithay::wayland::compositor::{with_states, SubsurfaceCachedState};
 
@@ -70,7 +71,10 @@ impl State {
             return;
         }
         let root = root_surface(surface);
-        let Some(id) = self.wm.find_toplevel(&root) else { return };
+        // A pop-up's drawing is its window's too: a menu that opens, lights up, unfolds.
+        let popup = self.popups.find_popup(&root);
+        let window = popup.as_ref().and_then(|p| find_popup_root_surface(p).ok()).unwrap_or(root);
+        let Some(id) = self.wm.find_toplevel(&window) else { return };
         if !self.probe.watches(id) {
             return;
         }
@@ -87,6 +91,7 @@ impl State {
             let (sx, sy) = (surf.w as f64 / bw, surf.h as f64 / bh);
             // First sight: no older commit to compare with, so no damage.
             let rects: Vec<Rectangle<i32, Logical>> = match prev {
+                None if popup.is_some() => vec![Rectangle::from_size(surf)],
                 None => Vec::new(),
                 Some(p) => d
                     .damage_since(Some(p))
@@ -104,7 +109,8 @@ impl State {
         });
         let Some((now, rects)) = got else { return };
         self.probe.last.insert(surface.id(), now);
-        let off = offset_in_root(surface) - geo.loc;
+        let root_at = popup.as_ref().map_or(Point::default() - geo.loc, |p| get_popup_toplevel_coords(p) - p.geometry().loc);
+        let off = offset_in_root(surface) + root_at;
         let list = self.probe.damage.get_mut(&id).unwrap();
         for mut r in rects {
             r.loc += off;
@@ -144,8 +150,8 @@ impl State {
     }
 
     /// The window's pixels (RGBA, top row first) at `scale` (0: the main
-    /// output's), with their size.
-    pub fn probe_read(&mut self, id: u64, scale: f64) -> Option<(Vec<u8>, i32, i32)> {
+    /// output's), with their size. `open`: with its pop-ups on it; the picture's top left, in the window's px, is the last.
+    pub fn probe_read(&mut self, id: u64, scale: f64, open: bool) -> Option<(Vec<u8>, i32, i32, Point<i32, Logical>)> {
         use smithay::backend::allocator::Fourcc;
         use smithay::backend::renderer::{Bind, ExportMem, Texture};
         if self.wm.capture_hidden.contains(&id) {
@@ -160,14 +166,18 @@ impl State {
             self.primary_output().map(|o| o.current_scale().fractional_scale()).unwrap_or(1.0)
         };
         let renderer = self.backend.renderer()?;
-        let mut tex = crate::render::snapshot(renderer, &surface, geo, scale)?;
+        let (mut tex, area) = if open {
+            crate::render::snapshot_open(renderer, &surface, geo, scale)?
+        } else {
+            (crate::render::snapshot(renderer, &surface, geo, scale)?, geo)
+        };
         let size = tex.size();
         let mapping = {
             let fb = renderer.bind(&mut tex).ok()?;
             renderer.copy_framebuffer(&fb, Rectangle::from_size(size), Fourcc::Abgr8888).ok()?
         };
         let px = renderer.map_texture(&mapping).ok()?;
-        Some((px.to_vec(), size.w, size.h))
+        Some((px.to_vec(), size.w, size.h, area.loc - geo.loc))
     }
 
     /// A finger scroll of (dx, dy) px to whatever surface of window `id` is
@@ -177,13 +187,22 @@ impl State {
     /// under the pointer gets it back (`hold`: not yet, the next scroll of the
     /// stream follows; the one with `end` gives it back). False when the screen is locked, a
     /// button or drag holds the pointer, or nothing of the window is there.
-    pub fn probe_scroll(&mut self, id: u64, x: f64, y: f64, dx: f64, dy: f64, end: bool, hold: bool) -> bool {
-        if self.wm.locked || self.pointer.is_grabbed() || !x.is_finite() || !y.is_finite() || !dx.is_finite() || !dy.is_finite() {
+    /// `apart`: without the seat, if the pointer is in another client's window (window_apart.rs).
+    #[allow(clippy::too_many_arguments)]
+    pub fn probe_scroll(&mut self, id: u64, x: f64, y: f64, dx: f64, dy: f64, end: bool, hold: bool, apart: bool) -> bool {
+        if self.wm.locked || !x.is_finite() || !y.is_finite() || !dx.is_finite() || !dy.is_finite() {
             return false;
         }
         let Some(w) = self.wm.get(id) else { return false };
         let at = w.window.geometry().loc.to_f64() + Point::from((x, y));
         let Some((surface, sloc)) = w.window.surface_under(at, WindowSurfaceType::ALL) else { return false };
+        if apart && self.apart_scroll(&surface, at - sloc.to_f64(), dx, dy, end) {
+            return true;
+        }
+        if self.pointer.is_grabbed() {
+            return false;
+        }
+        self.apart_meets(Some(&surface));
         let pointer = self.pointer.clone();
         let here = pointer.current_location();
         // The surface's origin placed so that the pointer is at `at` on it.

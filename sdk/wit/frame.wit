@@ -15,6 +15,9 @@ package stillwater:plugin@1.0.0;
 /// The manifest: { "top": true, "left": { "width": 220, "pages": [...] }, "right": { "width": 260 },
 /// "bottom": { "height": 88 } } (a frame object has a top bar unless "top": false), or a shorthand:
 /// "sheet", "titlebar" (top), "sidebar" (top, left), "sidebar-bottom" (top, left, bottom).
+/// "split": true (with a top bar and a left pane): the pane goes up to the window's top with a header of its
+/// own, the bar over the content alone. The window buttons are at the end the person chose, left or right:
+/// draw in "header" and nothing is ever under them.
 /// A pane with "opaque": true has the bar's material without the glass (an editor's tool strip or
 /// inspector). A left pane with "fold": false never folds and has no fold button: a tool strip,
 /// 48 px wide and up (its pages, if any, are icons with tooltips).

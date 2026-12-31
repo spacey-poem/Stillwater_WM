@@ -8,6 +8,8 @@
 //! - `copy PICTURE` + picture [+ layer]: `copied` + the PNG
 //! - `ocr SCALE PICTURE` + picture: `text` + what tesseract reads in it
 //!
+//! - `look`, `view`: what a window shows as text, and a small picture of a part of it (look.rs)
+//!
 //! Or `failed WHY`. A save goes on when the shell is gone by then.
 
 use std::fs::File;
@@ -87,7 +89,7 @@ pub fn folder_in(dir: BorrowedFd, name: &str) -> io::Result<File> {
 }
 
 /// The picture a packet speaks of, from word `at` on: cut, and with what was drawn on it. And how many of the files were its.
-fn picture(s: &Said, at: usize) -> Result<(Image, usize), Over> {
+pub fn picture(s: &Said, at: usize) -> Result<(Image, usize), Over> {
     let bad = || Over::Gone("a picture that makes no sense".into());
     let mut n = [0i32; 11];
     for (i, n) in n.iter_mut().enumerate() {
@@ -141,21 +143,31 @@ pub fn last_line(said: &[u8]) -> String {
     said.trim_end().rsplit('\n').next().unwrap_or("").trim().chars().filter(|c| !c.is_control()).take(300).collect()
 }
 
-/// What tesseract reads in the picture. None: the shell went away meanwhile.
-fn read(wire: &Wire, s: &Said) -> Result<Option<Result<Sheet, String>>, Over> {
-    let scale = s.word(1).filter(|v: &f64| v.is_finite()).ok_or_else(|| Over::Gone("a scale that is none".into()))?;
-    let (gray, line) = pack::for_reading(&picture(s, 2)?.0, scale);
+/// What came of a reading.
+pub enum Outcome<T> {
+    Got(T),
+    Failed(String),
+    /// the shell went away meanwhile
+    Gone,
+}
+
+/// What a file of text has, `most` bytes of it at most.
+pub fn text_of(file: &File, most: u64) -> io::Result<String> {
+    let mut from = file.try_clone()?;
+    from.rewind()?;
+    let mut text = Vec::new();
+    from.take(most).read_to_end(&mut text)?;
+    Ok(String::from_utf8_lossy(&text).into_owned())
+}
+
+/// What `command` (tesseract) says to the picture.
+pub fn tesseract(wire: &Wire, mut command: Command, gray: &pack::Gray) -> Result<Outcome<Sheet>, Over> {
     let mut input = Sheet::with(&gray.png()?)?.file;
     input.rewind()?;
-    let (out, mut err) = (Sheet::new()?, Sheet::new()?.file);
-    let started = Command::new("tesseract")
-        .args(["stdin", "stdout", "--psm", if line { "7" } else { "3" }])
-        .stdin(input)
-        .stdout(out.file.try_clone()?)
-        .stderr(Stdio::from(err.try_clone()?))
-        .spawn();
+    let (out, err) = (Sheet::new()?, Sheet::new()?.file);
+    let started = command.stdin(input).stdout(out.file.try_clone()?).stderr(Stdio::from(err.try_clone()?)).spawn();
     let mut child = match started {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Some(Err("Tesseract is not installed (tesseract, tesseract-langpack-eng).".into()))),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Outcome::Failed("Tesseract is not installed (tesseract, tesseract-langpack-eng).".into())),
         r => r?,
     };
     let until = Instant::now() + READING;
@@ -164,21 +176,27 @@ fn read(wire: &Wire, s: &Said) -> Result<Option<Result<Sheet, String>>, Over> {
             break status;
         }
         let mut fds = [PollFd::from_borrowed_fd(wire.as_fd(), PollFlags::empty())];
-        let gone = poll(&mut fds, Some(&Timespec { tv_sec: 0, tv_nsec: 50_000_000 }))? > 0;
+        let gone = poll(&mut fds, Some(&Timespec { tv_sec: 0, tv_nsec: 20_000_000 }))? > 0;
         if gone || Instant::now() > until {
             child.kill()?;
             child.wait()?;
-            return Ok(if gone { None } else { Some(Err("Text recognition took too long.".into())) });
+            return Ok(if gone { Outcome::Gone } else { Outcome::Failed("Text recognition took too long.".into()) });
         }
     };
     if status.success() {
-        return Ok(Some(Ok(out)));
+        return Ok(Outcome::Got(out));
     }
-    let mut said = Vec::new();
-    err.rewind()?;
-    err.read_to_end(&mut said)?;
-    let why = last_line(&said);
-    Ok(Some(Err(if why.is_empty() { "Text recognition failed.".into() } else { why })))
+    let why = last_line(text_of(&err, 64 << 10)?.as_bytes());
+    Ok(Outcome::Failed(if why.is_empty() { "Text recognition failed.".into() } else { why }))
+}
+
+/// What tesseract reads in the picture.
+fn read(wire: &Wire, s: &Said) -> Result<Outcome<Sheet>, Over> {
+    let scale = s.word(1).filter(|v: &f64| v.is_finite()).ok_or_else(|| Over::Gone("a scale that is none".into()))?;
+    let (gray, line) = pack::for_reading(&picture(s, 2)?.0, scale);
+    let mut command = Command::new("tesseract");
+    command.args(["stdin", "stdout", "--psm", if line { "7" } else { "3" }]);
+    tesseract(wire, command, &gray)
 }
 
 /// The one thing asked.
@@ -198,11 +216,12 @@ pub fn job(wire: &Wire, s: &Said) -> Result<(), Over> {
             Err(o) => failed(why(o)),
         },
         "ocr" => match read(wire, s) {
-            Ok(None) => Ok(()),
-            Ok(Some(Ok(text))) => wire.say("text", &[&text.file]),
-            Ok(Some(Err(said))) => failed(said),
+            Ok(Outcome::Gone) => Ok(()),
+            Ok(Outcome::Got(text)) => wire.say("text", &[&text.file]),
+            Ok(Outcome::Failed(said)) => failed(said),
             Err(o) => failed(why(o)),
         },
+        "look" | "view" => crate::look::job(wire, s),
         other => Err(Over::Gone(format!("the shell began with {other:?}"))),
     }
 }

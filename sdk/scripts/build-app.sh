@@ -5,7 +5,7 @@
 # wit_bindgen::generate!({ path: "wit", ... }) finds the SDK's WIT through CRATE_DIR/wit, a link this
 # script makes (left alone when CRATE_DIR/wit is a real folder).
 # A package with parts.settings has that part's crate in CRATE_DIR/settings (its WIT path: "../wit").
-# Out: OUT_DIR/<id>/ (manifest.json, app.wasm, shell.wasm, ime.wasm, corrector.wasm or lock.wasm, assets/) and OUT_DIR/<Name>.swapp
+# Out: OUT_DIR/<id>/ (manifest.json, app.wasm, shell.wasm, ime.wasm, corrector.wasm or spatial.wasm, assets/) and OUT_DIR/<Name>.swapp
 # (.swplugin for a package without an app part), packed with stillwater-pkg.
 #
 # Needs: cargo with the wasm32-unknown-unknown target (rustup target add wasm32-unknown-unknown;
@@ -35,8 +35,8 @@ import json, re, sys
 d = sys.argv[1]
 m = json.load(open(sys.argv[2] + "/manifest.json"))
 parts = m.get("parts", {})
-part = next((p for p in ("app", "shell", "ime", "corrector", "lock") if p in parts), "")
-if not part: sys.exit("manifest.json: no app, shell, ime, corrector or lock part in \"parts\"")
+part = next((p for p in ("app", "shell", "ime", "corrector", "spatial") if p in parts), "")
+if not part: sys.exit("manifest.json: no app, shell, ime, corrector or spatial part in \"parts\"")
 toml = open(d + "/Cargo.toml").read()
 lib = re.search(r'^\[lib\][^\[]*?^name\s*=\s*"([^"]+)"', toml, re.M | re.S) or re.search(r'^name\s*=\s*"([^"]+)"', toml, re.M)
 name = re.sub(r"[^A-Za-z0-9._-]", "", m.get("name") or m["id"]) or m["id"]
@@ -62,6 +62,8 @@ if [[ -n "${SWR_WASM_LD:-}" ]]; then
     chmod +x "$out/wasm-ld"
     export CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_LINKER="$out/wasm-ld"
 fi
+
+[ "$part" = spatial ] && flags+=(-C target-feature=+simd128)   # sound: four samples at once; every host has it
 
 pkg="$out/$id"
 rm -rf "$pkg.tmp"

@@ -1,0 +1,28 @@
+[package]
+name = "stillwater-lock-view"
+description = "Draws the lock and login screens from a JSON theme; it never has the password"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+# A program only: nothing here is meant to be loaded or linked by anything else.
+[[bin]]
+name = "stillwater-lock-view"
+path = "src/main.rs"
+
+[dependencies]
+ab_glyph_rasterizer = "0.1"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+landlock = "0.4"
+libc = "0.2"
+# App icons that are SVGs: no text and no pictures in them.
+resvg = { version = "0.45", default-features = false }
+rustix = { version = "1.1", features = ["event", "fs", "net", "process", "time"] }
+rustybuzz = "0.20"
+seccompiler = "0.5"
+serde = { workspace = true }
+serde_json = { workspace = true }
+tiny-skia = "0.11"
+ttf-parser = "0.25"
+zeroize = "1.8"

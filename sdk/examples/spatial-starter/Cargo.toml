@@ -1,0 +1,23 @@
+[package]
+name = "spatial-starter"
+version = "1.0.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[features]
+# Ways to fail, for scripts/probe/spatial_program.sh.
+hangs = []
+traps = []
+
+[dependencies]
+wit-bindgen = "0.64"
+
+[profile.release]
+opt-level = 3
+panic = "abort"
+strip = true
+
+[workspace]

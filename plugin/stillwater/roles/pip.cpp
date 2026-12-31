@@ -67,6 +67,12 @@ bool Interface::pipMatches(const Window &w) const {
     if (pipApps_.count(w.id) || floatUser_.count(w.id) || films_.count(w.id)) return true;
     const std::string appId = lower(w.appId), title = lower(w.title);
     if (appId == "myshell-pip" || isPlayerProcess(w.pid)) return true;
+    return browserPip(w);
+}
+
+// A browser's own video window (Chrome's, Firefox's).
+bool Interface::browserPip(const Window &w) const {
+    const std::string appId = lower(w.appId), title = lower(w.title);
     if (!isPipTitle(title)) return false;
     if (appId == "myshell-watchlist" || isBrowserAppId(appId)) return true;
     if (!appId.empty() || !w.pid) return false;
@@ -100,6 +106,8 @@ ms_rect Interface::pipBox(const Window &w) const {
         // An app's or a floating container's: where it is (or was placed), kept on screen at its own size.
         auto r = pipRects_.find(w.id);
         ms_rect b = r != pipRects_.end() ? r->second : a != pipApps_.end() ? a->second.rect : w.rect;
+        b.w = std::min(b.w, std::max(1, s.w));
+        b.h = std::min(b.h, std::max(1, s.h));
         b.x = std::clamp(b.x, 0, std::max(0, s.w - b.w));
         b.y = std::clamp(b.y, 0, std::max(0, s.h - b.h));
         return b;
@@ -172,7 +180,8 @@ void Interface::applyPip(const Window &w) {
     const auto m = appMorphs_.find(w.id);
     it.space(MS_SPACE_SCREEN);
     if (m == appMorphs_.end() || !m->second.opening || !m->second.sheet || w.fullscreen()) it.rect(at.x, at.y, at.w, at.h);
-    it.configure(r.w, r.h).radius(radius).z(z).shadow(!w.fullscreen());
+    const bool natural = onTopNatural_.count(w.id) && floatUser_.count(w.id) && !w.fullscreen() && pipResize_ != w.id;
+    it.configure(natural ? 0 : r.w, natural ? 0 : r.h).radius(radius).z(z).shadow(!w.fullscreen());
     if (films_.count(w.id)) it.keyless();
     host.item(w.surface, it);
     pipFold(w, r);
@@ -206,6 +215,7 @@ bool Interface::pipWindow(uint32_t what, const Window &w) {
         if (films_.count(w.id)) filmFull(w, false);
         films_.erase(w.id);
         floatUser_.erase(w.id);
+        onTopNatural_.erase(w.id);
         pipRects_.erase(w.id);
         pipFolded_.erase(w.id);
         pipUnfolding_.erase(w.id);
@@ -240,6 +250,14 @@ bool Interface::pipWindow(uint32_t what, const Window &w) {
             if (pipFolded_.erase(w.id) + pipUnfolding_.erase(w.id)) host.itemReveal(w.surface, nullptr);
         }
         return false;
+    }
+    if (onTopNatural_.count(w.id) && floatUser_.count(w.id) && w.mapped() && !w.fullscreen() && pipMove_ != w.id && pipResize_ != w.id && w.rect.w > 1 && w.rect.h > 1) {
+        ms_rect &r = pipRects_[w.id];
+        if (r.w != w.rect.w || r.h != w.rect.h) {
+            r.w = w.rect.w;
+            r.h = w.rect.h;
+            r = pipBox(w);
+        }
     }
     applyPip(w);
     return true;
@@ -344,11 +362,12 @@ void Interface::pipMovePointer() {
 // The video keeps its shape; the side opposite the dragged edge stays put
 // (the original's anchor), both windows asked for the new size as it goes.
 bool Interface::onResizeRequest(uint64_t id, uint32_t edges) {
-    if (!pips_.count(id)) return false;
+    if (!pips_.count(id)) return edges && freeGrab(id, edges);  // one that floats (roles/floating.cpp)
     if (const uint64_t video = pipVideoFor(world.windows[id])) id = video;
     if (!pips_.count(id) || world.windows[id].fullscreen() || !edges) return true;  // a PiP never resizes otherwise
     if (auto a = pipApps_.find(id); a != pipApps_.end() && !a->second.resizable) return true;
     pipResize_ = id;
+    onTopNatural_.erase(id);
     pipResizeEdges_ = edges;
     pipMoveFrom_ = pipRects_[id];
     pipMovePress_ = {pointerX_, pointerY_};

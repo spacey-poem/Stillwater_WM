@@ -52,8 +52,8 @@ std::string statusGlyph(const SessionRow &r) {
 SkColor4f sk(Rgba c) { return {c.r, c.g, c.b, c.a}; }
 }  // namespace
 
-SessionEndContent::SessionEndContent(const Host &host, std::function<void(const std::string &)> onAction)
-    : onAction_(std::move(onAction)), icons_(host, [](const std::string &key) { return iface::iconPathFor(key); }) {}
+SessionEndContent::SessionEndContent(const Host &host, Gpu &gpu, std::function<void(const std::string &)> onAction)
+    : onAction_(std::move(onAction)), icons_(host, gpu, [](const std::string &key) { return iface::iconPathOwn(key); }) {}
 
 void SessionEndContent::setView(SessionView v) {
     if (v.phase != v_.phase) {
@@ -343,6 +343,35 @@ void SessionEndContent::key(uint32_t sym, uint32_t) {
         return;
     }
     if ((sym == kReturn || sym == kEnter) && v_.phase == "confirm") fire("confirm");
+}
+
+CardWords SessionEndContent::words() const {
+    const std::string V = verb(v_.action);
+    const int total = int(v_.rows.size());
+    int closed = 0, hung = 0;
+    for (const SessionRow &r : v_.rows) closed += r.status == "closed", hung += r.hung && r.status != "closed";
+    CardWords w;
+    if (v_.phase == "menu") {
+        const int n = menuCount();
+        w.what = "Power menu";
+        w.once = "Right and left choose, L locks the screen, the power button again shuts down";
+        if (menuIndex_ >= 0 && menuIndex_ < n) w.at = std::string((std::end(kMenu) - n)[menuIndex_].name) + ", " + std::to_string(menuIndex_ + 1) + " of " + std::to_string(n);
+    } else if (v_.phase == "confirm") {
+        w.what = V + "?";
+        if (total) w.what += (total == 1 ? std::string(" 1 open app") : " " + std::to_string(total) + " open apps") + " will be asked to close";
+        w.once = "It goes on by itself in " + std::to_string(v_.countdown) + " seconds. Enter: " + V + ". Escape: cancel";
+    } else if (v_.phase == "closing") {
+        w.what = "Closing apps", w.note = "Closed " + std::to_string(closed) + " of " + std::to_string(total);
+        w.once = "Escape: cancel";
+    } else if (v_.phase == "blocked") {
+        w.what = hung ? (hung == 1 ? "An app is not responding" : "Some apps are not responding") : "Some apps didn't close";
+        for (const SessionRow &r : v_.rows)
+            if (r.status != "closed") w.what += ". " + r.name;
+        w.once = "Escape: cancel, and deal with them";
+    } else {
+        w.what = progressive(v_.action);
+    }
+    return w;
 }
 
 bool SessionEndContent::axis(double dy) {

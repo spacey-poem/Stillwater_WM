@@ -45,7 +45,7 @@ void HostWindow::leave() {
     dirty_ = true;
 }
 
-void HostWindow::button(uint32_t b, bool down) {
+void HostWindow::press(uint32_t b, bool down) {
     dirty_ = true;
     if (down) {
         pressed_ = true;
@@ -126,6 +126,12 @@ void EndpointCard::key(uint32_t sym, uint32_t mods, const std::string &utf8) {
     else if (!typed) field_.key(sym, mods, monoMs());
 }
 
+void EndpointCard::replaceText(const std::string &text) {
+    field_.set(text, monoMs());
+    error_.clear();
+    dirty_ = true;
+}
+
 void EndpointCard::paint() {
     using stillwater::i18n::tr;
     const auto with = [](std::string t, const char *name, const std::string &v) {
@@ -199,6 +205,7 @@ void EndpointCard::paint() {
     kit::pillButton(ui_, "ep/ok", W - kPad - ow, by, ok);
     kit::pillButton(ui_, "ep/cancel", W - kPad - ow - 8 - cw, by, cancel);
     ui_.end();
+    wl_->touch(ui_.touchAreas());
     wl_->present();
     if (ui_.moving()) dirty_ = true;
 }

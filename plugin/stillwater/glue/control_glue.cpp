@@ -23,10 +23,7 @@ namespace stillwater::iface {
 
 namespace {
 ui::hero::Launch from(const ui::BarView *bar, const std::string &key) {
-    ui::hero::Launch l;
-    ms_rect r{};
-    if (bar && bar->targetRect(key, r)) l.origin = r, l.hasOrigin = true, l.originRadius = bar->targetRadius(key);
-    return l;
+    return bar ? bar->launch(key) : ui::hero::Launch{};
 }
 }  // namespace
 
@@ -96,7 +93,8 @@ void Interface::controlFill(ui::ControlConfig &cc) {
     cc.canSwitch = canSwitchScreen();
     cc.warmthK = warmthK_;
     cc.dark = scheme_ && scheme_->dark();
-    if (!skiaControl_->isOpen()) return;  // the rest is read while it is up
+    // The rest is read while it is seen: closing too, or its rows are gone from it on the way out.
+    if (!skiaControl_->isOpen() && !skiaControl_->canvas()) return;
     for (const auto &o : world.outputs)
         if (const int p = brightness_ ? brightness_->percent(o.name) : -1; p >= 0) cc.monitors.push_back({o.name, panelConnector(o.name) ? "Built-in display" : o.name, p});
     if (cc.monitors.empty()) {
@@ -158,7 +156,14 @@ void Interface::shortcutsSync(const ui::PopoutFrame &frame, const std::vector<st
     for (const auto &a : svc::launcher::builtinShortcuts()) {
         if (elsewhere(a.id)) continue;
         const bool stop = std::string(a.id) == "screenshot" && castRecording();
-        c.tiles.push_back({a.id, stop ? "stop" : a.icon, stop ? "Stop recording" : a.label, a.hold, pinned(a.id)});
+        const bool away = std::string(a.id) == "keyboard" && osk_.isOpen();
+        if (std::string(a.id) == "rotation") {
+            // What a click does.
+            const char *text = rotationOn() ? rotationLocked() ? "Unlock rotation" : "Lock rotation" : rotationHand() ? "Turn back" : a.label;
+            c.tiles.push_back({a.id, rotationOn() && !rotationLocked() ? "screen_lock_rotation" : a.icon, text, a.hold, pinned(a.id)});
+            continue;
+        }
+        c.tiles.push_back({a.id, stop ? "stop" : away ? "keyboard_hide" : a.icon, stop ? "Stop recording" : away ? "Hide keyboard" : a.label, a.hold, pinned(a.id)});
     }
     if (ext_)
         for (const ext::BarButton &b : ext_->shortcuts()) c.tiles.push_back({b.key, quickIcon(b.key), b.title, false, pinned(b.key)});
@@ -166,13 +171,45 @@ void Interface::shortcutsSync(const ui::PopoutFrame &frame, const std::vector<st
     shortcutsUi_->setGlass(popoutGlass(frame.theme, shortcutsUi_->box()));
 }
 
-void Interface::shortcutsOpen(const std::string &key) {
+bool Interface::popoutByKey(const std::string &what) {
+    if (!skiaBar_ || fullscreenShown()) return false;
+    if (paletteUiOpen()) paletteUiClose();
+    const bool notes = what == "notifications";
+    // The one in the way of the other goes; its own key again shuts it.
+    if (notifyCenter_ && notifyCenter_->isOpen() && !notes) notifyCenter_->close();
+    if (what == "control") {
+        if (!skiaControl_) return false;
+        if (skiaControl_->isOpen()) skiaControl_->close();
+        else if (ext_ && ext_->barPopout().rfind("control", 0) == 0) ext_->closePopout();  // the bar's own
+        else skiaControlOpen("square", true);
+    } else if (what == "shortcuts") {
+        shortcutsEnsure();
+        if (!shortcutsUi_) return false;
+        if (shortcutsUi_->isOpen()) shortcutsUi_->close();
+        else shortcutsOpen(overflowKey(), true);
+    } else {
+        if (!notifyCenter_ || !notifyFlag_) return false;
+        if (!notifyCenter_->isOpen()) {
+            broadcast("EVENT:SHELL_OPEN close panels");
+            skiaBar_->closeMenu();
+            barCardsClose();
+            if (skiaControl_) skiaControl_->close();
+        }
+        popoutKeyed_ = true;
+        notifyCommand("toggle");
+        popoutKeyed_ = false;
+    }
+    skiaBarSync();
+    return true;
+}
+
+void Interface::shortcutsOpen(const std::string &key, bool byKey) {
     if (!shortcutsUi_ || !skiaBar_ || shortcutsUi_->isOpen()) return;
     broadcast("EVENT:SHELL_OPEN close panels");
     skiaBar_->closeMenu();
     barCardsClose();
     if (skiaControl_) skiaControl_->close();
-    shortcutsUi_->open(from(skiaBar_, key));
+    shortcutsUi_->open(from(skiaBar_, key), byKey);
     skiaBarSync();
 }
 
@@ -208,6 +245,16 @@ std::string Interface::barRightMsg() const {
     notifyBell(unread, dnd);
     o += std::string("\nbell") + (unread ? " unread" : "") + (dnd ? " dnd" : "") + (notifyCenter_ && notifyCenter_->isOpen() ? " open " + at(notifyCenter_->box()) : "");
     o += shotMenuOpen() ? "\nshotmenu open" : "\nshotmenu shut";
+    o += osk_.menuOpen() ? "\noskmenu " + at(osk_.menuBox()) : "\noskmenu shut";
+    o += rotationMenu_ && rotationMenu_->isOpen() ? "\nrotationmenu " + at(rotationMenu_->box()) : "\nrotationmenu shut";
+    // The control the keyboard is on in one of these.
+    std::string held = "none";
+    const auto in = [&](auto *p) {
+        if (!p || !p->isOpen()) return;
+        if (const auto n = p->keys().held()) held = controlWords(n->is);
+    };
+    in(skiaControl_), in(shortcutsUi_), in(notifyCenter_);
+    o += "\nheld " + held;
     o += "\nicons";
     for (const std::string &k : statusShown_) o += " " + k;
     return o;

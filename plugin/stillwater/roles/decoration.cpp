@@ -16,7 +16,8 @@
 // two together, with one glass and shadow, and the bar is more of its content: it
 // rides the window (node_attach), cut by the same box (decorationRide); on landing
 // it goes back to its workspace where it is (decorationLand).
-// Not yet: edge resizing, moving a floating window by its bar.
+// A window that floats has a grip round it, with a bar of ours or not (roles/floating.cpp).
+// Not yet: resizing a dialog, moving one by its bar.
 
 #include "interface.hpp"
 #include "shell_ui/base/window_frame_metrics.hpp"
@@ -93,6 +94,8 @@ void Interface::decorationDestroy(const Decoration &d) {
 void Interface::decorationsUnload() {
     for (auto &[id, d] : decorations_)
         if (d.slab) host.nodeDestroy(d.slab);
+    for (const auto &[id, n] : grips_) host.nodeDestroy(n);
+    grips_.clear();
     decorations_.clear();
 #ifdef MYSHELL_HAVE_SKIA
     delete frames_;  // destroys its nodes
@@ -189,6 +192,7 @@ void Interface::decorationLand(const Window &w) {
 
 // Gone for now (a card or the tray takes over from the window).
 void Interface::decorationDrop(uint64_t id) {
+    gripDrop(id);
     auto it = decorations_.find(id);
     if (it == decorations_.end()) return;
     decorationDestroy(it->second);
@@ -216,6 +220,7 @@ void Interface::decorationMaximized(const Window &w) {
 }
 
 void Interface::applyDecoration(const Window &w, uint32_t curve) {
+    gripSync(w, curve);
     if (w.ssd()) decorationMaximized(w);
     auto it = decorations_.find(w.id);
     // In motion the bar rides the window (decorationRide), which has the look of both.
@@ -241,11 +246,17 @@ void Interface::applyDecoration(const Window &w, uint32_t curve) {
     if (curve == MS_CURVE_DEFAULT && split_.dragging && w.workspace == split_.ws) curve = MS_CURVE_INSTANT;
     const bool square = w.maximized();  // the screen's edge: no corners, ring or shadow
     const float r = square ? 0.f : windowRadius();
-    const float z = (look_.heightsSet ? heights_.window : 1.f) + (w.floating() ? 0.1f : 0.f);
+    const float z = windowZ(w);
     // The shadow is the slab's, cast by the two as one.
     host.item(w.surface, Item().shadow(false).radius(host.canItemFrame() ? r : 0.f));
     host.itemFrame(w.surface, kBarPx, 0.f, 0.f, r, r);
-    const ms_rect outer = decorationOuter(w.rect), top{outer.x, outer.y, outer.w, kBarPx};
+    // In the hand it goes with the pointer as its window does (freeApply).
+    const bool held = freeGrab_.win == w.id;
+    if (held) curve = MS_CURVE_INSTANT;
+    // On its way to or from a workspace of its own, on the screen (soloFly): with its window.
+    const bool flies = soloFlights_.count(w.id) > 0;
+    if (flies && curve != MS_CURVE_INSTANT) curve = MS_CURVE_WORKSPACE;
+    const ms_rect outer = held ? (freeFollows(w.id) ? freeGrab_.from : freeRects_[w.id]) : decorationOuter(flies ? windowBox(w) : w.rect), top{outer.x, outer.y, outer.w, kBarPx};
     decorationDraw(w, bar, top.w);
     // Opening: from where the window's own open starts (85 % about its
     // centre, clear) on the same curve, so the two move as one. Until that
@@ -261,6 +272,8 @@ void Interface::applyDecoration(const Window &w, uint32_t curve) {
         curve = MS_CURVE_WINDOW_RESIZE;
     }
     const bool glass = look_.blurWindows;
+    if (freeFollows(w.id))
+        for (const ms_handle n : {slab, bar}) host.nodeFollow(n, freeGrab_.press.first, freeGrab_.press.second);
     host.nodeSet(slab, Node().rect(outer.x, outer.y, outer.w, outer.h).opacity(1.f).space(winSpace(w)).curve(curve).radius(r).z(z - 0.002f)
                            .color(0.f, 0.f, 0.f, 0.f).material(MS_MATERIAL_NONE).rim(false).shadow(!square).catchPointer(false));
     host.nodeSet(bar, Node().rect(top.x, top.y, top.w, top.h).opacity(1.f).space(winSpace(w)).curve(curve).radius(r).z(z - 0.001f)
@@ -305,7 +318,32 @@ const Window *Interface::decorationAt(float &x, float &y) const {
     return nullptr;
 }
 
+// The grip the pointer is on: its window's edges there, both near a corner. 0: on none.
+uint32_t Interface::gripEdges(uint64_t *id) const {
+    const ms_handle node = grips_.empty() ? 0 : host.pointerNode();
+    if (!node || drag_.phase != Drag::Idle || cameraZoom_ < 0.999f) return 0;
+    for (auto &[win, grip] : grips_) {
+        const auto w = world.windows.find(win);
+        if (grip != node || w == world.windows.end()) continue;
+        if (id) *id = win;
+        const ms_rect o = frameRect(w->second);
+        const double near = 14;
+        const bool left = pointerX_ < o.x, right = pointerX_ >= o.x + o.w, top = pointerY_ < o.y, bottom = pointerY_ >= o.y + o.h;
+        uint32_t e = (top ? 1u : 0u) | (bottom ? 2u : 0u) | (left ? 4u : 0u) | (right ? 8u : 0u);
+        if (left || right) e |= pointerY_ < o.y + near ? 1u : pointerY_ >= o.y + o.h - near ? 2u : 0u;
+        if (top || bottom) e |= pointerX_ < o.x + near ? 4u : pointerX_ >= o.x + o.w - near ? 8u : 0u;
+        return e;
+    }
+    return 0;
+}
+
 void Interface::decorationPointer() {
+    if (!grips_.empty() || !gripCursor_.empty()) {
+        static const char *const names[] = {"", "n-resize", "s-resize", "", "w-resize", "nw-resize", "sw-resize", "", "e-resize", "ne-resize", "se-resize"};
+        const uint32_t e = freeGrab_.win ? freeGrab_.edges : gripEdges();
+        const std::string name = e < std::size(names) ? names[e] : "";
+        if (name != gripCursor_) host.cursorNamed(gripCursor_ = name);
+    }
 #ifdef MYSHELL_HAVE_SKIA
     if (!frames_) return;
     float x = 0, y = 0;
@@ -316,6 +354,14 @@ void Interface::decorationPointer() {
 
 // A press on a bar, and its release.
 bool Interface::decorationButton(uint32_t button, bool pressed) {
+    if (button == kBtnLeft && pressed && drag_.phase == Drag::Idle) {
+        decorationPointer();
+        if (uint64_t id = 0; const uint32_t edges = gripEdges(&id)) {
+            if (freeGrab(id, edges)) host.pointerGrabBegin();
+            host.activate(id);
+            return true;
+        }
+    }
 #ifdef MYSHELL_HAVE_SKIA
     if (button != kBtnLeft || !frames_) return false;
     if (!pressed) {

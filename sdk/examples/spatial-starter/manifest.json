@@ -1,0 +1,13 @@
+{
+  "id": "org.example.spatial-starter",
+  "name": "Sound engine starter",
+  "version": "1.0.0",
+  "sdk": "1",
+  "author": "Stillwater",
+  "description": "The smallest engine that does something for each way a window can be: sides, height, out of sight, minimized.",
+  "parts": { "spatial": "spatial.wasm" },
+  "settings": [
+    { "key": "tilt", "title": "Brighter up, duller down", "type": "integer", "default": 60, "min": 0, "max": 100, "unit": "%" },
+    { "key": "minimized", "title": "Quieter while minimized", "type": "integer", "default": 6, "min": 0, "max": 20, "unit": "dB" }
+  ]
+}

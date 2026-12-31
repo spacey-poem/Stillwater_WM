@@ -516,7 +516,7 @@ impl State {
                 wm.relayout();
                 tl.send_configure();
             } else if has_buffer && !mapped {
-                wm.map_window(id);
+                wm.map_window(id, false);
             } else if !has_buffer && mapped {
                 if let Some(w) = wm.get_mut(id) {
                     w.mapped = false;

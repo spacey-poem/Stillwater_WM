@@ -120,6 +120,13 @@ small and explain it in C/C++ terms.
   long press). A plugin's bar gets the full status list as before (`builtinBar()` tells). The animated glyphs (`libs/ui/ui/kit/state_glyph.*`, `lottie_state_glyphs.cpp`) come from
   the user's Lottie files through `scripts/import-glyphs.py`: change them there, never by hand; Wi-Fi rests only at full, half and lowest. The buttons' glyphs (settings, lock, power, switch user) play once when the pointer comes onto the region whose id is the glyph's `key`;
   the display's is a sun or moon by the theme (orange: warm light); Bluetooth's waves run while it scans, the eye while it is visible. Tests: `bar_right_test`, `state_glyph_test`, `scripts/probe/bar_control.sh`.
+- Over a covering window the bar comes out with the popout, as one piece, and goes only once that has gone back in. The built-in bars slide by the interface's own frames (`BarSlide`, bar/bar_slide.hpp; `slideFrame()` in
+  `Interface::onFrame`, before the sheets'): the whole node goes, nothing is painted for it. A `hero::Sheet` that opens out of a bar still on its way is as far off its place as the bar is (`rides_`, `hero::Gate::slid`), so what it declares
+  in its canvas's px stays as it is. A popout beside the islands (the water), the top bar's palette and a plugin's bar (the core moves that) still wait for the bar: `Launch::key`, `BarView::out(key)`
+  (`hero::Gate`, base/hero.hpp; 1.2 s at most). What is open from the bar is `BarModel::hanging`. A popout's Launch comes from `BarView::launch(key)`, never made by hand; a new popout goes into `hanging` (topbar_glue.cpp).
+  A popout is painted until its canvas has gone: what it shows is not to be emptied when `isOpen()` turns false (`controlFill`). A finger draws a hidden bar out of its edge: `BarView::touchEdge/touchDrag`, told to the core by
+  `barTouchSync` (ABI `touch_edges`, gesture `MS_GESTURE_EDGE`; `Hand::from_edge` in touch.rs: over any app, 6 px inward); it then stays until something else is touched (`pinned_`).
+  Tests: `scripts/probe/maximized_motion.sh`, `ONLY=edge scripts/probe/touch.sh`.
 - Tray icons, every bar's (a plugin's too): `ui::drawTrayIcon` (`libs/shell_ui/shell_ui/bar/tray_icon.*`), never `trayIconImage` straight. One that is lost on its ground (mean luminance of
   what is opaque in it, unless a quarter of it stands out) comes on a plate of the theme's primary; the ground goes by the ink used there (`darkBehind`), not by dark or light mode
   (Mac-like's strip is white on the wallpaper in both). Bars are told which slots they are by `bar-layout.tray-icons`. Tests: `tray_icon_test`, `scripts/probe/tray_icons.sh`.
@@ -174,7 +181,7 @@ small and explain it in C/C++ terms.
   Stores/launchers are no games (`isGameStore`, a `Game;PackageManager;` entry); an environment marker counts only for an
   app whose desktop entry, if any, is a Game (a browser opened from a game inherits it).
 - The game workspace (`roles/game_workspace.cpp`, input.conf `game_workspace`, Settings > Keyboard > Typing): fixed number
-  11 (`util::kGameWorkspace`), the strip's last, Super+- (Super+` is home, 0). A window `gamePlaceReason` calls a game (the
+  11 (`util::kGameWorkspace`), the strip's very last, Super+- (Super+` is home, 0). A window `gamePlaceReason` calls a game (the
   list, Steam/Proton, gamescope, GameMode, a Game entry; not keyboard holds or pointer locks) goes there; the newest wins
   (other processes' windows go out to the strip); nothing else opens there (`reservedAgainst`); no Super+Shift+-; it goes
   as soon as it's empty. Game mode (the focused window such a game): `ms_key_modes.game`, the core sends every key to the
@@ -182,6 +189,12 @@ small and explain it in C/C++ terms.
   Super+1..0/`/- and the hardware controls (`gameModeKey`). Test: `scripts/probe/game_workspace.sh`. Reserved numbered
   workspaces (only their assigned apps open there): `workspace_reserved.json`, GET/SET_WORKSPACE_RESERVED,
   `scripts/probe/reserved_workspaces.sh`.
+- The strip's order: home | dynamic | numbered | maximized and full screen, a workspace each, newest last (`soloShown_`) | the game workspace | the agent's (12, `roles/agent_workspace.cpp`: only while it works, Super+=; its window can't leave, nothing else gets in: ask `agentBars`; test `ONLY=room scripts/probe/web_agent.sh`). `roles/solo_workspaces.cpp` (its head comment has the rules):
+  a tiled window that is maximized or full screen moves there with the view (`soloMoveIn`), back it goes into its very tile if the others there haven't moved, else placed as a new one, else (another window
+  was added, no room) onto a workspace of its own beside it (`soloBack`). Not: floating windows, PiP, extra monitors, a game on its workspace. A new dynamic workspace is `insertWorkspace` (or `insertFor(w)`, which asks if it
+  covers), never an index past `firstFixed()`; numbers are `fixedOf`/`fixedIndex`. A workspace in view that loses its last window hands the view to the window used last (`focusOrder_`, Alt+Tab's; the first of them on the strip), else to what is beside it (`cleanupWorkspaces`); an empty numbered one stays. On its way there and back (`soloFly`) the window is on the screen itself (MS_SPACE_SCREEN), over the other windows, on the camera's curve: in a workspace's own space it is cut off with that workspace, and lies under its neighbours.
+  Where a window starts from is never worked out here: what changes its workspace or space, or is counted anew as workspaces come and go, stays where it is *seen* and goes on from there (the core's one rule: `Wm::keep_spot`, `back_to_spots`); what is out of sight is there at once
+  (`arrive_unseen`). Say only where it is to be; a start box made from `cameraPos_` is a frame or a workspace behind, and that window comes flying in from off the screen. Tests: `scripts/probe/window_flights.sh` (where every window is in every frame: `MYSHELL_CORE_HEADLESS_TRACE=FILE`), `scripts/probe/solo_workspaces.sh`, `ONLY="flight sflight" scripts/probe/maximized_motion.sh`.
 - Fingerprint: fprintd straight over the system bus, `libs/util/util/fprint.*` (a worker thread; compiled into
   the lock and Settings, not sw_util). Enrollment: Settings > Lock screen > Fingerprint (`pages/lock.cpp`). Unlock:
   the lock verifies itself (own account only, not the greeter or a switch; 5 misses, then the password; signals
@@ -194,21 +207,22 @@ small and explain it in C/C++ terms.
   The login screen: `stillwater-system-setup signin-password on|off` (off as shipped) makes GDM take the password only, as
   that's what opens the keyring and app storage. Test: `system/userswitch/tests/pam.sh` (podman). Tests: `polkit_agent_test`, `settings-fingerprint-pam-test`,
   `scripts/probe/polkit_ui.sh`.
-- The lock screen (`tools/lock`): the horizon look (`art.*`: the sun never moves, a key flashes a random place on the edge,
-  a wrong password turns it red), icons in `glyphs.*`. `--daemonize` forks first thing in main: Pango has a font thread,
+- The lock screen (`tools/lock`, C++): the surfaces, keys, password, checks, power, media and the people page's rules (tools/lock/view.md); what it looks like is drawn by
+  `stillwater-lock-view` (next entry). `--daemonize` forks first thing in main: Pango has a font thread,
   so a fork after drawing hangs. The clock wakes on `TFD_TIMER_CANCEL_ON_SET` (resume, time set). Its power button and key
   (Sleep, Turn off the screen, Restart and Shut down asked twice), the one media card (what plays, or what was paused from
   the lock) and the screens go through `plugin/stillwater/ipc/lock_controls.cpp` (GET_LOCK_MEDIA, LOCK_MEDIA, POWER,
   SCREEN_OFF/ON; for a `HELLO lock` connection of the compositor's account only). "Lock and stay awake" (the palette's
   Session group, `LOCK_AWAKE`, the `lock_awake` shortcut action; `--awake`): `suspend-hold-lock` while locked, screens off
   30 s after the last input. Super+L locks (`onKey`, a shortcuts.conf binding wins), as does the power menu's top left corner
-  button (`session_end.cpp`, action `lock`). Test: `scripts/probe/lock_screen.sh` (`DARK=1`, `THEME=`, `ONLY_KEYS=1`).
-- Lock screens from plugins (docs/plugins.md "Lock screens"): a package's `lock` part draws everything in its own process, `tools/lock-view`
-  (`stillwater-lock-view`, beside the lock; protocol.md), started by `tools/lock/view.*`. The lock keeps the password, checks and unlocks; Horizon
-  takes over when the view is gone, late, hung or Escape is held. Always confined, no other part, no storage; the typed text goes to it only
-  while the eye shows it, and never to a file or log. The choice: `plugins::lockChoice` (`lock_screen.conf`), Settings > Lock screen > Look.
-  While locked it is told only how many apps are open (`LOCK_APPS` in lock_controls.cpp); names after the password. Backlit clock is
-  `packages/backlit` (preinstalled, off). Headless: a lock from `build/` with `STILLWATER_LOCK_VIEW` and `STILLWATER_LOCK_TEST_PASSWORD`.
+  button (`session_end.cpp`, action `lock`). Test: `scripts/probe/lock_screen.sh` (`DARK=1`, `THEME=`, `ONLY=`).
+- Lock screen themes (docs/lock-themes.md): a JSON file, never code, a path or a picture: `crates/lock-view` (`stillwater-lock-view`, Rust, no `unsafe` of ours, beside the lock) draws it for the
+  lock, the login screen and each signed-out person's card. Horizon and Backlit are only such files (`crates/lock-view/themes`): what one needs becomes a general building
+  block, never an effect by name. It opens nothing: fonts, covers and icons come as descriptors, and it is shut off (`confine.rs`) before the first word. The typed text goes to it
+  only while the eye shows it, and never to a file or log. When it is gone, hung, or Escape is held 3 s, the lock draws a plain screen itself (`draw` in main.cpp) and starts it again.
+  The choice: `locktheme::` (`libs/util/util/lock_theme.*`, `lock_screen.conf` `theme=`), Settings > Lock screen > Look. While locked it is told only how many apps are open
+  (`LOCK_APPS` in lock_controls.cpp); names after the password. A theme as a picture: `stillwater-lock-view --draw THEME.json --to OUT.png`. Headless: a lock from `build/` with
+  `STILLWATER_LOCK_VIEW`, `STILLWATER_LOCK_THEMES` and `STILLWATER_LOCK_TEST_PASSWORD`. Tests: `cargo test -p stillwater-lock-view`, `scripts/probe/lock_screen.sh`.
 - Face (IR camera): Visage's `visaged` (`org.freedesktop.Visage1`, `Verify(s user) -> b`; it checks the caller's uid
   is that user's) through `libs/util/util/face.*` (one Verify per start, sent to the owner's unique name; compiled into
   the lock). The lock: one look when locked, another per key press, 3 misses then the password; an absent daemon is
@@ -295,8 +309,8 @@ small and explain it in C/C++ terms.
   (`data/xdpw.conf`, dmenu) is `tools/cast-picker` → `CAST_PICK` → the plugin's share picker
   (`glue/cast_pick_glue.cpp`, a card above clients' cards; the grant goes to the picker's portal ancestor; it ends
   when the portal's captures stop, unused after 60 s, or Stop sharing on the privacy card). Free tools:
-  capture.conf, added only through an Allow card (Settings > Screen capture, `SET_CAPTURE_APPS`; the file is read once a
-  session, `captureApps_`, so a line another program writes there counts for nothing until the next sign-in). Another account's
+  the sealed setting `capture` (capture.conf without the storage service), added only through an Allow card (Settings > Screen capture, `SET_CAPTURE_APPS`; read once a
+  session, `captureApps_`). Another account's
   process is known by argv[0] only: enough for grant-only, never free. Synthetic input over the core's IPC
   (`msg realkey/testkey/pointer/swipe`) works only off hardware or with `MYSHELL_CORE_TEST_INPUT=1`. No Screenshot
   portal (portals.conf). Hidden windows (ABI `window_capture_hide`, `MS_WIN_CAPTURE_HIDDEN`; the window menu's "Hide from screen
@@ -369,6 +383,16 @@ small and explain it in C/C++ terms.
   zoom bar beside the toolbar; a crop dragged past the stage's edge scrolls on (`dragPast`). The picture is clipped to the stage, the
   crop's frame and dots are not (`drawCrop`). `onAxis` has no modifiers: the editor follows Ctrl and Shift by their keys.
   Test: `scripts/probe/shot_zoom.sh` (`SCALES="1 1.5"`).
+- The web agent (docs/web-agent.md; a prototype): `stillwater-web-agent TASK` (`tools/web-agent`: the loop and its model, the `claude` command with no tools, Haiku, or an OpenAI-compatible server (`openai.cpp`; its key sealed, read by this program alone): Settings > Automation > Agent, `pages/agent.cpp`, `util/agent_model.hpp`; `--manual`: acts as JSON lines from a script) browses in
+  one sandboxed Google Chrome (`browser.cpp`: security-context socket, bwrap, an empty home, managed policy). The interface is the broker (`glue/web_agent_glue.cpp`, rules without the core in `parts/web_agent.*`): a card each time, one session,
+  acts by name (`t12`), `WEB_AGENT_ASK/DO/END` on myshell-wm.sock for the installed program only. It is one conversation of 40 turns, told each time how many are left, text alone until the model asks for the act `picture`; what was read is kept by its place on the page (`tools/web-agent/reading.*`), so `find`, long `scroll`s and `can_scroll` are the program's own acts (`travel` in main.cpp), made of short measured scrolls, in any app. It sees text: `stillwater-capture look` (`crates/capture/src/look.rs`: lines, buttons, fields, what changed, how far it scrolled, icons by their shape, `icon`), with the menus open on the window (ABI `window_read_open`), and a picture with icons and fields numbered (`"see":true`) with "Allow, pictures too" or from the palette. "Read Its Shortcuts…" (palette, `--shortcuts`,
+  `WEB_AGENT_FOUND` -> app-menus): an app's shortcuts from its own menus, only what stood in a row of the window (`tools/web-agent/shortcuts.hpp`).
+  ABI `window_input` (`crates/compositor/src/window_input.rs`: pointer and keys to one window's surfaces, not through the seat's focus or shortcuts; refused while locked, for a hidden window; with `apart` the person is in another window meanwhile, `window_apart.rs`: the seat isn't asked, the window's client alone is told), `ms_now.cursor`. A window hidden from captures is neither seen
+  nor touched. The person's own apps (`--app`; the palette's `agent`/`agnt`, `paletteAgentRows`: Enter there is the yes, only for the process the interface started itself): one window for good
+  (`webAgentOwnWindow`), no sandbox, so `Hands` asks more; `shell_ui/prompts/agent_pill.*` with Stop; while it works a tinted sheet over its window (`webAgentVeil`, attached) keeps the person's clicks and keys out until Stop or the end. Other windows and apps (`glue/web_agent_windows.cpp`: `windows switch launch close`; `AgentApp`: what is a window's, swapped as it goes; `agentLeave`): one at a time, a card each, the one it leaves goes back to its place, the person's view stays; not from the sandbox. "This page" (`--here`): the browser window the person has open, its page alone (`webAgentPageOnly`: ABI `window_page_only` tells the browser it is full screen, the window stays as it is; read only once `webAgentBare()`; its tabs: `webagent::Tabs`): nothing of the browser around the page may ever be read. What it read and did is kept for the person (`libs/util/util/agent_history.hpp`: written by the program, shown by `pages/agent.cpp`, 30 days; nothing of a page that asks for a password). It talks with the person (`glue/web_agent_talk.cpp`, `shell_ui/prompts/agent_card.*`; `WEB_AGENT_SAY` / `EVENT:WEB_AGENT_HEARD`): asks, hands the window over (captcha, sign-in: the sheet is lifted), and a task from the palette waits a minute for a reply (`webAgentRests()`: its window is the person's again; ask it wherever `webAgentLive()` holds something back); by voice with speech.conf `agent`, `agent_listen`. The card has the keyboard only while the agent's window is in front. A new act goes into `parse()`, its guard beside it, the docs' table and brain.cpp's prompt. `msg plugin webagent`. Tests: `web_agent_test`, `web_agent_reading_test`, `tools/web-agent/tests/model.py`, `scripts/probe/settings_agent.sh`, `scripts/probe/web_agent.sh`; for real: `scripts/probe/web_agent_live.sh "TASK"`.
+- Speech (docs/speech.md; a first version): `stillwater-reader` (screen reader over AT-SPI, reading aloud; by Speech Dispatcher, `libs/speech`: never a TTS of ours) and `stillwater-dictate` (microphone -> the person's engine -> text), both `tools/speech`,
+  started and spoken to by `parts/speech_part.*`, `glue/speech_glue.cpp` (Super+Alt+S, actions `read_window`, `dictate`, the pill; dictated text is typed `apart` into the window it was begun in, never an Enter); `~/.config/stillwater/speech.conf`, Settings > Input > Speech
+  (`pages/speech.cpp`). The palette and Alt+Tab are on no bus: their words are `parts/shell_words.*`, said through the reader (`speechShell`); the lock's are `tools/lock/lock_words.*` (`LOCK_SAYS`), a card's `OverlayContent::words()`. Never what is typed, nor how much. `msg plugin speech`. Tests: `ssip_test`, `speech_test`, `shell_words_test`, `lock_words_test`, `scripts/probe/speech.sh`, `settings_speech.sh`.
 - Secure input: while a critical overlay card (`libs/shell_ui/shell_ui/prompts/critical_overlay.*`) has the keyboard, or a modal one is up,
   `CriticalOverlay::secure()` tells the core (`host.secureInput`, ABI `secure_input`; `crates/compositor/src/secure_input.rs`):
   keys go to the plugin only (a shortcuts-inhibiting window too), the pointer to no client on any monitor, keyboards and
@@ -398,6 +422,10 @@ small and explain it in C/C++ terms.
   read of a selection), recorded by `plugin/stillwater/parts/clipboard_part.cpp` (time-boxed, capped
   wl-paste on each `clipboard_owner`; our own copies go through `clipboardCopy(items, source)`),
   shown by the widgets popout's Clipboard tab. Test: `clipboard_history_test`.
+- The command palette's list (`libs/services/services/palette_model.*`, the everyday part: `everyday()`, `emptyBox()`): typed with no prefix it is apps, open windows (a row each; Close and
+  Force Exit in its Tab menu), browser tabs and the front app's menu entries, each only by words that begin as typed; the other groups are one row at the end ("3 more in Session and Settings", action `more:`,
+  `setWide`), and come by themselves when nothing everyday has the words. Prefixes (`stng `), `>` and key combinations are as ever. The empty box: what was used last, the other windows by last use, the front app's menus.
+  A new group isn't an everyday one unless `everydayGroup` names it. Tests: `palette_model_test`, `scripts/probe/palette_check.sh`, `palette_ui.sh`.
 - The focused app's controls and shortcuts in the palette (This App): `libs/services/services/atspi_reader.*` (AT-SPI2, its own
   thread, read only as the palette opens; 48 nodes asked at once, a 1.5 s deadline) with `atspi_rules.*` (D-Bus-free: what is a
   control, which action is the press, how keys read), beside the app's dbusmenu. A press checks the control is still the one
@@ -424,6 +452,42 @@ small and explain it in C/C++ terms.
   focus is back on what opened it. So a new control needs no focus code, only what a screen reader needs: `ui.hit` with a name and role; a toolbar or list its `Ui::Group`; a new dialog its
   Group's key in `kbScope()`; what keeps drawing after it was closed is drawn under `Ui::Quiet`, or it covers what is under it. A settings page with text fields implements
   `FilesPlugin::settingsBlur()`. Tests: `focus_map_test`, `scripts/probe/files_keyboard.sh`.
+- The keyboard in all of Settings: the same map, driven by `libs/ui/ui/kit/key_nav.*` (`KeyNav`, for a window that is controls and nothing else; what it needs of an app are its `Hooks`), wired in
+  `navStart`/`navRules` (tools/settings/access.cpp). From nowhere Tab goes into the page; a typed letter still goes to the search; up and down go on past a list's end and past a slider without changing it;
+  what the terminal floats over is still reached (`Rules::under`). A new page needs nothing; a new dialog its Group's key in `navRules()`, a background that takes a press its id in `skip`.
+  Settings > System > Accessibility (`pages/accessibility.cpp`) only gathers: its switches have the ids of the pages they come from, so one handler, the rest are ways there. Test: `scripts/probe/settings_keyboard.sh`.
+- Touchscreens: `crates/compositor/src/touch.rs` (its head comment has the rules; `Hand` is the state machine, tested without the core). An app that made a wl_touch gets the fingers; for all others, and what the interface
+  draws, they are a mouse: tap click, moved scroll (thrown: glides), held a ring, then lifted a right click or moved a drag, two fingers scroll, pinch or right click; three or four are the trackpad's swipes, over any app (not locked, not in game
+  mode). What a finger drags at once: a kit region that is `kDrag` alone, or says `kGrab` / `kGrabX` (sideways only: a slider on a page). A new slider, handle or title bar needs no more than that flag: our windows tell the core
+  (`protocols/stillwater-touch-v1.xml`, `kit/touch_areas.hpp`, after `ui.end()`), the interface answers `MS_ASK_TOUCH` (`onTouch`, glue/screenshot_glue.cpp). The pointer is far outside (`x < -9000`) once the last finger lifted. `msg touch down|move|up|cancel ID X Y`
+  (test runs). Test: `scripts/probe/touch.sh` (DARK=1, SPLIT=1, ONLY="pointer native ours shell edge lock pen feel"), `cargo test -p stillwater-core touch`.
+- Pens (a stylus on the screen, a drawing tablet): `crates/compositor/src/pen.rs` (its head comment has the rules). An app that knows tablet-v2 gets the pen with pressure and tilt, all others and the interface a mouse; while it is near no finger
+  counts. What its two buttons and its other end do, and how soft it feels: input.conf `pen_button pen_button2 pen_eraser pen_pressure` (`ms_pen_action`), Settings > Mouse & touchpad > Pen; a button can be the eraser where the system reports none.
+  On the display behind the go-between: the next core makes the tools anew (`tables.rs`, `lost_one`). Not there: a drag and drop begun by a pen in an app that knows pens (smithay takes only a mouse's or a finger's), tablet pads' buttons.
+  `msg pen move|down|up|press|release|gone X Y PRESSURE CODE [eraser]` (test runs). Test: `ONLY="pen feel" scripts/probe/touch.sh`.
+- The on-screen keyboard (the shortcut and shortcuts.conf action `keyboard`; `glue/osk_glue.cpp`, `parts/osk_part.*`, drawn by `shell_ui/prompts/on_screen_keyboard.*`, its keys and held modifiers `osk_keys.*`, tested alone): on the monitor's short edge
+  (upright: the bottom, or the top; wide: the right side, or the left, turned) or floating at PiP height (input.conf `osk_float osk_left osk_top osk_box`, Settings > Keyboard > On-screen keyboard; the same as a menu on the shortcut, by a right click or a long press: `oskMenuSync`, `shell_ui/bar/shortcut_menu.*`, the screenshot button's too). Docked it has room of its own (ABI `screen_inset`, `crates/compositor/src/osk.rs`):
+  the core's `wm.output` and the plugin's `world.output` are what is left of the main monitor, so **never take them for the monitor's size**: that is the primary's in `world.outputs`. In the core `Wm::origin()` / `main_area()` say where what is left begins (it isn't 0, 0
+  with the keyboard on the left or at the top). It draws beyond that. Fingers come one by one (ABI `node_fingers`, `onFinger`); what keys say is `onKeymap`; they go in as `MS_REMOTE_OWN_KEY`: the person's own, so into cards too, and the focus stays. `msg plugin osk [open|close|toggle]` (test runs only: it tells
+  which keys are down). Layer surfaces keep the whole monitor. It comes by itself for a text field that is pressed (input.conf `osk_auto`: 0 never, 1 a finger or pen, 2 the mouse too) and goes with it, unless it was asked for: apps' fields are what they tell
+  the input method (`crates/compositor/src/text_field.rs`, ABI `text_field`; X11 apps say nothing: the shortcut), the shell's own are looked at in `oskLook()` (a new card with a field says `typing()`, its region is "field"; other shell fields are named there; a plugin's popout, a bar's own launcher: `popoutTyped()`: the host's fields by themselves, one the plugin draws where `controls.text-input` says it is, which `stillwater-egui` does for every egui field). In a password's field no key looks
+  pressed (`Mood::quiet`) unless `osk_secret`. With the screen reader on a finger looks for a key (said by `Keys::name`) and types it as it lifts; characters of a password aren't said. The lock and the login screen draw their own (`tools/lock/keyboard.*`: a number pad for a PIN; the lock has the
+  fingers itself, a pen's tip is one there; what is typed leaves that process never). Tests: `osk_keys_test`, `scripts/probe/osk.sh` (DARK=1, SPLIT=1, ONLY="dock upright menu type german shell float lock settings auto fields popouts reader lockkeys lockplain").
+- A monitor that is turned: `crates/compositor/src/render/turn.rs`: the picture before turns and fades into the new scene, which is put in place behind it (its springs run to rest unseen). Lock surfaces on every desk are told their new size
+  (`lock_resize` in protocols.rs). Test: `scripts/probe/rotation.sh` (DARK=1, ONLY="desk lock").
+- The screen turning with the machine (`glue/rotation_glue.cpp`; Settings > System > Display > Rotation, `pages/rotation.cpp`; the shortcut `rotation`): the accelerometer is read from the kernel, two axes are enough
+  (`libs/services/services/accelerometer.*`: a thread, only while something wants it; iio-sensor-proxy where the kernel has none or a buffer holds it). As shipped only as a tablet: folded where a switch says so, else where there is a touchscreen
+  (ABI `posture`; input.conf `rotate_auto rotate_lock rotate_up rotate_flip`). The built-in panel only, by `set_monitor_transform` with `passing`: what Settings chose stays saved. By hand, sensor or none: `rotate_hand` (`N:monitor`; ends when it
+  turns by itself or Settings chooses). The shortcut `rotation` is always there: a click holds it, lets go or turns back, else opens its menu (right click, long press: `rotationMenu`; Auto-rotate only with a sensor, a side only while it isn't turning);
+  shortcuts.conf actions `rotation rotation_auto rotate_upright rotate_left_up rotate_upside_down rotate_right_up`. The login screen doesn't turn by itself.
+  `msg fold on|off|gone` (test runs), `msg plugin rotation`. Tests: `accelerometer_test`, `scripts/probe/auto_rotate.sh` (DARK=1, SPLIT=1, ONLY="turn held lock proxy settings hand"; a python with gi: `GI_PYTHON`).
+- Plugin apps (Music, any `stillwater-app` window, its pickers and the installer) by keyboard and on the bus: `tools/app-host/reach.*` (`Reach`: `KeyNav` + `AccessWindow`); what an app draws itself it tells with
+  `controls.region`, `begin-group`, `name-control` (sdk/wit/ui.wit; ops in libs/plugins/plugins/draw.cpp): Music's are in packages/music/app/src/ui.rs, and a new row, tile or menu there needs its own. A press goes to the app's own hit test.
+  A list that draws only what shows is scrolled on by the arrows, Home and End. `Ui::area` says where a window's part is when somebody else draws in it. Test: `scripts/probe/plugin_a11y.sh` (DARK=1, ONLY="read keys menu install").
+- The keyboard in the bar's popouts (Control Super+A, notifications Super+N, shortcuts Super+X: `popoutByKey` in glue/control_glue.cpp, shortcuts.conf actions `control notifications shortcuts`): the same `KeyNav`, through
+  `libs/shell_ui/shell_ui/base/popout_keys.*` (`PopoutKeys`; its header says what a popout calls). Opened by a key the first control has the ring; opened by the pointer what is typed is the window's until Tab. Such a popout is in `kEvery`
+  of `keyHas()` (policy/key_rules.cpp). A `Ui::Group` is one stop: open it once round its controls, never one each. `Hooks::way`: arrows of its own (the notifications: card to card). The reader says the control held (`PopoutWords`, parts/shell_words.*).
+  Not yet: the calendar, media and widgets popouts, the bar. Test: `scripts/probe/popout_keys.sh`.
 - The focused app's menu as we make it (one tree for any app; the base for automation): `libs/services/services/app_menu.*` (D-Bus-free builder:
   `build(sources)`, `how(id)` says how an entry is run, `own()` is the app's own menus only, ids stay with their control), glue
   `plugin/stillwater/glue/app_menu_glue.cpp` (`appMenuRun/Open/Close`), shown by the menu pill (`shell_ui/bar/menu_pill.*`, `[TopBar] appMenuCorner`) and listed by
@@ -447,8 +511,21 @@ small and explain it in C/C++ terms.
   `msg plugin containers [toggle|in|out <id|focused>]`. Test: `scripts/probe/float_containers.sh`.
   Small X11 windows that open asking for always-on-top go in by themselves (`onTopCheck`, input.conf `float_on_top`; satellite
   drops the request, so `X11Clients::asksOf` reads it from Xwayland): not over a quarter of the screen, full screen, a dialog,
-  a game, or an app the person took out (`on-top-out.conf`, until they put one in). They open top left: pop-ups lie from the
-  window's corner. Test: `scripts/probe/float_on_top.sh` (`SCALE=1.5`).
+  a game, or an app the person took out (`on-top-out.conf`, until they put one in). They open where they
+  asked, else top left. Test: `scripts/probe/float_on_top.sh` (`SCALE=1.5`).
+- X11 windows' places (`roles/x11_places.cpp`, its head comment has the rules; `X11Clients` in `glue/x11_clients.*`): satellite has every window at its output's corner, so the interface sets each one's true place in the X server itself
+  (`put`), again after each of satellite's configures; what such a window opens comes with places on the screen and the core draws it there (ABI `window_popups_at`; its app is told of no focus change). Where and how large an app asked for a window is where it opens if it
+  floats (`xAskOf`; dialogs and windows of one size: ABI `window_float_at`). In full UI mode X11 apps open on a floating workspace (`xFloats`, `xWorkspace`; input.conf `x11_floating`, on; Settings > Desktop > Window arrangement), not games, nor where a rule sends them.
+  A new way to put a window somewhere needs nothing if `Window::rect` tells it, else a line in `xSpot`. Not there: an app moving a window already shown. `msg plugin x11`. Test: `scripts/probe/x11_places.sh` (needs xwayland-satellite).
+- Full UI mode (experimental, off as shipped: input.conf `floating_windows`, Settings > Desktop > Window arrangement): `plugin/stillwater/roles/floating.cpp` (its head comment has the rules). Every workspace starts tiled (floating with input.conf `floating_start`, the switch below it) and can
+  become one whose windows float, the active one on top: `TileTree::floats`, asked by `floatsOn(ws)`, never `freeMode()`; numbered ones are remembered (input.conf `floating_numbers`; `t5`: left tiled), maximized, full-screen and game ones and
+  extra monitors have no choice. `layoutSet(ws, floats, first)` turns one into the other (what doesn't fit tiled goes onto new workspaces beside it). The bar's button before the home icon does it for the workspace in view (`BarModel::arrange`, key `arrange`, `layoutToggle`; plugins' laid-out bars get it as an app slot like home's). By hand (`roles/tile_drag.cpp`): a window held on the bar's empty part
+  (`barEmptyAt`, `Drag::Convert`) does that to its workspace; held at an end of the strip the next workspace comes, a new tiled one if need be (`dragStep`), held on the strip zooms out; over floating windows the card unfolds
+  (`carryAim`, `CarryIcon::setZoom`). A floating window's edges are a grip of the shell's (`gripSync`), whatever the app does. To the core they are tiled windows still and
+  `tiles_` says who is on which workspace: only the rectangles are the plugin's (`freeRects_`, frame and all, by `tileRects`; kept while tiled) and nothing is ever full (`mainSpace(true)`). `stackSync` shares the height up to the window level out
+  evenly by who was used last (`stackZ_`, `restZ`/`windowZ`); the core goes by those heights alone (`crates/compositor/src/render/stack.rs`): MS_MATERIAL_STACK glass shows the windows below from a blurred picture kept per window
+  (blurred again only where something below changed; moving the top window blurs nothing), shadows are nine-patches with one height a channel, made once and stretched (moving and resizing make none), and over four windows each has
+  a dark line round it. A window with a height of its own that isn't one of `Stacks::of`'s isn't in it. `msg plugin floating [set <workspace> on|off]` (`set`: tests only). Tests: `scripts/probe/floating.sh`, what it costs: `scripts/probe/floating_cost.sh`.
 - The scratchpad is a plugin package (`packages/scratchpad`, `dev.stillwater.scratchpad`: app.wasm in
   `stillwater-app` on the PiP layer, shell.wasm for its palette group), enabled by default as a preinstalled
   package; the built-in one is gone. Preinstalled packages (`$PREFIX/share/stillwater/preinstalled`, the scratchpad
@@ -457,7 +534,7 @@ small and explain it in C/C++ terms.
   install.sh signs them with `.secrets/signing.key` (or `STILLWATER_SIGNING_KEY`). Build `packages/scratchpad/build.sh`, test
   `scripts/probe/plugin_scratchpad.sh`. Plugin palette groups, app `layer`/`place`, IME in apps:
   docs/plugins.md ("Command palette", "Apps").
-- The music player is a plugin package (`packages/music`, `dev.stillwater.music`, off by default): the
+- The music player is a preinstalled plugin package (`packages/music`, `dev.stillwater.music`, enabled by default): the
   `media` interface (`sdk/wit/media.wit`) is played by `stillwater-app` (`tools/app-host/media.cpp`:
   libmpv, libavformat tags, covers; `mpris.cpp`: MPRIS + TrackList, its name held only while the queue
   has something). docs/plugins.md "Playback".
@@ -679,10 +756,15 @@ small and explain it in C/C++ terms.
   are LUKS2 files opened by root's `stillwater-storaged` (system/storage), unlocked at sign-in by
   `pam_stillwater_storage.so`, and handed over as descriptors (no path reaches them). Files opens one only
   to show its app's stack (never a place in the sidebar), and a udev rule keeps the images out of udisks (Nautilus). The installer is `stillwater-app --install IMAGE` (tools/app-host/installer.cpp).
+  Sealed settings (docs/storage.md "Sealed settings"; `system/storage/settings.hpp`: the table of who may what; `libs/plugins/plugins/sealed_settings.*`): the agent's model, keys and history, the capture list. A setting another program would
+  gain something by goes there, never into a plain file; locked is an error to say, never a reason for a default. Settings and the web agent are mode 711 for it: the interface learns who they are from the daemon (`exeOfPid`).
   Who may open one: only a process with a pass from the setgid `stillwater-storage-pass` (`storage_pass.cpp`), which
   stillwater-app and Files exec at start (`storage::becomeTrusted`, first in main); both are installed mode 711 (not
   readable, so not traceable): keep both. The interface's process has a pass too, for saved values' keys only,
   and only while it runs root's installed interface layer (`prove()` in plugin/split/process.cpp; also 711); with `interface=core` widgets can't save. Tests: `system/storage/tests/identity.sh`, `tests/setup.sh` (podman).
+- Compiled plugins (docs/plugins.md "Compiled plugins"): never compile WASM in a long-lived process where the compile service's folder can be read
+  (`swr_set_compiled_dir`; what it is asked for: `precompileEnabled` in tools/app-host/compiled.cpp): the compiler leaves hundreds of MB behind. Bars not in use
+  sleep (`Host::Impl::sleeps`/`wake`, ext_host.cpp). Test: `scripts/probe/plugin_sleep.sh`.
 - A package's icon and square picture (manifest `icon`, `preview`: shapes in the theme's colours and roundness; docs/plugins.md "Icon and preview"):
   `libs/plugins/plugins/preview.*` (`sw::plugin_preview`), used wherever packages are listed. Test: `scripts/probe/plugin_preview.sh`.
 - Package signatures (docs/plugins.md "Signed packages"): `libs/plugins/plugins/signature.*` (Ed25519, member `SIGNATURE`),
@@ -698,6 +780,11 @@ small and explain it in C/C++ terms.
   the glass on, however far it had turned from one blur to the other (`Fx::glass_mix`, `Share` in render/mod.rs: as dense all the way). Never ask the core anything (`nodeTexture` of a new
   snapshot) between hiding one and showing the next: a question ends the batch, and the core may draw half a change (the bright flash). A canvas whose outline moves says it in its paint
   (`CarryIcon::outline`), not when it asks for one: a paint may wait a frame. Test: `scripts/probe/drag_glass.sh` (every frame recorded: `MYSHELL_CORE_HEADLESS_RECORD=DIR`, while `DIR/on` exists).
+- A window's titlebar, every window of ours: `libs/ui/ui/kit/window_chrome.*` (round window buttons, tools in capsules, `barSlots`: what is left between them, `barGround`). Two styles: *split* (Files, Settings, a frame
+  with `"split": true`, as Music: the side pane goes up to the window's top in the shelf's material, the bar over the content alone; folded to a rail the bar runs over it) and *shelf* (the bar over all: other frames, the shell's own titlebars).
+  Where the buttons are is `Theme::windowButtons` (`util/window_buttons.*`; `[WindowButtons] layout` in TelemetryService.conf, GNOME's syntax; Settings > Windows > Window buttons), followed live: never assume the right end, ask
+  `windowButtonsEnd()`. settingsd (`svc/window_buttons.cpp`) keeps GNOME's `button-layout` and KDE's kwinrc the same, whoever changes one; GNOME's shipped `appmenu:close` isn't taken over. Tests: `window_buttons_test`,
+  `tools/settingsd/tests/window_buttons.py`, `scripts/probe/window_buttons.sh`.
 - Titlebars of ours (`roles/decoration.cpp`; a window that asks xdg-decoration for the server's side): 52 px over the window (`shell_ui/base/window_frame.*`, drawn with the kit as Files' and Settings' are),
   and nothing else of it ours: the bar alone has glass, in the theme's `windowBar` at `surfaceOpacity.bar` (`Theme::titlebarOpacity`), a clear slab under both casts the one shadow, the window is square under the bar
   (ABI `item_frame`: the px over it that are its bar, a radius per corner). Maximized the bar stays, square (a floating one is placed by `decorationMaximized`); in full screen it goes. In flight the bar rides the
@@ -727,11 +814,16 @@ small and explain it in C/C++ terms.
   a JSON line each (`--data DIR`: elsewhere, for runs that aren't the person's). `--check` measures the engine,
   `--volume 0` for runs nobody is to hear, `--file SONG`, `--sofa EARS.sofa` (more than one: E goes round). `cmake -S tools/audio-lab -B build/audio-lab && cmake --build build/audio-lab`.
 - Sound follows its window (docs/spatial-audio-plan.md; as shipped on for speakers, off for headphones, a switch each: Settings > Sound, `soundWindows` in pages/sound.cpp; the media card's toggle, `PopoutPlayer::follow`; `msg plugin spatial [[speakers|headphones] on|off]`; all through GET_SPATIAL / SET_SPATIAL / SPATIAL_APP in
-  `glue/spatial_glue.cpp`, which alone writes `[Spatial]` speakers, headphones, strength, away, room, leftOut in TelemetryService.conf): `stillwater-spatial` (`tools/spatial`, libpipewire,
-  beside the core, started by the shell when there is something to place) makes a sink a stream and pans it (`pan.hpp`: a window filling the screen is left as it is, to the bit), or on headphones puts it through measured ears (`libs/spatial/spatial/phones.*`: short overlapping spectra, 11 ms late, under 1 % of a core a window; `ears.*` reads libmysofa's file, for the audio lab too); it lets go when the socket closes. The shell only says where: whose
-  window a stream is (a browser's web apps: by its MPRIS player's title as each starts, `matchAll`; `playerWindow` is the same rule for the media card and the bar), and its place (as the camera shows it, so narrower in the overview), are `parts/sound_places.*` (rules, no core), the program and what it was told `parts/spatial_part.*`, windows' rectangles `glue/spatial_glue.cpp`. Taking a stream over or letting go is ~40 ms of silence: a
-  minimized window's sound goes back to the app's own by `SPATIAL_PLAIN`, never by `SPATIAL_FREE`; so does that of an app that plays on with its window closed (Music: "Plays in the background").
-  A stream's pid is its own claim, else its connection's (`onClient` in audio_pulse.cpp): mpv's PipeWire output, so Files, Music and the video player, names none. A window on the screen itself that moves without a window event says `spatial_.viewMoved()` (pip.cpp). Headless sessions have it only with `STILLWATER_SPATIAL` set, on a PipeWire of the test's own. Our sinks and streams (`stillwater.spatial`) are left out in `audio_pulse.cpp`. Tests: `sound_places_test`, `spatial_phones_test` (measures the headphones' way), `scripts/probe/spatial.sh`, `spatial_apps.sh` (the video player, Files, Music), `spatial_web.sh` (a real Chrome, the overview), `settings_spatial.sh` (all `SPLIT=1`),
+  `glue/spatial_glue.cpp`, which alone writes `[Spatial]` speakers, headphones, engine, leftOut in TelemetryService.conf): `stillwater-spatial` (`tools/spatial`, libpipewire,
+  beside the core, started by the shell when there is something to place) makes a sink a stream and gives it to the sound engine; it lets go when the socket closes.
+  **The engine is a package** (`parts.spatial`, docs/plugins.md "Spatial sound engines"): ours is `packages/spatial` (panning, height by EQ, a minimized window's muffle, measured ears and a room on headphones; its sliders are its own page under Settings' list of engines), run by `tools/spatial/engine.*`; `pan.hpp` is only what is left without one.
+  How something sounds, and a setting for it, goes in the package, never in the program or Settings. A window filling the screen, and a minimized one with that slider at 0, is left as it is, to the bit. It hears everything, so it gets no exit of any kind. The shell only says where: whose
+  window a stream is (a browser's web apps: by its MPRIS player's title as each starts, `matchAll`; `playerWindow` is the same rule for the media card and the bar), and its place (as the camera shows it, so narrower in the overview), are `parts/sound_places.*` (rules, no core), the program and what it was told `parts/spatial_part.*`, windows' rectangles `glue/spatial_glue.cpp`. Taking a stream over or letting go is ~40 ms of silence.
+  Root starts a person's WirePlumber anew each time they come on screen, and where streams are sent goes with it: the program says it again to the next one (`metadataGone`, tools/spatial/main.cpp).
+  Where the window is while it moves the core tells the program itself, a page of memory written with each frame (`host.placeShare`, `crates/compositor/src/plugin/places.rs`, `libs/spatial/spatial/where.hpp`; carried: the card, `spatialLive`): never a message a frame. A browser's
+  picture-in-picture window has what plays (`browserPip`, `pictures` in sound_places.cpp). Test: `scripts/probe/spatial_live.sh` (its delay and its cost too).
+  A minimized window's sound is the engine's to muffle (`SPATIAL_MINIMIZED`: people minimize to hear an app as it is, so the slider's 0 stays), never `SPATIAL_FREE`; an app that plays on with its window closed is plain, `SPATIAL_PLAIN` (Music: "Plays in the background").
+  A stream's pid is its own claim, else its connection's (`onClient` in audio_pulse.cpp): mpv's PipeWire output, so Files, Music and the video player, names none. A window on the screen itself that moves without a window event says `spatial_.viewMoved()` (pip.cpp). Headless sessions have it only with `STILLWATER_SPATIAL` set, on a PipeWire of the test's own. Our sinks and streams (`stillwater.spatial`) are left out in `audio_pulse.cpp`. Tests: `sound_places_test`, `stillwater-spatial --check build/plugin-pkg/dev.stillwater.spatial` (measures an engine; `--render` for listening), `scripts/probe/spatial.sh`, `spatial_apps.sh` (the video player, Files, Music), `spatial_web.sh` (a real Chrome, the overview), `settings_spatial.sh` (all `SPLIT=1`),
   `scripts/probe/spatial_program.sh`, all on a PipeWire of their own (`pipewire_rig.sh`), never this machine's.
 - The core as the display manager (docs/split-plan.md sections 15, 16; installed, off: `stillwater-system-setup display try|on|off`, `system/display`: `on` is GDM's or SDDM's
   autologin into it; Settings > Login screen, `tools/settings/pages/signin.cpp`, explains and types the command into its terminal): the core in an account
@@ -743,8 +835,8 @@ small and explain it in C/C++ terms.
   `PluginHost` is a desk's or the screen's: decide which. What tells of the screen (clipboard, window titles) asks `users::sees_screen`. Each person has an input method slot of their own (`on_input_method`, `input_methods_trade` in protocols.rs): who is away hears no typing, gets no keyboard grab and makes no keys (`ONLY=typing scripts/probe/display.sh`). An interface hears `onDeskShown` (`policy/coming_going.cpp`): what is the machine's (lights, idle, suspend) isn't for who is away; password requests wait while away or locked (`awaySync`), its lock lets go of the reader (`EVENT:ON_SCREEN`), and nothing done in the background may ask polkit; its scripts see
   `STILLWATER_PERSON` and `/run/myshell/on-screen`, and lights go through `msg backlight` (the core has the seat). Sound, cameras and i2c go to who is on screen, by root:
   `system/userswitch/devices.*` (`ONSCREEN`). "Switch user": the lock's button, `SWITCH_USER`, request `switch_user`. `msg plugin show NAME|login` (as the core's account). The login screen looks like the lock screen of whoever is picked: their interface
-  hands over theme, clock and lock screen choice (`glue/login_look_glue.cpp`, `util/login_look.*`; a setting the lock is to know before sign-in must be added there), kept in
-  `/var/lib/stillwater-display/people/<uid>`; a plugin's view is shut off by the kernel there (`tools/lock-view/confine.*`). It opens as the people page (`drawPage`, `--people`): a card each; who is signed in is
+  hands over theme, clock and lock screen theme (`glue/login_look_glue.cpp`, `util/login_look.*`; a setting the lock is to know before sign-in must be added there), kept in
+  `/var/lib/stillwater-display/people/<uid>`; no code of theirs runs there. It opens as the people page (`draw_page` in crates/lock-view, `--people`): a card each, who isn't in as their lock screen; who is signed in is
   shown live on it by the core (`desk_pictures.rs`, ABI `node_desk`, relay only: `PICTURES`, `open`, `close` in relay.cpp), grows into the screen when chosen and shrinks back; no pixel of it reaches the login screen's process. Tests: `scripts/probe/display.sh`, `scripts/probe/person_lights.sh`, `system/userswitch/tests/daemon.sh`, `system/display/tests/setup.sh`.
 - A core that goes, on the display (docs/split-plan.md section 18): `stillwater-person` stays with everything it started, asks root for a new socket (`AGAIN`: only the process it
   started, only once its core has ended; 30 s, two in ten minutes) and is handed to the next core after the password. The interface's stash comes along (`P_KEEP`, `P_KEPT`; a first line
@@ -757,6 +849,29 @@ small and explain it in C/C++ terms.
   **a new or changed protocol for ordinary apps goes there too**, its setters into `keep()`, what ends with a core into `over()`/`lost_one()`. New object numbers go to the core in order only (`say_new`).
   On the display only: satellite (`person.cpp`), Files' service (`data/stillwater-session`), every launch but Flatpaks and snaps (`keptCommand`, `parts/keep_apps.*`; `-id` in `~/.config/stillwater/keep_apps.conf` takes one out). A tool run in a terminal behind it, and any app's `wl-copy`/`wl-paste` (`clipboard_tool`), gets `tables::brief()` too (the clipboard, layer shell): its connection goes with the core. Windows' pids: `programBehind` in `xPidFix`.
   Tests: `cargo test -p stillwater-between`, `scripts/probe/between.sh` (the clipboard, what is hidden), `scripts/probe/busy_start.sh` (what an app listens for late is lost: a `wl_seat`'s listener goes on in the registry handler, as it's bound), `keep_apps_test`, `BETWEEN=1 scripts/probe/core_again.py [CASE...]` (`USE=1`: typed into and clicked; `MOVES=1 KEEP=1`: the graphics card; `TIMES=N` cores), `ONLY=again scripts/probe/display.sh`.
+- What follows a file (settings, theme, packages, the app list, the tray, notifications, the login screen's look) and what is looked at now and then: one timer, `glue/housekeeping_glue.cpp`, never a
+  repeating one of your own. inotify wakes it (`parts/file_watch.*`); it goes every second only while something is unfinished (`houseBusy`) or just changed, every 10 s at rest, every 30 s while another's desk is
+  on screen. A new look goes into `houseTick()`, its files into `houseWatch()`, what it waits for into `houseBusy()`; `houseSoon(ms)` asks for one. The stash is made again only after a hook that may have changed it: one that runs often and
+  changes nothing `stashState` writes says `quiet_ = true` as it ends. `msg plugin paints` counts timers (headless). Test: `file_watch_test`.
+- Styles (docs/styles.md): how the kit's controls look and move is data: `libs/ui/ui/style.*` (`Style`: the hover effect, press, selection, state strengths, curves, corners, each button's colours), a JSON file in
+  `data/styles` or `~/.local/share/stillwater/styles`, chosen by TelemetryService.conf `[Style] name`, followed live by all that load the theme (`Theme::style`, null: built in; `ui.style()`). `Style`'s defaults are the built-in one and
+  `data/styles/stillwater.json` says them all (the test compares). A new control asks `ui.style()` for its corner, looks and strengths, hovers through `stateLayer`/`hoverRipple`, never with numbers of its own; what a style needs becomes a
+  general word there, checked in `parse()`. It never moves, sizes or words anything. Cards that ask for a password or a yes, and the lock, have none (`Theme::plain()`, `Ui::plain`, `loadTheme(t, false)`). `stillwater-style --list|--use|--check|--draw` (tools/style);
+  A package's (manifest `contributes.styles`, a bar's own `style`; Mac-like's): `glue/package_style_glue.cpp`: only a click on the system's card puts one on (`STYLE_ASK`, or its bar chosen), then
+  the kit reads a copy of it. Choose by `style::choose`, never by writing the name: a style may say where the windows' buttons are (`window-buttons`), and the next one puts them back.
+  Settings > Theme > Style (`pages/style.cpp`; samples drawn in a style that isn't in force: `Ui::Styled`).
+  Tests: `style_test`, `scripts/probe/styles.sh`, `scripts/probe/plugin_style.sh`.
+  Window buttons and title bars are the style's too (`Style::buttons`, `titleBar`; `windowButtonPlaces`, `windowButton`, `barMaterial` in kit/window_chrome.*): never a size or colour of your own there.
+- An app's icon: `iconPathFor(app id)`; while a plugin's bar with `sealed.appIcons` is in use that is the pack's picture, else the app's own on a tile (`parts/icon_pack.*`, `glue/app_icons_glue.cpp`, `setIconStandIn` in
+  util/icons.hpp; docs/plugins.md "App icons"). `iconPathOwn`: the app's own, for a card that asks something and for icon names that aren't an app's. None or unreadable: `kit::letterIcon`, never a gap. Mac-like's pictures are GPL-3 files made by
+  `packages/maclike/icons.py`: change the list there; a package says whose they are in the manifest's `credits` (Settings' Licences card). Tests: `icon_pack_test`, `scripts/probe/plugin_maclike_icons.sh`.
+- A surface's own glass (ABI `node_glass`, `Host::nodeGlass`, `ms_glass_look`: lens, colour split, rim light, blur, tone; nothing springs, said each frame): menus (`Style::Menu`, `kit/menu_motion.hpp`: `menuProgress`, `menuCorner`; the
+  desktop's has real glass, `Desktop::menuGlass`) and a bar's own popouts (WIT `popout-look`, `flight-look`; `WasmBarView::lookOp`, `PopoutLook`). A blur under 1 is that node's own `LiveBlur` of all under it (`own_blur` in
+  render/mod.rs; over half the screen: the session's). Values are clamped by whoever takes them from a file or a plugin. Mac-like's `glass-menus` switch goes for both (`menu.glass.setting`, `bySetting` in package_style_glue.cpp).
+  Test: `scripts/probe/menu_glass.sh`.
+- Animations that go on for as long as they are seen (playing bars, breathing blocks) ask with `ui.wakeIn(kSlowFrameMs)`, never `wake()`: a kit frame paints the whole window again, at a monitor's 60 to 165 Hz. The app host
+  heeds it (`movingAt()`, `AppWindow::repaintAt`) and slows an app down that asks for frames that change nothing (`Window::nothingNew`); a window nobody sees gets no frame callbacks and its commits draw nothing
+  (`Wm::on_screen`; a minimized one is only transparent, `tucked_away`). Test: `scripts/probe/hidden_windows.sh` (SPLIT=1).
 - The world mirror is behind by what the interface asked for a moment ago, also over several loops when it's a process of its own: an index or count that arrives may be from before its last insert
   (`syncWorkspaceUids`, `wsSpliced_`). Keep a workspace by its uid, never by its index, over more than one hook.
 - Split interface (docs/split-plan.md; as shipped; `interface=core` in core-session.conf keeps it in the core from the next sign-in, `data/stillwater-session`): the interface layer in a process of its own. The core loads
@@ -925,17 +1040,21 @@ scripts/probe/plugin_tidebar_pour.sh [<interface .so>] # headless: Tidebar's pop
 scripts/probe/plugin_maclike.sh [<interface .so>] # headless: Mac-like (packages/maclike), a bar in two parts (manifest `strip`: docs/plugins.md "Bars in two parts"): a bare strip on top, a glass dock: room kept, clicks, maximized, full screen, reload; floating (`floats`: "Bars that float"): the edge, swipe, Alt+Tab, drags, Settings (DARK=1, ONLY="look act cover host float summon carry settings media dock hide flight redraw"); media: what plays, in the strip's middle (`mediaButtons`: "Bars that show what plays")
 scripts/probe/plugin_maclike_popouts.sh [<interface .so>] # headless: Mac-like's own control centre, calendar, media, launcher, menus, notifications (`fit-popout`), its windows drawn into the dock (DARK=1, ONLY="control panels launcher menus notes motion")
 scripts/probe/plugin_maclike_menus.sh [<interface .so>] # headless: the focused app's menus on Mac-like's strip (`menus.read`, glue/strip_menu_glue.cpp: docs/plugins.md "Bars that show the app's menus") on real apps, drawn by the bar (`menus.control`, popout `app-menu`; HOSTED=1: by the host) (DARK=1, ONLY="nautilus chrome code calc few")
+scripts/probe/plugin_maclike_icons.sh [<interface .so>] # headless: Mac-like's app icons: one it has, one it hasn't, broken, blank and gone ones, no icon at all, its switch, another bar; its licence in Settings; its window buttons (DARK=1)
 scripts/probe/plugin_bar_starter.sh [<interface .so>] # headless: the bar starter (sdk/examples/bar-starter, what the skill teaches): bar, two popouts, its own widget, a window folding, at rest, desktop.read taken back (DARK=1, PKG=)
 scripts/probe/plugin_runtime_update.sh [<interface .so>] # headless: a bar that needs a newer plugin runtime than the one loaded: said in Settings, there after the update and a reload
+scripts/probe/plugin_sleep.sh [<interface .so>] # headless: bars not in use sleep: chosen, a command, a reload, not compiled yet, the compile service, memory
 scripts/probe/plugin_confined.sh [<interface .so>] # headless: Driftdock with desktop.read, with it taken back (opaque slots, still confined), with net added (refused)
 scripts/probe/plugin_bar_widgets.sh [<interface .so>] # headless: Tidegauge's snapshots in confined Driftdock's widget slot: moving on, the host's size, click to popout, flag off, a bar that isn't confined; Driftdock's launcher and popout frames
 scripts/probe/plugin_egui.sh [<interface .so>] # headless: egui in a popout (sdk/examples/egui-popout, sdk/rust/stillwater-egui; canvas.draw-mesh): drag, clicks, keys, wheel, idle, frame times
 scripts/probe/plugin_install_bar.sh [<interface .so>] # headless: Tideline.swplugin through the installer: the review names its bar, Install, Use this bar puts it in force
+scripts/probe/plugin_style.sh [<interface .so>] # headless: styles from packages: Mac-like's asked about as its bar is chosen, no and yes, window buttons and back, an update, turned off, the installer, a broken one (DARK=1)
+scripts/probe/menu_glass.sh [<interface .so>] # headless: menus' glass and motion: built in, Mac-like's desktop menu and control centre, its switch (DARK=1)
 scripts/probe/plugin_preinstalled.sh [<interface .so>] # headless: a preinstalled Tideline: on, not in use; its author's update over it, a stranger's refused, Settings' Uninstall updates
 scripts/probe/settings_plugin_bars.sh [<interface .so>] # headless: Settings > Desktop > Bar's list: Use, a bar's height, the built-in again, Turn on, Allow
 scripts/probe/settings_signin.sh                  # headless: Settings > Login screen: each state of the display, what each button types into the terminal
 scripts/probe/settings_bar_pages.sh [<interface .so>] # headless: the settings pages bars draw themselves (parts.settings, tools/settings/plugin_ui.*; docs/plugins.md "Drawn settings"): Mac-like's, Tidebar's, hostile and hanging ones (DARK=1, ONLY=maclike|tidebar|faults)
-scripts/probe/plugin_preview.sh [<interface .so>] # headless: packages' icons and square pictures (manifest `icon`, `preview`) in Settings: the list, a page, bar styles, lock screens, other colours and corners
+scripts/probe/plugin_preview.sh [<interface .so>] # headless: packages' icons and square pictures (manifest `icon`, `preview`) in Settings: the list, a page, bar styles, other colours and corners
 scripts/probe/plugin_settings.sh <interface .so> # headless: Settings' Plugins page, consent, details, a schema page
 scripts/probe/plugin_app.sh <interface .so>  # headless: stillwater-app (a plugin app in its own process), its bar opener
 scripts/probe/plugin_scratchpad.sh <interface .so> # headless: the scratchpad package: default-enabled, PiP, morph, resize, find, palette, place, migration
@@ -943,6 +1062,13 @@ scripts/probe/settings_bar_pins.sh <interface .so> # headless: Settings > Deskto
 scripts/probe/plugin_shortcut_icon.sh [<interface .so>] # headless: a third party's bar shortcut with a picture icon (assets/), a refused symlink icon, the old "scratchpad" pin
 scripts/probe/a11y_apps.sh [<interface .so>]     # headless: Files and Settings on the accessibility bus: tree, presses, text, dialogs, secrets, stale files (ONLY="settings files")
 scripts/probe/files_keyboard.sh [<interface .so>] # headless: Files by keyboard alone: Tab stops both ways, F6, arrows, menus, dialogs, an item's page and terminal, the tree, settings, the viewer (DARK=1, ONLY="page folder menus more")
+scripts/probe/settings_keyboard.sh [<interface .so>] # headless: Settings by keyboard alone, and its Accessibility page: stops, switches, a slider, the list of pages folded and not, the terminal, the shortcut card (DARK=1, ONLY="page window dialog")
+scripts/probe/plugin_a11y.sh [<interface .so>]   # headless: Music by keyboard alone and as a screen reader finds it: names, presses, a list longer than the window, a row's menu, a dialog (needs packages/music/build.sh) (DARK=1, ONLY="read keys menu install")
+scripts/probe/touch.sh [<interface .so>]         # headless: fingers and a pen: an app that knows them and one that doesn't, Settings' sliders and title bar, the shell, the lock, what the pen's buttons and eraser do (DARK=1, SPLIT=1, ONLY="pointer native ours shell edge lock pen feel")
+scripts/probe/osk.sh [<interface .so>]           # headless: the on-screen keyboard: docked right, left, at the bottom, what an app hears, cards, the launcher, a reload, floating, coming by itself, plugins' popouts, passwords, the screen reader, the lock's own (DARK=1, SPLIT=1, ONLY="dock upright menu type german shell float lock settings auto fields popouts reader lockkeys lockplain")
+scripts/probe/auto_rotate.sh [<interface .so>]   # headless: the screen turning with a made-up accelerometer: folded or not, flat, held, put right, locked, iio-sensor-proxy, Settings, by hand with no sensor (DARK=1, SPLIT=1, ONLY="turn held lock proxy settings hand")
+scripts/probe/rotation.sh [<interface .so>]      # headless: a monitor turned, frame by frame: tiles, the lock (DARK=1, ONLY="desk lock")
+scripts/probe/popout_keys.sh [<interface .so>]   # headless: the Control menu, notifications and shortcuts by keyboard alone; opened by the pointer typing is the window's (DARK=1, SPLIT=1, ONLY="control notes shortcuts")
 scripts/probe/drag_drop.sh [<interface .so>]     # headless: drags over the bar's icons and buttons, the clipboard's rows, a WASM popout, an app's text area (LAYOUT=topbar: the bar's part on the top bar)
 scripts/probe/plugin_folders.sh <interface .so>  # headless: folder grants: the host's picker, beneath-only file calls, read-only, revoke, Settings
 scripts/probe/files_hostile.sh [<interface .so>] # headless: a hostile Files plugin, with and without the mounts permission; .so files in the home folder
@@ -977,8 +1103,9 @@ scripts/probe/tray_icons.sh [<interface .so>]    # headless: white, black and co
 scripts/probe/spatial.sh [<interface .so>]       # headless: sound follows its window, on its own PipeWire: tiled, away, minimized, reload, the program killed, headphones, off (SPLIT=1)
 scripts/probe/spatial_apps.sh [<interface .so>]  # headless: sound follows the video player (dragged, full screen), Files' page and Music (its window closed and opened again) (SPLIT=1, ONLY="film files music", JOBS=)
 scripts/probe/spatial_web.sh [<interface .so>]   # headless: whose sound it is among a real Chrome's web apps, two at once, a new track, a reload; zoomed out (SPLIT=1)
-scripts/probe/settings_spatial.sh [<interface .so>] # headless: Settings > Sound > Sound follows windows and the media card's toggle: a switch for speakers and one for headphones, sliders, an app left out (DARK=1, SPLIT=1)
-scripts/probe/spatial_program.sh                 # no session: stillwater-spatial by itself: levels, clicks, let go, killed, sent elsewhere by hand, headphones and back, no ears
+scripts/probe/settings_spatial.sh [<interface .so>] # headless: Settings > Sound > Sound follows windows and the media card's toggle: speakers, headphones, the engine's page, another engine, an app left out (DARK=1, SPLIT=1)
+scripts/probe/spatial_live.sh [<interface .so>]  # headless: sound with a window as it is drawn: a carried card, a real Chrome's picture-in-picture, how far behind the pointer it is, CPU (SPLIT=1, ONLY="drag lag chrome firefox")
+scripts/probe/spatial_program.sh                 # no session: stillwater-spatial by itself: levels, clicks, let go, killed, sent elsewhere by hand; with engines: ours, another, broken, hanging, headphones, no ears (ONLY="plain engine"; needs packages/spatial/build.sh and sdk/examples/spatial-starter)
 scripts/probe/islands.sh [<interface .so>]       # headless: the islands and the side bar: order, icon size and the column, a short screen, many shortcuts, popouts, the dock's menu, minimize, Settings' slider (DARK=1, ONLY=)
 scripts/probe/launcher.sh [<interface .so>]      # headless: the launcher: its nine places, pins, the app menu by mouse and keyboard, search, all apps (DARK=1, ONLY=)
 scripts/probe/settings_status_icons.sh [<interface .so>] # headless: Settings > Desktop > Status icons and the bar following (DARK=1)
@@ -990,17 +1117,32 @@ scripts/probe/input_grab.sh [<interface .so>] # headless: who sees the input met
 scripts/probe/command_gate.sh                     # headless: what `msg` may do on a live session, a too long line, closed memory, the lock PIN by the service
 scripts/probe/secure_input.sh [<interface .so>] # headless: an overlay card's keys and clicks reach no client, made-up keys, CAPTURE_KEYS, captures get a box, the sealed plugin copy
 scripts/probe/capture_hide.sh [<interface .so>] # headless: a window hidden from captures: under glass, overview, minimize, carry, close, reload, dialogs
+scripts/probe/web_agent.sh [<interface .so>] # headless: the web agent with a script for its model: the card, a search, scrolling, pointing and clicking and what changed, asked before buying, hidden, somebody else's window, Stop, a reload; the person's own Chrome from the palette, the pill, pausing (SPLIT=1, ONLY="ask search far touch guard apart ends palette own closed room more page front menu talk reply voice")
+scripts/probe/settings_agent.sh [<interface .so>] # headless: Settings > Automation > Agent: the model's server, its key in a keyring, Try it (needs gnome-keyring) (DARK=1)
+scripts/probe/settings_agent_history.sh [<interface .so>] # headless: Settings > Automation > Agent > History: outcomes, a task opened, one going on, a broken file, delete, Clear (DARK=1)
+scripts/probe/speech.sh [<interface .so>] # headless: a window read aloud, the screen reader in a real Chrome, the palette and Alt+Tab said, dictation with a stand-in microphone and engine, the machine's own Speech Dispatcher (SPLIT=1, ONLY="read reader shell cards lock dictate real")
+scripts/probe/settings_speech.sh [<interface .so>] # headless: Settings > Input > Speech: voices, levels, Try it, engine and model, the reader's switch (DARK=1)
+scripts/probe/web_agent_live.sh "TASK" [<interface .so>] # headless, not a test: the web agent with the real model on the real web (ALLOW=pictures, START=URL, APP=google-chrome: an everyday one)
+scripts/probe/vrr.sh [<interface .so>] # headless: variable refresh on a made-up monitor: when it is on, the game's pace, the pointer over it, one that can't or refuses, Settings (DARK=1, ONLY="games no refuse settings")
+scripts/probe/tear.sh [<interface .so>] # headless: tearing on a made-up monitor: who may, who sets the pace, with variable refresh, a driver that can't, Settings (DARK=1, ONLY="games no vrr settings")
 scripts/probe/virtual_outputs.sh [<interface .so>] # headless: virtual outputs over the IPC: create, resize, capture, a window there, remove
 scripts/probe/output_previews.sh [<interface .so>] # headless: the overview's monitor previews in both strip directions: hover, carry on/off/between, click, live, reload, unplug
 scripts/probe/monitor_workspaces.sh [<interface .so>] # headless: a numbered workspace on an extra monitor: focus and pointer, new windows, moves, rules, unplug, Settings
 scripts/probe/display.sh [<interface .so>] # headless: the core as the display manager: signing in and out, two people, each part killed, an update, the installed session script (ONLY=login|people|switch|back|looks|faults|page|often|typing|again|places|enough|restart|vain|session, CORE=, STAGE=)
 system/display/tests/setup.sh                    # no root (podman): `display try|on|off|restart`: what each leaves, all back after off
-scripts/probe/plugin_lock.sh [<interface .so>] # headless: a plugin's lock screen (Backlit clock): typing, media, apps, two monitors, crash/hang/slow/hostile, Settings, the installer (DARK=1, ONLY=look|apps|two|faults|settings|install)
-scripts/probe/lock_screen.sh [<interface .so>] # headless: the lock: flashes, the eye, wrong, media card, power menu and key, stay awake
+scripts/probe/lock_screen.sh [<interface .so>] # headless: the lock: Horizon and Backlit, the eye, wrong, media, apps, power, switch user, two monitors, its drawing program killed, hung, missing, Escape held, Settings (DARK=1, ONLY="look backlit power switch two faults settings superl corner")
 scripts/probe/stand_in.sh [<interface .so>] # headless: no monitor: the stand-in output at start, on unplug, while locked
 scripts/probe/drag_glass.sh [<interface .so>] # headless: a dragged window frame by frame: no flash, no jump, dropped or picked up again half-way, glass and picture one (ONLY="opaque glass sopaque sglass")
 [ONLY=desk|overview] [OLD=OLD.so] scripts/probe/tile_lanes.sh [<interface .so>] # headless: rearranging tiles by hand at 1:1 and in the overview, a divider's limit, a window's own min size, restore, reload (over the old tree with OLD)
+scripts/probe/window_flights.sh [<interface .so>] # headless, frame by frame: tiled, floating, maximized and full screen, there and back, over several workspaces: nothing comes from off the screen, jumps or stops short; by random orders too (SEED=N, JOBS=4, ONLY="tiled1 tiled2 float1 float2 ssd1 ssd2 row1 row2 wild1 wild2 fwild1 s-tiled1 ...": s- is SPLIT)
+scripts/probe/solo_workspaces.sh [<interface .so>] # headless: maximized and full-screen windows near the strip's end: order, back into the tile or beside, the tray, opened so, a game, a reload; where the view goes when a workspace loses its last window (SPLIT=1, ONLY="order back tray opens lost game")
+scripts/probe/floating.sh [<interface .so>] # headless: full UI mode: workspaces tiled or floating each, heights, moved and resized by hand, dragged to the edge and onto the bar, the overview, the mode off and on, Settings (SPLIT=1, ONLY="strip stack hand edge number bar column zoom switch look settings button choice start left")
+scripts/probe/floating_cost.sh [<interface .so>] # headless: what floating windows cost to draw, by how many there are: at rest, dragged, the lowest or the top one drawing (N="1 4 8")
+scripts/probe/x11_places.sh [<interface .so>] # headless: X11 windows know where they are and open where they ask: menus, panels, dialogs, after a reload, moved by hand, at 1.5, a second monitor (ONLY="tiled floats scale monitor")
+scripts/probe/maximized_motion.sh [<interface .so>] # headless, frame by frame over a maximized window: the popout comes with the bar and goes before it, on six bars; a window maximized, restored, turned round half-way; what the Control menu shows as it closes (ONLY="bottom top side islands tidebar maclike flight sflight closing")
 scripts/probe/maximized_alone.sh [<interface .so>] # headless, two monitors: nothing opens on a maximized window's workspace (`holdsMaximized`, roles/capacity.cpp); one maximized on the other monitor leaves the bar alone (SPLIT=1)
+scripts/probe/window_buttons.sh [<interface .so>] # headless: window buttons left, right or at both ends: Settings' card (side, switches, dragged), Files, Settings, Music and a bar of the shell's following (DARK=1, SPLIT=1)
+scripts/probe/styles.sh [<interface .so>] # headless: a style chosen, changed, broken and gone while Settings and Files run; Settings' picker; a permission card has none (DARK=1, SPLIT=1)
 scripts/probe/titlebars.sh [<interface .so>] # headless: titlebars of ours: only the bar is glass, corners, hover, maximized and back, minimized, dragged, the theme's opacity live, overview, closed (DARK=1, SPLIT=1)
 scripts/probe/tile_capacity.sh [<interface .so>] # headless: per-monitor tile capacity: grid by scale, columns then rows, the chosen limit, overflow onto the strip
 scripts/probe/remote_desktop.sh [<interface .so>] # headless: the RemoteDesktop portal with the real xdg-desktop-portal, xdpw and PipeWire
@@ -1010,7 +1152,7 @@ system/userswitch/tests/polkit.sh                # the polkit rule for who is on
 system/userswitch/tests/pam.sh                   # no root (podman): the PAM files setup writes, on Debian and Fedora, with a face that always matches; signin-password on|off
 system/net/tests/adapter.sh                      # no root (podman): sw0's rules in namespaces: what goes by it, nobody's router, other firewalls, all gone after
 system/net/tests/sw0_systems.sh [debian|fedora]  # no root (podman): sw0 as installed: systemd, ufw, Docker, firewalld, a restart, off
-system/storage/tests/identity.sh                 # no root (podman): who may open app storage: the pass, every known way round it, publishers
+system/storage/tests/identity.sh                 # no root (podman): who may open app storage: the pass, every known way round it, publishers; sealed settings
 system/storage/test.sh                           # as root (asks sudo): the encrypted app storage daemon end to end on its own folders
 build/libs/plugins/stillwater-pkg pack|info|install|list   # package images (docs/plugins.md "Package images")
 ./install.sh --stage build/stage && scripts/dist/split-debuginfo.sh build/stage && scripts/dist/check-libs.sh build/stage  # portable-build check (docs/distribution.md)
@@ -1032,8 +1174,9 @@ A probe that runs inside a session sources `scripts/probe/in_session.sh` (starts
 
 ## More notes (read before working in these areas)
 
-- docs/frames-plan.md: full screen, variable refresh, tearing: the plan. Stage 1 is built: `crates/compositor/src/clock.rs`, a clock per monitor, the only place that turns a refresh rate into times: ask it (`next`, `shortest`, `refresh`), never a mode. Stage 2 too: a window at rest in full screen covers its monitor (`render/cover.rs`): nothing under it is drawn, its canvases aren't painted, its own buffer may go to the monitor (`udev_render`; `msg stats`: `full_screen`, `direct`, `drawn_*` say why not). A thing that must be seen over a game lies over it in z and isn't `Material::Desktop`. Test: `scripts/probe/full_screen.sh`
-- docs/spatial-audio-plan.md: a window's sound heard from its place on the screen: the plan. Stages 1 to 4 are built (speakers, web apps, Settings and the media card's toggle, headphones): see "Sound follows its window" above
+- docs/frames-plan.md: full screen, variable refresh, tearing: the plan. Stage 1 is built: `crates/compositor/src/clock.rs`, a clock per monitor, the only place that turns a refresh rate into times: ask it (`next`, `shortest`, `refresh`), never a mode. Stage 2 too: a window at rest in full screen covers its monitor (`render/cover.rs`): nothing under it is drawn, its canvases aren't painted, its own buffer may go to the monitor (`udev_render`; `msg stats`: `full_screen`, `direct`, `drawn_*` say why not). A thing that must be seen over a game lies over it in z and isn't `Material::Desktop`. Test: `scripts/probe/full_screen.sh`. Stage 3, variable refresh, too (`crates/compositor/src/vrr.rs`; Settings > Display; monitors.json `vrr`; off as shipped; ABI `window_game`): untried on a real monitor. A new way to draw a frame asks `vrr_hold`. Test: `scripts/probe/vrr.sh`. Stage 4, tearing, too (`crates/compositor/src/tear.rs`; Settings > Display; monitors.json `tearing`: never, asked (as shipped), games): untried on a real monitor. Whoever sends frame callbacks for a monitor asks `tear_tells`, or a program that draws when told spins. Test: `scripts/probe/tear.sh`
+- docs/upstream.md: what we changed in other people's code (`vendor/`), for telling its developers: a change there gets its entry in the same commit
+- docs/spatial-audio-plan.md: a window's sound heard from its place on the screen: the plan. All its stages are built: see "Sound follows its window" above
 - docs/split-plan.md: moving the interface layer into a process per person: the rules, the stages, the open problems
 - docs/modes.md: the bar layouts and the strip's axis: what to ask instead of testing a layout
   (StripAxis, viewAimedOut/viewZoomedOut, the shared glass rule), the overview per mode; motion

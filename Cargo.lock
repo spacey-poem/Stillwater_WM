@@ -3,6 +3,12 @@
 version = 4
 
 [[package]]
+name = "ab_glyph_rasterizer"
+version = "0.1.10"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "366ffbaa4442f4684d91e2cd7c5ea7c4ed8add41959a31447066e279e432b618"
+
+[[package]]
 name = "addr2line"
 version = "0.26.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -719,6 +725,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "enumflags2"
+version = "0.7.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1027f7680c853e056ebcec683615fb6fbbc07dbaa13b4d5d9442b146ded4ecef"
+dependencies = [
+ "enumflags2_derive",
+]
+
+[[package]]
+name = "enumflags2_derive"
+version = "0.7.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "67c78a4d8fdf9953a5c9d458f9efe940fd97a0cab0941c075a813ac594733827"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
 name = "equivalent"
 version = "1.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1241,6 +1267,17 @@ dependencies = [
  "arrayvec",
  "euclid",
  "smallvec",
+]
+
+[[package]]
+name = "landlock"
+version = "0.4.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "03795bb5dba9d001e861618f7301289e3ad0bb146d0a8192ff5fd8b06d069087"
+dependencies = [
+ "enumflags2",
+ "libc",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -2171,6 +2208,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
 
 [[package]]
+name = "seccompiler"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a4ae55de56877481d112a559bbc12667635fdaf5e005712fd4e2b2fa50ffc884"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "semver"
 version = "1.0.28"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2417,7 +2463,7 @@ checksum = "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596"
 
 [[package]]
 name = "stillwater-between"
-version = "0.3.0"
+version = "1.0.0"
 dependencies = [
  "libc",
  "wayland-backend",
@@ -2429,7 +2475,7 @@ dependencies = [
 
 [[package]]
 name = "stillwater-capture"
-version = "0.3.0"
+version = "1.0.0"
 dependencies = [
  "png 0.18.1",
  "rustix 1.1.6",
@@ -2437,7 +2483,7 @@ dependencies = [
 
 [[package]]
 name = "stillwater-common"
-version = "0.3.0"
+version = "1.0.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -2445,7 +2491,7 @@ dependencies = [
 
 [[package]]
 name = "stillwater-core"
-version = "0.3.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "image",
@@ -2462,13 +2508,33 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "wayland-backend",
+ "wayland-scanner",
  "wayland-sys",
  "xcursor",
 ]
 
 [[package]]
+name = "stillwater-lock-view"
+version = "1.0.0"
+dependencies = [
+ "ab_glyph_rasterizer",
+ "image",
+ "landlock",
+ "libc",
+ "resvg",
+ "rustix 1.1.6",
+ "rustybuzz",
+ "seccompiler",
+ "serde",
+ "serde_json",
+ "tiny-skia",
+ "ttf-parser",
+ "zeroize",
+]
+
+[[package]]
 name = "stillwater-pictures"
-version = "0.3.0"
+version = "1.0.0"
 dependencies = [
  "image",
  "moxcms",
@@ -2478,7 +2544,7 @@ dependencies = [
 
 [[package]]
 name = "stillwater-wasm"
-version = "0.3.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "libc",
@@ -3773,6 +3839,12 @@ dependencies = [
  "quote",
  "syn 2.0.119",
 ]
+
+[[package]]
+name = "zeroize"
+version = "1.9.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "85ccff8a4805aba1eaa4cd4afcd49f7557dd2cf5fd79ffc37f8959466effc5aa"
 
 [[package]]
 name = "zlib-rs"

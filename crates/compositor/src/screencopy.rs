@@ -35,7 +35,7 @@ const VERSION: u32 = 3;
 #[derive(Debug, Clone)]
 pub struct FrameInfo {
     pub output: Output,
-    /// The region, output-local physical px.
+    /// The region of the frame as the panel has it: a turned output's lies on its side, the client puts it upright (the protocol's way).
     pub region: Rectangle<i32, Physical>,
     pub cursor: bool,
     /// The whole output (dmabuf is offered only then).
@@ -339,6 +339,7 @@ impl Dispatch<ZwlrScreencopyManagerV1, ()> for State {
             }
         };
         let whole = region == Rectangle::from_size(full);
+        let region = output.current_transform().transform_rect_in(region, &full);
         let info = FrameInfo { output, region, cursor, whole };
         let f = init.init(frame, Some(info.clone()));
         if region.size.w <= 0 || region.size.h <= 0 {
@@ -427,19 +428,20 @@ fn buffer_fits(buffer: &WlBuffer, info: &FrameInfo) -> bool {
 }
 
 fn copy_into(renderer: &mut GlesRenderer, output: &Output, elements: &[&OutputElement], p: &Pending, clear: [f32; 4]) -> Result<(), String> {
-    let full = output_size(output);
     let scale = Scale::from(output.current_scale().fractional_scale());
     let region = p.info.region;
+    let transform = output.current_transform();
     // A dmabuf: draw the frame straight into it.
     if let Ok(dmabuf) = smithay::wayland::dmabuf::get_dmabuf(&p.buffer) {
         let mut dmabuf = dmabuf.clone();
         let mut fb = renderer.bind(&mut dmabuf).map_err(|e| format!("bind dmabuf: {e:?}"))?;
-        let mut dt = OutputDamageTracker::new(full, scale, Transform::Normal);
+        let mode = output.current_mode().map(|m| m.size).unwrap_or_default();
+        let mut dt = OutputDamageTracker::new(mode, scale, transform);
         dt.render_output(renderer, &mut fb, 0, elements, clear).map_err(|e| format!("render: {e:?}"))?;
         return Ok(());
     }
     // shm: draw it offscreen, read the region back, copy row by row.
-    let pixels = render_readback(renderer, output, elements, region, clear)?;
+    let pixels = readback_as(renderer, output, elements, region, clear, transform)?;
     let (w, h) = (region.size.w as usize, region.size.h as usize);
     smithay::wayland::shm::with_buffer_contents_mut(&p.buffer, |ptr, len, d| {
         let stride = d.stride as usize;
@@ -462,13 +464,19 @@ fn copy_into(renderer: &mut GlesRenderer, output: &Output, elements: &[&OutputEl
 /// (output-local physical px) read back: rows top first, w*4 bytes each,
 /// ABGR8888 premultiplied.
 pub(crate) fn render_readback(renderer: &mut GlesRenderer, output: &Output, elements: &[&OutputElement], region: Rectangle<i32, Physical>, clear: [f32; 4]) -> Result<Vec<u8>, String> {
+    readback_as(renderer, output, elements, region, clear, Transform::Normal)
+}
+
+/// The same with the frame turned by `transform`, `region` in it.
+fn readback_as(renderer: &mut GlesRenderer, output: &Output, elements: &[&OutputElement], region: Rectangle<i32, Physical>, clear: [f32; 4], transform: Transform) -> Result<Vec<u8>, String> {
     let full = output_size(output);
+    let shown = transform.invert().transform_size(full);
     let scale = Scale::from(output.current_scale().fractional_scale());
-    let size: Size<i32, Buffer> = (full.w, full.h).into();
+    let size: Size<i32, Buffer> = (shown.w, shown.h).into();
     let mut tex: GlesTexture = renderer.create_buffer(Fourcc::Abgr8888, size).map_err(|e| format!("offscreen: {e:?}"))?;
     let mapping = {
         let mut fb = renderer.bind(&mut tex).map_err(|e| format!("bind: {e:?}"))?;
-        let mut dt = OutputDamageTracker::new(full, scale, Transform::Normal);
+        let mut dt = OutputDamageTracker::new(shown, scale, transform);
         dt.render_output(renderer, &mut fb, 0, elements, clear).map_err(|e| format!("render: {e:?}"))?;
         let r = Rectangle::<i32, Buffer>::new((region.loc.x, region.loc.y).into(), (region.size.w, region.size.h).into());
         renderer.copy_framebuffer(&fb, r, Fourcc::Abgr8888).map_err(|e| format!("readback: {e:?}"))?

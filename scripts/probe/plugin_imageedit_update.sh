@@ -12,7 +12,7 @@
 #   scripts/probe/plugin_imageedit_update.sh [PLUGIN.so] [ImageEdit.swapp]
 set -euo pipefail
 root="$(cd "$(dirname "$0")/../.." && pwd)"
-plugin="${1:-$root/build/ext/plugin/stillwater/libstillwater-interface.so}"
+plugin="${1:-$root/build/plugin/stillwater/libstillwater-interface.so}"
 image="${2:-$root/../imageedit-app/out/ImageEdit.swapp}"
 app="$root/build/tools/app-host/stillwater-app"
 files="$root/build/tools/files-neo/stillwater-files-neo"

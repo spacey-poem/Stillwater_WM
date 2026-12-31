@@ -412,6 +412,8 @@ const std::vector<BarShortcut> &builtinShortcuts() {
         {"notifications", "notifications", "Notifications", false},
         {"overview", "grid_view", "Overview", false},
         {"widgets", "folder", "App widgets", false},
+        {"keyboard", "keyboard", "Keyboard", true},
+        {"rotation", "screen_rotation", "Rotation", true},
         {"accounts", "switch_account", "Accounts", false},
         {"power", "power_settings_new", "Power", false},
     };

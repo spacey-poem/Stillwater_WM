@@ -678,7 +678,20 @@ typedef enum {
     SWR_CONTROL_TOAST,          /* canvas, r, title = message, icon (optional), flags = 0 info 1 warn 2 error */
     SWR_CONTROL_DRAG_TEXT,      /* canvas, id, r, body = the text a drag from there carries */
     SWR_CONTROL_DROP_TEXT,      /* canvas, id, r: *value_out 1 while a text drag is over it */
+    SWR_CONTROL_REGION,         /* canvas, id, r, title = name, subtitle = description, flags = kind (0 button 1 link 2 row
+                                   3 tab 4 toggle 5 menu item 6 heading) | SWR_REGION_*: something the plugin drew itself */
+    SWR_CONTROL_GROUP,          /* canvas, id, title = name, flags = kind (0 panel 1 toolbar 2 list 3 menu 4 dialog) */
+    SWR_CONTROL_GROUP_END,      /* canvas */
+    SWR_CONTROL_NAME,           /* canvas, id, title = name, subtitle = what more it says */
+    SWR_CONTROL_TEXT_INPUT,     /* canvas, r, flags 1 secret: a field the plugin drew itself has the keyboard */
 } swr_control_op;
+
+enum {
+    SWR_REGION_SELECTED = 0x100, /* a toggle: on */
+    SWR_REGION_DISABLED = 0x200,
+    SWR_REGION_OPENS_MENU = 0x400,
+    SWR_REGION_HAS_MENU = 0x800, /* a right click opens one */
+};
 
 typedef struct { swr_str value, label, icon; int32_t flag; } swr_control_item;
 typedef struct {
@@ -885,6 +898,9 @@ typedef struct swr_host {
     /* player (standalone, appended; WIT sdk/wit/player.wit; the system's own video player only): op is swr_player_op.
      * Returns < 0 when refused. */
     int64_t (*player)(void *ctx, uint32_t op, double a, swr_str text, swr_out *out);
+    /* ears (spatial, appended; WIT sdk/wit/spatial.wit): 1 with (swr_out_bytes) as many floats for the left ear as for the
+     * right, one after the other; 0: no ears. Asked for only inside swr_spatial_start. */
+    int32_t (*ears)(void *ctx, float azimuth, float elevation, swr_out *out);
 } swr_host;
 
 /* player operations. Packed as feeds'.
@@ -992,6 +1008,8 @@ typedef enum { SWR_FEEDS_PUBLISH = 0, SWR_FEEDS_READ = 1 } swr_feeds_op;
  *         indices (u16).
  *  FLIGHT_ICON: in: u64 canvas, f32 x y w h, f32 alpha.
  *  FLIGHT_GLASS: in: u64 canvas, f32 alpha, u32 points (3 to 512), then f32 x y each.
+ *  LOOK (popout-look, flight-look): in: u32 0 at rest, 1 the flight painted now, u32 1 a look follows (0: the theme's),
+ *         f32 band bend curve split light blur brightness saturation tint.
  *  WORKSPACES: out per workspace on the strip: u32 group, u32 its number (0: none), u32 1 when on screen.
  *  MENUS: out per menu title: u32 handle, u32 kind (0 the app, 1 a menu, 2 more), u32 flags (1 hovered, 2 pressed,
  *         4 open), u32 label length, label bytes.
@@ -1002,7 +1020,8 @@ typedef enum {
     SWR_BAR_LAYOUT_DRAWS = 4, SWR_BAR_LAYOUT_LOOKS = 5, SWR_BAR_LAYOUT_DRAW = 6,
     SWR_BAR_LAYOUT_FLIGHT = 7, SWR_BAR_LAYOUT_FLIGHT_WINDOW = 8, SWR_BAR_LAYOUT_FLIGHT_ICON = 9,
     SWR_BAR_LAYOUT_WORKSPACES = 10, SWR_BAR_LAYOUT_FLIGHT_GLASS = 11,
-    SWR_BAR_LAYOUT_MENUS = 12, SWR_BAR_LAYOUT_FIT = 13, SWR_BAR_LAYOUT_TRAY = 14
+    SWR_BAR_LAYOUT_MENUS = 12, SWR_BAR_LAYOUT_FIT = 13, SWR_BAR_LAYOUT_TRAY = 14,
+    SWR_BAR_LAYOUT_LOOK = 15
 } swr_bar_layout_op;
 typedef enum {
     SWR_BAR_SLOT_START = 0, SWR_BAR_SLOT_APP, SWR_BAR_SLOT_STATUS, SWR_BAR_SLOT_SHORTCUT, SWR_BAR_SLOT_CLOCK,
@@ -1035,8 +1054,9 @@ typedef enum {
     SWR_WORLD_STANDALONE = 2,
     SWR_WORLD_IME = 3,
     SWR_WORLD_FILES_PLUGIN = 4,
-    SWR_WORLD_LOCK = 5, /* has no storage: data_dir is not made */
-    SWR_WORLD_CORRECTOR = 6, /* the same */
+    /* 5 was a lock screen; not to be used again */
+    SWR_WORLD_CORRECTOR = 6, /* has no storage: data_dir is not made */
+    SWR_WORLD_SPATIAL = 8, /* a spatial sound engine: no storage */
     SWR_WORLD_FILES_ARCHIVE = 7, /* lazy headless archive provider (world files-archive) */
 } swr_world;
 
@@ -1158,9 +1178,6 @@ swr_status swr_app_activate(swr_plugin *p, swr_str app_id, const swr_str *args, 
 /* A window the plugin asked for (app_open_window); the frame/paint/pointer/key/control/drop calls
    take it as any object. */
 swr_status swr_window_new(swr_plugin *p, swr_str window_id, swr_cookie surface, swr_obj *out);
-/* A lock screen (lock.wasm, run by stillwater-lock-view), one per monitor: the frame/paint/pointer/key/
-   control/drop calls take it as any object. */
-swr_status swr_screen_new(swr_plugin *p, swr_str screen_id, swr_cookie surface, swr_obj *out);
 /* *close: 1 when the plugin agrees to close it (it saved), 0 to keep it open. */
 swr_status swr_window_close_requested(swr_plugin *p, swr_obj window, int32_t *close);
 
@@ -1221,6 +1238,18 @@ typedef struct {
 /* known: a word. Else at most 16 suggestions, valid during the call. */
 typedef void (*swr_check_fn)(void *ud, int32_t known, const swr_check_suggestion *s, size_t n);
 swr_status swr_corrector_check(swr_plugin *p, const swr_check_request *r, uint32_t deadline_ms, swr_check_fn cb, void *ud);
+
+/* ---- spatial engine (spatial.wasm, world spatial) ----------------------------------------- */
+typedef struct {
+    float left, right, top, bottom, away, aspect;
+    uint32_t minimized; /* 0 or 1 */
+} swr_spatial_place;
+/* output: 0 speakers, 1 headphones. SWR_ERR: it can't be done, *err says why. */
+swr_status swr_spatial_start(swr_plugin *p, uint32_t rate, uint32_t output, uint32_t most, uint32_t deadline_ms, uint32_t *latency, swr_buf *err);
+/* For the sound thread; never while another call into this plugin runs. SWR_ERR: it gave back another number of samples. */
+swr_status swr_spatial_process(swr_plugin *p, const swr_spatial_place *at, const float *left, const float *right,
+                               float *out_left, float *out_right, uint32_t n, uint32_t deadline_ms);
+swr_status swr_spatial_reset(swr_plugin *p);
 
 /* ---- files-plugin (files.wasm, world files-plugin) ---------------------------------------- */
 

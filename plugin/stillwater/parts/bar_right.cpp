@@ -65,7 +65,7 @@ void barRight(ui::BarModel &m, const svc::Status &s, const BarRight &r, const ui
         rec.outside = true;
         m.status.insert(m.status.begin(), std::move(rec));
     }
-    m.bell = {ui::kit::StateGlyph::Notification, 0, r.unread ? "unread" : "", false, r.rings};
+    m.bell = {ui::kit::StateGlyph::Notification, r.bellOpen ? 100.f : 0.f, r.unread ? "unread" : "", false, r.rings};
     m.bellOff = r.dnd;
     m.clips = r.clips;
     m.moreOpen = r.moreOpen;

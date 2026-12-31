@@ -1,14 +1,12 @@
 // The login screen before this person has signed in (a core that is the display manager; docs/split-plan.md, section 16): it runs
 // in the core's account, which can't read a home folder, so it has what is made here: their theme, light or dark, the clock's 12 or
-// 24 hours, and the lock screen they chose, with its package if that is one of theirs. One file in memory (util/login_look.hpp),
+// 24 hours, and the theme of the lock screen they chose. One file in memory (util/login_look.hpp),
 // again when any of it changed; the core keeps the last (plugin/split/relay.cpp, keepLook).
 
 #include "interface.hpp"
 
-#include "plugins/image.hpp"
-#include "plugins/package.hpp"
 #include "util/config.hpp"
-#include "util/json.hpp"
+#include "util/lock_theme.hpp"
 #include "util/login_look.hpp"
 #include "util/qsettings_ini.hpp"
 
@@ -23,12 +21,9 @@
 
 namespace stillwater::iface {
 
-namespace plugins = stillwater::plugins;
 namespace look = stillwater::look;
 
 namespace {
-
-constexpr uint32_t kEvery = 3000;
 
 int64_t mtimeOf(const std::string &path) {
     struct stat st{};
@@ -56,82 +51,25 @@ std::string confOf(const std::string &all) {
     return out;
 }
 
-// plugins.json with this one package in it: that it is on, what it may see, and whose it is.
-std::string pluginsOf(const std::string &all, const std::string &id) {
-    using JV = json::Value;
-    const JV root = json::parse(all);
-    const auto object = [] { JV v; v.kind = JV::Object; return v; };
-    JV out = object();
-    for (const char *part : {"enabled", "publishers", "classes"}) {
-        const JV *all_ = root.get(part), *mine = all_ ? all_->get(id) : nullptr;
-        if (!mine) continue;
-        JV one = object(), kept = object();
-        if (std::string(part) == "enabled") {
-            if (const JV *p = mine->get("permissions")) kept.o.emplace_back("permissions", *p);
-        } else kept = *mine;
-        one.o.emplace_back(id, std::move(kept));
-        out.o.emplace_back(part, std::move(one));
-    }
-    return json::dump(out);
-}
-
-// Their lock screen, if it isn't the built-in one: false leaves the login screen with that.
-bool addLockScreen(look::Parts &parts) {
-    const plugins::LockChoice c = plugins::lockChoice();
-    if (c.package.empty()) return true;
-    plugins::EnabledList on;
-    on.load();
-    if (!on.enabled(c.package)) return false;
-    for (const plugins::Package &p : plugins::discover()) {
-        if (p.manifest.id != c.package) continue;
-        if (!p.error.empty() || p.manifest.lockPart.empty()) return false;
-        std::string image = p.image, err;
-        const bool theirs = !p.system && !(p.preinstalled && image.empty());  // (one that came with the system is only named)
-        if (theirs && image.empty()) {  // a folder of theirs, as while it is being made
-            const char *rt = std::getenv("XDG_RUNTIME_DIR");
-            image = std::string(rt ? rt : "/tmp") + "/stillwater-look.swplugin";
-            if (!plugins::image::pack(p.dir, image, err)) return false;
-        }
-        if (theirs) {
-            const std::string bytes = bytesOf(image, look::kMost - 4 * look::kMostText);
-            if (p.image.empty()) ::unlink(image.c_str());
-            if (bytes.empty()) return false;
-            parts.emplace_back(image.ends_with(".swapp") ? "package.swapp" : "package.swplugin", bytes);
-        }
-        parts.emplace_back("lock", "screen=" + c.package + "/" + c.screen + "\n");
-        parts.emplace_back("plugins", pluginsOf(bytesOf(plugins::enabledPath(), 4 * look::kMostText), c.package));
-        if (const std::string s = bytesOf(plugins::settingsPath(c.package), look::kMostText); !s.empty()) parts.emplace_back("settings:" + c.package, s);
-        return true;
-    }
-    return false;
-}
-
 }  // namespace
 
-void Interface::loginLookStart() {
-    if (canSwitchScreen()) loginLookTimer_ = host.timerStart(kEvery, true);
-}
-
-bool Interface::loginLookTimer(ms_handle t) {
-    if (!t || t != loginLookTimer_) return false;
-    const std::string choice = plugins::lockChoicePath(), theme = accountConfigPath("app_theme.json");
+void Interface::loginLookSync() {
+    if (!canSwitchScreen()) return;
+    const std::string theme = accountConfigPath("app_theme.json");
     std::string stamp = std::to_string(settings_.uiDark);
     const auto also = [&](const std::string &path) { stamp += '/' + std::to_string(mtimeOf(path)); };
-    for (const std::string &f : {theme, stillwater::qs::shellConfPath(), choice}) also(f);
-    if (const auto c = plugins::lockChoice(); !c.package.empty()) {
-        also(plugins::enabledPath()), also(plugins::settingsPath(c.package));
-        for (const auto &r : plugins::packageRoots()) also(r), also(r + "/" + c.package + "/manifest.json");
-        for (const auto &f : plugins::image::folders()) also(f);
-    }
-    if (stamp == loginLookStamp_) return true;
+    for (const std::string &f : {theme, stillwater::qs::shellConfPath(), locktheme::choicePath(), locktheme::pathOf(locktheme::chosen())}) also(f);
+    std::string input;
+    for (const char *k : {"osk_auto", "osk_secret", "osk_left", "osk_top"}) input += std::string(k) + '=' + settings_.input[k] + '\n';
+    stamp += '/' + input;
+    if (stamp == loginLookStamp_) return;
 
     look::Parts parts;
     if (const std::string s = bytesOf(theme, look::kMostText); !s.empty()) parts.emplace_back("theme", s);
     parts.emplace_back("conf", confOf(bytesOf(stillwater::qs::shellConfPath(), 4 * look::kMostText)));
     parts.emplace_back("dark", settings_.uiDark == 0 ? "0" : "1");
-    look::Parts with = parts;
-    if (addLockScreen(with)) parts = std::move(with);
-    else host.info("login screen: the lock screen in use can't go along: the built-in one there");
+    parts.emplace_back("input", input);
+    if (const std::string t = locktheme::chosenText(); !t.empty()) parts.emplace_back("lock-theme", t);
 
     const std::string all = look::pack(parts);
     const int fd = ::memfd_create("login-look", MFD_CLOEXEC | MFD_ALLOW_SEALING);
@@ -144,11 +82,11 @@ bool Interface::loginLookTimer(ms_handle t) {
     ok = ok && ::fcntl(fd, F_ADD_SEALS, F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE | F_SEAL_SEAL) == 0;
     if (ok) {
         const auto said = host.request(R"({"type":"login_look","file":)" + std::to_string(fd) + "}");
-        if (said.empty() || said[0] != "later") loginLookStamp_ = stamp;
+        loginLookLater_ = !said.empty() && said[0] == "later";
+        if (!loginLookLater_) loginLookStamp_ = stamp;
         if (!said.empty() && said[0] != "later") host.info("login screen: " + said[0]);
     }
     if (fd >= 0) ::close(fd);
-    return true;
 }
 
 }  // namespace stillwater::iface

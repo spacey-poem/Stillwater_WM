@@ -104,7 +104,7 @@ struct Host::Impl {
         uint64_t key = 0;  // what it is (Host::pour)
         PourSource src;
         bool opening = false, landed = false;
-        uint64_t start = 0;
+        uint64_t start = 0, waits = 0;  // waits: for the bar, since (nothing of it is there yet)
         uint32_t ms = 0;
         ms_rect box{}, tile{};
     };
@@ -116,6 +116,7 @@ struct Host::Impl {
     void pourTick();
     ui::PopoutFrame frame;           // the bar's latest (popoutFrame)
     bool framed = false;
+    uint64_t roomAt = 0;  // when the room for popouts last changed
     std::map<std::string, ui::hero::Launch> appOrigin;  // an app's xdg app id -> the button that last started it
     // Where app windows with place "last" were when they last moved or closed (app-places.conf:
     // "<xdg app id> x y w h" lines).
@@ -126,6 +127,7 @@ struct Host::Impl {
     std::string pressClosed;  // the popout a press outside just closed (its button's click mustn't reopen it)
     uint64_t pressClosedAt = 0;
 
+    std::function<std::string(const std::string &, const std::vector<std::string> &)> runCommand;  // Host::run
     explicit Impl(Env &e) : env(e) {}
     Instance *find(const std::string &id) const {
         for (auto &p : plugins)
@@ -133,6 +135,16 @@ struct Host::Impl {
         return nullptr;
     }
     void load(const plugins::Package &pkg);
+    void run(Instance &inst, const std::string &wasm);  // its shell part, from `wasm` (checkedCode's) or its folder
+    // A package with bars alone is loaded only while one of them is in use.
+    bool sleeps(const plugins::Package &pkg) const;
+    bool ready(const plugins::Package &pkg) const;      // loading it won't stop this thread to compile
+    bool compiledAhead() const;
+    bool wake(Instance &inst, bool wait = false);       // false: not yet, or its error says why not; wait: compile it now
+    std::vector<std::pair<std::string, std::vector<std::string>>> asked;  // commands of one still being compiled: run once it is there
+    bool maySleep(const Instance &p) const;
+    void putToSleep();                                  // those whose bar went out of use
+    std::set<std::string> waking;                       // asked for while their code is being compiled
     // At the start: enabled packages whose shell part is still being compiled on the runtime's thread
     // (the compositor's mustn't wait), loaded as each is ready.
     std::vector<plugins::Package> comingUp;
@@ -150,6 +162,7 @@ struct Host::Impl {
     void refreshFace(Instance &inst, const std::string &widget);
     // plugin-status.json for Settings (libs/plugins): written from poll() when something changed.
     bool statusDirty = true;
+    bool compiling = false;  // poll() found a change and waits for the compiler
     void writeStatus();
 };
 
@@ -698,51 +711,8 @@ void Host::Impl::load(const plugins::Package &pkg) {
             const std::string cls = plugins::packageClass(m, pkg.system);
             if (!cls.empty()) enabled.setPluginClass(m.id, cls), enabled.save();
         }
-        const std::string code = wasm.empty() ? pkg.dir + "/" + m.shellPart : wasm;
-        const std::string data = plugins::dataDir(m.id);
-        const std::string assets = pkg.dir + "/assets";
-        swr_plugin_config cfg{};
-        cfg.struct_size = sizeof cfg;
-        cfg.id = S(m.id);
-        cfg.world = SWR_WORLD_SHELL;
-        cfg.wasm_path = S(code);
-        cfg.data_dir = S(data);
-        cfg.assets_dir = S(assets);
-        cfg.permissions = inst->perms;
-        cfg.memory_mib = std::min<uint32_t>(m.memoryMiB, 256);  // in the compositor's process: at most 256 MiB
-        swr_buf err{};
-        const uint64_t t0 = env.nowMs();
-        inst->packageDir = inst->pkg.dir;
-        inst->p = swr_plugin_load(&cfg, &table, static_cast<plugins::draw::Owner *>(inst.get()), &err);
-        if (!inst->p) {
-            inst->error = take(err);
-            // It calls what this runtime hasn't got.
-            if (inst->error.find("matching implementation was not found") != std::string::npos)
-                inst->error = "made for a newer Stillwater than the one running: sign out and in after an update (" + inst->error + ")";
-            inst->log(3, "not loaded: " + inst->error);
-        } else {
-            swr_buf_free(&err);
-            std::string stash;
-            if (auto it = stashes.find(m.id); it != stashes.end()) stash = std::move(it->second), stashes.erase(it);
-            const swr_bytes sb{reinterpret_cast<const uint8_t *>(stash.data()), stash.size()};
-            swr_buf ierr{};
-            Instance &ref = *inst;
-            const swr_status st = call(ref, "init", [&] { return swr_plugin_init(ref.p, stash.empty() ? nullptr : &sb, &ierr); });
-            const std::string why = take(ierr);
-            if (st == SWR_ERR) {
-                inst->error = "init failed: " + why;
-                inst->log(3, inst->error);
-            } else if (st == SWR_OK) {
-                inst->loadMs = env.nowMs() - t0;
-                inst->log(1, "loaded in " + std::to_string(env.nowMs() - t0) + " ms (permissions: " +
-                                 [&] {
-                                     std::string s;
-                                     for (const auto &n : plugins::permNames(inst->perms)) s += (s.empty() ? "" : " ") + n;
-                                     return s.empty() ? std::string("none") : s;
-                                 }() +
-                                 ")");
-            }
-        }
+        if (sleeps(pkg)) inst->asleep = true;
+        else run(*inst, wasm);
     }
     if (!wasm.empty()) ::close(std::atoi(wasm.c_str() + wasm.rfind('/') + 1));  // checkedCode's descriptor: it is read
     Instance &ref = *inst;
@@ -754,19 +724,131 @@ void Host::Impl::load(const plugins::Package &pkg) {
     }
 }
 
-static bool compiled(const plugins::Package &pkg) {
-    if (!pkg.error.empty() || pkg.manifest.shellPart.empty()) return true;
+void Host::Impl::run(Instance &inst, const std::string &wasm) {
+    const plugins::Manifest &m = inst.pkg.manifest;
+    const std::string code = wasm.empty() ? inst.pkg.dir + "/" + m.shellPart : wasm;
+    const std::string data = plugins::dataDir(m.id);
+    const std::string assets = inst.pkg.dir + "/assets";
+    swr_plugin_config cfg{};
+    cfg.struct_size = sizeof cfg;
+    cfg.id = S(m.id);
+    cfg.world = SWR_WORLD_SHELL;
+    cfg.wasm_path = S(code);
+    cfg.data_dir = S(data);
+    cfg.assets_dir = S(assets);
+    cfg.permissions = inst.perms;
+    cfg.memory_mib = std::min<uint32_t>(m.memoryMiB, 256);  // in the compositor's process: at most 256 MiB
+    swr_buf err{};
+    const uint64_t t0 = env.nowMs();
+    inst.packageDir = inst.pkg.dir;
+    inst.p = swr_plugin_load(&cfg, &table, static_cast<plugins::draw::Owner *>(&inst), &err);
+    if (!inst.p) {
+        inst.error = take(err);
+        // It calls what this runtime hasn't got.
+        if (inst.error.find("matching implementation was not found") != std::string::npos)
+            inst.error = "made for a newer Stillwater than the one running: sign out and in after an update (" + inst.error + ")";
+        inst.log(3, "not loaded: " + inst.error);
+    } else {
+        swr_buf_free(&err);
+        std::string stash;
+        if (auto it = stashes.find(m.id); it != stashes.end()) stash = std::move(it->second), stashes.erase(it);
+        const swr_bytes sb{reinterpret_cast<const uint8_t *>(stash.data()), stash.size()};
+        swr_buf ierr{};
+        const swr_status st = call(inst, "init", [&] { return swr_plugin_init(inst.p, stash.empty() ? nullptr : &sb, &ierr); });
+        const std::string why = take(ierr);
+        if (st == SWR_ERR) {
+            inst.error = "init failed: " + why;
+            inst.log(3, inst.error);
+        } else if (st == SWR_OK) {
+            inst.loadMs = env.nowMs() - t0;
+            inst.log(1, "loaded in " + std::to_string(env.nowMs() - t0) + " ms (permissions: " +
+                             [&] {
+                                 std::string s;
+                                 for (const auto &n : plugins::permNames(inst.perms)) s += (s.empty() ? "" : " ") + n;
+                                 return s.empty() ? std::string("none") : s;
+                             }() +
+                             ")");
+        }
+    }
+    inst.usedAt = env.nowMs();
+}
+
+// Bars and commands (which wake it), and nothing it does unasked: no widgets, events, rules, feeds or palette rows, and no
+// permission to reach out.
+bool Host::Impl::sleeps(const plugins::Package &pkg) const {
+    const plugins::Manifest &m = pkg.manifest;
+    if (!pkg.error.empty() || m.shellPart.empty() || m.barStyles.empty()) return false;
+    if (!m.appPart.empty() || !m.barWidgets.empty() || !m.desktopWidgets.empty() || !m.windowRules.empty() || !m.publishes.empty() || m.palette ||
+        m.events || (m.permissions & (plugins::kPermExits | plugins::PermWmManage | plugins::PermWmRules)))
+        return false;
+    const std::string wanted = env.barStyleWanted();
+    return std::none_of(m.barStyles.begin(), m.barStyles.end(), [&](const auto &d) { return styleIdFor(m.id, d.id) == wanted; });
+}
+
+bool Host::Impl::ready(const plugins::Package &pkg) const {
+    if (!pkg.error.empty() || pkg.manifest.shellPart.empty() || sleeps(pkg)) return true;
     const std::string wasm = pkg.dir + "/" + pkg.manifest.shellPart;
     return swr_precompile(S(wasm)) != 0;
 }
 
+bool Host::Impl::wake(Instance &inst, bool wait) {
+    inst.usedAt = env.nowMs();
+    if (!inst.asleep) return inst.alive() && inst.error.empty();
+    const std::string path = inst.pkg.dir + "/" + inst.pkg.manifest.shellPart;
+    if (!wait && !swr_precompile(S(path))) {
+        waking.insert(inst.id());
+        if (!comingTimer) comingTimer = env.timerStart(50, true);
+        return false;
+    }
+    inst.asleep = false;
+    // Its bar was waiting for it and a command came first: loadReady() finds nothing left to tell of.
+    if (waking.erase(inst.id()) && wait) contributionsDirty = true, defer();
+    std::string wasm;
+    if (const std::string unsound = plugins::checkedCode(inst.pkg, &plugins::Manifest::shellPart, wasm, inst.publisher); !unsound.empty()) {
+        inst.error = unsound;
+        inst.log(3, "not loaded: " + unsound);
+    } else {
+        run(inst, wasm);
+    }
+    if (!wasm.empty()) ::close(std::atoi(wasm.c_str() + wasm.rfind('/') + 1));
+    statusDirty = true;
+    if (!inst.error.empty()) contributionsDirty = true, defer();  // its bars leave the list, not under whoever asked
+    return inst.alive() && inst.error.empty();
+}
+
+bool wakeForBar(Instance &inst) { return inst.error.empty() && inst.host->wake(inst); }
+
+// None of its bars is in use: asleep soon.
+bool Host::Impl::maySleep(const Instance &p) const {
+    return p.alive() && p.error.empty() && p.surfaces.empty() && sleeps(p.pkg) && !(popout && popout->instance() == &p);
+}
+
+// From poll(). Its state is kept for when it is woken again (plugin.stash), as over a reload.
+void Host::Impl::putToSleep() {
+    constexpr uint64_t kIdleMs = 10000;  // a style tried and changed back, a command after a command
+    for (auto &p : plugins) {
+        if (!maySleep(*p) || env.nowMs() - p->usedAt < kIdleMs) continue;
+        unloadOne(*p, true);
+        swr_plugin_free(p->p);
+        p->p = nullptr;
+        p->images.clear();
+        p->asleep = true;
+        p->log(1, "asleep: none of its bars is in use");
+    }
+}
+
 void Host::Impl::loadReady() {
     bool changed = false;
+    for (const std::string &id : std::set<std::string>(waking)) {
+        Instance *p = find(id);
+        if (!p || !p->asleep) waking.erase(id);
+        else if (wake(*p)) changed = true;  // the bar follows (contributionsChanged)
+    }
     std::vector<plugins::Package> later;
     for (auto &pkg : comingUp) {
         const std::string &id = pkg.manifest.id;
         if (!enabled.enabled(id) || find(id)) continue;  // turned off, or loaded by a change, meanwhile
-        if (compiled(pkg)) load(pkg), changed = true;
+        if (ready(pkg)) load(pkg), changed = true;
         else later.push_back(std::move(pkg));
     }
     comingUp = std::move(later);
@@ -777,8 +859,19 @@ void Host::Impl::loadReady() {
         env.contributionsChanged();
         env.barChanged();
     }
-    if (comingUp.empty()) {
-        stashes.clear();
+    for (auto it = asked.begin(); it != asked.end();) {
+        const Instance *p = find(it->first.substr(0, it->first.rfind('/')));
+        if (p && p->asleep && waking.count(p->id())) {
+            ++it;
+            continue;
+        }
+        const auto [command, args] = std::move(*it);
+        it = asked.erase(it);
+        if (const std::string err = p ? runCommand(command, args) : "its plugin is gone"; !err.empty()) env.log(2, "plugin command " + command + ": " + err);
+        else env.log(1, "plugin command " + command + ": run, now that it is compiled");
+    }
+    if (comingUp.empty() && waking.empty()) {
+        std::erase_if(stashes, [&](const auto &s) { const Instance *p = find(s.first); return !p || !p->asleep; });
         if (comingTimer) env.timerCancel(comingTimer), comingTimer = 0;
     } else if (!comingTimer) {
         comingTimer = env.timerStart(50, true);
@@ -794,6 +887,7 @@ void Host::Impl::unloadOne(Instance &inst, bool keepStash) {
         if (call(inst, "stash", [&] { return swr_plugin_stash(inst.p, &out); }) == SWR_OK) stashes[inst.id()] = take(out);
         else swr_buf_free(&out);
     }
+    if (!keepStash) stashes.erase(inst.id());
     for (auto &[id, h] : inst.timers) {
         env.timerCancel(h);
         timers.erase(h);
@@ -900,6 +994,7 @@ void Host::Impl::rebind() {
 // ---- Host ------------------------------------------------------------------------------------
 
 Host::Host(Env &env) : d(std::make_unique<Impl>(env)) {
+    d->runCommand = [this](const std::string &q, const std::vector<std::string> &args) { return run(q, args); };
     swr_host &h = d->table;
     h.struct_size = sizeof h;
     h.log = cbLog;
@@ -954,6 +1049,9 @@ void Host::start(std::string_view stash) {
         const size_t tab = line.find('\t');
         if (tab != std::string::npos) d->stashes[line.substr(0, tab)] = unhex(std::string_view(line).substr(tab + 1));
     }
+    // In a process of its own as stillwater-app does; in the compositor's no native code comes from a cache.
+    constexpr std::string_view kCompiled = "/var/cache/stillwater-wasm";
+    if (d->env.ownProcess()) swr_set_compiled_dir({kCompiled.data(), kCompiled.size()});
     d->enabledStamp = stampOf(plugins::enabledPath());
     d->imagesStamp = imagesStamp();
     d->enabled.load();
@@ -964,7 +1062,7 @@ void Host::start(std::string_view stash) {
         if (d->enabled.enabled(pkg.manifest.id)) {
             d->startOrder.push_back(pkg.manifest.id);
             // Every one is handed to the compiler first, then those that are ready are loaded.
-            if (compiled(pkg)) d->load(pkg);
+            if (d->ready(pkg)) d->load(pkg);
             else d->comingUp.push_back(pkg);
         }
     d->rebind();
@@ -986,6 +1084,8 @@ std::string Host::unload() {
     if (d->comingTimer) d->env.timerCancel(d->comingTimer);
     d->deferTimer = d->frameTimer = d->comingTimer = 0;
     d->comingUp.clear();
+    d->waking.clear();
+    d->asked.clear();
     d->plugins.clear();
     return out;
 }
@@ -1036,7 +1136,7 @@ void Host::Impl::writeStatus() {
         // Nothing of it runs here (an app, a files part): there's no state to tell.
         if (p->pkg.manifest.shellPart.empty() && p->error.empty() && p->logTail.empty()) continue;
         plugins::PluginStatus s;
-        s.state = !p->error.empty() ? "stopped" : p->alive() || p->pkg.manifest.shellPart.empty() ? "running" : "loading";
+        s.state = !p->error.empty() ? "stopped" : p->alive() || p->pkg.manifest.shellPart.empty() ? "running" : p->asleep ? "asleep" : "loading";
         s.error = p->error;
         s.loadMs = p->loadMs;
         const size_t from = p->logTail.size() > 20 ? p->logTail.size() - 20 : 0;
@@ -1054,16 +1154,15 @@ void Host::Impl::writeStatus() {
 
 // The plugins to run are compiled: loading them won't stop this thread (the compositor's) for it.
 // Those that aren't are started on the runtime's own thread; the caller comes back a second later.
-static bool compiledAhead() {
+bool Host::Impl::compiledAhead() const {
     plugins::EnabledList on;
     on.load();
-    bool ready = true;
+    bool all = true;
     for (const auto &pkg : plugins::discover()) {
         if (!pkg.error.empty() || pkg.manifest.shellPart.empty() || !on.enabled(pkg.manifest.id)) continue;
-        const std::string wasm = pkg.dir + "/" + pkg.manifest.shellPart;
-        ready = swr_precompile(S(wasm)) != 0 && ready;
+        all = ready(pkg) && all;
     }
-    return ready;
+    return all;
 }
 
 // App parts publish into a file (plugins/feeds.hpp): read when its time is another.
@@ -1093,7 +1192,9 @@ void Host::poll(bool wait) {
     // The enabled list (Settings, sw-plugin, another host): load what was turned on, drop what was off.
     const int64_t enabledNow = stampOf(plugins::enabledPath());
     const std::string imagesNow = imagesStamp();
-    const bool changes = (enabledNow != d->enabledStamp || imagesNow != d->imagesStamp) && (wait || compiledAhead());
+    const bool differs = enabledNow != d->enabledStamp || imagesNow != d->imagesStamp;
+    const bool changes = differs && (wait || d->compiledAhead());
+    d->compiling = differs && !changes;
     if (changes) d->env.precompileApps();
     if (changes && enabledNow != d->enabledStamp) {
         d->enabledStamp = enabledNow;
@@ -1141,6 +1242,7 @@ void Host::poll(bool wait) {
     }
     d->background.sync(wants);
     d->syncAppFeeds();
+    d->putToSleep();
     // Settings edited elsewhere: setting-changed for each key that is different now.
     for (auto &p : d->plugins) {
         if (!p->alive() || !p->settings) continue;
@@ -1151,6 +1253,23 @@ void Host::poll(bool wait) {
             call(*p, "setting-changed", [&] { return swr_plugin_setting_changed(p->p, S(key), &sv); });
         }
     }
+}
+
+bool Host::busy() const {
+    if (d->statusDirty || d->compiling || d->background.waiting()) return true;
+    return std::any_of(d->plugins.begin(), d->plugins.end(), [&](const auto &p) { return d->maySleep(*p); });
+}
+
+void Host::watched(const std::function<void(const std::string &)> &file, const std::function<void(const std::string &)> &folder) const {
+    for (const std::string &root : plugins::packageRoots()) {
+        folder(root);
+        std::error_code ec;
+        for (const auto &e : std::filesystem::directory_iterator(root, ec)) file(e.path().string() + "/manifest.json");
+    }
+    const std::string any = plugins::settingsPath("any");
+    folder(any.substr(0, any.rfind('/')));
+    for (const auto &p : d->plugins)
+        if (!p->pkg.manifest.publishes.empty() && !p->pkg.manifest.appPart.empty()) file(plugins::appFeedsPath(p->id()));
 }
 
 void Host::notifySettingChanged(std::string_view key, std::string_view value) {
@@ -1553,7 +1672,10 @@ std::string Host::run(const std::string &qualified, const std::vector<std::strin
     Instance *p = d->find(qualified.substr(0, slash));
     const std::string cmd = qualified.substr(slash + 1);
     if (!p) return "no plugin " + qualified.substr(0, slash) + " is loaded";
+    // Who wants the answer waits for it; a key's or the palette's command runs when it can.
+    if (p->asleep && !d->wake(*p, reply != nullptr) && p->error.empty()) return d->asked.emplace_back(qualified, args), std::string();
     if (!p->alive()) return "plugin " + p->id() + " isn't running: " + p->error;
+    p->usedAt = d->env.nowMs();
     if (!p->pkg.manifest.command(cmd)) return "plugin " + p->id() + " has no command '" + cmd + "'";
     std::vector<swr_str> a;
     for (const auto &s : args) a.push_back(S(s));
@@ -1600,7 +1722,7 @@ std::vector<desktop::DesktopWidgetPlugin *> Host::desktopWidgets() {
 std::vector<bar::BarStylePlugin *> Host::barStyles() const {
     std::vector<bar::BarStylePlugin *> out;
     for (auto &p : d->plugins)
-        if (p->alive() && p->error.empty())
+        if ((p->alive() || p->asleep) && p->error.empty())
             for (auto &s : p->styles) out.push_back(s.get());
     return out;
 }
@@ -1706,10 +1828,11 @@ void Host::Impl::openPopout(Instance &inst, const plugins::BarWidgetDecl &decl, 
         Popout *p = popout.get();
         p->poursAway = [this, p] { return pour(*p, false); };
         const WasmBarView *bar = barInForce();
+        if (bar && decl.id.rfind("bar:", 0) == 0) p->dress(bar->popoutLook());
         const bool pours = !atOnce && bar && bar->popoutMs(false) && ui::frame::hasOrigin(from);
         p->open(frame, from, pours, atOnce);
-        // A menu's size is known once it is laid out: before anything of it shows.
-        if (decl.id.rfind("bar:app-menu", 0) == 0) p->picture(), p->fit();
+        // The size of a bar's own is known once it is laid out: before anything of it shows.
+        if (decl.id.rfind("bar:app-menu", 0) == 0 || (pours && decl.id.rfind("bar:", 0) == 0)) p->picture(), p->fit();
         if (pours && !pour(*p, true)) p->landed();
         if (bar && decl.id.rfind("bar:app-menu", 0) == 0) p->glide(bar->hints().menuGlideMs, atOnce ? &before : nullptr);
     }
@@ -1728,7 +1851,8 @@ WasmBarView *Host::Impl::barInForce() const {
 bool Host::Impl::pour(Popout &p, bool opening) {
     PourSource src;
     src.origin = ui::frame::hasOrigin(p.launch()) ? p.launch().origin : ms_rect{};
-    src.radius = p.frame().radius, src.z = p.frame().z, src.glass = p.glass();
+    src.key = p.launch().key;
+    src.radius = p.frame().radius, src.z = p.frame().z, src.glass = p.glass(), src.look = p.look();
     Popout *of = &p;
     if (opening) {
         src.box = [of] { return of->box(); };
@@ -1753,20 +1877,33 @@ bool Host::Impl::pour(uint64_t key, const PourSource &src, bool opening) {
     // Closed on its way out: it turns round about where it is.
     float from = 0;
     const auto was = std::find_if(pours.begin(), pours.end(), [&](const Pour &x) { return x.opening && x.key == key; });
-    if (was != pours.end()) {
+    if (was != pours.end() && was->waits) {
+        pours.erase(was);
+        if (!opening && src.box) {  // never seen: it just goes
+            if (src.done) src.done();
+            return true;
+        }
+    } else if (was != pours.end()) {
         if (!was->landed) from = 1.f - std::min(1.f, float(env.nowMs() - was->start) / float(std::max(1u, was->ms)));
         if (bar) bar->flightClose(was->node);
         pours.erase(was);
     }
     const bool shows = src.picture || (opening ? src.surface : src.snapshot);
     if (!ms || src.origin.w <= 0 || src.origin.h <= 0 || !shows || !src.box) return false;
+    if (opening && ui::hero::gated(src.key, env.nowMs(), env.nowMs())) {
+        Pour x;
+        x.key = key, x.src = src, x.opening = true, x.ms = ms, x.waits = std::max<uint64_t>(1, env.nowMs());
+        pours.push_back(std::move(x));
+        if (!pourTimer) pourTimer = env.timerStart(8, true);
+        return true;
+    }
     WindowFlight f;
     f.window = uint64_t(1) << 63 | nextSerial++;
     f.minimizing = !opening;
     f.box = src.box(), f.tile = bar->launchTile(src.origin);
     f.radius = src.radius, f.tileRadius = float(std::min(f.tile.w, f.tile.h)) / 2, f.iconPx = 0;
     f.z = src.z, f.order = src.order > 0 ? src.order : src.z + 0.01f;
-    f.glass = src.glass;
+    f.glass = src.glass, f.look = src.look;
     if (src.picture) f.popout = src.picture;
     else f.asPopout = true, f.surface = src.surface, f.snapshot = src.snapshot;
     Pour x;
@@ -1786,6 +1923,16 @@ void Host::Impl::pourTick() {
     bool ended = false;
     std::vector<std::function<void()>> after;  // (run once the list is whole again: they may pour)
     std::erase_if(pours, [&](Pour &x) {
+        if (x.waits) {
+            if (bar && x.src.there && !x.src.there()) return ended = true;
+            if (bar && ui::hero::gated(x.src.key, x.waits, env.nowMs())) return false;
+            after.push_back([this, key = x.key, src = x.src]() mutable {
+                ui::hero::gateReady();
+                src.key.clear();
+                if (!pour(key, src, true) && src.landed) src.landed();
+            });
+            return true;
+        }
         const bool there = x.opening && x.src.there && x.src.there();
         const uint64_t gone = env.nowMs() - x.start;
         const bool lost = !bar || (x.opening && !there);
@@ -1802,8 +1949,8 @@ void Host::Impl::pourTick() {
         if (!x.opening && x.src.done) after.push_back(x.src.done);
         return ended = true;
     });
-    if (pours.empty() && pourTimer) env.timerCancel(pourTimer), pourTimer = 0;
     for (auto &f : after) f();
+    if (pours.empty() && pourTimer) env.timerCancel(pourTimer), pourTimer = 0;
     if (ended) env.popoutsChanged();
 }
 
@@ -1864,6 +2011,11 @@ uint32_t Host::pourMs(bool closing) const {
 bool Host::popoutHeld() const { return !d->pours.empty() || (d->popout && (d->popout->isOpen() || d->popout->canvas())); }
 bool Host::popoutOpen() const { return d->popout && d->popout->isOpen(); }
 
+Host::Typed Host::popoutTyped() const {
+    const plugins::draw::Typed t = d->popout ? d->popout->typed() : plugins::draw::Typed{};
+    return t.on ? Typed{d->popout.get(), t.secret, t.presses} : Typed{};
+}
+
 bool Host::opensPopout(const std::string &key) const {
     for (const auto &inst : d->plugins)
         if (inst->alive())
@@ -1881,11 +2033,16 @@ void Host::dragOpen(const std::string &key, const ui::hero::Launch &from) {
 ms_rect Host::popoutBox() const { return d->popout ? d->popout->box() : ms_rect{}; }
 
 void Host::popoutFrame(const ui::PopoutFrame &f) {
+    // (A plugin's bar has its buttons in their new places a little after.)
+    if (f.screenWidth != d->frame.screenWidth || f.screenHeight != d->frame.screenHeight) d->roomAt = d->env.nowMs();
     d->frame = f;
     d->framed = true;
-    if (d->popout) d->popout->update(f);
+    if (!d->popout) return;
+    d->popout->update(f);
+    if (d->env.nowMs() - d->roomAt < 1200) d->popout->again(d->env.launchAt(d->popout->launch().key));
 }
 
+bool Host::popoutDressed() const { return d->popout && d->popout->dressed(); }
 void Host::popoutGlass(uint32_t material) {
     if (d->popout) d->popout->setGlass(material);
 }
@@ -1960,13 +2117,15 @@ std::string Host::msg(std::string_view args) {
     std::string verb, id;
     in >> verb >> id;
     auto status = [&](const Instance &p) {
-        return p.error.empty() ? std::string(p.alive() ? "running" : "loaded") + (p.confined ? " (confined)" : "") : "stopped: " + p.error;
+        return p.error.empty() ? std::string(p.alive() ? "running" : p.asleep ? "asleep" : "loaded") + (p.confined ? " (confined)" : "") : "stopped: " + p.error;
     };
     if (verb == "popout") {  // popout [close]: the bar widget popout's state
         if (id == "close") closePopout();
         if (!d->popout || !d->popout->isOpen()) return "no popout open";
         const ms_rect b = d->popout->box();
-        return d->popout->key() + " open at " + std::to_string(b.x) + "," + std::to_string(b.y) + " " + std::to_string(b.w) + "x" + std::to_string(b.h);
+        const Typed t = popoutTyped();
+        return d->popout->key() + " open at " + std::to_string(b.x) + "," + std::to_string(b.y) + " " + std::to_string(b.w) + "x" + std::to_string(b.h) +
+               (t.popout ? std::string(t.secret ? " typing a secret, pressed " : " typing, pressed ") + std::to_string(t.presses) : "");
     }
     if (verb.empty() || verb == "list") {
         std::ostringstream o;

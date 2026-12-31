@@ -176,6 +176,18 @@ fn keep(key: Key, c: &Component) {
     kept.push((key, c.clone()));
 }
 
+/// Compiling a bar's wasm allocates hundreds of MB, over a dozen threads, and frees them: glibc keeps
+/// what each thread's heap had for as long as the process runs. Given back once it's done.
+fn compile_here(engine: &Engine, bytes: &[u8]) -> anyhow::Result<Component> {
+    let c = Component::new(engine, bytes);
+    #[cfg(target_env = "gnu")]
+    // SAFETY: only returns free memory to the system.
+    unsafe {
+        libc::malloc_trim(0);
+    }
+    Ok(c?)
+}
+
 /// A component and whether it had to be compiled here. First what this process has already (a hot
 /// reload of the interface layer, a plugin turned off and on), then the compile service's folder
 /// when the host set one, else compiled here, in memory: nothing this account can write is ever
@@ -194,16 +206,16 @@ pub fn load_component(bytes: &[u8]) -> anyhow::Result<(Component, bool)> {
             return Ok((c, false));
         }
     }
-    let c = Component::new(engine, bytes)?;
+    let c = compile_here(engine, bytes)?;
     keep(key, &c);
     Ok((c, true))
 }
 
 /// Compiles on a thread of its own, for a host whose thread mustn't wait. true: go on and load
-/// (compiled, or it can't be: loading says why); false: ask again later.
+/// (compiled, here or by the service, or it can't be: loading says why); false: ask again later.
 pub fn precompile(bytes: Vec<u8>) -> bool {
     let Ok(key) = key(&bytes) else { return true };
-    if kept(&key).is_some() {
+    if kept(&key).is_some() || compiled_file(&key).is_some() {
         return true;
     }
     {
@@ -218,7 +230,7 @@ pub fn precompile(bytes: Vec<u8>) -> bool {
     }
     let spawned = thread::Builder::new().name("swr-compile".into()).spawn(move || {
         let _ = std::panic::catch_unwind(|| {
-            if let Ok(c) = engine().and_then(|e| Ok(Component::new(e, &bytes)?)) {
+            if let Ok(c) = engine().and_then(|e| compile_here(e, &bytes)) {
                 keep(key, &c);
             }
         });

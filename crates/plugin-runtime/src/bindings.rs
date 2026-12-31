@@ -85,6 +85,18 @@ pub mod corrector {
     });
 }
 
+pub mod spatial {
+    wasmtime::component::bindgen!({
+        path: "../../sdk/wit",
+        world: "spatial",
+        with: {
+            "stillwater:plugin/types": crate::bindings::shell::stillwater::plugin::types,
+            "stillwater:plugin/host": crate::bindings::shell::stillwater::plugin::host,
+            "stillwater:plugin/settings": crate::bindings::shell::stillwater::plugin::settings,
+        },
+    });
+}
+
 pub mod files_plugin {
     wasmtime::component::bindgen!({
         path: "../../sdk/wit",
@@ -119,24 +131,6 @@ pub mod files_archive {
     });
 }
 
-pub mod lock {
-    wasmtime::component::bindgen!({
-        path: "../../sdk/wit",
-        world: "lock",
-        with: {
-            "stillwater:plugin/types": crate::bindings::shell::stillwater::plugin::types,
-            "stillwater:plugin/host": crate::bindings::shell::stillwater::plugin::host,
-            "stillwater:plugin/settings": crate::bindings::shell::stillwater::plugin::settings,
-            "stillwater:plugin/theme": crate::bindings::shell::stillwater::plugin::theme,
-            "stillwater:plugin/input-types": crate::bindings::shell::stillwater::plugin::input_types,
-            "stillwater:plugin/surface": crate::bindings::shell::stillwater::plugin::surface,
-            "stillwater:plugin/draw": crate::bindings::shell::stillwater::plugin::draw,
-            "stillwater:plugin/controls": crate::bindings::shell::stillwater::plugin::controls,
-            "stillwater:plugin/system": crate::bindings::shell::stillwater::plugin::system,
-        },
-    });
-}
-
 pub use corrector::stillwater::plugin::{corrector_types, lexicon};
 pub use files_archive::exports::stillwater::plugin::archive_provider as files_archive_exp;
 pub use files_archive::stillwater::plugin::files_archive_host;
@@ -145,6 +139,7 @@ pub use files_plugin::stillwater::plugin::files_host;
 pub use ime::exports::stillwater::plugin::ime_engine;
 pub use ime::stillwater::plugin::ime_assets;
 pub use settings_ui::stillwater::plugin::bar_settings;
+pub use spatial::stillwater::plugin::{ears, spatial_types};
 pub use standalone::stillwater::plugin::{app_host, clipboard, files, frame, http, media, montage, player, sockets, stacks, video, web_resolver};
 
 // bar-model is imported implicitly: the exported bar-style uses its types.

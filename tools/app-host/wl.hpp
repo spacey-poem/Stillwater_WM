@@ -8,7 +8,9 @@
 
 #include "dnd.hpp"
 #include "ui/kit/frame_damage.hpp"
+#include "ui/kit/touch_areas.hpp"
 #include "ui/skia_gpu.hpp"
+#include <map>
 
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
@@ -59,6 +61,8 @@ public:
     // until then (CLOCK_MONOTONIC ms, about one refresh) instead.
     uint64_t restUntil = 0;
     bool ready(uint64_t nowMs) const { return configured && !framePending && nowMs >= restUntil; }
+    // The last frames (a quarter of a second of them, one after another) changed nothing.
+    bool nothingNew() const { return empties_ >= 16; }
     std::function<void()> changed;       // configured, resized, scale changed
     std::function<void()> closeRequested;  // the compositor's close
 
@@ -94,6 +98,8 @@ public:
         bool operator==(const Box &) const = default;
     };
     void setRegions(bool glass, Box opaque);
+    // Where a finger drags at once: after each ui.end().
+    void touch(std::vector<stillwater::ui::kit::Ui::TouchArea> areas);
 
 private:
     Display &d_;
@@ -103,6 +109,7 @@ private:
     wp_fractional_scale_v1 *fractional_ = nullptr;
     zxdg_toplevel_decoration_v1 *decoration_ = nullptr;
     ext_background_effect_surface_v1 *effect_ = nullptr;
+    stillwater::ui::kit::TouchAreas touchAreas_;
     zwp_idle_inhibitor_v1 *awake_ = nullptr;
     int minW_ = 0, minH_ = 0;
     bool regionsSet_ = false, glassSet_ = false;
@@ -111,6 +118,8 @@ private:
     wl_egl_window *egl_ = nullptr;
     EGLSurface es_ = EGL_NO_SURFACE;
     wl_callback *frame_ = nullptr;
+    int empties_ = 0;  // nothingNew()
+    void askFrame();
     int bw_ = 0, bh_ = 0;  // the buffer's size (device px)
     bool resized_ = false;  // the frame begun is the first at this size
     stillwater::ui::kit::FrameDamage damage_;
@@ -141,6 +150,7 @@ public:
     zxdg_decoration_manager_v1 *decorations = nullptr;
     zwp_text_input_manager_v3 *texts = nullptr;
     ext_background_effect_manager_v1 *effects = nullptr;
+    stillwater_touch_v1 *touch = nullptr;
     zwp_idle_inhibit_manager_v1 *idle = nullptr;
     bool blur = false;  // the compositor blurs behind a surface that asks (its capabilities)
     PFNEGLSWAPBUFFERSWITHDAMAGEKHRPROC swapWithDamage = nullptr;  // EGL_KHR_swap_buffers_with_damage
@@ -160,6 +170,11 @@ public:
     std::function<void(Window *)> leave;
     std::function<void(Window *, uint32_t button, bool down, uint32_t serial)> button;
     std::function<void(Window *, double dx, double dy, int v120, uint32_t source)> scroll;
+    std::function<void(Window *, int32_t id, double x, double y, uint32_t serial)> touchDown;
+    std::function<void(Window *, int32_t id, double x, double y)> touchMotion;
+    std::function<void(Window *, int32_t id)> touchUp;
+    std::function<void(Window *)> touchCancel;
+    void enableTouch();
     std::function<void(Window *, uint32_t sym, uint32_t mods, const std::string &utf8)> key;
     // A key let go (no repeat, no text): for an app that tracks what is held (Space, Shift, Alt).
     std::function<void(Window *, uint32_t sym, uint32_t mods)> keyUp;
@@ -209,6 +224,9 @@ private:
     std::unique_ptr<stillwater::ui::Gpu> gpu_;
     std::string family_;
     wl_pointer *pointer_ = nullptr;
+    wl_touch *touch_ = nullptr;
+    bool wantTouch_ = false;
+    std::map<int32_t, Window *> touchWins_;
     wl_keyboard *keyboard_ = nullptr;
     wp_cursor_shape_device_v1 *cursor_ = nullptr;
     zwp_text_input_v3 *text_ = nullptr;

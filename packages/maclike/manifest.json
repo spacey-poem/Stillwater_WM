@@ -1,10 +1,15 @@
 {
   "id": "dev.example.maclike",
   "name": "Mac-like",
-  "version": "0.6.0",
+  "version": "0.9.0",
   "sdk": "^1.0",
   "author": "Example",
   "description": "A menu strip on the wallpaper and a glass dock under the windows, with its own control centre, calendar, launcher, menus and window animation. It can't send anything out.",
+  "license": { "name": "MIT", "url": "https://opensource.org/license/mit" },
+  "credits": [
+    { "what": "App icons", "author": "Vince Liuice, MacTahoe icon theme", "source": "https://github.com/vinceliuice/MacTahoe-icon-theme",
+      "license": { "name": "GPL-3.0", "url": "https://www.gnu.org/licenses/gpl-3.0.html" } }
+  ],
   "icon": "dock_to_bottom",
   "preview": [
     { "box": [0, 0, 100, 100], "fill": ["primaryContainer", "tertiaryContainer"] },
@@ -26,12 +31,15 @@
   "parts": { "shell": "shell.wasm", "settings": "settings.wasm" },
   "permissions": ["desktop.read", "menus.read", "menus.control", "media.read", "system.read", "calendar.read", "system.control",
     "apps.read", "apps.control", "notifications.read", "windows.animate"],
-  "settings": [ { "key": "magnification", "type": "integer", "default": 30, "min": 0, "max": 100, "title": "Magnification", "unit": "%" } ],
+  "settings": [ { "key": "magnification", "type": "integer", "default": 30, "min": 0, "max": 100, "title": "Magnification", "unit": "%" },
+    { "key": "glass-menus", "type": "boolean", "default": true, "title": "Glass menus" },
+    { "key": "app-icons", "type": "boolean", "default": true, "title": "Matching app icons" } ],
   "contributes": {
+    "styles": [ { "id": "mac-like", "title": "Mac-like", "file": "assets/styles/mac-like.json" } ],
     "barStyles": [
-      { "id": "dock", "title": "Mac-like", "description": "A bare strip along the top, a glass dock at the bottom",
+      { "id": "dock", "title": "Mac-like", "style": "mac-like", "description": "A bare strip along the top, a glass dock at the bottom",
         "edge": "bottom", "frame": "island", "thickness": 78, "settingsPage": "dock",
-        "sealed": { "layout": true, "drawsContent": true, "strip": 30, "headroom": 40, "settings": ["magnification"], "floats": true, "mediaButtons": true, "iconSize": 46, "radius": 22, "indicator": "none",
+        "sealed": { "layout": true, "drawsContent": true, "strip": 30, "headroom": 40, "settings": ["magnification", "glass-menus", "app-icons"], "appIcons": { "file": "assets/icons/apps.json", "setting": "app-icons" }, "floats": true, "mediaButtons": true, "iconSize": 46, "radius": 22, "indicator": "none",
           "popouts": { "control": { "width": 340, "height": 600 }, "calendar": { "width": 300, "height": 560 }, "media": { "width": 340, "height": 420 },
             "launcher": { "width": 680, "height": 560 }, "notifications": { "width": 360, "height": 640 },
             "menu": { "width": 250, "height": 520, "header": 40, "strip": 40, "row": 26 },

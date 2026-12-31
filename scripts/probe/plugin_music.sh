@@ -14,7 +14,7 @@
 # package built (packages/music/build.sh).
 set -euo pipefail
 root="$(cd "$(dirname "$0")/../.." && pwd)"
-plugin="${1:-$root/build/ext/plugin/stillwater/libstillwater-interface.so}"
+plugin="${1:-$root/build/plugin/stillwater/libstillwater-interface.so}"
 app="$root/build/tools/app-host/stillwater-app"
 pkgtool="$root/build/libs/plugins/stillwater-pkg"
 pkg="$root/build/plugin-pkg/dev.stillwater.music"

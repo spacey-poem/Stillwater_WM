@@ -10,7 +10,7 @@
 # build/tools/app-host/stillwater-app.
 set -euo pipefail
 root="$(cd "$(dirname "$0")/../.." && pwd)"
-plugin="${1:-$root/build/ext/plugin/stillwater/libstillwater-interface.so}"
+plugin="${1:-$root/build/plugin/stillwater/libstillwater-interface.so}"
 app="$root/build/tools/app-host/stillwater-app"
 wasm="$root/build/plugin-runtime-test/app.wasm"
 [ -x "$app" ] || { echo "no $app (ninja -C build stillwater-app)" >&2; exit 1; }

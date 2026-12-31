@@ -9,8 +9,11 @@
 //! last frame as DIR/<output>.png (and removes DIR/shot).
 //! With MYSHELL_CORE_HEADLESS_UNPLUG=FILE, the main output is unplugged for
 //! as long as FILE exists.
+//! MYSHELL_CORE_HEADLESS_VRR: the main output can vary its refresh (vrr.rs):
+//! a frame then comes as soon as there is something to show. _TEAR: it can
+//! tear (tear.rs).
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use smithay::backend::allocator::gbm::GbmDevice;
 use smithay::backend::allocator::Fourcc;
@@ -113,6 +116,8 @@ pub fn init(event_loop: &mut EventLoop<'static, State>, state: &mut State) -> an
     let target: GlesTexture = renderer
         .create_buffer(Fourcc::Abgr8888, Size::from((w, h)))
         .map_err(|e| anyhow::anyhow!("offscreen target: {e:?}"))?;
+    state.vrr_found(&output, crate::vrr::fake_can(), true);
+    state.tear_found(&output, crate::tear::fake_can());
     state.outputs.push(output.clone());
     let damage_tracker = OutputDamageTracker::from_output(&output);
     state.backend = Backend::Headless(HeadlessData { renderer, output, target, damage_tracker, global: Some(output_global) });
@@ -128,7 +133,8 @@ pub fn init(event_loop: &mut EventLoop<'static, State>, state: &mut State) -> an
         .handle()
         .insert_source(Timer::from_deadline(deadline), move |_, _, state: &mut State| {
             state.headless_render();
-            deadline += state.frame_interval();
+            // (Variable refresh: looked at each ms, like a page flip that waits for its picture.)
+            deadline += if state.headless_at_once() { Duration::from_millis(1) } else { state.frame_interval() };
             let now = Instant::now();
             if deadline < now {
                 deadline = now;
@@ -140,6 +146,12 @@ pub fn init(event_loop: &mut EventLoop<'static, State>, state: &mut State) -> an
 }
 
 impl State {
+    /// Whether the made-up monitor shows a picture when it comes, not at a fixed rate.
+    fn headless_at_once(&self) -> bool {
+        let Backend::Headless(hd) = &self.backend else { return false };
+        self.vrr.get(&hd.output.name()).is_some_and(|v| v.on) || self.tear_paced(&hd.output)
+    }
+
     fn headless_render(&mut self) {
         let _at = crate::crash::drawing();
         self.tick_animations();
@@ -157,6 +169,16 @@ impl State {
             self.virtual_render();
             return;
         }
+        self.vrr_sync();
+        if let Backend::Headless(hd) = &self.backend {
+            let output = hd.output.clone();
+            let torn = self.tears(&output);
+            let early = !torn && self.vrr.get(&output.name()).is_some_and(|v| v.on) && crate::clock::soonest(&output).is_some_and(|t| t > Instant::now());
+            if early || self.vrr_hold(&output).is_some() {
+                self.virtual_render();
+                return;
+            }
+        }
         self.cursor_only_frame = !self.needs_redraw;
         self.virtual_mark(if self.cursor_only_frame { Dirty::Cursor } else { Dirty::Full });
         self.cursor_moved = false;
@@ -172,6 +194,7 @@ impl State {
         let now: std::time::Duration = self.clock.now().into();
         let hidden = CursorImageStatus::Hidden;
         let cursor_only = self.cursor_only_frame;
+        let torn = self.tears(&output);
         let State { backend, fx, wm, cursors, cursor_status, cursor_hidden, cursor_named, dnd_icon, pointer_lock, screencopy, luminance, plugin, .. } = self;
         let cursor_status = if pointer_lock.is_some() || *cursor_hidden { &hidden } else { cursor_named.as_ref().unwrap_or(&*cursor_status) };
         let Backend::Headless(hd) = backend else { return };
@@ -214,6 +237,7 @@ impl State {
             damage_check(&mut hd.renderer, &mut hd.target, &output, &elements);
         }
         let t_check = t0.elapsed() - t_submit;
+        trace_frame(wm);
         if damaged {
             record_frame(&mut hd.renderer, &mut hd.target);
         }
@@ -230,6 +254,12 @@ impl State {
         self.stats.record_gpu(crate::render::gputime::take());
         if damaged {
             self.count_covered(&output, None);
+            self.vrr_frame(&output, true);
+            self.tear_shown(&output, torn);
+            let gap = if torn { crate::clock::torn(&output, t0) } else { crate::clock::shown(&output, t0) };
+            if let Some(gap) = gap.filter(|_| self.fx.cover(&output).is_some()) {
+                self.stats.record_gap(gap);
+            }
         }
         let cpu = t0.elapsed();
         if damaged {
@@ -260,6 +290,8 @@ impl State {
         if want {
             hd.global = Some(output.create_global::<State>(&self.display_handle));
             hd.damage_tracker = OutputDamageTracker::from_output(&output);
+            self.vrr_found(&output, crate::vrr::fake_can(), true);
+            self.tear_found(&output, crate::tear::fake_can());
             self.outputs.push(output);
         } else {
             let global = hd.global.take();
@@ -326,6 +358,48 @@ fn record_frame(renderer: &mut GlesRenderer, target: &mut GlesTexture) {
     if let Err(err) = std::fs::write(dir.join(format!("{:07}.rgb", t.as_millis())), out) {
         tracing::warn!("headless record: {err}");
     }
+}
+
+/// MYSHELL_CORE_HEADLESS_TRACE=FILE: a line of JSON for every frame drawn, with where each window of the
+/// strip is on the screen in it, in px, whatever it is placed by (the camera, the screen, a spring half-way),
+/// and the interface's nodes that are as wide as a window can be: what a flight does, without looking at
+/// pixels (scripts/probe/window_flights.sh).
+fn trace_frame(wm: &crate::wm::Wm) {
+    use std::io::Write;
+    static FILE: std::sync::OnceLock<Option<std::sync::Mutex<std::fs::File>>> = std::sync::OnceLock::new();
+    static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    let file = FILE.get_or_init(|| {
+        let path = stillwater_common::ipc::env_var("HEADLESS_TRACE")?;
+        std::fs::File::create(path).inspect_err(|e| tracing::warn!("headless trace: {e}")).ok().map(Into::into)
+    });
+    let Some(mut file) = file.as_ref().and_then(|f| f.lock().ok()) else { return };
+    let seen = wm.visible_workspaces();
+    let px = |r: [f32; 4]| r.map(|v| (v * 10.0).round() / 10.0);
+    let windows: Vec<_> = wm
+        .wins
+        .iter()
+        .filter(|w| w.visible() && w.output == 0)
+        .filter_map(|w| {
+            let (rect, alpha) = wm.window_screen_rect(w)?;
+            let opacity = wm.items.get(&w.surface_id()).and_then(|p| p.opacity.as_ref()).map_or(1.0, |o| o.value);
+            Some(serde_json::json!({
+                "id": w.id, "app": w.app_id, "ws": w.ws, "fixed": w.screen_fixed, "rect": px(rect), "alpha": alpha * opacity,
+                "drawn": wm.in_view(w, &seen), "full": w.fullscreen || w.maximized, "floating": w.floating,
+                "minimized": w.minimized, "moving": w.animating(),
+            }))
+        })
+        .collect();
+    let nodes: Vec<_> = wm
+        .nodes
+        .iter()
+        .filter(|(_, n)| n.placed && n.opacity.value > 0.02 && n.attach.is_none() && n.rect.value()[2] >= 200.0)
+        .map(|(h, n)| serde_json::json!({ "node": h, "kind": n.kind, "rect": px(wm.map_space(n.space, n.rect.value())) }))
+        .collect();
+    let line = serde_json::json!({
+        "ms": START.get_or_init(Instant::now).elapsed().as_millis() as u64, "camera": wm.camera.value, "to": wm.camera.target,
+        "active": wm.active_ws, "count": wm.workspace_count(), "zoom": wm.zoom(), "down": wm.vertical, "windows": windows, "nodes": nodes,
+    });
+    let _ = writeln!(file, "{line}");
 }
 
 /// MYSHELL_DAMAGE_CHECK=1: every damaged frame is compared with a fresh

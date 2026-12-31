@@ -23,6 +23,7 @@
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <set>
 #include <vector>
@@ -378,7 +379,48 @@ void setOwnIcon(const std::string &appId, const std::string &path) {
     iconsChanged();
 }
 
+std::string iconNameOf(const std::string &appId) {
+    if (SessionApp a; appId.empty() || findSessionApp(appId, a)) return "";
+    const auto dirs = dataDirs();
+    const std::string icon = desktopIcon(appId, dirs);
+    return icon.empty() ? wmClassIcon(appId, dirs) : icon;
+}
+
+namespace {
+std::mutex standInMu;
+std::shared_ptr<const IconStandIn> standIn;
+}  // namespace
+
+void setIconStandIn(IconStandIn f) {
+    {
+        std::lock_guard<std::mutex> lk(standInMu);
+        standIn = f ? std::make_shared<const IconStandIn>(std::move(f)) : nullptr;
+    }
+    iconsChanged();
+}
+
 std::string iconPathFor(const std::string &appId) {
+    std::string own = iconPathOwn(appId);
+    std::shared_ptr<const IconStandIn> f;
+    {
+        std::lock_guard<std::mutex> lk(standInMu);
+        f = standIn;
+    }
+    if (!f || appId.empty()) return own;
+    static std::mutex mu;
+    static std::map<std::string, std::string> had;
+    const std::string key = std::to_string(stillwater::account::generation()) + '\n' + std::to_string(iconEpoch()) + '\n' + appId + '\n' + own;
+    {
+        std::lock_guard<std::mutex> lk(mu);
+        if (auto it = had.find(key); it != had.end()) return it->second;
+    }
+    if (const std::string p = (*f)(appId, iconNameOf(appId), own); !p.empty()) own = p;
+    std::lock_guard<std::mutex> lk(mu);
+    if (had.size() > 4000) had.clear();
+    return had[key] = own;
+}
+
+std::string iconPathOwn(const std::string &appId) {
     if (appId.empty()) return "";
     static std::mutex mu;
     static std::map<std::string, std::string> cache;

@@ -24,10 +24,11 @@ bool Event::under(const std::string &prefix, std::string *rest) const {
 void Ui::begin(SkCanvas *canvas, Gpu &gpu, const Theme &theme, uint64_t now, float windowRadius, float w, float h) {
     canvas_ = canvas;
     gpu_ = &gpu;
-    theme_ = &theme;
+    theme_ = plain && theme.style ? &plainTheme_ : &theme;
     if (!palReady_ || !(theme == themeSeen_)) {
         pal_ = Palette::from(theme);
         themeSeen_ = theme;
+        plainTheme_ = theme.plain();
         palReady_ = true;
     }
     now_ = now;
@@ -41,7 +42,8 @@ void Ui::begin(SkCanvas *canvas, Gpu &gpu, const Theme &theme, uint64_t now, flo
     tips_.clear();
     later_.clear();
     movingKeys_.clear();
-    moving_ = wake_ = false;
+    moving_ = wake_ = follows_ = false;
+    wakeAt_ = 0;
     if ((accessWanted_ != 0) != (log_ != nullptr)) log_ = accessWanted_ ? std::make_unique<AccessLog>() : nullptr;
     if (log_) {
         log_->clear();
@@ -102,8 +104,23 @@ bool Ui::hit(const std::string &id, Box b, float radius, uint32_t flags) {
     h.flags = flags;
     if (access()) {
         const Box &c = h.clip;
-        log_->regions.push_back({id, {h.box.x, h.box.y, h.box.w, h.box.h}, {c.x, c.y, c.w, c.h}, flags, log_->group, log_->order++});
+        const AccessLog::Rect at{h.box.x, h.box.y, h.box.w, h.box.h};
+        log_->regions.push_back({id, at, {c.x, c.y, c.w, c.h}, flags, log_->groupAt(at), log_->order++});
     }
+    building_.push_back(std::move(h));
+    return hovered(id);
+}
+
+bool Ui::hitAlias(const std::string &id, Box b, float radius, const std::string &targetId, float targetX, float targetY) {
+    Hit h;
+    h.id = id;
+    h.box = b.moved(ox_, oy_);
+    h.clip = clip_;
+    h.radius = radius;
+    h.flags = kClick;
+    h.alias = targetId;
+    h.aliasX = targetX;
+    h.aliasY = targetY;
     building_.push_back(std::move(h));
     return hovered(id);
 }
@@ -120,7 +137,18 @@ void Ui::setAccess(bool on, AccessFor who) {
 void Ui::describe(const std::string &id, Box b, Access a, bool part) {
     if (!access()) return;
     const Box m = b.moved(ox_, oy_);
-    log_->said.push_back({id, {m.x, m.y, m.w, m.h}, {clip_.x, clip_.y, clip_.w, clip_.h}, std::move(a), part, log_->group, log_->order++});
+    const AccessLog::Rect at{m.x, m.y, m.w, m.h};
+    log_->said.push_back({id, at, {clip_.x, clip_.y, clip_.w, clip_.h}, std::move(a), part, log_->groupAt(at), log_->order++});
+}
+
+void Ui::area(const char *key, const std::string &name, Box b) {
+    if (!access() || b.w <= 0 || b.h <= 0) return;
+    const Box m = b.moved(ox_, oy_);
+    log_->groups.push_back({key, Role::Panel, name, -1, log_->order++, true, {m.x, m.y, m.w, m.h}});
+}
+
+void Ui::call(const std::string &id, const std::string &name, const std::string &says) {
+    if (access()) log_->names[id] = {name, says};
 }
 
 std::vector<AccessNode> Ui::accessNodes() const {
@@ -140,6 +168,7 @@ std::vector<AccessNode> Ui::accessNodes() const {
 void Ui::setFocus(const std::string &key) {
     if (focusKey_ == key) return;
     focusKey_ = key;
+    focusLost_ = false;  // known of this one with the next frame
     dirty_ = true;
 }
 
@@ -189,7 +218,7 @@ Ui::Group::Group(Ui &ui, const char *key, Role role, const std::string &name) : 
     if (!on_) return;
     AccessLog &l = *ui_.log_;
     was_ = l.group;
-    l.groups.push_back({key, role, name, l.group, l.order++});
+    l.groups.push_back({key, role, name, l.group, l.order++, false, {}});
     l.group = int(l.groups.size()) - 1;
 }
 
@@ -201,8 +230,9 @@ void Ui::noteText(const std::string &s, float x, float baseline, float w, float 
     if (!access() || !canvas_) return;
     const SkRect r = SkMatrix::Concat(accessBase_, canvas_->getTotalMatrix()).mapRect(SkRect::MakeXYWH(x, baseline - size * 0.95f, w, size * 1.25f));
     const auto from = log_->whole.find(s);
-    log_->runs.push_back({from == log_->whole.end() ? s : from->second, {r.x(), r.y(), r.width(), r.height()},
-                          {clip_.x, clip_.y, clip_.w, clip_.h}, size, log_->group, log_->order++, log_->heading, false});
+    const AccessLog::Rect at{r.x(), r.y(), r.width(), r.height()};
+    log_->runs.push_back({from == log_->whole.end() ? s : from->second, at,
+                          {clip_.x, clip_.y, clip_.w, clip_.h}, size, log_->groupAt(at), log_->order++, log_->heading, false});
     log_->heading = false;
 }
 
@@ -210,7 +240,8 @@ void Ui::noteGlyph(const std::string &name, float cx, float cy, float size) {
     if (!access() || !canvas_) return;
     const SkRect r = SkMatrix::Concat(accessBase_, canvas_->getTotalMatrix()).mapRect(SkRect::MakeXYWH(cx - size / 2, cy - size / 2, size, size));
     // Its order isn't counted: a paragraph's lines follow each other whatever is drawn beside them.
-    log_->runs.push_back({name, {r.x(), r.y(), r.width(), r.height()}, {clip_.x, clip_.y, clip_.w, clip_.h}, size, log_->group,
+    const AccessLog::Rect at{r.x(), r.y(), r.width(), r.height()};
+    log_->runs.push_back({name, at, {clip_.x, clip_.y, clip_.w, clip_.h}, size, log_->groupAt(at),
                           log_->order, false, true});
 }
 
@@ -222,7 +253,10 @@ bool Ui::aim(const std::string &id, SkPoint *where, float along, const AccessRan
     const Hit *h = find(id);
     if (!h || aimed_.on) return false;
     aimed_ = {true, pointerIn_, px_, py_};
-    px_ = h->box.cx(), py_ = h->box.cy();
+    // The middle of what can be seen of it: an app that finds its own drawing by place looks there too
+    const float x0 = std::max(h->box.x, h->clip.x), x1 = std::min(h->box.right(), h->clip.right());
+    const float y0 = std::max(h->box.y, h->clip.y), y1 = std::min(h->box.bottom(), h->clip.bottom());
+    px_ = x1 > x0 ? (x0 + x1) / 2 : h->box.cx(), py_ = y1 > y0 ? (y0 + y1) / 2 : h->box.cy();
     if (along >= 0) {
         const float room = std::max(0.f, (r.vertical ? h->box.h : h->box.w) - 2 * r.inset);
         (r.vertical ? py_ : px_) = (r.vertical ? h->box.y : h->box.x) + r.inset + std::clamp(along, 0.f, 1.f) * room;
@@ -344,6 +378,11 @@ Ui::Memo &Ui::memo(const std::string &key) {
     return m.memo;
 }
 
+Ui::Origin *Ui::origin(const std::string &key) {
+    if (!sliderOrigins_) return nullptr;
+    return &origins_[key];
+}
+
 void Ui::tip(const std::string &id, const std::string &text, TipSide side) {
     if (!text.empty() && access()) log_->tips[id] = text;
     if (text.empty() || !(hovered(id) || ringed(id))) return;
@@ -360,7 +399,7 @@ void Ui::drawTip() {
     const uint64_t since = now_ > t.since ? now_ - t.since : 0;
     const float shown = ease("tip#" + t.id, since >= kTipDelay ? 1.f : 0.f, "fade");
     if (since < kTipDelay) {
-        wake();  // the delay counts down in frames (only while hovering a button with a tip)
+        wakeIn(kTipDelay - since);
         return;
     }
     if (shown <= 0.01f) return;
@@ -484,12 +523,13 @@ void Ui::rehover() {
 bool Ui::pointerMove(double x, double y) {
     px_ = float(x), py_ = float(y);
     pointerIn_ = true;
+    pointed_ = this;
     const std::string before = hot_;
     rehover();
-    bool repaint = hot_ != before;
+    bool repaint = !touchOnly_ && (hot_ != before || (follows_ && !hot_.empty()));
     // Over a slider (a drag region), what it draws follows the pointer (SeekBar's and
     // LevelSlider's hover preview): every move repaints.
-    if (!hot_.empty() && !repaint)
+    if (!touchOnly_ && !hot_.empty() && !repaint)
         if (const Hit *h = find(hot_); h && (h->flags & (kDrag | kTrack))) repaint = true;
     if (!active_.empty()) {
         if (!dragMoved_ && (std::fabs(px_ - pressX_) > kDragSlop || std::fabs(py_ - pressY_) > kDragSlop)) dragMoved_ = true;
@@ -499,8 +539,48 @@ bool Ui::pointerMove(double x, double y) {
     return repaint;
 }
 
+uint32_t Ui::grabOf(uint32_t flags) {
+    if (flags & (kGrab | kGrabX)) return flags & (kGrab | kGrabX);
+    return (flags & (kClick | kRightClick | kDrag | kHold | kDrop | kWheel | kNoHover)) == kDrag ? kGrab : 0;
+}
+
+bool Ui::grabs() const {
+    const Hit *h = topHit(px_, py_, kClick | kRightClick | kDrag | kHold | kTrack);
+    return h && grabOf(h->flags);
+}
+
+Ui::TouchArea::Kind Ui::touchGrabAt(double x, double y, float titleH) const {
+    const Hit *h = topHit(float(x), float(y), kClick | kRightClick | kDrag | kHold | kTrack);
+    if (h) {
+        const uint32_t g = grabOf(h->flags);
+        return (g & kGrabX) ? TouchArea::Sideways : g ? TouchArea::Any : TouchArea::No;
+    }
+    if (titleH > 0 && y >= 0 && y < titleH) return TouchArea::Any;
+    return TouchArea::No;
+}
+
+std::vector<Ui::TouchArea> Ui::touchAreas(float titleH, const std::function<bool(const std::string &)> &under) const {
+    std::vector<TouchArea> out;
+    if (titleH > 0) out.push_back({TouchArea::Any, 0, 0, int(std::ceil(w_)), int(titleH)});
+    for (const Hit &h : live_) {
+        if (!(h.flags & (kClick | kRightClick | kDrag | kHold | kTrack)) || (under && under(h.id))) continue;
+        const float l = std::max(h.box.x, h.clip.x), t = std::max(h.box.y, h.clip.y);
+        const float r = std::min(h.box.right(), h.clip.right()), b = std::min(h.box.bottom(), h.clip.bottom());
+        if (r <= l || b <= t) continue;
+        const int x = int(std::floor(l)), y = int(std::floor(t));
+        const uint32_t g = grabOf(h.flags);
+        const TouchArea a{g & kGrabX ? TouchArea::Sideways : g ? TouchArea::Any : TouchArea::No, x, y, int(std::ceil(r)) - x, int(std::ceil(b)) - y};
+        const auto meets = [&](const TouchArea &o) {
+            return o.kind != TouchArea::No && a.x < o.x + o.w && o.x < a.x + a.w && a.y < o.y + o.h && o.y < a.y + a.h;
+        };
+        if (g || std::any_of(out.begin(), out.end(), meets)) out.push_back(a);
+    }
+    return out;
+}
+
 void Ui::pointerLeave() {
     pointerIn_ = false;
+    if (pointed_ == this) pointed_ = nullptr;
     if (!hot_.empty()) dirty_ = true;
     hot_.clear();
 }
@@ -529,6 +609,30 @@ Event Ui::press(uint32_t button) {
     pressX_ = px_, pressY_ = py_;
     dirty_ = true;
     holdPending_ = left && (h->flags & kHold);
+    pendingAlias_.clear();
+    if (!h->alias.empty()) {
+        if (const Hit *t = find(h->alias)) {
+            pendingAlias_ = t->id;
+            pendingAliasX_ = h->aliasX, pendingAliasY_ = h->aliasY;
+            pendingAliasW_ = t->box.w, pendingAliasH_ = t->box.h;
+            Event e;
+            e.kind = Event::Press;
+            e.id = pendingAlias_;
+            e.button = button;
+            e.x = pendingAliasX_, e.y = pendingAliasY_;
+            e.w = pendingAliasW_, e.h = pendingAliasH_;
+            return e;
+        }
+        return {};
+    }
+    // Lock origin synchronously on Press (covers fast clicks and KeyNav Press+Release before next paint).
+    if (sliderOrigins_) {
+        auto lockKey = [&](const std::string &k) {
+            if (auto it = origins_.find(k); it != origins_.end() && it->second.set && !it->second.locked) it->second.locked = true;
+        };
+        lockKey(id);
+        if (const size_t tk = id.rfind("/tick/"); tk != std::string::npos) lockKey(id.substr(0, tk));
+    }
     return eventFor(Event::Press, *h, button);
 }
 
@@ -556,6 +660,17 @@ Event Ui::release(uint32_t button) {
     active_.clear();
     holdPending_ = false;
     dirty_ = true;
+    // Deliver alias Release even if the origin marker hid itself on the frame after Press.
+    if (!pendingAlias_.empty()) {
+        Event e;
+        e.kind = Event::Release;
+        e.id = std::move(pendingAlias_);
+        pendingAlias_.clear();
+        e.button = button;
+        e.x = pendingAliasX_, e.y = pendingAliasY_;
+        e.w = pendingAliasW_, e.h = pendingAliasH_;
+        return e;
+    }
     const Hit *h = find(id);
     if (!h) return {};
     if (h->flags & kDrag) return eventFor(Event::Release, *h, button);
@@ -594,6 +709,7 @@ Event Ui::underEvent(uint32_t flags) const {
 
 void Ui::cancelPress() {
     active_.clear();
+    pendingAlias_.clear();
     holdPending_ = holdFired_ = dragMoved_ = false;
     dirty_ = true;
 }
@@ -601,11 +717,13 @@ void Ui::cancelPress() {
 void Ui::reset() {
     hot_.clear();
     active_.clear();
+    pendingAlias_.clear();
     lastClickId_.clear();
     holdPending_ = holdFired_ = dragMoved_ = false;
     live_.clear();
     eases_.clear();
     memos_.clear();
+    origins_.clear();
     focusKey_.clear();
     ringId_.clear();
     focusLost_ = false;

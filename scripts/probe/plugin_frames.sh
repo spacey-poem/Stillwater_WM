@@ -9,7 +9,7 @@
 # build/tools/app-host/stillwater-app and the example built (sdk/examples/app-frames/build.sh).
 set -euo pipefail
 root="$(cd "$(dirname "$0")/../.." && pwd)"
-plugin="${1:-$root/build/ext/plugin/stillwater/libstillwater-interface.so}"
+plugin="${1:-$root/build/plugin/stillwater/libstillwater-interface.so}"
 app="$root/build/tools/app-host/stillwater-app"
 pkg="$root/build/plugin-pkg/dev.stillwater.frames"
 [ -x "$app" ] || { echo "no $app (ninja -C build stillwater-app)" >&2; exit 1; }
@@ -102,7 +102,7 @@ echo "--- play (the app's button in the bottom bar)"
 click \$((wx + ww / 2)) \$((wy + wh - 88 + 10 + 20))
 said "playing " 1
 echo "--- the fold button: the left pane becomes a rail"
-click \$((wx + 34)) \$((wy + 26))
+click \$((wx + 194)) \$((wy + 26))
 sleep 1
 areas player
 } >>\$run/answers.txt 2>&1

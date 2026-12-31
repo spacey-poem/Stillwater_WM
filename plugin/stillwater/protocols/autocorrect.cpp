@@ -37,7 +37,7 @@ namespace stillwater::iface {
 
 namespace {
 enum : uint32_t { kDestroy = 0, kSetChoices, kSetUndo, kStepBack };
-enum : uint32_t { kEventPick = 0, kEventDismiss, kEventUndo };
+enum : uint32_t { kEventPick = 0, kEventDismiss, kEventUndo, kEventCommitText };
 constexpr uint32_t kKey1 = 0x31, kKey9 = 0x39, kEscape = 0xff1b, kBackSpace = 0xff08;
 constexpr uint32_t kAltL = 0xffe9, kAltR = 0xffea, kLeft = 0xff51;
 
@@ -128,21 +128,33 @@ void Interface::autocorrectKeyRelease(uint32_t sym) {
     if (heldAlt_ && isAltKey(sym)) heldAlt_ = false;
 }
 
+bool Interface::autocorrectCommitText(const std::string &text) {
+    if (text.empty()) return false;
+    for (ms_handle obj : autocorrectObjs_) {
+        if (objectVersion_[obj] >= 5 && objectUid(obj) == ownerUid()) {
+            host.send(obj, kEventCommitText, {arg::s(text)});
+            return true;
+        }
+    }
+    return false;
+}
+
 // The on/off state is the shell's (ime/inputmanager.cpp): the key
 // MYSHELL_AUTOCORRECT_ENABLED in input.conf, which the daemon reads itself
 // each second (off, it still closes brackets and runs input methods). The
 // plugin sets it by writing that file, so all sides stay one state.
 namespace {
-std::string inputConfPath() {
+constexpr const char kKey[] = "MYSHELL_AUTOCORRECT_ENABLED";
+constexpr const char kSentenceGesturesKey[] = "MYSHELL_SENTENCE_GESTURES_ENABLED";
+}  // namespace
+
+std::string Interface::inputConfPath() {
     const char *o = std::getenv("MYSHELL_INPUT_CONF");
     if (o && *o) return o;
     if (std::string m = stillwater::machinePath("input.conf"); !m.empty()) return m;  // phase 6
     const char *h = std::getenv("HOME");
     return std::string(h ? h : "") + "/.config/myshell/input.conf";
 }
-constexpr const char kKey[] = "MYSHELL_AUTOCORRECT_ENABLED";
-constexpr const char kSentenceGesturesKey[] = "MYSHELL_SENTENCE_GESTURES_ENABLED";
-}  // namespace
 
 std::string Interface::autocorrectMsg(std::string_view args) {
     const std::string path = inputConfPath();

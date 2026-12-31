@@ -91,6 +91,7 @@ pub const ASK_CLOSING: u32 = 4;
 pub const ASK_ACTIVATION: u32 = 5;
 pub const ASK_AXIS: u32 = 6;
 pub const ASK_MONITOR: u32 = 7;
+pub const ASK_TOUCH: u32 = 8;
 
 /// plugin.h ms_ask: a question the core doesn't wait about (crate::asks).
 #[repr(C)]
@@ -175,7 +176,27 @@ pub struct MsNow {
     pub apart: u32,
     pub desk: u32,
     pub glass_sigma: f32,
+    pub cursor: u32,
+    pub input: u32,
 }
+
+/// ms_posture.
+pub const MS_POSTURE_FOLDS: u32 = 1;
+pub const MS_POSTURE_TABLET: u32 = 2;
+pub const MS_POSTURE_TOUCH: u32 = 4;
+
+/// ms_now.input.
+pub const MS_INPUT_APART: u32 = 1;
+pub const MS_INPUT_POINTER_HELD: u32 = 2;
+pub const MS_INPUT_TOUCHED: u32 = 4;
+pub const MS_INPUT_CLICKED: u32 = 8;
+pub const MS_INPUT_TOUCH_ONLY: u32 = 16;
+
+/// ms_field.
+pub const MS_FIELD_ON: u32 = 1;
+pub const MS_FIELD_TOUCHED: u32 = 2;
+pub const MS_FIELD_CLICKED: u32 = 4;
+pub const MS_FIELD_SECRET: u32 = 8;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -384,6 +405,20 @@ pub struct MsLensParams {
     pub rgb_split: u32,
 }
 
+/// ms_glass_look.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct MsGlassLook {
+    pub band: f32,
+    pub bend: f32,
+    pub curve: f32,
+    pub split: f32,
+    pub light: f32,
+    pub blur: f32,
+    pub brightness: f32,
+    pub saturation: f32,
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 pub struct MsBlurParams {
@@ -411,6 +446,10 @@ pub struct MsInputConfig {
     pub sentence_gestures: u32,
     pub mouse_debounce_ms: u32,
     pub wheel_debounce_ms: u32,
+    pub pen_button: u32,
+    pub pen_button2: u32,
+    pub pen_eraser: u32,
+    pub pen_pressure: f32,
 }
 
 /// ms_key_modes: sticky modifiers, double taps, the Caps Lock key.
@@ -460,6 +499,7 @@ pub const MS_REMOTE_SCROLL: u32 = 4;
 pub const MS_REMOTE_WHEEL: u32 = 5;
 pub const MS_REMOTE_KEY: u32 = 6;
 pub const MS_REMOTE_KEYSYM: u32 = 7;
+pub const MS_REMOTE_OWN_KEY: u32 = 8;
 
 /// ms_capture_source (capture_grant) and ms_capture_protocol (capture_frame).
 pub const MS_CAPTURE_SRC_OUTPUT: u32 = 0;
@@ -607,6 +647,7 @@ pub const WIN_SSD: u32 = 1 << 6;
 pub const WIN_KEYS_INHIBIT: u32 = 1 << 7;
 pub const WIN_POINTER_LOCKED: u32 = 1 << 8;
 pub const WIN_CAPTURE_HIDDEN: u32 = 1 << 9;
+pub const WIN_PAGE_ONLY: u32 = 1 << 10;
 
 /// ms_node: a plugin-drawn item's properties.
 #[repr(C)]
@@ -652,6 +693,13 @@ pub struct MsShape {
 pub const GESTURE_SWIPE: u32 = 1;
 pub const GESTURE_PINCH: u32 = 2;
 pub const GESTURE_HOLD: u32 = 3;
+pub const GESTURE_EDGE: u32 = 4;
+
+/// ms_side
+pub const MS_SIDE_LEFT: u32 = 1;
+pub const MS_SIDE_TOP: u32 = 2;
+pub const MS_SIDE_RIGHT: u32 = 3;
+pub const MS_SIDE_BOTTOM: u32 = 4;
 pub const GESTURE_BEGIN: u32 = 1;
 pub const GESTURE_UPDATE: u32 = 2;
 pub const GESTURE_END: u32 = 3;
@@ -882,10 +930,57 @@ pub struct MsHost {
     pub node_desk: unsafe extern "C" fn(Ctx, Handle, u32) -> c_int,
     pub glass_from: unsafe extern "C" fn(Ctx, Handle, Handle),
     pub item_frame: unsafe extern "C" fn(Ctx, Handle, f32, f32, f32, f32, f32) -> c_int,
+    pub place_share: unsafe extern "C" fn(Ctx, Handle, u32, Handle, *const MsFRect),
+    pub window_input: unsafe extern "C" fn(Ctx, u64, *const MsWindowInput) -> c_int,
+    pub node_glass: unsafe extern "C" fn(Ctx, Handle, *const MsGlassLook) -> c_int,
+    pub window_read_open: unsafe extern "C" fn(Ctx, u64, f64, *mut u8, usize, *mut MsRect) -> c_int,
+    pub window_page_only: unsafe extern "C" fn(Ctx, u64, u32) -> c_int,
+    pub screen_inset: unsafe extern "C" fn(Ctx, i32, i32, i32, i32),
+    pub node_fingers: unsafe extern "C" fn(Ctx, Handle, u32),
+    pub window_game: unsafe extern "C" fn(Ctx, u64, u32),
+    pub window_popups_at: unsafe extern "C" fn(Ctx, u64, u32, i32, i32),
+    pub window_float_at: unsafe extern "C" fn(Ctx, u64, i32, i32),
+    pub touch_edges: unsafe extern "C" fn(Ctx, u32),
 }
+
+/// ms_finger_phase.
+pub const FINGER_DOWN: u32 = 0;
+pub const FINGER_MOVED: u32 = 1;
+pub const FINGER_UP: u32 = 2;
+pub const FINGER_CANCEL: u32 = 3;
+
+/// ms_window_input: input for one window (window_input.rs).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct MsWindowInput {
+    pub kind: u32,
+    pub code: u32,
+    pub mods: u32,
+    pub flags: u32,
+    pub x: f64,
+    pub y: f64,
+}
+
+/// ms_window_input.flags.
+pub const MS_WINDOW_INPUT_APART: u32 = 1;
+pub const MS_WINDOW_INPUT_POPUPS: u32 = 2;
+
+/// ms_window_input_kind.
+pub const MS_WINDOW_INPUT_LEAVE: u32 = 0;
+pub const MS_WINDOW_INPUT_POINT: u32 = 1;
+pub const MS_WINDOW_INPUT_CLICK: u32 = 2;
+pub const MS_WINDOW_INPUT_KEY: u32 = 3;
+
+/// ms_cursor_kind (ms_now.cursor).
+pub const MS_CURSOR_OTHER: u32 = 0;
+pub const MS_CURSOR_DEFAULT: u32 = 1;
+pub const MS_CURSOR_HAND: u32 = 2;
+pub const MS_CURSOR_TEXT: u32 = 3;
+pub const MS_CURSOR_BUSY: u32 = 4;
 
 pub const MS_SCROLL_END: u32 = 1;
 pub const MS_SCROLL_HOLD: u32 = 2;
+pub const MS_SCROLL_APART: u32 = 4;
 
 /// ms_outline_piece: one piece of a declared outline (a segment, side 0, or
 /// an arc of (cx, cy, r) on its left/right half, side -1/+1, doubled when concave).
@@ -1048,6 +1143,10 @@ pub struct MsModule {
     pub canvas_shown: Option<unsafe extern "C" fn(*mut c_void, Handle, u32, u32, c_int)>,
     pub desk_shown: Option<unsafe extern "C" fn(*mut c_void, u32)>,
     pub desk_said: Option<unsafe extern "C" fn(*mut c_void, u32, MsStr)>,
+    pub finger: Option<unsafe extern "C" fn(*mut c_void, Handle, u32, u32, f64, f64)>,
+    pub keymap: Option<unsafe extern "C" fn(*mut c_void, MsStr)>,
+    pub posture: Option<unsafe extern "C" fn(*mut c_void, u32)>,
+    pub text_field: Option<unsafe extern "C" fn(*mut c_void, u32)>,
 }
 
 pub const MS_ACTIVATION_INPUT: u32 = 0;
@@ -1091,7 +1190,22 @@ mod tests {
         assert_eq!(size_of::<MsLayerStyle>(), 24);
         assert_eq!(size_of::<MsArg>(), 4 * 4 + 8 + 8 + 8 + 8);
         assert_eq!(size_of::<MsSurfaceInfo>(), 4 + 4 + 8 + 16 + 4 + 4);
-        assert_eq!(size_of::<MsHost>(), 1472);
+        assert_eq!(size_of::<MsHost>(), 1560);
+        assert_eq!(std::mem::offset_of!(MsHost, touch_edges), 1552);
+        assert_eq!(std::mem::offset_of!(MsHost, window_game), 1528);
+        assert_eq!(std::mem::offset_of!(MsHost, window_float_at), 1544);
+        assert_eq!(std::mem::offset_of!(MsHost, node_fingers), 1520);
+        assert_eq!(std::mem::offset_of!(MsModule, finger), 472);
+        assert_eq!(size_of::<MsModule>(), 504);
+        assert_eq!(std::mem::offset_of!(MsHost, window_page_only), 1504);
+        assert_eq!(std::mem::offset_of!(MsHost, window_read_open), 1496);
+        assert_eq!(std::mem::offset_of!(MsHost, window_input), 1480);
+        assert_eq!(std::mem::offset_of!(MsHost, node_glass), 1488);
+        assert_eq!(size_of::<MsGlassLook>(), 32);
+        assert_eq!(size_of::<MsWindowInput>(), 32);
+        assert_eq!(std::mem::offset_of!(MsWindowInput, x), 16);
+        assert_eq!(std::mem::offset_of!(MsNow, cursor), 176);
+        assert_eq!(std::mem::offset_of!(MsHost, place_share), 1472);
         assert_eq!(std::mem::offset_of!(MsHost, item_frame), 1464);
         assert_eq!(std::mem::offset_of!(MsHost, glass_from), 1456);
         assert_eq!(std::mem::offset_of!(MsNow, glass_sigma), 172);
@@ -1133,7 +1247,7 @@ mod tests {
         assert_eq!(size_of::<MsWindow>(), 128);
         assert_eq!(std::mem::offset_of!(MsWindow, identifier), 104);
         assert_eq!(size_of::<MsStripNow>(), 52);
-        assert_eq!(size_of::<MsNow>(), 176);
+        assert_eq!(size_of::<MsNow>(), 184);
         assert_eq!(std::mem::offset_of!(MsNow, core_pid), 160);
         assert_eq!(std::mem::offset_of!(MsNow, apart), 164);
         assert_eq!(std::mem::offset_of!(MsNow, region), 64);
@@ -1215,7 +1329,7 @@ mod tests {
         assert_eq!(std::mem::offset_of!(MsHost, record_size), 816);
         assert_eq!(std::mem::offset_of!(MsHost, record_start), 824);
         assert_eq!(std::mem::offset_of!(MsHost, record_stop), 832);
-        assert_eq!(size_of::<MsModule>(), 472);
+        assert_eq!(size_of::<MsModule>(), 504);
         assert_eq!(std::mem::offset_of!(MsModule, dnd_changed), 400);
         assert_eq!(std::mem::offset_of!(MsModule, window_activation), 368);
         assert_eq!(std::mem::offset_of!(MsModule, frame), 376);
@@ -1287,7 +1401,7 @@ mod tests {
         assert_eq!(std::mem::offset_of!(MsHost, luminance_watch), 464);
         assert_eq!(std::mem::offset_of!(MsHost, capture_blank), 456);
         assert_eq!(std::mem::offset_of!(MsHost, input_config), 440);
-        assert_eq!(size_of::<MsInputConfig>(), 48);
+        assert_eq!(size_of::<MsInputConfig>(), 64);
         assert_eq!(std::mem::offset_of!(MsHost, workspace_remove), 432);
         assert_eq!(std::mem::offset_of!(MsHost, process_pid), 416);
         assert_eq!(std::mem::offset_of!(MsHost, space_at), 408);
@@ -1312,7 +1426,7 @@ mod tests {
         assert_eq!(size_of::<MsShadowParams>(), 16);
         assert_eq!(size_of::<MsRimParams>(), 56);
         assert_eq!(size_of::<MsBlurParams>(), 24);
-        assert_eq!(size_of::<MsModule>(), 472);
+        assert_eq!(size_of::<MsModule>(), 504);
         assert_eq!(std::mem::offset_of!(MsModule, window_activation), 368);
         assert_eq!(std::mem::offset_of!(MsModule, frame), 376);
         assert_eq!(std::mem::offset_of!(MsModule, dnd_over), 288);

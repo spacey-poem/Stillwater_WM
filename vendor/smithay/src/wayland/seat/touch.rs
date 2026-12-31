@@ -21,6 +21,12 @@ impl<D: SeatHandler> TouchHandle<D> {
         let mut guard = self.known_instances.lock().unwrap();
         guard.push((touch.downgrade(), None));
     }
+
+    /// MyShell: whether this client made a wl_touch (else it only knows a pointer).
+    pub fn known_to(&self, client: &wayland_server::Client) -> bool {
+        let guard = self.known_instances.lock().unwrap();
+        guard.iter().any(|(t, _)| t.upgrade().is_ok_and(|t| t.client().is_some_and(|c| c.id() == client.id())))
+    }
 }
 
 impl<D: SeatHandler + 'static> TouchHandle<D> {

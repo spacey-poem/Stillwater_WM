@@ -2,6 +2,7 @@
 #define _POSIX_C_SOURCE 200809L // strnlen
 #include "pairs.h"
 
+#include <ctype.h>
 #include <string.h>
 
 #define PAIRS_MAX_TEXT 4096
@@ -36,8 +37,18 @@ static char closerFor(char opener) {
     case '(': return ')';
     case '[': return ']';
     case '{': return '}';
+    case '"': return '"';
     default: return 0;
     }
+}
+
+// A quote only opens a new pair when it isn't closing a word/number,
+// escaping, or continuing consecutive quotes (e.g. hello", 5", \", """).
+static bool quoteCanOpen(const char *text, size_t cursor) {
+    if (cursor < 2) return true;
+    unsigned char before = (unsigned char)text[cursor - 2];
+    if (before == '\\' || before == '"' || before >= 0x80) return false;
+    return !isalnum(before);
 }
 
 // What may follow the cursor for an opener to get its closer: nothing, a
@@ -123,7 +134,8 @@ PairAction pairsUpdate(const char *text, size_t cursor, bool *ownEcho) {
             // Typed the closer we put there: keep theirs, drop ours.
             dropOpen((size_t)at);
             action.kind = PAIR_DELETE_AFTER;
-        } else if (closerFor(c) && closesBefore(text[cursor]) && g_openCount < PAIRS_MAX_OPEN) {
+        } else if (closerFor(c) && closesBefore(text[cursor]) && (c != '"' || quoteCanOpen(text, cursor)) &&
+                   g_openCount < PAIRS_MAX_OPEN) {
             char closer = closerFor(c);
             g_open[g_openCount].tail = len - cursor + 1;
             g_open[g_openCount].closer = closer;

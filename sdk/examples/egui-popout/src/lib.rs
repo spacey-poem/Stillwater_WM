@@ -26,6 +26,7 @@ use stillwater::plugin::{host, theme, wm};
 struct Pool {
     level: f32,
     note: String,
+    secret: String,
     waves: bool,
     picked: usize,
     clicks: u32,
@@ -34,7 +35,7 @@ struct Pool {
 }
 
 thread_local! {
-    static POOL: RefCell<Pool> = RefCell::new(Pool { level: 0.4, note: String::new(), waves: true, picked: 0, clicks: 0, scrolled: 0.0, row: String::new() });
+    static POOL: RefCell<Pool> = RefCell::new(Pool { level: 0.4, note: String::new(), secret: String::new(), waves: true, picked: 0, clicks: 0, scrolled: 0.0, row: String::new() });
     // Paints, their time together and the longest, in ms.
     static FRAMES: Cell<(u32, u64, u64)> = Cell::new((0, 0, 0));
     // Where the controls are, for the probe's clicks.
@@ -116,6 +117,7 @@ fn build(ui: &mut egui::Ui, s: &mut Pool) {
             spot("check", ui.checkbox(&mut s.waves, "Waves").rect);
         });
         spot("field", ui.add(egui::TextEdit::singleline(&mut s.note).hint_text("Write in the sand").desired_width(f32::INFINITY).margin(egui::Margin::symmetric(12, 9))).rect);
+        spot("secret", ui.add(egui::TextEdit::singleline(&mut s.secret).password(true).hint_text("A secret").desired_width(f32::INFINITY).margin(egui::Margin::symmetric(12, 9))).rect);
         ui.separator();
         let out = egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             for i in 0..200 {
@@ -151,8 +153,8 @@ impl plugin::Guest for Guest {
                 Ok(POOL.with(|p| {
                     let p = p.borrow();
                     format!(
-                        "level={:.2} note={:?} waves={} clicks={} picked={} scrolled={:.0} {}\nframes={n} mean={:.2}ms max={max}ms\nspots {}",
-                        p.level, p.note, p.waves, p.clicks, p.picked, p.scrolled, p.row,
+                        "level={:.2} note={:?} secret={} waves={} clicks={} picked={} scrolled={:.0} {}\nframes={n} mean={:.2}ms max={max}ms\nspots {}",
+                        p.level, p.note, p.secret.chars().count(), p.waves, p.clicks, p.picked, p.scrolled, p.row,
                         sum as f64 / n.max(1) as f64,
                         SPOTS.with(|s| s.borrow().clone())
                     )

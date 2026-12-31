@@ -14,7 +14,7 @@ tmp="$(mktemp -d)"; trap 'rm -rf "$tmp"' EXIT
 mkdir "$tmp/shots"
 cat >"$tmp/drive.sh" <<EOS2
 #!/bin/bash
-T=$tmp; M="\$MSC_BIN"; KEYS=$root/build/probe/key_probe
+T=$tmp; M="\$MSC_BIN"; KEYS=$root/build/probe/key_probe; SOCK=$root/scripts/probe/sock.py
 EOS2
 cat >>"$tmp/drive.sh" <<'EOS2'
 pass() { echo "PASS $*"; }
@@ -77,6 +77,21 @@ grep -q "rc 124" "$T/race.log" && fail "a capture hung as its output went" || pa
 kill $kp 2>/dev/null
 for n in virtual-1 tablet; do "$M" msg output remove $n >/dev/null; done; sleep 0.5
 check "only the real one left" "$("$M" msg outputs | grep -o '"name":' | wc -l)" 1
+
+# Settings' socket IPC path (myshell-wm.sock): create, promote to primary, remove case-insensitively.
+out="$(python3 "$SOCK" 1 "CREATE_VIRTUAL_OUTPUT 1280 720 60000 1.0 stream-test")"
+echo "$out" | grep -q 'EVENT:MONITORS ' && [ "$(mon stream-test is_virtual)" = "True" ] && pass "settings ipc creates virtual screen" || fail "settings ipc create: $out"
+python3 "$SOCK" 1 "SET_MONITOR_PRIMARY stream-test" >/dev/null; sleep 0.3
+check "virtual can be made primary" "$(mon stream-test primary)" "True"
+rem="$(python3 "$SOCK" 1 "REMOVE_VIRTUAL_OUTPUT Stream-Test")"
+echo "$rem" | grep -q 'EVENT:MONITORS ' && pass "settings ipc removes virtual screen (case-insensitive)" || fail "settings ipc remove: $rem"
+check "virtual removed cleanly" "$(mon stream-test name)" none
+check "real monitor is primary again" "$(mon headless primary)" "True"
+python3 "$SOCK" 1 "CREATE_VIRTUAL_OUTPUT 1280 720 60000 1.0 stream-test" >/dev/null; sleep 0.3
+check "recreated virtual does not steal primary" "$(mon stream-test primary) $(mon headless primary)" "False True"
+python3 "$SOCK" 1 "REMOVE_VIRTUAL_OUTPUT stream-test" >/dev/null; sleep 0.3
+check "only the real one left after ipc" "$("$M" msg outputs | grep -o '"name":' | wc -l)" 1
+
 grim "$T/end.png" && pass "still drawing"
 touch "$T/finished"
 EOS2

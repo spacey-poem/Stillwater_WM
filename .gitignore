@@ -9,3 +9,4 @@
 /sdk/rust/**/wit
 /sdk/rust/**/target
 /sdk/rust/stillwater-corrector/Cargo.lock
+__pycache__/

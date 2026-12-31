@@ -5,6 +5,8 @@
 // outline's fillets joining it to the bar it hangs from. Nothing repaints
 // while it flies.
 #include <cstdint>
+#include <functional>
+#include <string>
 #include <vector>
 
 #include "stillwater/plugin.hpp"
@@ -152,7 +154,25 @@ struct Launch {
     float originRadius = -1;
     Taken taken{};
     bool hasTaken = false;
+    // The button's key where it hangs from the bar's: it comes once the bar is all there (Gate). Empty: at once.
+    std::string key;
 };
+
+// A bar that hides over a covering window comes out first, then the popout out of it: until `out(key)` a sheet opened
+// with a key waits, nothing of it showing (its popout is open already: keys are its own). 1.2 s at most.
+// A bar that slides by its own frames is not waited for (`slid`: how far off its place it is now): what comes out of it
+// is that far off its own place too, so the two come in as one piece (Sheet::rides_).
+struct Gate {
+    std::function<bool(const std::string &key)> out;
+    std::function<bool(float &dx, float &dy)> slid;
+    std::function<void()> ready;  // before the ones that waited start: where the bar is now goes to their popouts (replace())
+};
+void setGate(Gate gate);
+// Whether what opens from `key` is to wait, asked since `sinceMs`.
+bool gated(const std::string &key, uint64_t sinceMs, uint64_t nowMs);
+void gateReady();
+// A sheet waits on that canvas: what the core says of its (empty) box coming to rest is no news of the popout.
+bool parked(ms_handle canvas);
 
 class Sheet {
 public:
@@ -204,6 +224,19 @@ public:
 
 private:
     enum State { Idle, Opening, Closing } state_ = Idle;
+    // Waiting for the bar (Gate): `launch_` is what open() was given; shut meanwhile, the next frame tells it.
+    void park();
+    void begin();
+    uint64_t waiting_ = 0;  // since (ms), 0: not
+    bool shutUnseen_ = false;
+    Launch launch_{};
+    // Opened out of a bar still on its way (Gate::slid): all of it that far off its place, until the bar is there.
+    // What it declares in its canvas's px stays as it is: the bar's node is off by as much.
+    bool canRide() const;
+    emerge::V2 ride() const;
+    bool rides_ = false;
+    uint64_t rideTill_ = 0;
+    emerge::V2 rode_{0.f, 0.f};  // as last placed
     void place(float progress, bool instant);
     // The node's rect at `progress`: 85% -> 100% about the point the sheet grows from (the bar's
     // edge under its button, a card's button), the box scaling with it (node_reveal_size).
@@ -218,6 +251,7 @@ private:
     // Emerging (Spec::attach on a core with node_edge_outline): the shape is declared each frame
     // (emerge::Bubble), the box, the zoom and the outlines placed at once, frame by frame.
     friend std::vector<ms_handle> frameAll(uint64_t nowUs);
+    friend bool parked(ms_handle);
     bool emerging() const;
     void emergeSetup();
     void emergeApply();
@@ -280,6 +314,8 @@ void release(const Host &host, ms_handle canvas);
 // Every emerging sheet one frame on (Plugin::onFrame): the canvases that came to rest now, to be
 // handed to the popouts as the core's settled() would be.
 std::vector<ms_handle> frameAll(uint64_t nowUs);
+// STILLWATER_SHEET_SLOW=N: the sheets' own springs, and the bar's slide, N times slower (tests film them).
+double slowdown();
 
 // A sheet's card: its alpha (the theme's card opacity while the popouts are
 // glass islands, else opaque), and what shows through it. Opaque cards need

@@ -11,7 +11,7 @@ use smithay::desktop::{layer_map_for_output, WindowSurfaceType};
 use smithay::input::keyboard::{keysyms, FilterResult, Keycode, Keysym, ModifiersState, XkbConfig};
 use smithay::input::pointer::{AxisFrame, ButtonEvent, GrabStartData, MotionEvent, RelativeMotionEvent};
 use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
-use smithay::utils::{Logical, Point, SERIAL_COUNTER};
+use smithay::utils::{Logical, Point, Serial, SERIAL_COUNTER};
 use smithay::wayland::shell::wlr_layer::KeyboardInteractivity;
 use smithay::wayland::text_input::TextInputSeat;
 
@@ -19,6 +19,7 @@ use crate::grabs::Edges;
 use crate::asks::AxisIn;
 use crate::key_rules::KeyVerdict;
 use crate::state::{Backend, State};
+use crate::text_field::By;
 
 const BTN_LEFT: u32 = 0x110;
 
@@ -39,6 +40,7 @@ pub struct InputConfig {
     pub sentence_gestures: bool,
     pub mouse_debounce_ms: u32,
     pub wheel_debounce_ms: u32,
+    pub pen: crate::pen::PenConfig,
 }
 
 impl Default for InputConfig {
@@ -56,6 +58,7 @@ impl Default for InputConfig {
             sentence_gestures: false,
             mouse_debounce_ms: 0,
             wheel_debounce_ms: 0,
+            pen: Default::default(),
         }
     }
 }
@@ -443,10 +446,29 @@ impl State {
     }
 
     pub fn process_input_event<B: InputBackend>(&mut self, event: InputEvent<B>) {
+        if let InputEvent::SwitchToggle { event } = &event {
+            // Folded as a tablet, or back: locked too (State::posture).
+            use smithay::backend::input::{Device, Switch, SwitchState, SwitchToggleEvent};
+            if event.switch() == Some(Switch::TabletMode) {
+                self.folds.insert(event.device().id(), event.state() == SwitchState::On);
+            }
+        }
         if self.secure_refuses(&event) {
             return;
         }
         self.note_activity();
+        if matches!(event, InputEvent::PointerMotion { .. } | InputEvent::PointerMotionAbsolute { .. } | InputEvent::PointerButton { .. }) {
+            self.touch_over();
+        }
+        match &event {
+            InputEvent::PointerButton { event } if event.state() == ButtonState::Pressed => self.field_press(self.pointer.current_location(), By::Mouse),
+            InputEvent::PointerButton { .. } => self.field_lifted(),
+            InputEvent::Keyboard { event } if event.state() == KeyState::Pressed => self.field_key(),
+            _ => {}
+        }
+        if matches!(event, InputEvent::TouchDown { .. }) {
+            self.touch_wakes();
+        }
         if !matches!(event, InputEvent::DeviceAdded { .. } | InputEvent::DeviceRemoved { .. } | InputEvent::Special(_)) {
             self.wake_outputs_on_input();
         }
@@ -454,6 +476,8 @@ impl State {
             // Behind the lock: keys and pointer reach the lock surface,
             // nothing else (no gestures, no bindings but VT switching).
             match event {
+                e @ (InputEvent::TouchDown { .. } | InputEvent::TouchMotion { .. } | InputEvent::TouchUp { .. } | InputEvent::TouchFrame { .. } | InputEvent::TouchCancel { .. }) => self.on_touch(e),
+                e @ (InputEvent::TabletToolProximity { .. } | InputEvent::TabletToolAxis { .. } | InputEvent::TabletToolTip { .. } | InputEvent::TabletToolButton { .. }) => self.on_pen(e),
                 InputEvent::Keyboard { event } => self.on_key::<B>(event),
                 InputEvent::PointerMotion { event } => self.on_pointer_motion::<B>(event),
                 InputEvent::PointerMotionAbsolute { event } => self.on_pointer_motion_absolute::<B>(event),
@@ -502,6 +526,8 @@ impl State {
             | InputEvent::GesturePinchEnd { .. }
             | InputEvent::GestureHoldBegin { .. }
             | InputEvent::GestureHoldEnd { .. }) => self.on_gesture(e),
+            e @ (InputEvent::TouchDown { .. } | InputEvent::TouchMotion { .. } | InputEvent::TouchUp { .. } | InputEvent::TouchFrame { .. } | InputEvent::TouchCancel { .. }) => self.on_touch(e),
+            e @ (InputEvent::TabletToolProximity { .. } | InputEvent::TabletToolAxis { .. } | InputEvent::TabletToolTip { .. } | InputEvent::TabletToolButton { .. }) => self.on_pen(e),
             _ => {}
         }
     }
@@ -722,12 +748,13 @@ impl State {
             tracing::warn!("set_keymap failed ({err:?}); keeping previous keymap");
             return false;
         }
+        self.osk.keymaps += 1;
         true
     }
 
     /// A pointer button: a held modifier down makes it a chord; let go, it
     /// uses up the hold (Shift+click, Super+drag).
-    fn sticky_button(&mut self, pressed: bool) {
+    pub(crate) fn sticky_button(&mut self, pressed: bool) {
         if !self.sticky.modes.active() {
             return;
         }
@@ -1052,8 +1079,8 @@ impl State {
     /// wl_pointer.motion at the frozen lock coordinates.
     pub fn refresh_pointer_focus(&mut self, always: bool) {
         let pointer = self.pointer.clone();
-        if pointer.is_grabbed() {
-            return;
+        if pointer.is_grabbed() || self.hands_in_app() || self.touch.away && self.touch.finger && !always {
+            return;  // (a finger that is gone points at nothing, one an app has is no pointer)
         }
         let pos = pointer.current_location();
         let under = self.surface_under(pos);
@@ -1063,6 +1090,7 @@ impl State {
         }
         let serial = SERIAL_COUNTER.next_serial();
         let time = self.clock.now().as_millis() as u32;
+        self.apart_meets(under.as_ref().map(|(s, _)| s));
         pointer.motion(self, under, &MotionEvent { location: pos, serial, time });
         pointer.frame(self);
     }
@@ -1179,6 +1207,7 @@ impl State {
                 }
             }
         }
+        self.apart_meets(under.as_ref().map(|(s, _)| s));
         pointer.motion(self, under.clone(), &MotionEvent { location: pos, serial, time: event.time_msec() });
         pointer.relative_motion(self, under.clone(), &rel);
         pointer.frame(self);
@@ -1212,6 +1241,7 @@ impl State {
         let pos = event.position_transformed(og.size) + og.loc.to_f64();
         let under = self.surface_under(pos);
         let pointer = self.pointer.clone();
+        self.apart_meets(under.as_ref().map(|(s, _)| s));
         pointer.motion(self, under, &MotionEvent { location: pos, serial, time: event.time_msec() });
         pointer.frame(self);
         self.pointer_to_plugin(pos);
@@ -1233,7 +1263,45 @@ impl State {
         self.needs_redraw = true;
     }
 
+    /// Main modifier + a button on a window: moved with the left one, resized with the right one, by whoever places it.
+    fn mod_drag(&mut self, id: u64, button: u32, pos: Point<f64, Logical>, serial: Serial) -> bool {
+        let mods = self.seat.get_keyboard().map(|k| k.modifier_state()).unwrap_or_default();
+        if !self.main_mod(&mods) || (button != BTN_LEFT && button != BTN_RIGHT) {
+            return false;
+        }
+        let start = GrabStartData { focus: None, button, location: pos };
+        if button == BTN_LEFT {
+            if self.ask_move(id, start.clone(), serial) != Some(false) {
+                // The plugin's, or its answer is awaited.
+            } else if !self.plugin.is_loaded() && self.drag_eligible(id) {
+                // As move_request: the core's tile drag is the
+                // no-plugin fallback only (the plugin's tiles
+                // would put the window straight back).
+                self.arm_tile_drag(id, start, serial, false);
+            } else {
+                self.begin_move(id, start, serial);
+            }
+        } else {
+            let r = self.wm.get(id).map(|w| w.target).unwrap_or_default();
+            // Its own output's px (an extra output's window).
+            let og = self.wm.get(id).and_then(|w| self.win_screen_output(w)).map(|o| self.output_geometry(&o)).unwrap_or_default();
+            let local = pos - og.loc.to_f64();
+            let edges = Edges {
+                left: local.x < (r.loc.x + r.size.w / 2) as f64,
+                right: local.x >= (r.loc.x + r.size.w / 2) as f64,
+                top: local.y < (r.loc.y + r.size.h / 2) as f64,
+                bottom: local.y >= (r.loc.y + r.size.h / 2) as f64,
+            };
+            let bits = edges.top as u32 | (edges.bottom as u32) << 1 | (edges.left as u32) << 2 | (edges.right as u32) << 3;
+            if !self.ask_resize(id, start.clone(), serial, edges, bits) {
+                self.begin_resize(id, start, serial, edges);
+            }
+        }
+        true
+    }
+
     pub fn test_pointer(&mut self, x: f64, y: f64, button: Option<bool>, right: bool) {
+        self.touch_over();
         self.input_activity();
         let which = if right { BTN_RIGHT } else { BTN_LEFT };
         let og = self.primary_output().map(|o| self.output_geometry(o)).unwrap_or_default();
@@ -1241,6 +1309,7 @@ impl State {
         let pointer = self.pointer.clone();
         let time = self.clock.now().as_millis() as u32;
         let under = self.surface_under(pos);
+        self.apart_meets(under.as_ref().map(|(s, _)| s));
         pointer.motion(self, under.clone(), &MotionEvent { location: pos, serial: SERIAL_COUNTER.next_serial(), time });
         pointer.frame(self);
         self.pointer_to_plugin(pos);
@@ -1258,7 +1327,10 @@ impl State {
         }
         if let Some(pressed) = button {
             if pressed {
+                self.field_press(pos, By::Mouse);
                 self.sticky_button(true);
+            } else {
+                self.field_lifted();
             }
             // Behind the lock only the lock surface gets it, as with a real button.
             let secure = self.secure_button(which, pressed);
@@ -1279,11 +1351,16 @@ impl State {
                     Some(id) => {
                         self.wm.focus_window(Some(id));
                         self.focus_changed_by_wm();
+                        if self.mod_drag(id, which, pos, SERIAL_COUNTER.next_serial()) {
+                            self.needs_redraw = true;
+                            return;
+                        }
                     }
                     None => self.focus_layer_under(pos),
                 }
             }
             let state = if pressed { ButtonState::Pressed } else { ButtonState::Released };
+            self.apart_person_clicked();
             pointer.button(self, &ButtonEvent { serial: SERIAL_COUNTER.next_serial(), time, button: which, state });
             pointer.frame(self);
             if !pressed {
@@ -1299,7 +1376,7 @@ impl State {
         if self.wm.locked {
             return;
         }
-        let og = self.primary_output().map(|o| self.output_geometry(o)).unwrap_or_default();
+        let og = self.main_area();
         self.plugin_pointer(pos.x - og.loc.x as f64, pos.y - og.loc.y as f64);
     }
 
@@ -1337,7 +1414,6 @@ impl State {
         }
 
         if state == ButtonState::Pressed && !pointer.is_grabbed() {
-            let mods = self.seat.get_keyboard().map(|k| k.modifier_state()).unwrap_or_default();
             let zoomed = self.wm.overview_progress() > 0.01 && self.wm.overview_on;
             if zoomed && !self.plugin_overview() {
                 // A press on a window arms it (picked up once it travels,
@@ -1364,45 +1440,21 @@ impl State {
                     self.wm.focus_window(Some(id));
                     self.focus_changed_by_wm();
                 }
-                if self.main_mod(&mods) && (button == BTN_LEFT || button == BTN_RIGHT) {
-                    let start = GrabStartData { focus: None, button, location: pos };
-                    if button == BTN_LEFT {
-                        if self.ask_move(id, start.clone(), serial) != Some(false) {
-                            // The plugin's, or its answer is awaited.
-                        } else if !self.plugin.is_loaded() && self.drag_eligible(id) {
-                            // As move_request: the core's tile drag is the
-                            // no-plugin fallback only (the plugin's tiles
-                            // would put the window straight back).
-                            self.arm_tile_drag(id, start, serial, false);
-                        } else {
-                            self.begin_move(id, start, serial);
-                        }
-                    } else {
-                        let r = self.wm.get(id).map(|w| w.target).unwrap_or_default();
-                        // Its own output's px (an extra output's window).
-                        let og = self.wm.get(id).and_then(|w| self.win_screen_output(w)).map(|o| self.output_geometry(&o)).unwrap_or_default();
-                        let local = pos - og.loc.to_f64();
-                        let edges = Edges {
-                            left: local.x < (r.loc.x + r.size.w / 2) as f64,
-                            right: local.x >= (r.loc.x + r.size.w / 2) as f64,
-                            top: local.y < (r.loc.y + r.size.h / 2) as f64,
-                            bottom: local.y >= (r.loc.y + r.size.h / 2) as f64,
-                        };
-                        self.begin_resize(id, start, serial, edges);
-                    }
+                if self.mod_drag(id, button, pos, serial) {
                     return;
                 }
             } else {
                 self.focus_layer_under(pos);
             }
         }
+        self.apart_person_clicked();
         pointer.button(self, &ButtonEvent { button, state, serial, time: event.time_msec() });
         pointer.frame(self);
         self.needs_redraw = true;
     }
 
     /// A click on an on-demand keyboard layer surface gives it the keyboard.
-    fn focus_layer_under(&mut self, pos: Point<f64, Logical>) {
+    pub(crate) fn focus_layer_under(&mut self, pos: Point<f64, Logical>) {
         let Some((surface, _)) = self.surface_under(pos) else { return };
         let root = crate::state::root_surface(&surface);
         let is_kb_layer = self.outputs.iter().any(|o| {
@@ -1504,6 +1556,7 @@ impl State {
         if stop_v {
             frame = frame.stop(Axis::Vertical);
         }
+        self.refresh_pointer_focus(false);  // (an agent's window may have it: window_input.rs)
         let pointer = self.pointer.clone();
         pointer.axis(self, frame);
         pointer.frame(self);

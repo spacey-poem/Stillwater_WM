@@ -43,6 +43,13 @@ std::string iconFile(const std::string &packageDir, const std::string &icon) {
     return f;
 }
 
+std::string styleText(const std::string &packageDir, const StyleDecl &d, std::string &err) {
+    std::string text;
+    const std::string path = iconFile(packageDir, d.file);
+    if (path.empty() || !readFile(path, text, kMaxStyleBytes)) return err = d.file + " isn't in the package, or is too large", std::string();
+    return text;
+}
+
 using JV = json::Value;
 
 namespace {
@@ -105,7 +112,7 @@ bool validLocaleTag(std::string_view s) {
 }
 
 // A window's "frame": a shorthand ("none", "sheet", "titlebar", "sidebar", "sidebar-bottom"), or
-// { "style": <shorthand>, "top": bool, "left": true | { "width", "folded", "fold", "opaque",
+// { "style": <shorthand>, "top": bool, "split": bool, "left": true | { "width", "folded", "fold", "opaque",
 // "pages": [ { "id", "title", "icon" } ] }, "right": true | { "width", "opaque" }, "bottom": true |
 // { "height" } } (an object has a glass top bar unless "top": false).
 void parseFrame(const JV &f, AppWindowDecl &w, std::vector<std::string> &warnings) {
@@ -169,6 +176,7 @@ void parseFrame(const JV &f, AppWindowDecl &w, std::vector<std::string> &warning
         d.rightOpaque = boolOf(*r, "opaque", false);
     }
     if (const JV *b = pane("bottom", d.bottom)) d.bottomHeight = float(std::clamp(b->num("height", d.bottomHeight), 48.0, 200.0));
+    d.split = boolOf(f, "split", false) && d.top && d.left && !d.leftOpaque && !d.sheet;
     if (d.sheet) d.left = d.right = d.bottom = false, d.pages.clear();
     w.frame = std::move(d);
 }
@@ -309,17 +317,17 @@ void parseContributes(const JV &c, Manifest &m) {
             m.desktopWidgets.push_back(std::move(d));
         }
     }
-    if (const JV *a = member(c, "lockScreens", JV::Array)) {
+    if (const JV *a = member(c, "styles", JV::Array)) {
+        std::set<std::string> seen;
         for (const JV &e : a->a) {
-            LockScreenDecl d;
-            d.id = e.str("id");
-            if (!validLocalId(d.id) || std::any_of(m.lockScreens.begin(), m.lockScreens.end(), [&](const auto &x) { return x.id == d.id; })) {
-                m.warnings.push_back("lock screen: bad or repeated id '" + d.id + "'");
-                continue;
-            }
-            d.title = e.str("title", d.id).substr(0, 60);
-            d.description = e.str("description").substr(0, 200);
-            m.lockScreens.push_back(std::move(d));
+            if (!e.isObject()) continue;
+            StyleDecl d{e.str("id"), {}, e.str("description"), e.str("file")};
+            if (!ids("style", d.id, seen)) continue;
+            d.title = e.str("title", m.name.empty() ? d.id : m.name);
+            if (d.file.rfind("assets/", 0) != 0 || d.file.size() < 13 || d.file.compare(d.file.size() - 5, 5, ".json") != 0 || d.file.find("..") != std::string::npos)
+                m.warnings.push_back("style '" + d.id + "': file should be assets/<name>.json");
+            else if (m.styles.size() >= 8) m.warnings.push_back("style '" + d.id + "': 8 at most");
+            else m.styles.push_back(std::move(d));
         }
     }
     if (const JV *a = member(c, "barStyles", JV::Array)) {
@@ -330,6 +338,8 @@ void parseContributes(const JV &c, Manifest &m) {
             if (!ids("bar style", d.id, seenStyle)) continue;
             d.title = e.str("title", d.id);
             d.description = e.str("description");
+            d.style = e.str("style");
+            if (!d.style.empty() && !m.style(d.style)) d.style.clear(), m.warnings.push_back("bar style '" + d.id + "': its style isn't one of contributes.styles");
             d.edge = e.str("edge", "top");
             if (d.edge != "top" && d.edge != "bottom" && d.edge != "left" && d.edge != "right") d.edge = "top";
             d.frame = e.str("frame", "island");
@@ -422,6 +432,12 @@ void parseContributes(const JV &c, Manifest &m) {
                             else if (k == "card") d.hints.frameCard = true;
                             else m.warnings.push_back("bar style '" + d.id + "': frames are launcher, popout, card");
                         }
+                    if (const JV *a = h->get("appIcons")) {
+                        const std::string file = a->kind == JV::String ? a->s : a->isObject() ? a->str("file") : "";
+                        const std::string by = a->isObject() ? a->str("setting") : "";
+                        if (file.rfind("assets/", 0) != 0) m.warnings.push_back("bar style '" + d.id + "': appIcons is a list in assets/");
+                        else d.hints.appIcons = file, d.hints.appIconsSetting = by;
+                    }
                     if (const JV *pack = h->get("statusIcons"); pack && pack->isObject()) {
                         auto glyphName = [](const std::string &n) {
                             if (n.empty() || n.size() > 64) return false;
@@ -583,6 +599,10 @@ void parseContributes(const JV &c, Manifest &m) {
             m.settingsPages.push_back(std::move(d));
         }
     }
+    if (const JV *s = member(c, "spatial", JV::Object)) {
+        m.spatialPage = s->str("settingsPage");
+        if (!m.spatialPage.empty() && !validLocalId(m.spatialPage)) m.spatialPage.clear(), m.warnings.push_back("spatial: settingsPage is a page's id");
+    }
     if (const JV *a = member(c, "languages", JV::Array)) {
         std::set<std::string> seenLocale, seenInput;
         auto parseInput = [&](const JV &ie, const std::string &locale, std::vector<LanguageInputDecl> &out) {
@@ -734,6 +754,11 @@ bool validPackageId(std::string_view id) {
 const SettingDecl *Manifest::setting(std::string_view key) const {
     for (const auto &s : settings)
         if (s.key == key) return &s;
+    return nullptr;
+}
+const StyleDecl *Manifest::style(std::string_view sid) const {
+    for (const auto &s : styles)
+        if (s.id == sid) return &s;
     return nullptr;
 }
 const BarWidgetDecl *Manifest::barWidget(std::string_view wid) const {
@@ -916,6 +941,20 @@ bool webUrl(const std::string &u) {
     return parseNetRule(host, r, why) && r.https && !r.wildcard && !r.lan && !r.local;
 }
 
+void parseCredits(const JV &list, Manifest &m) {
+    for (const JV &e : list.a) {
+        CreditDecl c;
+        if (e.isObject()) {
+            c.what = e.str("what"), c.author = e.str("author"), c.source = e.str("source");
+            if (const JV *l = e.get("license"); l && l->isObject()) c.license = l->str("name"), c.licenseUrl = l->str("url");
+        }
+        const auto fits = [](const std::string &s) { return !s.empty() && s.size() <= 80; };
+        if (m.credits.size() < 16 && fits(c.what) && fits(c.author) && fits(c.license) && (c.source.empty() || webUrl(c.source)) && (c.licenseUrl.empty() || webUrl(c.licenseUrl)))
+            m.credits.push_back(std::move(c));
+        else m.warnings.push_back("credit '" + c.what + "': what, author and license.name (80 bytes at most each), source and license.url https addresses, 16 at most");
+    }
+}
+
 void parseDownloads(const JV &list, Manifest &m) {
     for (const JV &e : list.a) {
         DownloadDecl d;
@@ -978,16 +1017,17 @@ bool parseManifest(std::string_view text, Manifest &m, std::string &err) {
         m.appPart = p->str("app");
         m.imePart = p->str("ime");
         m.filesPart = p->str("files");
-        m.lockPart = p->str("lock");
         m.correctorPart = p->str("corrector");
         m.archivePart = p->str("archive");
+        m.spatialPart = p->str("spatial");
         if (!m.appPart.empty() && !validPart(m.appPart)) return err = "parts.app must be a .wasm file in the package", false;
         if (!m.shellPart.empty() && !validPart(m.shellPart)) return err = "parts.shell must be a .wasm file in the package", false;
         if (!m.settingsPart.empty() && !validPart(m.settingsPart)) return err = "parts.settings must be a .wasm file in the package", false;
         if (!m.imePart.empty() && !validPart(m.imePart)) return err = "parts.ime must be a .wasm file in the package", false;
         if (!m.filesPart.empty() && !validPart(m.filesPart)) return err = "parts.files must be a .wasm file in the package", false;
-        if (!m.lockPart.empty() && !validPart(m.lockPart)) return err = "parts.lock must be a .wasm file in the package", false;
+        if (p->get("lock")) return err = "lock screens are themes now, not plugins (Settings > Lock screen)", false;
         if (!m.correctorPart.empty() && !validPart(m.correctorPart)) return err = "parts.corrector must be a .wasm file in the package", false;
+        if (!m.spatialPart.empty() && !validPart(m.spatialPart)) return err = "parts.spatial must be a .wasm file in the package", false;
         if (!m.archivePart.empty() && !validPart(m.archivePart)) return err = "parts.archive must be a .wasm file in the package", false;
     }
     if (const JV *a = member(root, "permissions", JV::Array)) {
@@ -1110,6 +1150,12 @@ bool parseManifest(std::string_view text, Manifest &m, std::string &err) {
     }
     if (const JV *c = root.get("contributes"); c && c->isObject()) parseContributes(*c, m);
     if (const JV *s = member(root, "settings", JV::Array)) parseSettings(*s, m);
+    for (BarStyleDecl &d : m.barStyles) {
+        const std::string &by = d.hints.appIconsSetting;
+        if (by.empty() || std::any_of(m.settings.begin(), m.settings.end(), [&](const SettingDecl &s) { return s.key == by && s.type == Value::Boolean; })) continue;
+        m.warnings.push_back("bar style '" + d.id + "': appIcons goes by a yes-or-no setting of the package: there is no '" + by + "'");
+        d.hints.appIconsSetting.clear();
+    }
     for (BarStyleDecl &b : m.barStyles)
         std::erase_if(b.hints.settings, [&](const std::string &k) {
             const SettingDecl *d = m.setting(k);
@@ -1146,9 +1192,12 @@ bool parseManifest(std::string_view text, Manifest &m, std::string &err) {
     }
     const bool needsShell = codeWidgets || !m.desktopWidgets.empty() || !m.barStyles.empty() || !m.commands.empty() || m.palette;
     if (const JV *a = member(root, "downloads", JV::Array)) parseDownloads(*a, m);
+    if (const JV *l = root.get("license"); l && l->isObject()) {
+        m.license = l->str("name"), m.licenseUrl = l->str("url");
+        if (m.license.size() > 80 || (!m.licenseUrl.empty() && !webUrl(m.licenseUrl))) m.license.clear(), m.licenseUrl.clear(), m.warnings.push_back("license: a name (80 bytes at most) and an https address");
+    }
+    if (const JV *a = member(root, "credits", JV::Array)) parseCredits(*a, m);
     if (needsShell && m.shellPart.empty()) return err = "contributes widgets, styles, commands or a palette group but has no parts.shell", false;
-    if (!m.lockScreens.empty() && m.lockPart.empty()) return err = "contributes lockScreens but has no parts.lock", false;
-    if (!m.lockPart.empty() && m.lockScreens.empty()) return err = "parts.lock without contributes.lockScreens: nothing to choose", false;
     for (const auto &p : m.settingsPages)
         if (p.from == "settings.wasm" && m.settingsPart.empty()) return err = "settings page '" + p.id + "' needs parts.settings", false;
     for (auto &l : m.languages)
@@ -1247,23 +1296,7 @@ uint32_t systemPartNeeds(std::string_view part) {
     if (part == "menu") return PermAppsControl;
     if (part == "app-menu") return PermMenusControl;
     if (part == "notifications") return PermNotesRead;
-    if (part == "open-apps") return PermWmRead;  // a lock screen's (tools/lock-view)
     return 0;
-}
-
-bool lockActionAllowed(uint32_t perms, std::string_view action) {
-    for (const char *a : {"reveal", "submit", "clear", "pick-account", "use-pin"})  // the field's own: as the person's keys do
-        if (action == a) return true;
-    uint32_t needs = 0;
-    for (const char *a : {"play-pause", "next", "previous", "seek", "play-item"})
-        if (action == a) needs = PermMediaRead | PermSystemControl;
-    for (const char *a : {"suspend", "screen-off", "restart", "shut-down", "switch-user"})
-        if (action == a) needs = PermSystemControl;
-    for (const char *a : {"show-apps", "unlock"})  // unlock: from the list of apps, past the password
-        if (action == a) needs = PermWmRead;
-    for (const char *a : {"close-app", "close-all"})
-        if (action == a) needs = PermWmRead | PermAppsControl;
-    return needs && (perms & needs) == needs;
 }
 
 bool hasImePart(const Manifest &m) {
@@ -1283,11 +1316,13 @@ bool hasCorrector(const Manifest &m, bool *context) {
     return any;
 }
 
+bool hasSpatial(const Manifest &m) { return !m.spatialPart.empty(); }
+
 std::string classConflict(const Manifest &m) {
     const uint32_t sees = m.permissions & kPermObserve;
-    const bool lock = !m.lockPart.empty();
     const bool corrects = hasCorrector(m), ime = hasImePart(m) || corrects;  // told what is typed
-    if (!sees && !lock && !ime) return {};
+    const bool hears = hasSpatial(m);
+    if (!sees && !ime && !hears) return {};
     std::string out;
     auto add = [&](const std::string &s) { out += (out.empty() ? "" : ", ") + s; };
     for (const std::string &n : permNames(m.permissions & kPermExits)) add(n);
@@ -1295,21 +1330,21 @@ std::string classConflict(const Manifest &m) {
     if (!m.filesPart.empty()) add("a files part");
     if (!m.archivePart.empty()) add("an archive part");
     if (!ime && !m.imePart.empty()) add("an input method part");
-    if (lock && ime) add(corrects ? "a corrector" : "an input method part");
     // A settings part is no way out: Settings runs a confined package's with no notifications and no open-url, and its
-    // world has nothing else (tools/settings/plugin_ui.cpp). Lock screens and input methods still hold no other part.
-    if ((lock || ime) && !m.settingsPart.empty()) add("a settings part");
+    // world has nothing else (tools/settings/plugin_ui.cpp). Input methods still hold no other part.
+    if (ime && !m.settingsPart.empty()) add("a settings part");
     for (const auto &w : m.barWidgets)
         if (w.shareWithBars) {
             add("a widget that shares with bars");
             break;
         }
     if (!m.publishes.empty()) add("a published feed");
-    if ((lock || ime) && !m.shellPart.empty()) add("a shell part");  // it could keep in its storage what the lock/ime part may not
-    if (ime && !lock && sees)
+    if ((ime || hears) && !m.shellPart.empty()) add("a shell part");  // it could keep in its storage what the ime part may not
+    if (hears && ime) add(hasImePart(m) ? "an input method" : "a corrector");
+    if ((ime || hears) && sees)
         for (const std::string &n : permNames(sees)) add(n);
     if (out.empty()) return {};
-    if (lock) return "it is a lock screen, which may be told what is typed there, and has more than that (" + out + "): a lock screen's package holds nothing else";
+    if (hears) return "it is a spatial sound engine, which hears what your apps play, and has more than that (" + out + "): such a package holds nothing else but its settings page";
     if (corrects && !hasImePart(m))
         return "it corrects what you type, which it receives, and has more than that (" + out + "): a corrector's package holds nothing else";
     if (ime) return "it is an input method, which receives what you type, and has more than that (" + out + "): an input method's package holds nothing else";
@@ -1319,13 +1354,13 @@ std::string classConflict(const Manifest &m) {
 }
 
 bool confined(const Package &pkg) {
-    return !pkg.system && pkg.error.empty() && ((pkg.manifest.permissions & kPermObserve) || !pkg.manifest.lockPart.empty() || hasImePart(pkg.manifest) || hasCorrector(pkg.manifest)) &&
+    return !pkg.system && pkg.error.empty() && ((pkg.manifest.permissions & kPermObserve) || hasImePart(pkg.manifest) || hasCorrector(pkg.manifest) || hasSpatial(pkg.manifest)) &&
            classConflict(pkg.manifest).empty();
 }
 
 std::string packageClass(const Manifest &m, bool isSystem) {
     if (isSystem || !classConflict(m).empty()) return {};
-    return ((m.permissions & kPermObserve) || !m.lockPart.empty() || hasImePart(m) || hasCorrector(m)) ? "confined" : "connected";
+    return ((m.permissions & kPermObserve) || hasImePart(m) || hasCorrector(m) || hasSpatial(m)) ? "confined" : "connected";
 }
 
 std::vector<std::string> packageRoots() {
@@ -1392,7 +1427,7 @@ void addImages(std::vector<Package> &out, std::set<std::string> &seen) {
                 p.error = "an application package (.swapp) has no app part";
             if (image::kindOf(p.image) == image::Kind::Lang && p.manifest.languages.empty())
                 p.error = "a language package (.swlang) has no contributes.languages";
-            for (const std::string *part : {&p.manifest.shellPart, &p.manifest.settingsPart, &p.manifest.appPart, &p.manifest.imePart, &p.manifest.filesPart, &p.manifest.lockPart, &p.manifest.archivePart})
+            for (const std::string *part : {&p.manifest.shellPart, &p.manifest.settingsPart, &p.manifest.appPart, &p.manifest.imePart, &p.manifest.filesPart, &p.manifest.archivePart})
                 if (p.error.empty() && !part->empty() && !found.idx.find(*part)) p.error = "the manifest's part " + *part + " isn't in the image";
             if (p.error.empty()) p.error = classConflict(p.manifest);
             const std::string id = p.manifest.id;
@@ -1490,30 +1525,6 @@ std::vector<Package> discover() {
 
 std::string dataDir(const std::string &id) { return join(account::dataHome(), "/stillwater/plugin-data/") + id; }
 std::string settingsPath(const std::string &id) { return join(account::configHome(), "/stillwater/plugins/") + id + ".json"; }
-std::string lockChoicePath() { return join(account::configHome(), "/stillwater/lock_screen.conf"); }
-LockChoice lockChoice() {
-    std::string text;
-    LockChoice c;
-    if (!readFile(lockChoicePath(), text, 4096)) return c;
-    for (size_t at = 0; at < text.size();) {
-        const size_t end = std::min(text.find('\n', at), text.size());
-        const std::string line = text.substr(at, end - at);
-        at = end + 1;
-        const size_t slash = line.find('/');
-        if (line.rfind("screen=", 0) != 0 || slash == std::string::npos) continue;
-        const std::string pkg = line.substr(7, slash - 7), id = line.substr(slash + 1);
-        if (validPackageId(pkg) && validLocalId(id)) c = {pkg, id};
-    }
-    return c;
-}
-bool setLockChoice(const LockChoice &c) {
-    const std::string path = lockChoicePath();
-    if (path.empty()) return false;
-    std::error_code ec;
-    if (c.package.empty()) return fs::remove(path, ec) || !fs::exists(path, ec);
-    if (!validPackageId(c.package) || !validLocalId(c.screen)) return false;
-    return writeFileAtomic(path, "screen=" + c.package + "/" + c.screen + "\n");
-}
 std::string enabledPath() { return join(account::configHome(), "/stillwater/plugins.json"); }
 std::string statusPath() { return join(account::stateHome(), "/stillwater/plugin-status.json"); }
 std::string placesPath() { return join(account::stateHome(), "/stillwater/app-places.conf"); }
@@ -2062,26 +2073,6 @@ const char *permDetail(uint32_t bit) {
     case PermSockets: return "Only those listed and those whose address you give it";
     case PermMenusControl: return "What is in the menu you open, which can name files, tabs and folders, and what you pick in it";
     default: return "";
-    }
-}
-const char *permTitle(uint32_t bit, const Manifest &m) {
-    if (m.lockPart.empty()) return permTitle(bit);
-    switch (bit) {
-    case PermWmRead: return "See your open apps";
-    case PermSystemRead: return "See the battery";
-    case PermSystemControl: return "Pause, sleep and shut down when you click";
-    case PermAppsControl: return "Close apps when you click";
-    default: return permTitle(bit);
-    }
-}
-const char *permDetail(uint32_t bit, const Manifest &m) {
-    if (m.lockPart.empty()) return permDetail(bit);
-    switch (bit) {
-    case PermWmRead: return "While locked, only how many. Their names once you give your password";
-    case PermSystemRead: return "Its charge, and whether it is plugged in";
-    case PermSystemControl: return "Playback and the power button. Restart and Shut down take a second click";
-    case PermAppsControl: return "On the second click. One with unsaved work stays open";
-    default: return permDetail(bit);
     }
 }
 const char *permIcon(uint32_t bit) {

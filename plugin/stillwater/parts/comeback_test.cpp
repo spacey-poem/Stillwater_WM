@@ -78,17 +78,20 @@ int main() {
     check("nonsense is no window", !bad.on() && bad.floats.empty() && !bad.claim(1, 2, 3, "a", "b"));
     check("a process's start", Comeback::procStart(uint32_t(getpid())) > 0 && Comeback::procStart(0) == 0 && Comeback::procStart(0x7ffffff0) == 0);
     // What an ended program left running.
-    std::ostringstream o;
-    Comeback::save(o, {1, 100, 1000, 0, 0, false, false, "", "lm", "a", {"app-myshell-LM-1.scope", "app-org.chromium.Chromium-100.scope"}, 0});
-    Comeback::save(o, {2, 100, 1000, 0, 0, false, false, "", "lm", "b", {"app-myshell-LM-1.scope"}, 0});
-    Comeback::save(o, {3, 101, 1001, 0, 0, false, false, "", "lm", "lives", {"app-myshell-LM-2.scope"}, 0});
-    Comeback::save(o, {4, 102, 1002, 0, 0, false, false, "", "other", "", {"app-myshell-other-1.scope"}, 0});
+    std::ostringstream left;
+    Comeback::save(left, {1, 100, 1000, 0, 0, false, false, "", "lm", "a", {"app-myshell-LM-1.scope", "app-org.chromium.Chromium-100.scope"}, 0});
+    Comeback::save(left, {2, 100, 1000, 0, 0, false, false, "", "lm", "b", {"app-myshell-LM-1.scope"}, 0});
+    Comeback::save(left, {3, 101, 1001, 0, 0, false, false, "", "lm", "lives", {"app-myshell-LM-2.scope"}, 0});
+    Comeback::save(left, {4, 102, 1002, 0, 0, false, false, "", "other", "", {"app-myshell-other-1.scope"}, 0});
     Comeback d;
-    feed(d, o.str());
+    feed(d, left.str());
     d.alive = [](uint32_t pid) -> uint64_t { return pid == 101 ? 1001 : 0; };
     const auto lm = [](const Comeback::Was &w) { return w.app == "lm"; };
     check("the scopes of an app that ended, each once", d.takeScopes(lm) == std::vector<std::string>{"app-myshell-LM-1.scope", "app-org.chromium.Chromium-100.scope"});
     check("only once", d.takeScopes(lm).empty());
+    Comeback e;
+    feed(e, "free-ws\t2\nfree-ws\tx\nfree-ws\t5");
+    check("the workspaces that floated", e.floating == std::set<uint32_t>{2, 5});
     std::printf("%d failed\n", fails);
     return fails != 0;
 }

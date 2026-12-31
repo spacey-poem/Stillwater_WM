@@ -102,9 +102,9 @@ const Crypto *cryptoLib() {
     return lib;
 }
 
-// AES-256-GCM, one shot. aad: the header and the uid.
+// AES-256-GCM, one shot, of `size` bytes. aad: what they belong to.
 bool gcm(bool seal, const uint8_t key[32], const uint8_t *nonce, const std::string &aad, const uint8_t *in, uint8_t *out,
-         uint8_t *tag) {
+         uint8_t *tag, size_t size = kCt) {
     const Crypto *L = cryptoLib();
     if (!L) return false;
     EVP_CIPHER_CTX *c = L->ctxNew();
@@ -118,7 +118,8 @@ bool gcm(bool seal, const uint8_t key[32], const uint8_t *nonce, const std::stri
         ok = (seal ? L->encUpdate(c, nullptr, &n, reinterpret_cast<const uint8_t *>(aad.data()), int(aad.size()))
                    : L->decUpdate(c, nullptr, &n, reinterpret_cast<const uint8_t *>(aad.data()), int(aad.size()))) == 1;
     }
-    if (ok) ok = (seal ? L->encUpdate(c, out, &n, in, int(kCt)) : L->decUpdate(c, out, &n, in, int(kCt))) == 1;
+    n = 0;
+    if (ok && size) ok = (seal ? L->encUpdate(c, out, &n, in, int(size)) : L->decUpdate(c, out, &n, in, int(size))) == 1;
     if (ok && seal) {
         ok = L->encFinal(c, out + n, &n) == 1 && L->ctxCtrl(c, EVP_CTRL_GCM_GET_TAG, int(kTag), tag) == 1;
     } else if (ok) {
@@ -233,6 +234,39 @@ bool kvKey(const Master &master, const std::string &cls, const std::string &id, 
     else wipe(out.data(), out.size());
     wipe(mac, sizeof mac);
     return ok;
+}
+
+bool settingsKey(const Master &master, Master &out) {
+    static const std::string label = "stillwater-storage settings";
+    uint8_t mac[64];
+    unsigned len = 0;
+    const Crypto *L = cryptoLib();
+    const bool ok = L && L->hmac(L->sha512(), master.data(), int(master.size()), reinterpret_cast<const uint8_t *>(label.data()), label.size(), mac, &len) && len == 64;
+    if (ok) std::memcpy(out.data(), mac, out.size());
+    else wipe(out.data(), out.size());
+    wipe(mac, sizeof mac);
+    return ok;
+}
+
+std::string sealText(const Master &key, const std::string &what, const std::string &text) {
+    Master fresh;
+    if (text.size() > (1u << 30) || !randomMaster(fresh)) return {};
+    std::string out(kNonce + text.size() + kTag, '\0');
+    uint8_t *p = reinterpret_cast<uint8_t *>(out.data());
+    std::memcpy(p, fresh.data(), kNonce);
+    return gcm(true, key.data(), p, what, reinterpret_cast<const uint8_t *>(text.data()), p + kNonce, p + kNonce + text.size(), text.size()) ? out : std::string();
+}
+
+bool openText(const Master &key, const std::string &what, const std::string &sealed, std::string &text) {
+    if (sealed.size() < kNonce + kTag) return false;
+    const uint8_t *p = reinterpret_cast<const uint8_t *>(sealed.data());
+    const size_t size = sealed.size() - kNonce - kTag;
+    uint8_t tag[kTag];
+    std::memcpy(tag, p + kNonce + size, kTag);
+    text.assign(size, '\0');
+    if (gcm(false, key.data(), p, what, p + kNonce, reinterpret_cast<uint8_t *>(text.data()), tag, size)) return true;
+    wipe(text);
+    return false;
 }
 
 }  // namespace stillwater::storage

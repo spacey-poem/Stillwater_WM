@@ -43,6 +43,11 @@
 //    across the gap instead.
 //    Anywhere else zooms back in on its own. Never into workspace 0. The
 //    wheel and the touchpad step and scroll the same way (roles/overview.cpp).
+//  - Full UI mode (roles/floating.cpp): at 1:1 the end of the strip first brings the next workspace (a new tiled one past
+//    the last dynamic one, or where the next takes no more; empty after the drag it goes again: dragStep), and only held
+//    on zooms out. Held on the bar's empty part, outlines show the workspace the other way, tiled or floating, and the
+//    drop makes it so (Convert). Over a workspace whose windows float the card unfolds into the window, at the size it
+//    will have there (carryAim), and is the card again over anything else.
 //  - Held over a window's icon in the bar (SET_DOCK_ICON) for a moment at
 //    1:1, the view switches to that window's workspace (if it has room) and
 //    the drop puts it there, outlined as above (the original's dock dwell).
@@ -104,6 +109,9 @@ constexpr float kOutlineLift = 0.05f;
 constexpr double kEdgeSlack = 12.0;  // past the tiles' area this far is still its edge
 constexpr double kEdgePx = 3.0;   // the band at the top/bottom edge
 constexpr uint32_t kDwellMs = 450; // held there this long: zoom out / step
+constexpr uint32_t kStepMs = 300, kStepOutMs = 1100;  // full UI mode: the next workspace; held on, the whole strip
+constexpr uint32_t kBarMs = 500;   // held on the bar: the workspace the other way
+constexpr double kFoldPx = 28.0;   // this near the strip's end it is the card
 constexpr uint32_t kIconDwellMs = 450;  // held over a bar icon: its workspace
 // Zoomed out, the band at either end of the strip the camera glides in
 // (the original's edge band: 12 % of the strip, at least 48 px), its top
@@ -131,7 +139,9 @@ bool Interface::onMoveRequest(uint64_t id) {
         return true;
     }
     if (it == world.windows.end() || drag_.phase != Drag::Idle) return false;
+    if (agentBars(id)) return webAgentVeilPressed(), true;  // the agent's stays where it is
     const Window &w = it->second;
+    if (!ov_.open && isFree(w) && cameraZoom_ > 0.999f) return freeGrab(id, 0);  // moved as it is (roles/floating.cpp)
     // Off an extra monitor too (roles/extra_outputs.cpp): its "own workspace" is then the one on screen.
     const uint32_t from = outputOf(id);
     if (!tiles(w) || w.maximized() || w.fullscreen() || (!from && tiledWorkspaceOf(id) != w.workspace)) return false;
@@ -172,15 +182,9 @@ void Interface::dragPointer() {
     const bool offMain = pointerOutput() != nullptr;
     // Nor over a monitor's preview or symbol: a target, not the strip's end.
     const bool standIn = drag_.zoomed && outStandInAt(pointerX_, pointerY_) != 0;
-    auto openPast = [&](double a) {
-        double x = 0, y = 0;
-        ax.point(a, ax.across(pointerX_, pointerY_), x, y);
-        return !offMainAt(x, y);
-    };
-    const bool lowOpen = openPast(-2.0), highOpen = openPast(length + 2.0);
     // At 1:1, held at the very edge: zoom out. Zoomed out, within the band:
     // the camera glides that way.
-    const bool edge = !offMain && !drag_.zoomed && ((lowOpen && along <= kEdgePx) || (highOpen && along >= length - 1 - kEdgePx));
+    const bool edge = !drag_.zoomed && stripEndAt() != 0;
     const double band = std::max(kGlideBandMin, length * kGlideBandShare);
     drag_.edgeDir = 0;
     if (drag_.zoomed && length > 0 && !offMain && !standIn) {
@@ -192,13 +196,53 @@ void Interface::dragPointer() {
         host.timerCancel(drag_.edgeTimer);
         drag_.edgeTimer = 0;
     }
-    if (edge && !drag_.dwellTimer) drag_.dwellTimer = host.timerStart(kDwellMs, false);
+    if (!edge) drag_.stepped = false;
+    if (edge && !drag_.dwellTimer) drag_.dwellTimer = host.timerStart(!freeMode() ? kDwellMs : drag_.stepped ? kStepOutMs : kStepMs, false);
     else if (!edge && drag_.dwellTimer) {
         host.timerCancel(drag_.dwellTimer);
         drag_.dwellTimer = 0;
     }
+    // On the bar's empty part, its own workspace in view: the other way after a moment.
+    const uint32_t kept = fixedOf(drag_.ws);
+    const bool bar = freeMode() && !edge && !drag_.zoomed && !drag_.fromOutput && drag_.view == drag_.ws && kept <= kFixedCount && barEmptyAt(pointerX_, pointerY_);
+    if (bar && !drag_.barTimer && !drag_.convert) drag_.barTimer = host.timerStart(kBarMs, false);
+    else if (!bar) {
+        drag_.convert = false;
+        if (drag_.barTimer) host.timerCancel(drag_.barTimer);
+        drag_.barTimer = 0;
+    }
     dragIcons();
     dragTarget();
+}
+
+int Interface::stripEndAt() const {
+    if (pointerOutput()) return 0;
+    const StripAxis ax = axis();
+    const double along = ax.along(pointerX_, pointerY_);
+    const int length = ax.length(world.output.rect);
+    auto open = [&](double a) {
+        double x = 0, y = 0;
+        ax.point(a, ax.across(pointerX_, pointerY_), x, y);
+        return !offMainAt(x, y);
+    };
+    if (along <= kEdgePx) return open(-2.0) ? -1 : 0;
+    if (along >= length - 1 - kEdgePx) return open(length + 2.0) ? 1 : 0;
+    return 0;
+}
+
+bool Interface::barAt(double x, double y) const {
+    if (pointerOutput() || offMainAt(x, y)) return false;
+    const ms_rect o = world.output.rect, u = world.output.usable;
+    const double least = kEdgePx + 1;
+    if (topBarLayout()) return y < std::max<double>(u.y, least);
+    if (bottomBarLayout()) return y >= o.h - std::max<double>(o.h - (u.y + u.h), least);
+    if (settings_.barEdge == "left") return x < std::max<double>(u.x, least);
+    return x >= o.w - std::max<double>(o.w - (u.x + u.w), least);
+}
+
+bool Interface::barEmptyAt(double x, double y) const {
+    if (!barAt(x, y) || inside(homeIcon_, x, y) || inside(minimizeDrop_, x, y)) return false;
+    return std::none_of(winIcons_.begin(), winIcons_.end(), [&](const auto &i) { return inside(i.second, x, y); });
 }
 
 int Interface::iconWorkspaceAt(double x, double y) const {
@@ -234,12 +278,50 @@ void Interface::dragIcons() {
     if (hover >= 0 && static_cast<uint32_t>(hover) != drag_.view) drag_.iconTimer = host.timerStart(kIconDwellMs, false);
 }
 
-// Held at the edge at 1:1: zoom out (the glide takes over from there).
+// Held at the edge at 1:1: zoom out (the glide takes over from there). In full UI mode the next workspace first.
 void Interface::dragEdge() {
     drag_.dwellTimer = 0;
     if (drag_.phase != Drag::Dragging || drag_.zoomed) return;
+    if (freeMode() && !std::exchange(drag_.stepped, true) && dragStep(stripEndAt())) {
+        dragPointer();  // the wait for the whole strip
+        return;
+    }
     dragEnterZoom();
     dragPointer();  // the band, at once
+}
+
+// The workspace beside the one in view, that way, comes on screen for the drop. Past the last dynamic one, before the
+// first, or where the next takes no more: a new one, tiled however new ones start. False: nothing that way.
+bool Interface::dragStep(int dir) {
+    const uint32_t v = drag_.view, fixed = firstFixed(), count = wsCount();
+    if (!dir || v >= count || isSolo(v) || fixedOf(v) > kFixedCount) return false;
+    const uint32_t n = dir > 0 ? v + 1 : v > 0 ? v - 1 : 0;
+    const bool takes = n >= 1 && n < count && !isSolo(n) && fixedOf(n) <= kFixedCount && ((n == drag_.ws && !drag_.fromOutput) || roomOn(n, drag_.win));
+    // A new one: not among the numbered ones, nor beside an empty one, or its own tiled one where it is alone (the same
+    // again).
+    const auto t = tiles_.find(v);
+    const int there = t == tiles_.end() ? 0 : t->second.count();
+    const bool fresh = !(v == 0 && dir < 0) && !(v >= fixed && (dir > 0 || n >= fixed)) &&
+                       !(v > 0 && (!there || (there == 1 && v == drag_.ws && !drag_.fromOutput && !floatsOn(v))));
+    uint32_t to = kNoWorkspace;
+    if (takes && !(dir > 0 && v < fixed && n >= fixed && fresh)) {
+        to = n;
+    } else {
+        if (!fresh) return false;
+        uint32_t at = dir > 0 ? v + 1 : v;
+        clearWsOutlines();  // (their workspaces' numbers move)
+        if (!insertWorkspace(at)) return false;
+        tiles_[at].setFloats(false);
+        if (at <= drag_.ws) ++drag_.ws;
+        to = at;
+    }
+    drag_.target = Drag::None;
+    drag_.place.clear();
+    drag_.view = to;
+    host.camera(static_cast<float>(to), 1.f);
+    host.activateWorkspace(to);
+    dragTarget();
+    return true;
 }
 
 // A tick of the edge glide: the camera follows freely that way (settling
@@ -599,6 +681,7 @@ bool Interface::carryPickup(const Window &w, const ms_rect &sb, float from) {
     host.nodeSet(node, Node().screen().rectF(float(pointerX_ - cx), float(pointerY_ - cy), float(nw), float(nh)).z(carriedZ()).order(heights_.zFor(2.f) + 0.01f)
                            .opacity(1.f).catchPointer(false).instant());
     drag_.pickG = {cx, cy};
+    drag_.grip = {gx / sb.w, gy / sb.h};
     drag_.icon = node;
     drag_.carry = true;
     drag_.pickFrom = {0, 0, nw, nh};
@@ -618,19 +701,41 @@ bool Interface::carryPickup(const Window &w, const ms_rect &sb, float from) {
 void Interface::carryPlace() {
     if (!drag_.carry || !drag_.icon) return;
     const ms_rect &f = drag_.pickFrom;
+    const float k = carryZoom();
+#ifdef MYSHELL_HAVE_SKIA
+    if (carry_) carry_->setZoom(drag_.icon, k);
+#endif
     host.nodeFollow(drag_.icon, pointerX_, pointerY_);
-    host.nodeSet(drag_.icon, Node().rectF(float(pointerX_ - drag_.pickG.first), float(pointerY_ - drag_.pickG.second), float(f.w), float(f.h)).instant());
+    host.nodeSet(drag_.icon, Node().rectF(float(pointerX_ - drag_.pickG.first * k), float(pointerY_ - drag_.pickG.second * k), f.w * k, f.h * k).instant());
+}
+
+// The canvas over its own size: the card is always the card, the window as large as it will be where it is.
+float Interface::carryZoom() const { return drag_.zoom + (1.f - drag_.zoom) * drag_.pickT; }
+
+// Into the window (its size times `zoom` on screen) or the card, from what it is now.
+void Interface::carryAim(bool window, float zoom) {
+    if (!drag_.carry) return;
+    const float to = window ? 0.f : 1.f;
+    if (!window) zoom = drag_.zoomTo;
+    if (to == drag_.pickTo && std::abs(zoom - drag_.zoomTo) < 0.002f) return;
+    if (drag_.pickT > 0.98f) drag_.zoom = zoom;
+    drag_.zoomFrom = drag_.zoom, drag_.zoomTo = zoom;
+    drag_.pickFromT = drag_.pickT, drag_.pickTo = to;
+    drag_.pickStart = nowMs();
+    if (!drag_.pickTimer) drag_.pickTimer = host.timerStart(kGlideTickMs, true);
 }
 
 void Interface::carryTick() {
     // The hero spring (HeroMotion): settled within a hair of the card.
     const double s = springAt(MS_CURVE_HERO, nowMs() - drag_.pickStart);
-    drag_.pickT = s >= 0.995 ? 1.f : drag_.pickFromT + (1.f - drag_.pickFromT) * static_cast<float>(s);
+    const bool there = s >= 0.995;
+    drag_.pickT = there ? drag_.pickTo : std::clamp(drag_.pickFromT + (drag_.pickTo - drag_.pickFromT) * static_cast<float>(s), 0.f, 1.f);
+    drag_.zoom = there ? drag_.zoomTo : drag_.zoomFrom + (drag_.zoomTo - drag_.zoomFrom) * static_cast<float>(s);
 #ifdef MYSHELL_HAVE_SKIA
     if (carry_) carry_->setProgress(drag_.icon, drag_.pickT);
 #endif
     carryPlace();
-    if (drag_.pickT >= 1.f && drag_.pickTimer) {
+    if (there && drag_.pickTimer) {
         host.timerCancel(drag_.pickTimer);
         drag_.pickTimer = 0;
     }
@@ -689,6 +794,7 @@ void Interface::carryUnload() {
 // the box has landed on the card the card node takes over there, the same
 // shape and body, and the window is hidden until the drop.
 void Interface::dragBegin(float from) {
+    soloLand(drag_.win);
     auto it = world.windows.find(drag_.win);
     if (it == world.windows.end()) {
         drag_ = Drag{};
@@ -705,7 +811,7 @@ void Interface::dragBegin(float from) {
     const float radius = windowRadius();
     // Its own tile first: where a drop would put it back.
     if (drag_.fromOutput) dragOutlines(dragHome(), outPreview(drag_.fromOutput));
-    else if (auto t = tiles_.find(drag_.ws); t != tiles_.end()) dragOutlines(drag_.ws, dragPreview(&t->second, mainSpace(), true));
+    else if (auto t = tiles_.find(drag_.ws); t != tiles_.end() && !t->second.floats()) dragOutlines(drag_.ws, dragPreview(&t->second, mainSpace(), true));
     if (host.canReveal() && carryPickup(w, dragHomeScreen(decorated(w) ? decorationOuter(r) : r), from)) {
         // Skia draws the whole pick-up; the live window waits hidden at its tile for the drop.
         applyWindowLook(w);
@@ -897,7 +1003,7 @@ uint32_t Interface::dragGapAt(double &gapPx) const {
     // Alone in its workspace: a new one right before or after changes nothing.
     // Except out of a fixed one (roles/fixed_workspaces.cpp): the gap before
     // the fixed ones takes it back into the dynamic ones.
-    if (!drag_.fromOutput && tiles_.count(drag_.ws) && tiles_.at(drag_.ws).count() == 1 && (g == drag_.ws || g == drag_.ws + 1) && !(fixedOf(drag_.ws) && g == firstFixed())) return 0;
+    if (!drag_.fromOutput && tiles_.count(drag_.ws) && tiles_.at(drag_.ws).count() == 1 && (g == drag_.ws || g == drag_.ws + 1) && !floatsOn(drag_.ws) && !(fixedOf(drag_.ws) && g == firstFixed())) return 0;
     return g;
 }
 
@@ -939,6 +1045,8 @@ void Interface::dragTarget() {
     uint32_t ws = drag_.zoomed ? drag_.ws : drag_.view;
     double lx = pointerX_, ly = pointerY_;
     const bool onSpace = !drag_.zoomed || host.spaceAt(pointerX_, pointerY_, ws, lx, ly);
+    const bool floats = onSpace && floatsOn(ws);
+    const ms_rect wasDrop = std::exchange(freeDrop_, floats ? freeDropAt(drag_.win, lx, ly) : ms_rect{});
     double gapPx = 0;
     const uint32_t gap = dragGapAt(gapPx);
     // An extra monitor (roles/extra_outputs.cpp): the pointer on it, or
@@ -967,11 +1075,14 @@ void Interface::dragTarget() {
         }
     } else if (minimizeDrop_.w > 0 && inside(minimizeDrop_, pointerX_, pointerY_)) {
         target = Drag::Minimize;
+    } else if (drag_.convert) {
+        target = Drag::Convert;
     } else if (gap && gap <= firstFixed()) {  // no new workspace among the fixed ones (roles/fixed_workspaces.cpp)
         target = Drag::Gap;
         ws = gap;
     } else if (onSpace && ws == drag_.ws && !drag_.fromOutput) {
-        if (auto t = tiles_.find(ws); t != tiles_.end()) place = dragPlace(&t->second, mainSpace(), lx, ly);
+        if (floats) place = {Lanes{}};
+        else if (auto t = tiles_.find(ws); t != tiles_.end()) place = dragPlace(&t->second, mainSpace(), lx, ly);
         if (!place.empty()) target = Drag::Arrange;
     } else if (drag_.zoomed && drag_.fromOutput && onSpace && ws == 0) {
         // Off a monitor onto the desktop (all there is with the strip empty): a new first workspace.
@@ -983,12 +1094,19 @@ void Interface::dragTarget() {
     } else if (onSpace && ws != 0) {
         // Not into a full workspace, nor a maximized window's.
         auto t = tiles_.find(ws);
-        if (t == tiles_.end() || !holdsMaximized(t->second)) place = dragPlace(t != tiles_.end() ? &t->second : nullptr, mainSpace(), lx, ly);
+        if (floats) place = {Lanes{}};
+        else if (!isSolo(ws) && !agentBars(drag_.win, ws) && (t == tiles_.end() || !holdsMaximized(t->second))) place = dragPlace(t != tiles_.end() ? &t->second : nullptr, mainSpace(), lx, ly);
         if (!place.empty()) target = Drag::Workspace;
     }
     if (target != Drag::Workspace && target != Drag::Gap) ws = drag_.ws;
     const uint32_t toOutput = target == Drag::Output ? outId : 0;
-    if (target == drag_.target && ws == drag_.targetWs && toOutput == drag_.targetOutput && place == drag_.place) return;
+    // Where windows float it is one again, but at the strip's end and on the bar, where more may come of it.
+    const StripAxis ends = axis();
+    const double along = ends.along(pointerX_, pointerY_);
+    const bool unfolds = drag_.carry && floats && (target == Drag::Arrange || target == Drag::Workspace) &&
+                         (drag_.zoomed || (along > kFoldPx && along < ends.length(world.output.rect) - kFoldPx && !barAt(pointerX_, pointerY_)));
+    carryAim(unfolds, unfolds ? static_cast<float>(freeDrop_.w * (drag_.zoomed ? kViewZoom : 1.f) / std::max(1.f, drag_.pickW)) : 1.f);
+    if (target == drag_.target && ws == drag_.targetWs && toOutput == drag_.targetOutput && place == drag_.place && wasDrop.x == freeDrop_.x && wasDrop.y == freeDrop_.y) return;
     drag_.target = target;
     drag_.place = std::move(place);
     drag_.targetWs = ws;
@@ -1029,7 +1147,10 @@ void Interface::dragTarget() {
     else {
         const uint32_t on = target == Drag::Workspace ? ws : drag_.ws;
         auto t = tiles_.find(on);
-        dragOutlines(on, dragPreview(t != tiles_.end() ? &t->second : nullptr, mainSpace(), target != Drag::Workspace));
+        const bool drops = target == Drag::Arrange || target == Drag::Workspace;
+        if (target == Drag::Convert) dragOutlines(drag_.ws, layoutPreview(drag_.ws, drag_.win));
+        else if (floatsOn(on)) dragOutlines(on, drops && !drag_.carry ? TileRects{{drag_.win, freeDrop_}} : TileRects{});
+        else dragOutlines(on, dragPreview(t != tiles_.end() ? &t->second : nullptr, mainSpace(), target != Drag::Workspace));
     }
 }
 
@@ -1050,8 +1171,14 @@ ms_rect Interface::dragHomeScreen(const ms_rect &r) const {
 }
 
 bool Interface::dragKey(uint32_t sym) {
-    if (drag_.phase == Drag::Idle || drag_.phase == Drag::Landing || sym != kEscape) return false;
-    drag_.target = Drag::None;
+    if (sym != kEscape) return false;
+    if (freeGrab_.win) {  // moved or resized by hand (roles/floating.cpp): as it was
+        freeGrab_.escaped = true;
+        host.pointerGrabEnd();
+        return true;
+    }
+    if (drag_.phase == Drag::Idle || drag_.phase == Drag::Landing) return false;
+    drag_.escaped = true;
     host.pointerGrabEnd();
     return true;
 }
@@ -1062,20 +1189,21 @@ void Interface::onGrabEnd(bool cancelled) {
     if (skiaWidgetsGrabEnd()) return;  // the widgets popout drag
     if (desktopGrabEnd()) return;      // an icon or the shelf card being moved
     if (pipGrabEnd()) return;
+    if (freeGrabEnd(cancelled || freeGrab_.escaped)) return;
     if (std::exchange(again_, {}).win && drag_.phase == Drag::Landing) return;  // likewise: it lands on
     if (drag_.phase == Drag::Armed) {  // a click, not a drag
         drag_ = Drag{};
         return;
     }
     if (drag_.phase != Drag::Dragging) return;
-    if (cancelled) drag_.target = Drag::None;
+    if (cancelled || drag_.escaped) drag_.target = Drag::None;
     if (drag_.target != Drag::Gap) dragSlot(0);
     auto it = world.windows.find(drag_.win);
     if (it == world.windows.end()) {
         dragFinish();
         return;
     }
-    for (ms_handle *t : {&drag_.dwellTimer, &drag_.iconTimer, &drag_.edgeTimer})
+    for (ms_handle *t : {&drag_.dwellTimer, &drag_.iconTimer, &drag_.edgeTimer, &drag_.barTimer})
         if (*t) {
             host.timerCancel(*t);
             *t = 0;
@@ -1122,6 +1250,18 @@ void Interface::onGrabEnd(bool cancelled) {
     // room now, back to its own tile.
     if (drag_.target == Drag::Workspace && !tileTree(drag_.targetWs).takes(drag_.win, drag_.place[0]) && !roomOn(drag_.targetWs, drag_.win))
         drag_.target = Drag::None;
+    if ((drag_.target == Drag::Arrange && floatsOn(drag_.ws)) || (drag_.target == Drag::Workspace && floatsOn(drag_.targetWs))) freeRects_[drag_.win] = freeDrop_;
+    if (drag_.target == Drag::Convert) {
+        // Its workspace the other way, it with them.
+        const uint64_t uid = workspaceUid(drag_.ws);
+        const bool on = !floatsOn(drag_.ws);
+        clearWsOutlines();
+        freeNumberNote(fixedOf(drag_.ws), on);
+        layoutSet(drag_.ws, on, drag_.win);
+        drag_.ws = drag_.view = indexOfUid(uid);
+        to = windowBox(world.windows[drag_.win]);
+        dragZoomIn(drag_.ws);
+    } else
     if (drag_.target == Drag::Arrange) {
         tileTree(drag_.ws).take(drag_.win, drag_.place[0]);
         layoutWorkspace(drag_.ws);
@@ -1176,6 +1316,8 @@ void Interface::onGrabEnd(bool cancelled) {
     dockDragging();
     if (drag_.landTimer) host.timerCancel(drag_.landTimer);
     drag_.landTimer = 0;
+    // Workspaces that came on screen on the way gave the focus to a window of theirs.
+    if (freeMode() && !outputOf(drag_.win)) host.activate(drag_.win);
     // The outlines have said what the drop does: gone, the window takes the tile.
     clearWsOutlines();
     outSymbolsSync();  // into its tile on its monitor's preview too
@@ -1210,9 +1352,9 @@ void Interface::onGrabEnd(bool cancelled) {
     ms_rect card = cardIn(land, {0, 0, 0, 0});
     if (had > 0.f) {
         // Node px to the landing's: about the pointer, which is the card's middle.
-        const float mx = card.x + card.w / 2.f, my = card.y + card.h / 2.f;
+        const float mx = card.x + card.w / 2.f, my = card.y + card.h / 2.f, k = carryZoom();
         auto there = [&](const ms_frect &r) {
-            return ms_rect{px(mx + (r.x - drag_.pickG.first) / z), px(my + (r.y - drag_.pickG.second) / z), std::max(1, px(r.w / z)), std::max(1, px(r.h / z))};
+            return ms_rect{px(mx + (r.x - drag_.pickG.first * k) / z), px(my + (r.y - drag_.pickG.second * k) / z), std::max(1, px(r.w / z)), std::max(1, px(r.h / z))};
         };
         card = there(box);
         drag_.hero.pic = there(pic);
@@ -1278,7 +1420,7 @@ void Interface::dragExpand() {
     const float z = MS_SPACE_IS_OUTPUT(h.ws) ? 1.f : cameraZoom_ > 0.01f ? cameraZoom_ : 1.f;
     // The window's picture as it sets out: zoomed about its tile's middle, or where a drop midway had it
     // (at the size it has now).
-    const float k = h.pic.w > 0 ? std::clamp(float(h.pic.w) * z / std::max(1.f, float(drag_.pickW)), 0.5f, 1.f) : 0.92f;
+    const float k = h.pic.w > 0 ? std::clamp(float(h.pic.w) * z / std::max(1.f, float(drag_.pickW) * carryZoom()), 0.5f, 1.f) : 0.92f;
     const float mx = h.pic.w > 0 ? h.pic.x + h.pic.w / 2.f : h.to.x + h.to.w / 2.f, my = h.pic.w > 0 ? h.pic.y + h.pic.h / 2.f : h.to.y + h.to.h / 2.f;
     // (With a titlebar of ours the picture is the two; the window's own part of it lies under the bar.)
     const ms_rect whole = decorated(it->second) ? decorationOuter(h.to) : h.to;
@@ -1369,6 +1511,12 @@ bool Interface::dragTimer(ms_handle t) {
         dragEdge();
         return true;
     }
+    if (t && t == drag_.barTimer) {
+        drag_.barTimer = 0;
+        drag_.convert = drag_.phase == Drag::Dragging && !drag_.zoomed;
+        if (drag_.convert) dragTarget();
+        return true;
+    }
     if (t && t == drag_.edgeTimer) {
         dragEdgeGlide();
         return true;
@@ -1423,7 +1571,7 @@ void Interface::dragMinimizeNow() {
     dragIconDestroy(drag_.icon);
     for (ms_handle n : {drag_.card, drag_.picture, drag_.slotFrame, drag_.slotFill, drag_.slotShutFrame, drag_.slotShutFill})
         if (n) host.nodeDestroy(n);
-    for (ms_handle t : {drag_.landTimer, drag_.dwellTimer, drag_.iconTimer, drag_.edgeTimer, drag_.pickTimer, drag_.flyTimer, drag_.hero.tick})
+    for (ms_handle t : {drag_.landTimer, drag_.dwellTimer, drag_.iconTimer, drag_.edgeTimer, drag_.barTimer, drag_.pickTimer, drag_.flyTimer, drag_.hero.tick})
         if (t) host.timerCancel(t);
     drag_ = Drag{};
     dockDragging();
@@ -1452,6 +1600,7 @@ void Interface::dragFinish() {
     if (drag_.dwellTimer) host.timerCancel(drag_.dwellTimer);
     if (drag_.edgeTimer) host.timerCancel(drag_.edgeTimer);
     if (drag_.iconTimer) host.timerCancel(drag_.iconTimer);
+    if (drag_.barTimer) host.timerCancel(drag_.barTimer);
     if (drag_.pickTimer) host.timerCancel(drag_.pickTimer);
     if (drag_.flyTimer) host.timerCancel(drag_.flyTimer);
     if (drag_.hero.tick) host.timerCancel(drag_.hero.tick);

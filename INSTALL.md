@@ -55,7 +55,7 @@ sudo dnf install -y cargo rust gcc gcc-c++ cmake pkgconf clang ninja-build pytho
     libwebp-devel zlib-ng-compat-devel expat-devel \
     fuse3-devel fuse3 libargon2
 # optional
-sudo dnf install -y swayidle swaylock wlopm mpv mpv-libs tesseract tesseract-langpack-eng hunspell-en acl libbpf-devel
+sudo dnf install -y swayidle swaylock wlopm mpv mpv-libs speech-dispatcher tesseract tesseract-langpack-eng hunspell-en acl libbpf-devel
 # the WASM toolchain (the scratchpad); with rustup: rustup target add wasm32-unknown-unknown instead of the std
 sudo dnf install -y rust-std-static-wasm32-unknown-unknown lld wasm-tools
 ```
@@ -73,7 +73,7 @@ sudo apt-get install -y cargo rustc gcc g++ cmake pkg-config clang ninja-build p
     libwebp-dev zlib1g-dev libexpat1-dev \
     libfuse3-dev fuse3 libargon2-1
 # optional
-sudo apt-get install -y swayidle swaylock wlopm mpv libmpv2 tesseract-ocr tesseract-ocr-eng hunspell-en-us acl libbpf-dev
+sudo apt-get install -y swayidle swaylock wlopm mpv libmpv2 speech-dispatcher tesseract-ocr tesseract-ocr-eng hunspell-en-us acl libbpf-dev
 # the WASM toolchain (the scratchpad); with rustup: rustup target add wasm32-unknown-unknown instead of the std
 sudo apt-get install -y libstd-rust-dev-wasm32 lld wasm-tools
 ```
@@ -106,6 +106,7 @@ for under another name.
 | *optional:* `swaylock`, `wlopm` | `swaylock`, `wlopm` | the fallback lock; display power |
 | *optional:* `mpv`, `mpv-libs` | `mpv`, `libmpv2` | files-neo's video viewer, the music player's playback |
 | *optional:* `tesseract`, `tesseract-langpack-eng` | `tesseract-ocr`, `tesseract-ocr-eng` | text recognition (screenshots, files-neo's image viewer) |
+| *optional:* `speech-dispatcher` | `speech-dispatcher` | reading aloud, the screen reader |
 | *optional:* `hunspell-en` | `hunspell-en-us` | autocorrect's spelling dictionary |
 | *optional:* `acl` | `acl` | shared permissions on `/var/lib/stillwater` |
 | *optional:* `libbpf-devel` | `libbpf-dev` | netmon, only for `./install.sh --system` |

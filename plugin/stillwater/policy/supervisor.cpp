@@ -117,6 +117,7 @@ void Interface::setComponentState(Component &c, Component::State s) {
 void Interface::onProcessOpen(ms_handle process, uint32_t pid, std::string_view tag) {
     if (tag == "switch-lock") sw_.lock = process;  // a switch in flight across the reload
     if (tag == "spatial") spatial_.processOpen(process);
+    if (tag.rfind("speech ", 0) == 0) speech_.processOpen(process, tag);
     if (tag == "cast") castProcess_ = process;     // a recording going on across the reload
     if (tag.rfind("plugin-app ", 0) == 0) extProcessOpen(process, std::string(tag.substr(11)));
     if (tag.rfind("component ", 0) != 0) return;
@@ -131,6 +132,7 @@ void Interface::onProcessOpen(ms_handle process, uint32_t pid, std::string_view 
 void Interface::onProcessExit(ms_handle process, int32_t status) {
     if (clipboard_.processExit(process, status)) return;
     if (spatial_.processExit(process)) return;
+    if (speech_.processExit(process, status)) return;
     if (comebackProcessExit(process)) return;
     if (paletteProcessExit(process, status)) return;
     if (overlayProcessExit(process, status)) return;
@@ -140,6 +142,7 @@ void Interface::onProcessExit(ms_handle process, int32_t status) {
     if (lockPowerProcessExit(process, status)) return;
     if (userSwitchProcessExit(process)) return;
     if (extProcessExit(process, status)) return;
+    if (webAgentProcessExit(process)) return;
     for (auto &[name, c] : components_)
         if (c.process == process) {
             c.process = 0;

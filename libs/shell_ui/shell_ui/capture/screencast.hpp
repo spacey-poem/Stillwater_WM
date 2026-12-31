@@ -3,7 +3,7 @@
 //
 //   select     everything outside the region dimmed; drag it, resize it from
 //              any corner, a click outside centres it there; a toolbar under
-//              it: Fit to app, Cancel, Audio, Record. Keys: Esc cancels,
+//              it: Fit to app, Audio, Record, Cancel. Keys: Esc cancels,
 //              Enter records, A toggles audio, the arrows move it (Shift: 10
 //              px). It starts at the last size, centred on the focused window.
 //   recording  only a red frame just outside the region and a pill (a dot,

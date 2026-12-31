@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Sound follows its window (parts/spatial_part.*, tools/spatial), headless, on a PipeWire of the test's own (pipewire_rig.sh): what
-# each speaker gets as the window is tiled, on another workspace, minimized; over a reload; with the program killed; on
+# each speaker gets as the window is tiled, on another workspace, minimized (muffled, and with the engine's slider at 0 untouched), low; over a reload; with the program killed; on
 # headphones, off and on, and without the ears' file; the switches off; a stranger saying HELLO spatial. Nothing of this machine's sound is touched.
 #   [SPLIT=1] scripts/probe/spatial.sh [PLUGIN.so]
 set -uo pipefail
@@ -67,19 +67,22 @@ def wid(name):
 def say(line):
     k = socket.socket(socket.AF_UNIX); k.connect(os.environ['XDG_RUNTIME_DIR'] + '/myshell-wm.sock'); k.sendall(line.encode() + b'\n'); time.sleep(.1); return k
 plain = [1, 0, 0, 1]
+def sets(**k):  # the engine's own settings, as its page writes them
+    f = os.environ['XDG_CONFIG_HOME'] + '/stillwater/plugins/dev.stillwater.spatial.json'; os.makedirs(os.path.dirname(f), exist_ok=True); open(f + '.new', 'w').write(json.dumps(k)); os.rename(f + '.new', f); time.sleep(.6)
 rec, phones = Rec('test-out'), Rec('test-phones')
 time.sleep(3)
 a = app('org.probe.tone'); until(lambda: 'tone' in st(), 10); time.sleep(.5)
 s = until(lambda: ' placed' in st() and st(), 8) or st(); check('as shipped: on speakers, not on headphones', 'speakers=on headphones=off' in s, s.splitlines()[0])
 check('the stream is its window\'s, though a child process plays it', ' placed' in s and 'a parent process' in s, s.replace('\n', ' | '))
-hears('a window filling the screen: exactly as the app made it', plain)
+check('our engine does it', until(lambda: 'engine=dev.stillwater.spatial ' in st()), s.splitlines()[0]); hears('a window filling the screen: exactly as the app made it', plain)
 dump = msg('plugin', 'uiservice', 'dump'); check('our own sink and stream are not among the sounds listed', 'ollows its window' not in dump and 'stillwater-spatial' not in dump, len(dump))
 b = app('org.probe.quiet', False); time.sleep(1.5)
 hears('another window beside it: the left half', [.67, 0, .33, .33]); left = heard(rec)
 w = wid('tone')
-msg('plugin', 'fixed', 'show', '5'); until(lambda: ' -0dB' not in st()); time.sleep(.6); s = st(); h = heard(rec); check('from another workspace: quieter', sum(h) < sum(left) * .8 and sum(h) > .2, f'{h} | {s.splitlines()[1]}')
+msg('plugin', 'fixed', 'show', '5'); until(lambda: ' away 0' not in st()); time.sleep(.6); s = st(); h = heard(rec); check('from another workspace: quieter', sum(h) < sum(left) * .8 and sum(h) > .2, f'{h} | {s.splitlines()[1]}')
 k = say(f'FOCUS_WINDOW {w}'); time.sleep(1.2); hears('back: as before', left)
-k = say(f'MINIMIZE_WINDOW {w}'); hears('minimized: as the app made it', plain); check('and not let go', any('.out' in n for n in names()), st().splitlines()[1])
+k = say(f'MINIMIZE_WINDOW {w}'); until(lambda: 'minimized' in st()); time.sleep(.7); h = heard(rec); check('minimized: in the middle, quieter and duller', h[0] < .8 and h[3] < h[0] and h[1] + h[2] < .03, h)
+sets(minimized=0); hears('its slider at 0: as the app made it', plain); sets(); check('and not let go', any('.out' in n for n in names()), st().splitlines()[1])
 k = say(f'RESTORE_WINDOW {w}'); time.sleep(1); hears('restored: at its side again', left)
 pid = lambda: sp.run(['pgrep', '-x', '-s', '0', 'stw-spatial'], capture_output=True, text=True).stdout.split() or [p for p in os.listdir('/proc') if p.isdigit() and mine(p)]
 def mine(p):
@@ -95,13 +98,13 @@ b = app('org.probe.quiet', False); time.sleep(1.5); hears('and beside it again',
 os.kill(int(pid()[0]), signal.SIGKILL); time.sleep(.6); hears('the program killed: the app plays on', plain, sec=1); hears('and it is taken up again', left, sec=6)
 sp.run(['pw-metadata', '0', 'default.configured.audio.sink', '{ "name": "test-phones" }', 'Spa:String:JSON'], stdout=sp.DEVNULL); time.sleep(2)
 s = st(); hears('headphones: as the app made it', plain, phones); check('and nothing of ours', s.startswith('off output=headphones') and not any('stillwater-spatial' in n for n in names()), s.splitlines()[0])
-msg('plugin', 'spatial', 'headphones', 'on'); k = say('SET_SPATIAL room 0'); until(lambda: ' placed' in st(), 6); time.sleep(1.5); was = pid()
+msg('plugin', 'spatial', 'headphones', 'on'); sets(room=0); until(lambda: ' placed' in st(), 6); time.sleep(1.5); was = pid()
 def lead(l, r, hz):  # us by which the left ear hears it first
     p = [math.atan2(sum(v * math.cos(2 * math.pi * hz * i / R) for i, v in enumerate(x)), sum(v * math.sin(2 * math.pi * hz * i / R) for i, v in enumerate(x))) for x in (l, r)]
     return round(math.remainder(p[0] - p[1], 2 * math.pi) / (2 * math.pi * hz) * 1e6)
 def ear(): v = phones.cut(max(0, phones.mark() - R // 4 * 8)); return [lead(v[::2], v[1::2], 400), lead(v[::2], v[1::2], 1000)]
 d = ear(); check('switched on for headphones: left of ahead, each side in both ears', d[0] > 100 and abs(d[1]) < 40 and min(heard(phones)) > .2, f'{d} us first in the left ear')
-k = say(f'MINIMIZE_WINDOW {w}'); hears('minimized: as the app made it', plain, phones); k = say(f'RESTORE_WINDOW {w}'); time.sleep(1.2); e = ear(); check('restored: left again', near(e, d, 15), f'{e} us')
+sets(room=0, minimized=0); k = say(f'MINIMIZE_WINDOW {w}'); hears('minimized, that at 0: as the app made it', plain, phones); k = say(f'RESTORE_WINDOW {w}'); e = until(lambda: (lambda v: v if near(v, d, 15) else None)(ear()), 5) or ear(); check('restored: left again', near(e, d, 15), f'{e} us')
 sp.run(['pw-metadata', '0', 'default.configured.audio.sink', '{ "name": "test-out" }', 'Spa:String:JSON'], stdout=sp.DEVNULL); hears('to speakers: panned, by the same program', left, sec=6); check('(the same)', pid() == was, was)
 sp.run(['pw-metadata', '0', 'default.configured.audio.sink', '{ "name": "test-phones" }', 'Spa:String:JSON'], stdout=sp.DEVNULL); time.sleep(2); e = ear(); check('and to headphones again', near(e, d, 15), f'{e} us')
 msg('plugin', 'spatial', 'headphones', 'off'); time.sleep(1.5); os.unlink(os.environ['STILLWATER_EARS']); msg('plugin', 'spatial', 'headphones', 'on'); s = until(lambda: 'not a SOFA' in st() and 'program=no' in st() and st(), 6) or st()
@@ -109,6 +112,9 @@ check('no ears to go by: said, and nothing is placed', 'not a SOFA' in s and 'pr
 sp.run(['pw-metadata', '0', 'default.configured.audio.sink', '{ "name": "test-out" }', 'Spa:String:JSON'], stdout=sp.DEVNULL); hears('speakers again: at its side', left, sec=6)
 msg('plugin', 'spatial', 'off'); time.sleep(1.2); hears('off: as the app made it', plain)
 check('and the program is gone', not pid() and not any('stillwater-spatial' in n for n in names()) and 'program=no' in st(), st().splitlines()[0])
+conf, own = os.environ['XDG_CONFIG_HOME'] + '/MyShell/TelemetryService.conf', os.environ['XDG_CONFIG_HOME'] + '/stillwater/plugins/dev.stillwater.spatial.json'
+os.unlink(own); t = open(conf).read(); open(conf, 'w').write(t.replace('[Spatial]\n', '[Spatial]\nstrength=40\nroom=20\n')); msg('plugin', 'reload')
+check('what was set before the engine was a plugin is its own now', until(lambda: os.path.exists(own) and json.load(open(own)) == {'strength': 40, 'room': 20}), os.path.exists(own) and open(own).read())
 for r in (rec, phones): r.p.kill()
 for p in (a, b): os.killpg(p.pid, signal.SIGKILL)
 P

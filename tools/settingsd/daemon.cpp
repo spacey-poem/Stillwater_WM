@@ -115,6 +115,7 @@ int Daemon::run() {
         services_.push_back(makeFiles(*this));
         services_.push_back(makeCleanup(*this));
         services_.push_back(makeTimezone(*this));
+        services_.push_back(makeWindowButtons(*this));
         for (auto &s : services_) s->start();
     }
 

@@ -3,6 +3,7 @@
 #include "glue/capture_program.hpp"
 #include "ui/picture.hpp"
 
+#include <atomic>
 #include <algorithm>
 #include <cerrno>
 #include <chrono>
@@ -35,6 +36,7 @@ std::vector<pid_t> gone;  // ending, to be waited for
 std::function<void(const std::string &)> tell;
 std::vector<std::string> notes;
 bool missing = false, over = false;
+std::atomic<bool> soon{false};
 size_t asked = 0, refused = 0;
 
 uint64_t nowMs() {
@@ -51,10 +53,12 @@ void drop(Program p, bool kill) {
     const std::lock_guard lock(mu);
     gone.push_back(p.pid);
     reap();
+    if (!gone.empty()) soon = true;
 }
 
 // The host hears it on its own thread (tick).
 void say(const std::string &what) {  // with `mu`
+    soon = true;
     if (notes.size() < 50) notes.push_back("pictures: " + what);
 }
 
@@ -68,7 +72,7 @@ bool take(Program &p, bool fresh) {
     if (err.empty()) return true;
     const std::lock_guard lock(mu);
     if (!missing) say(err);
-    missing = true;
+    missing = true, soon = true;
     return false;
 }
 
@@ -141,11 +145,14 @@ void tick() {
         missing = false;  // it may have been installed
         reap();
         news.swap(notes);
+        soon = !gone.empty();
     }
     if (tell)
         for (const std::string &n : news) tell(n);
     for (Program &p : old) drop(std::move(p), false);  // it ends with its socket
 }
+
+bool waiting() { return soon; }
 
 void stop() {
     // The decoder stays: a thread that still asks gets no picture, never Skia.

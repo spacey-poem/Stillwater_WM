@@ -95,6 +95,24 @@ ms_rect Popout::place() {
                                            has ? float(l.origin.y) : H - kGap - h_);
 }
 
+void Popout::put(const ms_rect &r) {
+    x_ = float(r.x), y_ = float(r.y);
+    host_.nodeSet(canvas_, Node().rect(r.x, r.y, r.w, r.h).instant());
+    host_.canvasSize(canvas_, int32_t(std::round(w_ * float(cfg_.scale))), int32_t(std::round(h_ * float(cfg_.scale))), false);
+    if (sheet_.live()) sheet_.replace(canvas_, ui::frame::cardSpec(cfg_, r));
+    ui_.pointerMove(px_ - x_, py_ - y_);
+    damage();
+}
+
+void Popout::again(const ui::hero::Launch &l) {
+    if (!open_ || !canvas_) return;
+    if (ui::frame::hasOrigin(l)) launch_ = l;
+    const ms_rect was = box(), r = place();
+    if (r.x == was.x && r.y == was.y && r.w == was.w && r.h == was.h) return;
+    glideEnd();
+    put(r);
+}
+
 void Popout::resize(float width, float height) {
     if (!open_ || !canvas_ || (width == decl_.popoutW && height == decl_.popoutH)) return;
     const kit::Box was = glideTimer_ ? glideBox_ : kit::Box{x_, y_, w_, h_};
@@ -106,12 +124,7 @@ void Popout::resize(float width, float height) {
         stale_ = true;
         return glideTo(was, r);
     }
-    x_ = float(r.x), y_ = float(r.y);
-    host_.nodeSet(canvas_, Node().rect(r.x, r.y, r.w, r.h).instant());
-    host_.canvasSize(canvas_, int32_t(std::round(w_ * float(cfg_.scale))), int32_t(std::round(h_ * float(cfg_.scale))), false);
-    if (sheet_.live()) sheet_.replace(canvas_, ui::frame::cardSpec(cfg_, r));
-    ui_.pointerMove(px_ - x_, py_ - y_);
-    damage();
+    put(r);
 }
 
 bool Popout::wantSize(const Surface &s, float width, float height) {
@@ -158,6 +171,7 @@ void Popout::open(const ui::PopoutFrame &cfg, const ui::hero::Launch &l, bool hi
     if (dnd_) dnd_->target(canvas_, this);
     hidden_ = hidden;
     stale_ = true;
+    if (look_) host_.nodeGlass(canvas_, &look_->glass);
     host_.nodeSet(canvas_, hidden ? ui::frame::cardNode(cfg_, r, material_).opacity(0.f) : ui::frame::cardNode(cfg_, r, material_));
     host_.canvasSize(canvas_, int32_t(std::round(w_ * float(cfg_.scale))), int32_t(std::round(h_ * float(cfg_.scale))), false);
     host_.canvasDamage(canvas_);
@@ -386,7 +400,8 @@ bool Popout::key(uint32_t sym, uint32_t mods) {
     if (!open_) return false;
     allowAct();
     const uint32_t m = mods & (SWR_MOD_SHIFT | SWR_MOD_CTRL | SWR_MOD_ALT | SWR_MOD_SUPER);  // MS_MOD_* share the bits
-    if (surface_ && surfaceKey(*surface_, sym, m, (m & (SWR_MOD_CTRL | SWR_MOD_SUPER)) ? std::string() : kit::keysymText(sym))) return true;
+    // (Super's are the system's: Super+A shuts the bar's own Control menu again.)
+    if (surface_ && !(m & SWR_MOD_SUPER) && surfaceKey(*surface_, sym, m, (m & SWR_MOD_CTRL) ? std::string() : kit::keysymText(sym))) return true;
     if (appMenu_ && (sym == 0xff51 || sym == 0xff53)) return false;  // Left, Right: to the title beside it (extPopoutKey)
     if (sym == kEscape) {
         close();
@@ -467,7 +482,7 @@ sk_sp<SkPicture> Popout::picture() {
     SkCanvas *c = rec.beginRecording(w_, h_);
     ui_.begin(c, gpu_, cfg_.theme, host_.timeMs(), cfg_.radius, w_, h_);
     const kit::Palette &P = ui_.pal();
-    ground_ = {P.windowCard.r, P.windowCard.g, P.windowCard.b, P.windowCard.a * (cfg_.theme.glass ? 0.55f : 0.96f)};
+    ground_ = {P.windowCard.r, P.windowCard.g, P.windowCard.b, P.windowCard.a * (dressed() ? look_->tint : cfg_.theme.glass && ui::hero::cardAlpha(cfg_.theme) < 0.999f ? 0.55f : 0.96f)};
     bool ok = false;
     if (surface_) ok = ext::paintSurface(*surface_, ui_, {0, 0, w_, h_});
     if (!ok) {

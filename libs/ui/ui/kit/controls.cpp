@@ -1,5 +1,6 @@
 #include <algorithm>
 #include "ui/kit/controls.hpp"
+#include "ui/kit/window_chrome.hpp"
 #include "ui/kit/glyphs.hpp"
 #include "ui/kit/scaled_layer.hpp"
 
@@ -12,6 +13,7 @@
 #include "include/core/SkPathBuilder.h"
 #include "include/core/SkRRect.h"
 #include "include/core/SkSamplingOptions.h"
+#include "include/effects/SkGradient.h"
 
 #include <cmath>
 #include <cstring>
@@ -28,13 +30,26 @@ float maxDistToCorners(Box b, float cx, float cy) {
     return std::hypot(dx, dy);
 }
 
-void drawClippedCircle(Ui &ui, Box b, float radius, float cx, float cy, float circleR, Rgba color) {
+// A circle that thins out past its edge: it still covers all it reaches. `within`: before its edge, a light.
+void softly(SkPaint &p, float cx, float cy, float &r, Rgba color, float soft, bool within = false) {
+    p.setColor4f(sk(color));
+    if (soft <= 0 || r <= 0) return;
+    const SkColor4f to[2] = {sk(color), sk(fade(color, 0))};
+    const float at[2] = {within ? 1 - soft : 1 / (1 + soft), 1};
+    if (!within) r *= 1 + soft;
+    const SkGradient g{{SkSpan(to), SkSpan(at), SkTileMode::kClamp}, {}};
+    p.setShader(SkShaders::RadialGradient({cx, cy}, r, g));
+    p.setColor(SK_ColorBLACK);  // the shader has the strength
+    p.setDither(true);
+}
+
+void drawClippedCircle(Ui &ui, Box b, float radius, float cx, float cy, float circleR, Rgba color, float soft = 0, bool within = false) {
     if (color.a <= 0.002f || circleR <= 0.001f || b.w <= 0 || b.h <= 0) return;
     SkCanvas *c = ui.canvas();
     const float r = std::max(0.f, std::min(radius, std::min(b.w, b.h) / 2.f));
     SkPaint p;
     p.setAntiAlias(true);
-    p.setColor4f(sk(color));
+    softly(p, cx, cy, circleR, color, soft, within);
     c->save();
     c->clipRRect(SkRRect::MakeRectXY(b.sk(), r, r), true);
     c->drawCircle(cx, cy, circleR, p);
@@ -42,7 +57,7 @@ void drawClippedCircle(Ui &ui, Box b, float radius, float cx, float cy, float ci
 }
 
 void drawClippedWithHole(Ui &ui, Box b, float radius, float outerCx, float outerCy, float outerR,
-                         float holeCx, float holeCy, float holeR, Rgba color) {
+                         float holeCx, float holeCy, float holeR, Rgba color, float soft = 0) {
     if (color.a <= 0.002f || b.w <= 0 || b.h <= 0) return;
     SkCanvas *c = ui.canvas();
     const float r = std::max(0.f, std::min(radius, std::min(b.w, b.h) / 2.f));
@@ -56,6 +71,7 @@ void drawClippedWithHole(Ui &ui, Box b, float radius, float outerCx, float outer
         c->clipRRect(SkRRect::MakeOval(hr), SkClipOp::kDifference, true);
     }
     if (outerR > 0.0f) {
+        softly(p, outerCx, outerCy, outerR, color, soft);
         c->drawCircle(outerCx, outerCy, outerR, p);
     } else {
         c->drawRRect(SkRRect::MakeRectXY(b.sk(), r, r), p);
@@ -90,19 +106,20 @@ struct Opacity {
 // ── StateLayer ──────────────────────────────────────────────────────────────────
 
 void stateLayer(Ui &ui, const std::string &id, Box b, float radius, Rgba color, const Layer &o) {
+    const Style::States &st = ui.style().states;
+    const float hover = o.hover >= 0 ? o.hover : st.hover;
     const bool hov = o.enabled && ui.hit(id, b, radius, o.flags | (o.hoverVisible ? 0u : uint32_t(kNoHover)));
     const bool prs = o.enabled && ui.pressed(id);
     const float level = !o.enabled                                ? 0.f
-                        : o.dragged                               ? stateDragged
-                        : prs                                     ? statePressed
-                        : o.selected                              ? stateSelected
-                        : o.keyboardFocus                         ? stateFocus
-                        : (hov && o.hoverVisible && !o.zoomHover) ? stateHover
+                        : o.dragged                               ? st.drag
+                        : prs                                     ? (o.press >= 0 ? o.press : st.press)
+                        : o.selected                              ? st.selected
+                        : o.keyboardFocus                         ? st.focus
+                        : (hov && o.hoverVisible && !o.zoomHover) ? hover
                                                                   : 0.f;
     const float l = ui.ease(id + "#level", level, "quick");
     if (l > 0.001f) fill(ui, b, radius, fade(color, l));
-    // Pointer-following hover ripple: fills to 100%, leaves by expanding to 115% with a hole from exit point.
-    hoverRipple(ui, id + "#zoom", b, radius, color, o.zoomHover && o.hoverVisible && o.enabled && hov);
+    hoverRipple(ui, id + "#zoom", b, radius, color, o.zoomHover && o.hoverVisible && o.enabled && hov, hover);
 }
 
 // How much longer a ripple takes to cover `dist` px than the curve's own duration: the curve's
@@ -115,10 +132,38 @@ static float rippleScale(float dist) {
 }
 
 void hoverRipple(Ui &ui, const std::string &id, Box b, float radius, Rgba color, bool on, float opacity) {
+    using H = Style::Hover;
+    const H &fx = ui.style().hover;
+    if (opacity < 0) opacity = ui.style().states.hover;
+    // The effects that are one amount: what is lit all over, and the outline.
+    const bool spot = fx.effect == H::Ripple && fx.spot > 0;
+    if (fx.effect != H::Ripple || spot || fx.line > 0) {
+        const float a = clamp01(ui.ease(id + "#hf", on ? 1.f : 0.f, on ? fx.curve.c_str() : fx.leaveCurve.c_str(), true, on ? fx.time : fx.leaveTime));
+        if (a > 0.002f) {
+            if (fx.effect == H::Fade) {
+                fill(ui, b, radius, fade(color, a * opacity));
+            } else if (fx.effect == H::Grow) {
+                const Box g = b.scaled(0.75f + 0.25f * a);
+                fill(ui, g, std::min(radius, std::min(g.w, g.h) / 2), fade(color, a * opacity));
+            } else if (spot) {
+                Ui::Memo &m = ui.memo(id + "#hr");
+                if (on) {
+                    m.f[0] = std::clamp(ui.pointer().fX, b.x, b.right()), m.f[1] = std::clamp(ui.pointer().fY, b.y, b.bottom());
+                    if (fx.from == H::Centre) m.f[0] = b.cx(), m.f[1] = b.cy();
+                    else ui.followPointer();
+                }
+                if (fx.base > 0) fill(ui, b, radius, fade(color, a * opacity * fx.base));
+                drawClippedCircle(ui, b, radius, m.f[0], m.f[1], fx.spot, fade(color, a * opacity * (1 - fx.base)), fx.soft, true);
+            }
+            if (fx.line > 0) stroke(ui, b, radius, 1, fade(color, a * fx.line));
+        }
+        if (fx.effect != H::Ripple || spot) return;
+    }
+
     Ui::Memo &m = ui.memo(id + "#hr");
     if (on) {
-        const float px = std::clamp(ui.pointer().fX, b.x, b.right());
-        const float py = std::clamp(ui.pointer().fY, b.y, b.bottom());
+        const float px = fx.from == H::Centre ? b.cx() : std::clamp(ui.pointer().fX, b.x, b.right());
+        const float py = fx.from == H::Centre ? b.cy() : std::clamp(ui.pointer().fY, b.y, b.bottom());
         if (!m.init || m.i[0] == 0) {
             m.init = true;
             m.i[0] = 1;
@@ -128,35 +173,63 @@ void hoverRipple(Ui &ui, const std::string &id, Box b, float radius, Rgba color,
             ui.snap(id + "#hrIn", 0.f);
             ui.snap(id + "#hrOut", 0.f);
         }
-        const float inT = ui.ease(id + "#hrIn", 1.f, "standard", true, rippleScale(maxDistToCorners(b, m.f[0], m.f[1])));
-        if (inT < 0.999f) {
+        const float inT = ui.ease(id + "#hrIn", 1.f, fx.curve.c_str(), true, fx.time * rippleScale(maxDistToCorners(b, m.f[0], m.f[1])));
+        if (inT < 0.999f && fx.follow) {
             m.f[0] = px;
             m.f[1] = py;
         }
         const float outerR = maxDistToCorners(b, m.f[0], m.f[1]) * maxf(inT, 0.f);
-        drawClippedCircle(ui, b, radius, m.f[0], m.f[1], outerR, fade(color, clamp01(inT) * opacity));
+        drawClippedCircle(ui, b, radius, m.f[0], m.f[1], outerR, fade(color, clamp01(inT) * opacity), fx.soft);
         return;
     }
 
     if (m.init && m.i[0] == 1) {
         m.i[0] = 0;
         m.i[1] = 1;
-        m.f[2] = std::clamp(ui.pointer().fX, b.x, b.right());
-        m.f[3] = std::clamp(ui.pointer().fY, b.y, b.bottom());
+        m.f[2] = fx.from == H::Centre ? b.cx() : std::clamp(ui.pointer().fX, b.x, b.right());
+        m.f[3] = fx.from == H::Centre ? b.cy() : std::clamp(ui.pointer().fY, b.y, b.bottom());
         ui.snap(id + "#hrOut", 0.f);
     }
     if (m.init && m.i[1] == 1) {
-        const float inT = ui.ease(id + "#hrIn", 1.15f, "standard", true, rippleScale(maxDistToCorners(b, m.f[0], m.f[1])));
-        const float outT = ui.ease(id + "#hrOut", 1.f, "standard", true, rippleScale(maxDistToCorners(b, m.f[2], m.f[3])));
+        const float inT = ui.ease(id + "#hrIn", fx.over, fx.leaveCurve.c_str(), true, fx.leaveTime * rippleScale(maxDistToCorners(b, m.f[0], m.f[1])));
+        const float outT = ui.ease(id + "#hrOut", 1.f, fx.leaveCurve.c_str(), true, fx.leaveTime * rippleScale(maxDistToCorners(b, m.f[2], m.f[3])));
         const float alpha = clamp01(1.f - outT) * opacity;
-        if (alpha > 0.002f && outT < 0.999f) {
+        if (outT < 0.999f && fx.leave == H::Back) {
+            // It draws together again where the pointer went out.
+            const float left = clamp01(1 - outT), r = maxDistToCorners(b, m.f[2], m.f[3]) * left * std::min(1.f, maxf(inT, 0.f));
+            drawClippedCircle(ui, b, radius, m.f[2], m.f[3], r, fade(color, opacity * std::sqrt(left)), fx.soft);
+        } else if (alpha > 0.002f && outT < 0.999f) {
             const float outerR = maxDistToCorners(b, m.f[0], m.f[1]) * maxf(inT, 0.f);
-            const float holeR = maxDistToCorners(b, m.f[2], m.f[3]) * maxf(outT, 0.f);
-            drawClippedWithHole(ui, b, radius, m.f[0], m.f[1], outerR, m.f[2], m.f[3], holeR, fade(color, alpha));
+            const float holeR = fx.leave == H::Hole ? maxDistToCorners(b, m.f[2], m.f[3]) * maxf(outT, 0.f) : 0.f;
+            drawClippedWithHole(ui, b, radius, m.f[0], m.f[1], outerR, m.f[2], m.f[3], holeR, fade(color, alpha), fx.soft);
         } else {
             m.i[1] = 0;
         }
     }
+}
+
+Lift::Lift(Ui &ui, const std::string &id, Box b, bool enabled) : ui_(ui) {
+    const Style &s = ui.style();
+    if ((s.hover.scale == 1 && s.press.scale == 1) || ui.lifted) return;  // (a tool's ground lifts with its button)
+    const bool prs = enabled && ui.pressed(id), hov = enabled && ui.over(id);
+    const float to = prs ? s.press.scale : hov ? s.hover.scale : 1.f;
+    const float k = std::clamp(prs || !hov ? ui.ease(id + "#lift", to, s.press.curve.c_str(), false, s.press.time)
+                                           : ui.ease(id + "#lift", to, s.hover.curve.c_str(), false, s.hover.time), 0.8f, 1.2f);
+    if (std::fabs(k - 1) < 0.0005f) return;
+    on_ = ui.lifted = true;
+    smooth_ = ui.smoothText();
+    ui.setSmoothText(true);
+    SkCanvas *c = ui.canvas();
+    c->save();
+    c->translate(b.cx(), b.cy());
+    c->scale(k, k);
+    c->translate(-b.cx(), -b.cy());
+}
+Lift::~Lift() {
+    if (!on_) return;
+    ui_.canvas()->restore();
+    ui_.lifted = false;
+    ui_.setSmoothText(smooth_);
 }
 
 // ── What the components say to assistive technology ─────────────────────────────
@@ -191,10 +264,11 @@ void describeButton(Ui &ui, const std::string &id, Box b, bool enabled, const st
     ui.describe(id, b, std::move(a));
 }
 
-void describeSlider(Ui &ui, const std::string &id, Box b, bool enabled, const AccessRange &r, std::string says = {}) {
+void describeSlider(Ui &ui, const std::string &id, Box b, bool enabled, const AccessRange &r, std::string says = {}, std::string name = {}) {
     if (!ui.access()) return;
     Access a;
     a.role = Role::Slider;
+    a.name = std::move(name);
     a.description = std::move(says);  // "2 h", where the number alone doesn't tell
     a.states = accIf(!enabled, kAccDisabled);
     a.range = r;
@@ -208,21 +282,18 @@ void iconButton(Ui &ui, const std::string &id, float x, float y, const IconButto
     const Palette &P = ui.pal();
     const float w = s.w > 0 ? s.w : s.size, h = s.h > 0 ? s.h : s.size;
     const Box b{x, y, w, h};
-    const float radius = s.radius >= 0 ? s.radius : h / 2;
-    const bool isOn = !s.checkable || s.checked;
+    const Style &st = ui.style();
+    const float radius = s.radius >= 0 ? s.radius : st.corners.iconButton.of(ui.windowRadius(), h);
+    // Turned off (filled, tonal) or on (standard, outlined) it is the variant's other look.
+    const auto lookOf = [&](Variant v, bool checked) -> const Style::Look & {
+        const bool on = s.checkable && checked, off = s.checkable && !checked;
+        return (v == Variant::Filled || v == Variant::Tonal ? off : on) ? st.iconOther[int(v)] : st.icon[int(v)];
+    };
+    const Style::Look &look = lookOf(s.variant, s.checked);
+    const Style::Colours now = Style::colours(look, P);
+    const Lift lift(ui, id, b, s.enabled);
 
-    Rgba container = transparent();
-    if (!s.enabled) {
-        if (!(s.variant == Variant::Standard || (s.variant == Variant::Outlined && !s.checked)))
-            container = fade(P.colorOnSurface, disabledContainer);
-    } else {
-        switch (s.variant) {
-        case Variant::Filled: container = isOn ? P.primary : P.surfaceContainerHighest; break;
-        case Variant::Tonal: container = isOn ? P.secondaryContainer : P.surfaceContainerHighest; break;
-        case Variant::Outlined: container = s.checkable && s.checked ? P.inverseSurface : transparent(); break;
-        default: break;
-        }
-    }
+    const Rgba container = s.enabled ? now.ground : now.ground.a > 0 ? fade(P.colorOnSurface, disabledContainer) : transparent();
     const float fillTarget = container.a > 0 ? 1.f : 0.f;
     const float fillAmount = s.centerFill ? ui.ease(id + "#fill", fillTarget, "standard", true) : fillTarget;
 
@@ -237,29 +308,23 @@ void iconButton(Ui &ui, const std::string &id, float x, float y, const IconButto
     if (container.a > 0) m.f[0] = container.r, m.f[1] = container.g, m.f[2] = container.b, m.f[3] = container.a;
     if (!s.centerFill || std::fabs(fillAmount - fillTarget) < 0.5f) m.i[0] = int(s.variant), m.i[1] = s.checked;
     const Variant shown = Variant(m.i[0]);
-    const bool shownChecked = m.i[1] != 0;
-    const bool on2 = !s.checkable || shownChecked;
-    Rgba content;
-    switch (shown) {
-    case Variant::Filled: content = on2 ? P.colorOnPrimary : P.primary; break;
-    case Variant::Tonal: content = on2 ? P.colorOnSecondaryContainer : P.colorOnSurfaceVariant; break;
-    case Variant::Outlined: content = s.checkable && shownChecked ? P.inverseOnSurface : P.colorOnSurfaceVariant; break;
-    default: content = s.checkable && shownChecked ? P.primary : P.colorOnSurfaceVariant; break;
-    }
-    const Rgba iconColor = s.iconColor ? *s.iconColor : content;
+    const Style::Colours seen = Style::colours(lookOf(shown, m.i[1] != 0), P);
+    const Rgba iconColor = s.iconColor ? *s.iconColor : seen.glyph;
 
     if (!s.centerFill) {
         fill(ui, b, radius, container);
     } else {
         centerFill(ui, id + "#cf", b, fillTarget > 0.5f, Rgba{m.f[0], m.f[1], m.f[2], m.f[3]}, radius);
     }
-    if (s.variant == Variant::Outlined && !(s.checkable && s.checked)) stroke(ui, b, radius, 1, P.outlineVariant);
+    if (now.line.a > 0) stroke(ui, b, radius, look.width, now.line);
+    if (now.edge.a > 0 && s.enabled) lightEdge(ui, b, radius, now.edge);
 
     Layer layer;
     layer.zoomHover = s.zoomHover;
     layer.enabled = s.enabled;
     layer.flags = s.flags;
-    stateLayer(ui, id, b, radius, iconColor, layer);
+    layer.hover = look.hover, layer.press = look.press;
+    stateLayer(ui, id, b, radius, s.iconColor ? *s.iconColor : seen.wash, layer);
 
     // The glyph, swapping in place when it changes (swapIcon).
     const float iconSize = s.iconSize > 0 ? s.iconSize : (s.size >= 40 ? 24.f : std::round(s.size * 0.56f));
@@ -312,39 +377,30 @@ float pillButton(Ui &ui, const std::string &id, float x, float y, const PillSpec
     const Palette &P = ui.pal();
     const float h = pillHeight(s), w = s.width > 0 ? s.width : pillWidth(ui, s);
     const Box b{x, y, w, h};
-    const float radius = h / 2;
+    const Style &st = ui.style();
+    const float radius = st.corners.button.of(ui.windowRadius(), h);
+    const Lift lift(ui, id, b, s.enabled);
     const bool filled = s.variant == PillVariant::Filled;
     const float fillAmount = s.centerFill ? ui.ease(id + "#fill", filled ? 1.f : 0.f, "standard", true) : (filled ? 1.f : 0.f);
     PillVariant shown = s.variant;
     if (s.centerFill && (filled || s.variant == PillVariant::Tonal)) shown = fillAmount > 0.5f ? PillVariant::Filled : PillVariant::Tonal;
 
-    Rgba content;
-    if (!s.enabled) content = fade(P.colorOnSurface, disabledContent);
-    else if (shown == PillVariant::Filled) content = s.destructive ? P.colorOnError : P.colorOnPrimary;
-    else if (shown == PillVariant::Tonal) content = s.destructive ? P.colorOnErrorContainer : P.colorOnSecondaryContainer;
-    else content = s.destructive ? P.errorColor : P.primary;
-
-    Rgba color = transparent();
-    if (!s.enabled) {
-        if (s.variant != PillVariant::Text && s.variant != PillVariant::Outlined) color = fade(P.colorOnSurface, disabledContainer);
-    } else {
-        switch (s.centerFill && filled ? PillVariant::Tonal : s.variant) {
-        case PillVariant::Filled: color = s.destructive ? P.errorColor : P.primary; break;
-        case PillVariant::Tonal: color = s.destructive ? P.errorContainer : P.secondaryContainer; break;
-        case PillVariant::Elevated: color = P.surfaceContainerLow; break;
-        default: break;
-        }
-    }
-    fill(ui, b, radius, color);
-    if (s.variant == PillVariant::Outlined) stroke(ui, b, radius, 1, s.enabled ? P.outline : fade(P.colorOnSurface, disabledContainer));
+    const Style::Look &look = st.pill[int(s.variant)];
+    const Style::Colours now = Style::colours(look, P, s.destructive), seen = Style::colours(st.pill[int(shown)], P, s.destructive);
+    const Rgba content = s.enabled ? seen.ink : fade(P.colorOnSurface, disabledContent);
+    const Rgba under = s.centerFill && filled ? st.pill[Style::PillTonal].ground.of(P, s.destructive) : now.ground;
+    fill(ui, b, radius, s.enabled ? under : now.ground.a > 0 ? fade(P.colorOnSurface, disabledContainer) : transparent());
+    if (now.line.a > 0) stroke(ui, b, radius, look.width, s.enabled ? now.line : fade(P.colorOnSurface, disabledContainer));
     if (s.centerFill && s.enabled) {
-        centerFill(ui, id + "#cf", b, filled, s.destructive ? P.errorColor : P.primary, radius);
+        centerFill(ui, id + "#cf", b, filled, st.pill[Style::PillFilled].ground.of(P, s.destructive), radius);
     }
+    if (now.edge.a > 0 && s.enabled) lightEdge(ui, b, radius, now.edge);
     Layer layer;
     layer.zoomHover = s.zoomHover;
     layer.enabled = s.enabled;
     layer.flags = s.flags;
-    stateLayer(ui, id, b, radius, content, layer);
+    layer.hover = look.hover, layer.press = look.press;
+    stateLayer(ui, id, b, radius, s.enabled ? seen.wash : content, layer);
 
     // The row: icon (18), spacing 8, label; centred.
     const Font f = pillFont(s);
@@ -352,7 +408,7 @@ float pillButton(Ui &ui, const std::string &id, float x, float y, const PillSpec
     const float rowW = (s.icon.empty() ? 0.f : 18 + space2) + lw;
     float cx = b.x + (w - rowW) / 2;
     if (!s.icon.empty()) {
-        glyph(ui, s.icon, cx + 9, b.cy(), 18, content);
+        glyph(ui, s.icon, cx + 9, b.cy(), 18, s.enabled ? seen.glyph : content);
         cx += 18 + space2;
     }
     text(ui, s.text, cx, midBaseline(ui, f, b.y, h), f, content);
@@ -367,17 +423,22 @@ void toggleSwitch(Ui &ui, const std::string &id, float x, float y, bool checked,
     const Box b{x, y, kSwitchW, kSwitchH};
     Opacity op(ui, b, enabled ? 1.f : 0.4f);
     const float c = ui.ease(id + "#color", checked ? 1.f : 0.f, "fade");
-    rect(ui, b, 14, mix(P.surfaceContainerHighest, P.primary, clamp01(c)), 2, checked ? P.primary : P.outline);
-    const float tw = ui.ease(id + "#w", checked ? 20.f : 14.f, "standard");
-    const float tx = ui.ease(id + "#x", checked ? kSwitchW - 20 - 4 : 6.f, "standard");
+    const Style &st = ui.style();
+    const Style::Look &look = checked ? st.switchOn : st.switchOff;
+    const Style::Colours off = Style::colours(st.switchOff, P), on = Style::colours(st.switchOn, P), &now = checked ? on : off;
+    fill(ui, b, 14, mix(off.ground, on.ground, clamp01(c)));
+    if (now.line.a > 0) stroke(ui, b, 14, look.width, now.line);
+    if (now.edge.a > 0) lightEdge(ui, b, 14, now.edge);
+    const float tw = ui.ease(id + "#w", checked ? 20.f : st.switchHandle, "standard");
+    const float tx = ui.ease(id + "#x", checked ? kSwitchW - 20 - 4 : std::max(4.f, (kSwitchH - st.switchHandle) / 2 - 1), "standard");
     // The state layer: a wash round the handle on hover, a deeper one held. It
     // follows the handle, so it sits where the handle is going.
     const bool live = enabled && takesPointer;
     const bool hov = live && ui.hit(id, b, 14, kClick);
     const bool prs = live && ui.pressed(id);
-    const float wash = ui.ease(id + "#state", prs ? statePressed : hov ? stateHover : 0.f, "quick");
-    if (wash > 0.001f) circle(ui, x + tx + tw / 2, b.cy(), 20, fade(checked ? P.primary : P.colorOnSurface, wash));
-    circle(ui, x + tx + tw / 2, b.cy(), maxf(0, tw / 2), checked ? P.colorOnPrimary : P.outline);
+    const float wash = ui.ease(id + "#state", prs ? (look.press >= 0 ? look.press : st.states.press) : hov ? (look.hover >= 0 ? look.hover : st.states.hover) : 0.f, "quick");
+    if (wash > 0.001f) circle(ui, x + tx + tw / 2, b.cy(), 20, fade(now.wash, wash));
+    circle(ui, x + tx + tw / 2, b.cy(), maxf(0, tw / 2), now.ink);
     if (ui.access()) {
         Access a;
         a.role = Role::Toggle;
@@ -400,21 +461,26 @@ float chip(Ui &ui, const std::string &id, float x, float y, const ChipSpec &s) {
     const Palette &P = ui.pal();
     const bool sel = s.checkable && s.selected;
     const std::string g = sel ? "check" : s.icon;
-    const Rgba content = sel ? P.colorOnSecondaryContainer : P.colorOnSurfaceVariant;
-    const float w = chipWidth(ui, s);
+    const Style::Look &look = sel ? ui.style().chipOn : ui.style().chip;
+    const Style::Colours now = Style::colours(look, P);
+    const float w = chipWidth(ui, s), radius = ui.style().corners.chip.of(ui.windowRadius(), 32);
     const Box b{x, y, w, 32};
+    const Lift lift(ui, id, b, s.enabled);
     Opacity op(ui, b, s.enabled ? 1.f : disabledContent);
-    rect(ui, b, radiusSm, sel ? P.secondaryContainer : transparent(), sel ? 0.f : 1.f, P.outlineVariant);
+    fill(ui, b, radius, now.ground);
+    if (now.line.a > 0) stroke(ui, b, radius, look.width, now.line);
+    if (now.edge.a > 0 && s.enabled) lightEdge(ui, b, radius, now.edge);
     Layer layer;
     layer.zoomHover = s.zoomHover;
     layer.enabled = s.enabled;
-    stateLayer(ui, id, b, radiusSm, content, layer);
+    layer.hover = look.hover, layer.press = look.press;
+    stateLayer(ui, id, b, radius, now.wash, layer);
     float cx = x + (g.empty() ? space4 : space2);
     if (!g.empty()) {
-        glyph(ui, g, cx + 9, b.cy(), 18, sel ? content : P.primary);
+        glyph(ui, g, cx + 9, b.cy(), 18, now.glyph);
         cx += 18 + space2;
     }
-    text(ui, s.text, cx, midBaseline(ui, type::labelLarge, y, 32), type::labelLarge, sel ? content : P.colorOnSurface);
+    text(ui, s.text, cx, midBaseline(ui, type::labelLarge, y, 32), type::labelLarge, now.ink);
     describeButton(ui, id, b, s.enabled, s.text, s.checkable, s.selected);
     return w;
 }
@@ -426,17 +492,18 @@ void playButton(Ui &ui, const std::string &id, float x, float y, const PlaySpec 
     const Box b{x, y, s.size, s.size};
     const float radius = ui.ease(id + "#radius", s.playing ? s.size * 0.32f : s.size / 2, "standard", true);
     const float scale = ui.ease(id + "#scale", s.enabled && ui.pressed(id) ? 0.92f : 1.f, "quick");
-    const Rgba content = s.enabled ? P.colorOnPrimary : fade(P.colorOnSurface, disabledContent);
+    const Style::Colours now = Style::colours(ui.style().icon[Style::Filled], P);
+    const Rgba content = s.enabled ? now.glyph : fade(P.colorOnSurface, disabledContent);
     SkCanvas *c = ui.canvas();
     c->save();
     c->translate(b.cx(), b.cy());
     c->scale(scale, scale);
     c->translate(-b.cx(), -b.cy());
-    fill(ui, b, radius, s.enabled ? P.primary : fade(P.colorOnSurface, disabledContainer));
+    fill(ui, b, radius, s.enabled ? now.ground : fade(P.colorOnSurface, disabledContainer));
     Layer layer;
     layer.zoomHover = true;
     layer.enabled = s.enabled;
-    stateLayer(ui, id, b, radius, content, layer);
+    stateLayer(ui, id, b, radius, s.enabled ? now.wash : content, layer);
     const float prog = ui.ease(id + "#prog", s.playing ? 1.f : 0.f, "emphasized");
     const float iconSize = std::round(s.size * 0.70f);
     const Box iconBox{b.cx() - iconSize / 2.f, b.cy() - iconSize / 2.f, iconSize, iconSize};
@@ -458,7 +525,7 @@ void thinSlider(Ui &ui, const std::string &id, Box b, const ThinSliderSpec &s) {
     const Rgba color = s.color ? *s.color : P.primary;
     const Rgba trackColor = s.trackColor ? *s.trackColor : fade(P.colorOnSurface, 0.14f);
     // The MouseArea: 4 px past the line above and below.
-    const bool hov = s.enabled && ui.hit(id, {b.x, b.y - 4, b.w, b.h + 8}, 0, kDrag);
+    const bool hov = s.enabled && ui.hit(id, {b.x, b.y - 4, b.w, b.h + 8}, 0, kDrag | kGrabX);
     describeSlider(ui, id, b, s.enabled, {.to = 1, .value = clamp01(s.value)});
     const bool prs = s.enabled && ui.pressed(id);
     const bool moving = s.enabled && ui.dragging(id);
@@ -532,6 +599,70 @@ void thinSlider(Ui &ui, const std::string &id, Box b, const ThinSliderSpec &s) {
 namespace {
 constexpr float kSliderPad = 6, kHandle = 20;  // Basic style's Slider padding; the handle
 float visualPos(const SliderRange &r) { return r.to != r.from ? clamp01((r.value - r.from) / (r.to - r.from)) : 0.f; }
+float sliderPosOf(const SliderRange &r, float value) { return r.to != r.from ? clamp01((value - r.from) / (r.to - r.from)) : 0.f; }
+
+// Tracks the slider's pre-interaction value in Ui's persistent origin map (when enabled).
+// Returns the origin value to display, or nullopt if unchanged / disabled / feature off.
+std::optional<float> trackSliderOrigin(Ui &ui, const std::string &id, const SliderRange &r, bool enabled, bool prs) {
+    Ui::Origin *o = ui.origin(id);
+    if (!o) return std::nullopt;
+    if (!o->locked) {
+        if (prs && o->set) o->locked = true;
+        else {
+            o->value = r.value;
+            o->set = true;
+        }
+    }
+    if (!enabled || !o->set || !o->locked) return std::nullopt;
+    const float span = std::fabs(r.to - r.from);
+    const float tol = std::max(span * 0.002f, r.step > 0 ? r.step * 0.25f : 1e-4f);
+    if (std::fabs(r.value - o->value) <= tol) return std::nullopt;
+    return o->value;
+}
+
+void drawSliderOrigin(Ui &ui, const std::string &id, Box b, const SliderRange &r, float originVal, float th,
+                      const std::function<std::string(float)> &fmt, std::optional<Rgba> ringColor) {
+    const Palette &P = ui.pal();
+    const float availW = b.w - 2 * kSliderPad;
+    const float oPos = sliderPosOf(r, originVal);
+    const float localX = kSliderPad + kHandle / 2 + oPos * maxf(1.f, availW - kHandle);
+    const float ox = b.x + localX;
+    const std::string oid = id + "/origin";
+    const float dotY = b.cy() - th / 2 - 4.5f;
+    // Generous touch-friendly hit box centered on the marker, stopping above the tick label row.
+    const float hitLeft = std::max(b.x, ox - 14.f);
+    const float hitRight = std::min(b.right(), ox + 14.f);
+    const float hitTop = dotY - 9.f;
+    const float hitBottom = std::min(b.bottom(), b.cy() + 7.f);
+    const Box hitB{hitLeft, hitTop, maxf(1.f, hitRight - hitLeft), maxf(1.f, hitBottom - hitTop)};
+    const bool hov = ui.hitAlias(oid, hitB, 8.f, id, localX, b.h / 2);
+    const float hovK = ui.ease(oid + "#hov", hov ? 1.f : 0.f, "quick");
+
+    const Rgba halo = ringColor ? *ringColor : P.surfaceContainerLow;
+    const Rgba mark = mix(P.colorOnSurfaceVariant, P.primary, hovK);
+    const float notchH = th + 6.f + 2.f * hovK;
+    const float notchW = 2.25f + 0.75f * hovK;
+    const float dotR = 3.25f + 1.25f * hovK;
+
+    Ui::Quiet quiet(ui);
+    if (hovK > 0.01f) {
+        fill(ui, {ox - 10.f, b.cy() - 12.f, 20.f, 22.f}, 10.f, fade(P.primary, 0.14f * hovK));
+    }
+    fill(ui, {ox - notchW / 2 - 1.f, b.cy() - notchH / 2 - 1.f, notchW + 2.f, notchH + 2.f}, (notchW + 2.f) / 2, fade(halo, 0.9f));
+    fill(ui, {ox - notchW / 2, b.cy() - notchH / 2, notchW, notchH}, notchW / 2, mark);
+    circle(ui, ox, dotY, dotR + 1.2f, halo);
+    circle(ui, ox, dotY, dotR, mark);
+
+    if (hov || ui.ringed(id)) {
+        const std::string lbl = fmt ? fmt(originVal) : [&] {
+            char buf[32];
+            std::snprintf(buf, sizeof buf, "%g", double(originVal));
+            return std::string(buf);
+        }();
+        if (hov) ui.tip(oid, "Reset to " + lbl, Ui::TipSide::Above);
+        else ui.tip(id, "Reset to " + lbl + " (Backspace)", Ui::TipSide::Above);
+    }
+}
 }  // namespace
 
 float sliderValue(const Event &e, const SliderRange &r) {
@@ -545,7 +676,7 @@ float sliderValue(const Event &e, const SliderRange &r) {
 void seekBar(Ui &ui, const std::string &id, Box b, const SeekBarSpec &s) {
     const Palette &P = ui.pal();
     const SliderRange &r = s.range;
-    const bool hov = s.enabled && ui.hit(id, b, 0, kDrag);
+    const bool hov = s.enabled && ui.hit(id, b, 0, kDrag | kGrabX);
     describeSlider(ui, id, b, s.enabled, {r.from, r.to, r.step, r.value, kSliderPad + kHandle / 2},
                    s.scaleText && ui.access() ? s.scaleText(r.value) : std::string());
     const bool prs = s.enabled && ui.pressed(id);
@@ -590,11 +721,27 @@ void seekBar(Ui &ui, const std::string &id, Box b, const SeekBarSpec &s) {
     ring.setColor4f(sk(P.surfaceContainerLow));
     ui.canvas()->drawCircle(hx, b.cy(), (kHandle / 2 - 1.5f) * hs, ring);
 
+    // Format helper shared by scale labels and the optional origin indicator tooltip.
+    const float decimalsOf = s.scaleStep > 0 ? s.scaleStep : r.step;
+    int dec = 0;
+    if (decimalsOf > 0) {
+        char buf[32];
+        std::snprintf(buf, sizeof buf, "%g", double(decimalsOf));
+        if (const char *dot = std::strchr(buf, '.')) dec = std::min(3, int(std::strlen(dot + 1)));
+    }
+    auto formatTick = [&](float v) {
+        if (s.scaleText) return s.scaleText(v);
+        char lbl[48];
+        std::snprintf(lbl, sizeof lbl, "%.*f", dec, double(v));
+        return std::string(lbl) + s.scaleUnit;
+    };
+    const auto originVal = trackSliderOrigin(ui, id, r, s.enabled, prs);
+
     // The scale under the track (on hover, or always when scaleAlways is set).
     const float so = s.scaleAlways ? 1.f : ui.ease(id + "#scale", active ? 1.f : 0.f, "quick");
-    if (!s.scaleShown || so <= 0.01f || availW < 64) return;
+    if (s.scaleShown && so > 0.01f && availW >= 64) {
     const float lo = std::min(r.from, r.to), hi = std::max(r.from, r.to), span = hi - lo;
-    if (!(span > 0)) return;
+    if (span > 0) {
     float step = s.scaleStep;
     if (!s.scaleMarks.empty()) step = span;  // unused below: the marks are the ticks
     else if (step <= 0) {
@@ -617,31 +764,18 @@ void seekBar(Ui &ui, const std::string &id, Box b, const SeekBarSpec &s) {
         for (float v : s.scaleMarks)
             if (v >= lo - 1e-6f && v <= hi + 1e-6f) ticks.push_back(v);
         std::sort(ticks.begin(), ticks.end());
-        if (ticks.empty()) return;
     } else {
         ticks.push_back(lo);
         for (float v = std::ceil(lo / step - 1e-6f) * step; v < hi - step * 0.5f + 1e-6f; v += step)
             if (v - lo >= step * 0.5f - 1e-6f) ticks.push_back(v);
         ticks.push_back(hi);
     }
+    if (!ticks.empty()) {
     // The mark at the current value (within half a step) is the selected preset.
     const float selTol = std::max(span * 0.005f, 1e-4f);
-    const float decimalsOf = s.scaleStep > 0 ? s.scaleStep : r.step;
-    int dec = 0;
-    if (decimalsOf > 0) {
-        char buf[32];
-        std::snprintf(buf, sizeof buf, "%g", double(decimalsOf));
-        if (const char *dot = std::strchr(buf, '.')) dec = std::min(3, int(std::strlen(dot + 1)));
-    }
     const float rowY = b.cy() + 8, edgeX = preview * availW;
     const float hiAtX = (ticks.back() - r.from) / (r.to - r.from) * availW;
     const Font hiF{10, 400};
-    auto formatTick = [&](float v) {
-        if (s.scaleText) return s.scaleText(v);
-        char lbl[48];
-        std::snprintf(lbl, sizeof lbl, "%.*f", dec, double(v));
-        return std::string(lbl) + s.scaleUnit;
-    };
     const std::string hiTxt = formatTick(ticks.back());
     const float hiLeft = std::max(-kSliderPad, std::min(availW + kSliderPad - textWidth(ui, hiTxt, hiF), hiAtX - textWidth(ui, hiTxt, hiF) / 2));
     // A scale that only shows under the pointer isn't read out.
@@ -667,6 +801,8 @@ void seekBar(Ui &ui, const std::string &id, Box b, const SeekBarSpec &s) {
             std::snprintf(vbuf, sizeof vbuf, "%g", double(v));
             const std::string tickId = id + "/tick/" + vbuf;
             const bool tickHov = ui.hit(tickId, {left + lx0 - 4.f, rowY - 2.f, tw0 + 8.f, 18.f}, 4.f, kClick);
+            if (ui.pressed(tickId))
+                if (Ui::Origin *o = ui.origin(id); o && o->set && !o->locked) o->locked = true;
             hovK = ui.ease(tickId + "#hov", tickHov ? 1.f : 0.f, "standard");
             describeButton(ui, tickId, {left + lx0 - 4.f, rowY - 2.f, tw0 + 8.f, 18.f}, true, t);
         }
@@ -690,13 +826,18 @@ void seekBar(Ui &ui, const std::string &id, Box b, const SeekBarSpec &s) {
         text(ui, t, -tw / 2, 10, f, fade(emph > 0.5f ? P.primary : P.colorOnSurfaceVariant, alpha));
         c->restore();
     }
+    }
+    }
+    }
+    // Drawn and registered after ticks so the origin marker always takes priority over overlapping ticks.
+    if (originVal) drawSliderOrigin(ui, id, b, r, *originVal, th, formatTick, std::nullopt);
 }
 
 void levelSlider(Ui &ui, const std::string &id, Box b, const LevelSliderSpec &s) {
     const Palette &P = ui.pal();
     const SliderRange &r = s.range;
-    const bool hov = s.enabled && ui.hit(id, b, 0, kDrag);
-    describeSlider(ui, id, b, s.enabled, {r.from, r.to, r.step, r.value, kSliderPad + kHandle / 2});
+    const bool hov = s.enabled && ui.hit(id, b, 0, kDrag | kGrabX);
+    describeSlider(ui, id, b, s.enabled, {r.from, r.to, s.keyStep > 0 ? s.keyStep : r.step, r.value, kSliderPad + kHandle / 2}, {}, s.name);
     const bool prs = s.enabled && ui.pressed(id);
     const bool dragged = prs && ui.dragging(id);
     const bool active = s.enabled && (hov || prs);
@@ -737,6 +878,7 @@ void levelSlider(Ui &ui, const std::string &id, Box b, const LevelSliderSpec &s)
     ring.setStrokeWidth(3 * hs);
     ring.setColor4f(sk(s.ringColor ? *s.ringColor : P.surfaceContainerLow));
     c->drawCircle(hx, b.cy(), (kHandle / 2 - 1.5f) * hs, ring);
+    const auto originVal = trackSliderOrigin(ui, id, r, s.enabled, prs);
     if (!s.scaleMarks.empty() && r.to > r.from) {
         std::vector<float> ticks;
         for (float v : s.scaleMarks)
@@ -757,6 +899,8 @@ void levelSlider(Ui &ui, const std::string &id, Box b, const LevelSliderSpec &s)
             prevRight = lx0 + tw0;
             const std::string tickId = id + "/tick/" + vbuf;
             const bool tickHov = s.enabled && ui.hit(tickId, {left + lx0 - 4.f, rowY - 2.f, tw0 + 8.f, 18.f}, 4.f, kClick);
+            if (s.enabled && ui.pressed(tickId))
+                if (Ui::Origin *o = ui.origin(id); o && o->set && !o->locked) o->locked = true;
             const float hovK = ui.ease(tickId + "#hov", tickHov ? 1.f : 0.f, "standard");
             const bool selected = std::fabs(r.value - v) <= selTol;
             const float selK = ui.ease(id + "/tick#sel" + t, selected ? 1.f : 0.f, "standard");
@@ -772,6 +916,15 @@ void levelSlider(Ui &ui, const std::string &id, Box b, const LevelSliderSpec &s)
             }
             text(ui, t, left + lx, rowY + 10.f, f, fade(emph > 0.5f ? P.primary : P.colorOnSurfaceVariant, alpha));
         }
+    }
+    // Drawn and registered after ticks so the origin marker always takes priority over overlapping ticks.
+    if (originVal) {
+        auto formatLevel = [&](float v) {
+            char lbl[48];
+            std::snprintf(lbl, sizeof lbl, "%g", double(v));
+            return std::string(lbl) + s.scaleUnit;
+        };
+        drawSliderOrigin(ui, id, b, r, *originVal, th, formatLevel, s.ringColor);
     }
 }
 
@@ -875,14 +1028,16 @@ bool LineEdit::key(uint32_t sym, uint32_t mods, uint64_t now) {
 
 void searchField(Ui &ui, const std::string &id, Box b, const LineEdit &e, const SearchSpec &s) {
     const Palette &P = ui.pal();
-    const float radius = ui.shapeRadius(b.h);
+    const float radius = s.onGlass ? b.h / 2 : ui.shapeRadius(b.h);
     // Hover darkens the outline (a field takes no state layer: it is for typing in).
     const bool hov = ui.hit(id, b, radius, kClick | kNoHover);
     if (ui.access()) ui.describe(id, b, accessOf(e, s.placeholder, s.focused, false));
     const float hv = ui.ease(id + "#hover", hov && !s.focused ? 1.f : 0.f, "quick");
     const Rgba rest = fade(P.colorOnSurface, P.dark ? 0.06f : 0.10f);
-    rect(ui, b, radius, P.dark ? P.surfaceContainerLow : P.surfaceContainerLowest, s.focused ? 2.f : 1.f,
-         s.focused ? P.primary : mix(rest, fade(P.colorOnSurface, 0.87f), clamp01(hv)));
+    if (s.onGlass && !s.focused) fill(ui, b, radius, fade(P.colorOnSurface, .07f + .05f * clamp01(hv)));
+    else
+        rect(ui, b, radius, P.dark ? P.surfaceContainerLow : P.surfaceContainerLowest, s.focused ? 2.f : 1.f,
+             s.focused ? P.primary : mix(rest, fade(P.colorOnSurface, 0.87f), clamp01(hv)));
     float x = b.x + 12;
     glyph(ui, "search", x + 10, b.cy(), 20, P.colorOnSurfaceVariant);
     x += 20 + 8;
@@ -1003,7 +1158,13 @@ float segmented(Ui &ui, const std::string &id, float x, float y, const std::vect
                 bool zoomHover, float padding) {
     const Palette &P = ui.pal();
     const float w = segmentedWidth(ui, opts, padding), h = 36;
-    fill(ui, {x, y, w, h}, h / 2, P.surfaceContainerHighest);
+    const Style &st = ui.style();
+    const Style::Colours row = Style::colours(st.segments, P), chosen = Style::colours(st.segment, P);
+    const float R = st.corners.segmented.of(ui.windowRadius(), h);
+    const float r = st.corners.segmented.kind == Style::Corner::Full ? (h - 8) / 2 : std::max(0.f, R - 4);
+    fill(ui, {x, y, w, h}, R, row.ground);
+    if (row.line.a > 0) stroke(ui, {x, y, w, h}, R, st.segments.width, row.line);
+    if (row.edge.a > 0) lightEdge(ui, {x, y, w, h}, R, row.edge);
     int index = -1;
     std::vector<float> xs, ws;
     float sx = x + 4;
@@ -1015,17 +1176,22 @@ float segmented(Ui &ui, const std::string &id, float x, float y, const std::vect
     }
     if (index >= 0) {
         const float ix = ui.ease(id + "#ix", xs[size_t(index)], "standard"), iw = ui.ease(id + "#iw", ws[size_t(index)], "standard");
-        fill(ui, {ix, y + 4, iw, h - 8}, (h - 8) / 2, P.secondaryContainer);
+        fill(ui, {ix, y + 4, iw, h - 8}, r, chosen.ground);
+        if (chosen.line.a > 0) stroke(ui, {ix, y + 4, iw, h - 8}, r, st.segment.width, chosen.line);
+        if (chosen.edge.a > 0) lightEdge(ui, {ix, y + 4, iw, h - 8}, r, chosen.edge);
     }
     for (size_t i = 0; i < opts.size(); ++i) {
         const Segment &sg = opts[i];
         const bool sel = int(i) == index;
-        const Rgba fg = sel ? P.colorOnSecondaryContainer : P.colorOnSurface;
+        const Style::Look &look = sel ? st.segment : st.segments;
+        const Style::Colours &now = sel ? chosen : row;
+        const Rgba fg = now.ink;
         const Box sb{xs[i], y + 4, ws[i], h - 8};
         const std::string sid = id + "/" + sg.value;
         Layer layer;
         layer.zoomHover = zoomHover;
-        stateLayer(ui, sid, sb, sb.h / 2, fg, layer);
+        layer.hover = look.hover, layer.press = look.press;
+        stateLayer(ui, sid, sb, r, now.wash, layer);
         ui.tip(sid, sg.tip);
         if (ui.access()) {
             Access a;
@@ -1040,7 +1206,7 @@ float segmented(Ui &ui, const std::string &id, float x, float y, const std::vect
         if (!sg.label.empty()) content += (content > 0 ? space1 : 0) + lw;
         float cx = sb.cx() - content / 2;
         if (!sg.icon.empty()) {
-            glyph(ui, sg.icon, cx + 9, sb.cy(), 18, fg);
+            glyph(ui, sg.icon, cx + 9, sb.cy(), 18, now.glyph);
             cx += 18 + space1;
         }
         if (!sg.label.empty()) text(ui, sg.label, cx, midBaseline(ui, type::labelLarge, sb.y, sb.h), type::labelLarge, fg);
@@ -1071,8 +1237,13 @@ float swapButton(Ui &ui, const std::string &id, float x, float y, const SwapSpec
     const Box b{x, y, w, h};
     const float fe = ui.ease(id + "#filled", s.filled ? 1.f : 0.f, "fade");
     const float te = ui.ease(id + "#tonal", s.tonal ? 1.f : 0.f, "fade");
-    const Rgba content = mix(mix(P.primary, P.colorOnSecondaryContainer, te), P.colorOnPrimary, fe);
-    const Rgba color = mix(mix(transparent(), P.secondaryContainer, te), P.primary, fe);
+    const Style &st = ui.style();
+    const Style::Colours plain = Style::colours(st.pill[Style::PillText], P), tonal = Style::colours(st.pill[Style::PillTonal], P),
+                         full = Style::colours(st.pill[Style::PillFilled], P);
+    const Rgba content = mix(mix(plain.ink, tonal.ink, te), full.ink, fe);
+    const Rgba color = mix(mix(plain.ground, tonal.ground, te), full.ground, fe);
+    const float radius = st.corners.button.of(ui.windowRadius(), h);
+    const Lift lift(ui, id, b, true);
     // Faces A and B: s[0], s[1] their "icon\ntext"; f[0], f[1] amounts' targets; i[0] onA; f[2], f[3] sides.
     Ui::Memo &m = ui.memo(id + "#faces");
     const std::string want = s.icon + "\n" + s.text;
@@ -1094,14 +1265,15 @@ float swapButton(Ui &ui, const std::string &id, float x, float y, const SwapSpec
         m.f[2 + front] = s.forward ? -1.f : 1.f;
         m.i[0] = next == 0;
     }
-    fill(ui, b, h / 2, color);
-    if (s.outlined) stroke(ui, b, h / 2, 1, P.outline);
+    fill(ui, b, radius, color);
+    if (const Rgba edge = mix(mix(plain.edge, tonal.edge, te), full.edge, fe); edge.a > 0) lightEdge(ui, b, radius, edge);
+    if (s.outlined) stroke(ui, b, radius, st.pill[Style::PillOutlined].width, st.pill[Style::PillOutlined].line.of(P));
     Layer layer;
     layer.zoomHover = s.zoomHover;
-    stateLayer(ui, id, b, h / 2, content, layer);
+    stateLayer(ui, id, b, radius, content, layer);
     SkCanvas *c = ui.canvas();
     c->save();
-    c->clipRRect(SkRRect::MakeRectXY(b.sk(), h / 2, h / 2), true);
+    c->clipRRect(SkRRect::MakeRectXY(b.sk(), radius, radius), true);
     for (int k = 0; k < 2; ++k) {
         const float amount = ui.ease(id + (k == 0 ? "#a" : "#b"), m.f[k], "standard", true);
         if (amount <= 0.001f) continue;
@@ -1126,13 +1298,16 @@ float swapButton(Ui &ui, const std::string &id, float x, float y, const SwapSpec
 Box listRow(Ui &ui, const std::string &id, Box b, const ListRowSpec &s) {
     const Palette &P = ui.pal();
     float cfAmount = s.checked ? 1.f : 0.f;
+    const Style::Colours picked = Style::colours(ui.style().row, P);
+    const Rgba chosen = s.quiet ? quietSelection(P) : picked.ground;
     if (s.centerFill) {
-        cfAmount = centerFill(ui, id + "#cf", b, s.checked, P.secondaryContainer, s.radius, {.itemKey = s.itemKey});
+        cfAmount = centerFill(ui, id + "#cf", b, s.checked, chosen, s.radius, {.itemKey = s.itemKey});
     } else {
-        fill(ui, b, s.radius, s.checked ? P.secondaryContainer : transparent());
+        fill(ui, b, s.radius, s.checked ? chosen : transparent());
     }
+    if (picked.edge.a > 0 && !s.quiet && cfAmount > 0.002f) lightEdge(ui, b, s.radius, fade(picked.edge, clamp01(cfAmount)));
     const Rgba normalContent = s.destructive ? P.errorColor : P.colorOnSurface;
-    const Rgba checkedContent = s.destructive ? P.errorColor : P.colorOnSecondaryContainer;
+    const Rgba checkedContent = s.destructive ? P.errorColor : s.quiet ? P.colorOnSurface : picked.ink;
     const Rgba content = mix(normalContent, checkedContent, std::clamp(cfAmount, 0.f, 1.f));
     // ListRow draws its hover ripple itself (in the row's own radius) and
     // lets the StateLayer do press and selection.
@@ -1188,7 +1363,7 @@ Box listRow(Ui &ui, const std::string &id, Box b, const ListRowSpec &s) {
         startX += dirStart * space3;
     } else if (!s.icon.empty()) {
         const Rgba normalIcon = s.destructive ? P.errorColor : P.colorOnSurfaceVariant;
-        const Rgba checkedIcon = s.destructive ? P.errorColor : P.colorOnSecondaryContainer;
+        const Rgba checkedIcon = s.destructive ? P.errorColor : s.quiet ? P.primary : P.colorOnSecondaryContainer;
         const Rgba iconColor = mix(normalIcon, checkedIcon, std::clamp(cfAmount, 0.f, 1.f));
         const float lx = place(startX, dirStart, 20.f);
         glyph(ui, s.icon, lx + 10.f, b.cy(), 20, iconColor);
@@ -1237,11 +1412,23 @@ float centerFill(Ui &ui, const std::string &id, Box b, bool isOn, Rgba color, fl
         return amount;
     }
 
+    const Style::Select &fx = ui.style().select;
+    if (fx.effect != Style::Select::Ripple) {
+        m.i[0] = isOn ? 1 : 0, m.i[1] = 0;
+        const float a = fx.effect == Style::Select::None ? target : clamp01(ui.ease(id + "#fade", target, fx.curve.c_str(), true, fx.time));
+        if (a > 0.002f) {
+            const float r = std::max(0.f, std::min(radius, std::min(b.w, b.h) / 2.f));
+            fill(ui, b, r, fade(color, a));
+            if (s.strokeWidth > 0.f && s.strokeColor.a > 0.f) stroke(ui, b, r, s.strokeWidth, fade(s.strokeColor, a));
+        }
+        return fx.effect == Style::Select::None ? target : a;
+    }
+    const bool clicked = fx.from == Style::Hover::Pointer;
     if (isOn && m.i[0] == 0) {
         m.i[0] = 1;
         m.i[1] = 1;
         SkPoint clickPt;
-        if (ui.lastClickIn(b, &clickPt)) {
+        if (clicked && ui.lastClickIn(b, &clickPt)) {
             m.f[0] = std::clamp(clickPt.fX, b.x, b.right());
             m.f[1] = std::clamp(clickPt.fY, b.y, b.bottom());
         } else {
@@ -1253,7 +1440,7 @@ float centerFill(Ui &ui, const std::string &id, Box b, bool isOn, Rgba color, fl
         m.i[0] = 0;
         m.i[1] = 2;
         SkPoint clickPt;
-        if (ui.lastClickIn(b, &clickPt)) {
+        if (clicked && ui.lastClickIn(b, &clickPt)) {
             m.f[0] = std::clamp(clickPt.fX, b.x, b.right());
             m.f[1] = std::clamp(clickPt.fY, b.y, b.bottom());
         } else {
@@ -1263,7 +1450,7 @@ float centerFill(Ui &ui, const std::string &id, Box b, bool isOn, Rgba color, fl
         ui.snap(id + "#prog", 0.f);
     }
 
-    const float prog = m.i[1] != 0 ? ui.ease(id + "#prog", 1.f, "standard", true) : 1.f;
+    const float prog = m.i[1] != 0 ? ui.ease(id + "#prog", 1.f, fx.curve.c_str(), true, fx.time) : 1.f;
     if (m.i[1] != 0 && prog >= 0.999f) m.i[1] = 0;
 
     const float r = std::max(0.f, std::min(radius, std::min(b.w, b.h) / 2.f));
@@ -1340,7 +1527,7 @@ void scrollBar(Ui &ui, const std::string &id, Box b, const ScrollBarSpec &s) {
     const float pos = maxOff > 0.f ? (off / maxOff) * travel : 0.f;
 
     const float hitR = (s.horizontal ? b.h : b.w) * 0.5f;
-    const bool hov = s.enabled && ui.hit(id, b, hitR, kClick | kDrag | kNoHover);
+    const bool hov = s.enabled && ui.hit(id, b, hitR, kClick | kDrag | kNoHover | kGrab);
     if (ui.access()) {
         Access a;
         a.role = Role::ScrollBar;

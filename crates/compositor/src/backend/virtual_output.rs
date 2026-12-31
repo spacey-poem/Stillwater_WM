@@ -190,15 +190,24 @@ impl State {
 
     /// Takes a virtual output away, as unplugging a monitor does.
     pub fn remove_virtual_output(&mut self, name: &str) -> Result<(), String> {
-        let Some(i) = self.virtual_outputs.iter().position(|v| v.output.name() == name) else {
-            return Err(if self.outputs.iter().any(|o| o.name() == name) {
+        let Some(i) = self.virtual_outputs.iter().position(|v| v.output.name().eq_ignore_ascii_case(name)) else {
+            return Err(if self.outputs.iter().any(|o| o.name().eq_ignore_ascii_case(name)) {
                 format!("{name} is a real monitor")
             } else {
                 format!("unknown monitor: {name}")
             });
         };
         let v = self.virtual_outputs.remove(i);
-        tracing::info!("virtual output {name}: removed");
+        let removed_name = v.output.name();
+        tracing::info!("virtual output {removed_name}: removed");
+        // Don't leave a removed virtual output marked primary so recreating it
+        // later won't steal primary back from a real monitor.
+        let mut persisted = crate::config::load_persisted_monitors();
+        if let Some(entry) = persisted.get_mut(&removed_name) {
+            if entry.primary.take().is_some() {
+                crate::config::save_persisted_monitors(&persisted);
+            }
+        }
         self.output_gone(&v.output, v.global);
         self.outputs_changed();
         Ok(())

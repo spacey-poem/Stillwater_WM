@@ -38,10 +38,10 @@ say();a.play();setInterval(()=>{{const x=new XMLHttpRequest();x.open("GET","{n}.
               '--allow-file-access-from-files', '--password-store=basic', f'--app=file://{home}/{n}.html'], stdout=sp.DEVNULL, stderr=sp.DEVNULL)
 def windows():
     j = json.loads(msg('plugin', 'windows')); return {w['title'].rsplit(' - ', 1)[-1]: w for s in j['workspaces'] for w in s['windows']} | {w['title'].rsplit(' - ', 1)[-1]: w for w in j['minimized']}
-def streams():  # node -> (window, why, left, right, dB)
+def streams():  # node -> (window, why, left, right, away)
     out = {}
     for l in msg('plugin', 'spatial').splitlines()[1:]:
-        m = re.search(r'node=(\d+).* window=(\d+) \((.*?)\)(?: at (\S+) (\S+) -(\S+)dB)?', l.replace(' (a parent process))', ' [a parent process])'))
+        m = re.search(r'node=(\d+).* window=(\d+) \((.*?)\)(?: at (\S+) (\S+) up \S+ \S+ away (\S+))?', l.replace(' (a parent process))', ' [a parent process])'))
         out[int(m[1])] = (int(m[2]), m[3], *(float(v) if v else None for v in m.groups()[3:]))
     return out
 buf = bytearray()
@@ -53,8 +53,9 @@ def heard(n):  # the page's left in each speaker, its right in each
     e = len(buf) // 8 * 8; v = struct.unpack(f'<{R // 5 * 2}f', bytes(buf[e - R // 5 * 8:e]))
     def tone(x, hz): return 2 * math.hypot(sum(s * math.cos(2 * math.pi * hz * i / R) for i, s in enumerate(x)), sum(s * math.sin(2 * math.pi * hz * i / R) for i, s in enumerate(x))) / len(x) / .25
     return [round(tone(v[c::2], hz), 2) for hz in tones[n] for c in (0, 1)]
-def want(l, r, dB=0):  # tools/spatial/pan.hpp's law: linear from side to side
-    g = 10 ** (-dB / 20) ; return [g * (1 - l) / 2 * k(l, r), g * (1 + l) / 2 * k(l, r), g * (1 - r) / 2 * k(l, r), g * (1 + r) / 2 * k(l, r)]
+def want(l, r, away=0):  # tools/spatial/pan.hpp's law: linear from side to side
+    l, r = (max(-1, min(1, v if abs(v) < .98 else math.copysign(1, v))) for v in (l, r))
+    g = 10 ** (-6 * away / 20) ; return [g * (1 - l) / 2 * k(l, r), g * (1 + l) / 2 * k(l, r), g * (1 - r) / 2 * k(l, r), g * (1 + r) / 2 * k(l, r)]
 def k(l, r): return 1 / max(1, (1 - l) / 2 + (1 - r) / 2, (1 + l) / 2 + (1 + r) / 2)
 def hears(what, n, of):
     p = streams().get(of); h = until(lambda: (lambda h: h if p and p[2] is not None and all(abs(a - b) < .05 for a, b in zip(h, want(*p[2:5]))) else None)(heard(n)), 3)
@@ -74,7 +75,7 @@ open(f'{home}/two.track', 'w').write('Slack Water'); until(lambda: 'Slack' in ms
 whose('two', two, 'the next track, another title: still its window\'s'); whose('one', one, 'and so is the other')
 # The overview, from what each had at 1:1
 one_was, two_was = streams()[one], streams()[two]; msg('plugin', 'overview', 'toggle'); time.sleep(1.5)
-z = streams()[two]; check('zoomed out: the window in front, that had the whole screen, has its picture\'s part', two_was[2:4] == (-1, 1) and -.95 < z[2] < 0 < z[3] < .95, f'{two_was[2:]} -> {z[2:]}'); hears('and is heard so', 'two', two)
+z = streams()[two]; check('zoomed out: the window in front, that had the whole screen, has its picture\'s part', two_was[2] < -.98 and two_was[3] > .98 and -.95 < z[2] < 0 < z[3] < .95, f'{two_was[2:]} -> {z[2:]}'); hears('and is heard so', 'two', two)
 z = streams()[one]; check('and the one on the next workspace: as narrow as its picture, and louder for being in view', 0 < z[3] - z[2] < (one_was[3] - one_was[2]) * .95 and z[4] < one_was[4], f'{one_was[2:]} -> {z[2:]}'); hears('and heard so', 'one', one)
 msg('plugin', 'overview', 'toggle'); check('and wide again after', until(lambda: streams()[one] == one_was, 4), streams()[one])
 msg('plugin', 'reload'); time.sleep(3.5); whose('one', one, 'after a reload: the same'); whose('two', two, 'both')

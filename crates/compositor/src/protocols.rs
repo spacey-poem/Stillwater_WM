@@ -171,6 +171,7 @@ impl State {
             }
             tracing::warn!("lock taken over by pid {pid:?}: the previous lock client is gone");
         } else {
+            self.hands_off();
             tracing::info!("session locked (pid {pid:?})");
         }
         self.protocols.held.owner = Some(confirmation.ext_session_lock().clone());
@@ -239,6 +240,24 @@ impl State {
 }
 
 impl State {
+    /// The outputs changed: every lock surface is told its size, if it is another now (a monitor that was turned), those of
+    /// who is signed in and away too.
+    pub fn lock_resize(&mut self) {
+        let away: Vec<u32> = self.desks.keys().copied().collect();
+        self.lock_resize_here();
+        for uid in away {
+            self.on_desk(uid, |s| s.lock_resize_here());
+        }
+    }
+
+    fn lock_resize_here(&mut self) {
+        for (l, out) in self.wm.lock_surfaces.iter().filter(|(l, o)| l.alive() && self.outputs.contains(o)) {
+            let size = self.output_geometry(out).size;
+            l.with_pending_state(|s| s.size = Some((size.w.max(1) as u32, size.h.max(1) as u32).into()));
+            l.send_configure();
+        }
+    }
+
     /// A client's pid, for the log.
     fn lock_client_pid(&self, client: Option<Client>) -> Option<i32> {
         client.and_then(|c| c.get_credentials(&self.display_handle).ok()).map(|c| c.pid)

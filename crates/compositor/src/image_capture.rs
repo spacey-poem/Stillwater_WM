@@ -125,7 +125,12 @@ pub struct ImageCapture {
     pub sessions: Vec<ExtImageCopyCaptureSessionV1>,
 }
 
-const SHM_FORMATS: [wl_shm::Format; 2] = [wl_shm::Format::Abgr8888, wl_shm::Format::Xbgr8888];
+const SHM_FORMATS: [wl_shm::Format; 4] = [
+    wl_shm::Format::Argb8888,
+    wl_shm::Format::Xrgb8888,
+    wl_shm::Format::Abgr8888,
+    wl_shm::Format::Xbgr8888,
+];
 const BLANK_GRAY: [f32; 4] = [0.5, 0.5, 0.5, 1.0];
 
 pub fn create_globals(dh: &DisplayHandle) {
@@ -362,9 +367,21 @@ fn write_shm(buffer: &WlBuffer, px: &[u8], size: Size<i32, Physical>) -> Result<
         if stride < w * 4 || base + stride * (h - 1) + w * 4 > len || px.len() < w * h * 4 {
             return Err("buffer too small".to_string());
         }
+        let swap_rb = matches!(d.format, wl_shm::Format::Argb8888 | wl_shm::Format::Xrgb8888);
         for row in 0..h {
+            let src = &px[row * w * 4..(row + 1) * w * 4];
             // Safety: bounds checked above; the pool is mapped writable.
-            unsafe { std::ptr::copy_nonoverlapping(px[row * w * 4..].as_ptr(), ptr.add(base + row * stride), w * 4) };
+            let dst = unsafe { std::slice::from_raw_parts_mut(ptr.add(base + row * stride), w * 4) };
+            if swap_rb {
+                for (s, o) in src.chunks_exact(4).zip(dst.chunks_exact_mut(4)) {
+                    o[0] = s[2];
+                    o[1] = s[1];
+                    o[2] = s[0];
+                    o[3] = s[3];
+                }
+            } else {
+                dst.copy_from_slice(src);
+            }
         }
         Ok(())
     })

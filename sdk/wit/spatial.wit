@@ -1,0 +1,65 @@
+package stillwater:plugin@1.0.0;
+
+/// A spatial sound engine (parts.spatial): what a window plays, made to come from where the window is.
+/// docs/plugins.md "Spatial sound engines".
+interface spatial-types {
+    enum output {
+        speakers,
+        headphones,
+    }
+
+    record setup {
+        /// Samples a second.
+        rate: u32,
+        output: output,
+        /// The most samples `process` is ever given at once.
+        most: u32,
+    }
+
+    /// Where the window is, as it will be when these samples are heard. The numbers are the screen's: a window that fills it
+    /// is left -1, right 1, bottom -1, top 1. Beyond that it is off the screen, on that side.
+    record place {
+        left: f32,
+        right: f32,
+        top: f32,
+        bottom: f32,
+        /// How far it is out of sight: 0 all of it seen, 1 just off the screen, 2 a screen further and so on. A window on
+        /// another monitor, or in the hand, is 0.
+        away: f32,
+        /// The screen's height over its width.
+        aspect: f32,
+        /// The window is minimized: nothing of it is on the screen, and the rest of this is a window filling it. People also
+        /// minimize one to hear it as the app made it: have a setting for what you do here, with an end that changes nothing.
+        minimized: bool,
+    }
+}
+
+/// Someone's measured ears (HRTF), as the system has them installed.
+interface ears {
+    record response {
+        left: list<f32>,
+        right: list<f32>,
+    }
+
+    /// What each ear gets of a click from a direction, at the setup's rate, the delay between the ears included. Azimuth in
+    /// degrees, 0 ahead, 90 to the right; elevation 90 straight up. None: no ears are installed. Only inside `start`.
+    at: func(azimuth: f32, elevation: f32) -> option<response>;
+}
+
+/// One instance per stream of sound, each with its own memory.
+interface spatial-engine {
+    use spatial-types.{setup, place};
+
+    /// Once, before any sound; not on the sound thread, so it may take its time (3 s). Says how many samples later the sound
+    /// comes out. An error: it can't be done on this output (the person is told why, and hears it without).
+    start: func(s: setup) -> result<u32, string>;
+
+    /// On the sound thread: as many samples out as in, at most `setup.most`. It has a few hundredths of the time the samples
+    /// last to do it in, as every window that plays has one. Too slow, or a trap, and the engine is taken out.
+    /// The place jumps from call to call: gliding there without a click is the engine's.
+    /// Nothing else may be called from here but `settings.get` (and that costs: read them in `start` and `setting-changed`).
+    process: func(at: place, left: list<f32>, right: list<f32>) -> tuple<list<f32>, list<f32>>;
+
+    /// As if nothing had been played yet: what comes next has nothing to do with what was before.
+    reset: func();
+}

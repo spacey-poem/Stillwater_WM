@@ -24,7 +24,7 @@ using stillwater::svc::monoMs;
 namespace {
 
 constexpr float kRowH = 64.f, kCapH = 26.f, kChipRow = 40.f;
-const char *const kGroups[] = {"Media", "System", "Shell", "Monitors", "Command"};
+const char *const kGroups[] = {"Media", "System", "Shell", "Screen", "Monitors", "Speech", "Command"};
 
 float capsWidth(Ui &ui, const std::vector<std::string> &parts) {
     float w = 0;
@@ -253,7 +253,7 @@ bool App::keysEvent(const Event &e) {
     } else if (e.under("kbd/sw/", &tail)) {
         if (tail.size() > 3 && tail.compare(tail.size() - 3, 3, "/sw") == 0) tail.resize(tail.size() - 3);
         if (tail != "sticky_keys" && tail != "shift_caps" && tail != "games_keys_off" && tail != "game_workspace" &&
-            tail != "float_containers" && tail != "float_on_top")
+            tail != "float_containers" && tail != "float_on_top" && tail != "osk_secret")
             return true;
         setPointerPref(tail, pointerPref(tail) != 0 ? 0 : 1);
     } else if (e.under("kbd/game/add/", &tail) || e.under("kbd/game/remove/", &tail)) {
@@ -266,6 +266,11 @@ bool App::keysEvent(const Event &e) {
     } else if (e.under("kbd/caps/", &tail)) {
         const int v = std::atoi(tail.c_str());
         if (v >= 0 && v <= 6) setPointerPref("caps_key", v);
+    } else if (e.under("kbd/osk/", &tail)) {
+        if (tail == "osk_float/0" || tail == "osk_float/1") setPointerPref("osk_float", tail.back() - '0');
+        if (tail == "osk_auto/0" || tail == "osk_auto/1" || tail == "osk_auto/2") setPointerPref("osk_auto", tail.back() - '0');
+        if (tail == "osk_left/0" || tail == "osk_left/1") setPointerPref("osk_left", tail.back() - '0');
+        if (tail == "osk_top/0" || tail == "osk_top/1") setPointerPref("osk_top", tail.back() - '0');
     } else if (e.under("kbd/debounce/", &tail)) {
         const int ms = std::atoi(tail.c_str());
         if (ms >= 0 && ms <= 200) setPointerPref("debounce_ms", ms);
@@ -425,6 +430,64 @@ void App::keys(float x, float &y, float w) {
         y += 4;
     }
 
+    // ── On-screen keyboard (the plugin's glue/osk_glue.cpp) ──
+    {
+        const float inner = w - 32;
+        auto choice = [&](const char *key, const char *off, const char *on) {
+            const bool v = pointerPref(key) != 0;
+            return std::vector<std::pair<std::string, ChipSpec>>{{std::string(key) + "/0", {.text = off, .checkable = true, .selected = !v}},
+                                                                 {std::string(key) + "/1", {.text = on, .checkable = true, .selected = v}}};
+        };
+        const bool floats = pointerPref("osk_float") != 0;
+        const auto place = choice("osk_float", "At the edge", "Floating"), side = choice("osk_left", "Right", "Left"), end = choice("osk_top", "Bottom", "Top");
+        const float placeH = 52 + chipRows(ui_, "", place, 0, 0, inner, false) + 8, sideH = 32 + chipRows(ui_, "", side, 0, 0, inner, false) + 8, endH = 32 + chipRows(ui_, "", end, 0, 0, inner, false) + 8;
+        const int by = pointerPref("osk_auto");
+        const std::vector<std::pair<std::string, ChipSpec>> comes{{"osk_auto/0", {.text = "Never", .checkable = true, .selected = by == 0}},
+                                                                  {"osk_auto/1", {.text = "When touched", .checkable = true, .selected = by == 1}},
+                                                                  {"osk_auto/2", {.text = "Touched or clicked", .checkable = true, .selected = by == 2}}};
+        const float comesH = 52 + chipRows(ui_, "", comes, 0, 0, inner, false) + 8;
+        constexpr float kSecretH = 62;
+        section("screen_keyboard", "On-screen keyboard", x, y, w);
+        card({x, y, w, comesH + 1 + placeH + (floats ? 0 : 2 + sideH + endH) + 1 + kSecretH + 8});
+        label(ui_, "Opens with a text field", {x + 16, y + 8, inner, 20}, type::titleSmall, P.colorOnSurface);
+        label(ui_, by == 0 ? "Only its shortcut opens it. The lock screen still has its own, as there is no shortcut there." : by == 1 ? "With a finger or a pen. It goes when you leave the field."
+                           : "With the mouse too, to type without a keyboard.",
+              {x + 16, y + 28, inner, 18}, type::bodySmall, P.colorOnSurfaceVariant);
+        chipRows(ui_, "kbd/osk/", comes, x + 16, y + 52, inner, true);
+        y += comesH;
+        fill(ui_, {x + 16, y, w - 32, 1}, 0, fade(P.outlineVariant, 0.35f));
+        y += 1;
+        label(ui_, "Placement", {x + 16, y + 8, inner, 20}, type::titleSmall, P.colorOnSurface);
+        label(ui_, floats ? "Over the windows. Drag its top to move it, and the corner to resize it." : "On the screen's short edge. Windows make room for it.",
+              {x + 16, y + 28, inner, 18}, type::bodySmall, P.colorOnSurfaceVariant);
+        chipRows(ui_, "kbd/osk/", place, x + 16, y + 52, inner, true);
+        y += placeH;
+        if (!floats) {
+            fill(ui_, {x + 16, y, w - 32, 1}, 0, fade(P.outlineVariant, 0.35f));
+            y += 1;
+            label(ui_, "Side of a wide screen", {x + 16, y + 8, inner, 20}, type::titleSmall, P.colorOnSurface);
+            chipRows(ui_, "kbd/osk/", side, x + 16, y + 32, inner, true);
+            y += sideH;
+            fill(ui_, {x + 16, y, w - 32, 1}, 0, fade(P.outlineVariant, 0.35f));
+            y += 1;
+            label(ui_, "End of an upright screen", {x + 16, y + 8, inner, 20}, type::titleSmall, P.colorOnSurface);
+            chipRows(ui_, "kbd/osk/", end, x + 16, y + 32, inner, true);
+            y += endH;
+        }
+        fill(ui_, {x + 16, y, w - 32, 1}, 0, fade(P.outlineVariant, 0.35f));
+        y += 1;
+        {
+            const bool on = pointerPref("osk_secret") != 0;
+            listRow(ui_, "kbd/sw/osk_secret", {x + 4, y + 4, w - 8, kSecretH},
+                    {.icon = "password", .text = "Show pressed keys in password fields",
+                     .supportingText = "The screen reader says them too. Someone watching could follow", .zoomHover = true, .trailingWidth = 64, .flags = kClick});
+            toggleSwitch(ui_, "kbd/sw/osk_secret/sw", x + w - 16 - kSwitchW, y + 4 + (kSecretH - kSwitchH) / 2, on, true, false);
+            y += kSecretH + 8;
+        }
+        label(ui_, "The bar's Keyboard shortcut opens it in any app. A right click or a long press on it places it.", {x + 4, y + 6, w - 8, 18}, type::bodySmall, P.colorOnSurfaceVariant);
+        y += 36;
+    }
+
     // ── Shortcuts ──
     section("keys", "Shortcuts", x, y, w);
     if (shortcuts.empty()) {
@@ -483,7 +546,7 @@ void App::keys(float x, float &y, float w) {
         ry += 48;
     }
     y += 48.f * float(bi.size()) + 8 + 8;
-    label(ui_, "A shortcut of yours on the same keys takes their place.", {x + 4, y, w - 8, 20}, type::bodySmall, P.colorOnSurfaceVariant);
+    label(ui_, "You can override any built-in shortcut by adding a shortcut of your own in Shortcuts above (for example, rebinding Emoji picker).", {x + 4, y, w - 8, 20}, type::bodySmall, P.colorOnSurfaceVariant);
     y += 36;
 }
 
@@ -499,7 +562,7 @@ void App::keysOverlay() {
     fill(ui_, scrim, 0, fade(P.scrim, (P.dark ? 0.65f : 0.40f) * a));
     ui_.hit("keys/dlg/scrim", scrim, 0, kClick | kNoHover);
 
-    const float dw = std::min(560.f, W - 40.f), inner = dw - 48.f;
+    const float dw = std::min(584.f, W - 40.f), inner = dw - 48.f;
 
     // What step b offers.
     std::vector<std::pair<std::string, ChipSpec>> chips;

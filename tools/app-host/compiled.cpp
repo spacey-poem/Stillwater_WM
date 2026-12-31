@@ -8,6 +8,7 @@
 #include <fstream>
 #include <iostream>
 #include <iterator>
+#include <set>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <thread>
@@ -72,14 +73,21 @@ int precompileEnabled() {
     on.load();
     int failed = 0;
     for (const auto &p : plugins::discover()) {
-        // An app's part, or a lock screen's: it must be up as the screen locks.
-        const std::string &part = p.manifest.appPart.empty() ? p.manifest.lockPart : p.manifest.appPart;
-        if (!p.error.empty() || part.empty() || !on.enabled(p.manifest.id)) continue;
-        const std::string wasm = p.dir + "/" + part;
-        if (swr_has_compiled({wasm.data(), wasm.size()})) continue;
-        const std::string why = requestCompiled(wasm);
-        std::cerr << "stillwater-app: --precompile: " << p.manifest.id << ": " << (why.empty() ? "compiled" : why) << '\n';
-        failed += !why.empty();
+        if (!p.error.empty() || !on.enabled(p.manifest.id)) continue;
+        // Whatever runs it: the interface (a bar), stillwater-app, Files, Settings,
+        // autocorrect (a language pack's), stillwater-spatial.
+        const plugins::Manifest &m = p.manifest;
+        std::set<std::string> parts{m.shellPart, m.appPart, m.imePart, m.correctorPart, m.filesPart, m.archivePart, m.settingsPart, m.spatialPart};
+        for (const auto &l : m.languages)
+            for (const auto &in : l.inputs) parts.insert(in.imePart), parts.insert(in.autocorrect.corrector);
+        parts.erase("");
+        for (const std::string &part : parts) {
+            const std::string wasm = p.dir + "/" + part;
+            if (swr_has_compiled({wasm.data(), wasm.size()})) continue;
+            const std::string why = requestCompiled(wasm);
+            std::cerr << "stillwater-app: --precompile: " << m.id << "/" << part << ": " << (why.empty() ? "compiled" : why) << '\n';
+            failed += !why.empty();
+        }
     }
     return failed ? 1 : 0;
 }

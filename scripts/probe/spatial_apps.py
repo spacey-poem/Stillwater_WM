@@ -79,7 +79,7 @@ def files():
     quiet("org.probe.quiet"); time.sleep(1); hears("another window beside it: from its half", lambda h: abs(side(h)) > .2); was = side(heard())
     start(exe, home); until(lambda: len(ids(app)) == 2); say(f"FOCUS_WINDOW {first['id']}"); time.sleep(1.2)
     s = next(iter(st()), ""); check("another window of Files: still the first one's", f"window={first['id']} " in s, s)
-    say(f"MINIMIZE_WINDOW {first['id']}"); hears("minimized: as the file has it", plain)
+    say(f"MINIMIZE_WINDOW {first['id']}"); hears("minimized: in the middle, muffled", lambda h: abs(side(h)) < .3 and max(h[1], h[2]) < .03 and .15 < h[3] < h[0] < .8)
     say(f"RESTORE_WINDOW {first['id']}"); hears("restored: its half again", lambda h: abs(side(h) - was) < .1)
 
 def music():

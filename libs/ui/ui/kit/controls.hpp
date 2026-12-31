@@ -29,10 +29,10 @@ namespace stillwater::ui::kit {
 
 // ── StateLayer ──
 // The one way hover, press, focus and selection are drawn: a wash of the
-// content colour over the box at Theme's state levels, fading on "quick";
-// with zoomHover the hover ripples from the pointer until 100%, then leaves
-// by expanding to 115% and fading off with a hole from the exit point
-// ("standard", firm). Registers the box for the pointer (unless disabled).
+// content colour over the box at the style's levels, fading on "quick";
+// with zoomHover the hover comes and goes as the style says (Style::Hover).
+// Built in: it ripples from the pointer until 100%, then leaves by expanding
+// to 115% and fading off with a hole from the exit point ("standard", firm). Registers the box for the pointer (unless disabled).
 struct Layer {
     bool zoomHover = true;
     bool selected = false;       // the keyboard/selection cursor in a list
@@ -41,9 +41,23 @@ struct Layer {
     bool hoverVisible = true;    // false: a list whose highlight follows `selected` only
     bool enabled = true;
     uint32_t flags = kClick;
+    float hover = -1, press = -1;  // how strong; -1: the style's
 };
 void stateLayer(Ui &ui, const std::string &id, Box b, float radius, Rgba color, const Layer &o = {});
-void hoverRipple(Ui &ui, const std::string &id, Box b, float radius, Rgba color, bool on, float opacity = stateHover);
+void hoverRipple(Ui &ui, const std::string &id, Box b, float radius, Rgba color, bool on, float opacity = -1);
+// The style's size for a control under the pointer or held, for as long as it lives: everything drawn meanwhile. What
+// takes the pointer stays as it is.
+class Lift {
+public:
+    Lift(Ui &ui, const std::string &id, Box b, bool enabled);
+    ~Lift();
+    Lift(const Lift &) = delete;
+    Lift &operator=(const Lift &) = delete;
+
+private:
+    Ui &ui_;
+    bool on_ = false, smooth_ = false;
+};
 
 // ── IconButton ──
 enum class Variant { Standard, Filled, Tonal, Outlined };
@@ -153,6 +167,8 @@ struct LevelSliderSpec {
     std::vector<float> scaleMarks;    // clickable preset ticks below the track (id + "/tick/" + "%g")
     std::string scaleUnit;
     bool enabled = true;
+    std::string name;                 // what it sets, where nothing beside it says so
+    float keyStep = 0;                // an arrow key's (range.step)
 };
 // LevelSlider.qml's look with SeekBar's motion: the level eases to a new value and
 // follows a drag at once; under the pointer the track thickens (6 to 8) and a faint fill
@@ -188,6 +204,7 @@ struct SearchSpec {
     std::string placeholder = "Search";
     std::string hint;                 // a shortcut hint while empty and unfocused
     bool focused = true;
+    bool onGlass = false;             // a capsule of the bar's own wash, no outline until it has the keyboard
 };
 // implicit 300 x 38. The clear button is id + "/clear".
 void searchField(Ui &ui, const std::string &id, Box b, const LineEdit &e, const SearchSpec &s);
@@ -239,6 +256,7 @@ struct ListRowSpec {
     float trailingWidth = 0;          // room kept at the right for the owner's controls
     uint32_t flags = kClick;
     std::string itemKey = {};
+    bool quiet = false;               // checked is a neutral wash with the icon in the accent (a side pane on glass: window_chrome.hpp)
 };
 inline float listRowHeight(const ListRowSpec &s) { return s.supportingText.empty() ? 40.f : 56.f; }
 // Returns the box of the trailing slot (for the owner's switch or buttons).

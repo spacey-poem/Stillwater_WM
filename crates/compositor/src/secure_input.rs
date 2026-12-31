@@ -24,7 +24,9 @@ use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::path::Path;
 use std::rc::Rc;
 
-use smithay::backend::input::{ButtonState, Device, Event, InputBackend, InputEvent, KeyState, KeyboardKeyEvent, PointerButtonEvent};
+use smithay::backend::input::{ButtonState, Device, Event, InputBackend, InputEvent, KeyState, KeyboardKeyEvent, PointerButtonEvent, ProximityState,
+    TabletToolButtonEvent, TabletToolProximityEvent, TabletToolTipEvent, TabletToolTipState,
+};
 use smithay::reexports::input::LibinputInterface;
 
 use crate::state::State;
@@ -123,6 +125,14 @@ fn event_device<B: InputBackend>(event: &InputEvent<B>) -> Option<(B::Device, Wh
         GesturePinchEnd { event } => (event.device(), What::End),
         GestureHoldBegin { event } => (event.device(), What::Other),
         GestureHoldEnd { event } => (event.device(), What::End),
+        TouchDown { event } => (event.device(), What::Other),
+        TouchMotion { event } => (event.device(), What::Other),
+        TouchUp { event } => (event.device(), What::End),
+        TouchCancel { event } => (event.device(), What::End),
+        TabletToolProximity { event } => (event.device(), if event.state() == ProximityState::Out { What::End } else { What::Other }),
+        TabletToolAxis { event } => (event.device(), What::Other),
+        TabletToolTip { event } => (event.device(), if event.tip_state() == TabletToolTipState::Up { What::End } else { What::Other }),
+        TabletToolButton { event } => (event.device(), if event.button_state() == ButtonState::Released { What::End } else { What::Other }),
         _ => return None,
     })
 }

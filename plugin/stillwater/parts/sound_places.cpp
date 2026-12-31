@@ -6,17 +6,13 @@
 
 namespace stillwater::iface::sound {
 
-namespace {
-constexpr float kPerScreen = 6.f, kMostQuieter = 12.f;  // dB: a cue to where it is, never gone
-}
-
 Match match(const Stream &s, const std::vector<Win> &wins, uint64_t had) {
     if (s.channels > 2) return {0, "more than two channels", {}};
     auto pick = [&](auto same, const char *by) -> Match {
         const Win *one = nullptr;
         std::vector<uint64_t> all;
         for (const Win &w : wins)
-            if (!w.dialog && same(w)) {
+            if (!w.dialog && !w.pip && same(w)) {
                 all.push_back(w.id);
                 if (!one || w.id == had) one = &w;
             }
@@ -54,6 +50,57 @@ uint64_t titled(const std::vector<Win> &wins, const std::vector<uint64_t> &among
     return 0;
 }
 
+// Picture-in-picture windows take their streams.
+static void pictures(std::vector<Item *> &items, const std::vector<Win> &wins, const std::vector<Player> &players, bool settled) {
+    std::vector<const Win *> pips;
+    for (const Win &w : wins)
+        if (w.pip) pips.push_back(&w);
+    if (pips.empty()) return;
+    std::sort(pips.begin(), pips.end(), [](const Win *a, const Win *b) { return a->id > b->id; });  // the newest first
+    auto browsers = [](const Item *i, const Win &w) {
+        const Stream &s = i->stream;
+        return s.channels <= 2 && (s.pid == w.pid || (!s.own && (std::find(s.above.begin(), s.above.end(), w.pid) != s.above.end() || (!s.scope.empty() && s.scope == w.scope))));
+    };
+    auto in = [&](Item *i, const Win &w) {
+        i->match = {w.id, "its picture-in-picture window", {}, i->match.window};
+    };
+    std::vector<const Win *> empty;
+    for (const Win *w : pips) {
+        bool any = false;
+        for (Item *i : items)
+            if (i->hadPip == w->id && browsers(i, *w)) in(i, *w), any |= !i->stream.corked;
+        if (!any) empty.push_back(w);
+    }
+    for (const Win *w : empty) {
+        std::vector<Item *> live, unknown;
+        for (Item *i : items)
+            if (!i->stream.corked && i->match.page == 0 && i->match.window != w->id && browsers(i, *w) && std::none_of(pips.begin(), pips.end(), [&](const Win *p) { return p->id == i->match.window; })) {
+                live.push_back(i);
+                if (!i->match.window) unknown.push_back(i);
+            }
+        if (live.size() < 2) {
+            for (Item *i : live) in(i, *w);
+            continue;
+        }
+        if (!settled) {  // looked at again then
+            live[0]->match.among.push_back(w->id);
+            continue;
+        }
+        uint64_t named = 0;
+        std::vector<uint64_t> pages;
+        for (const Win &p : wins)
+            if (p.pid == w->pid && !p.pip && !p.dialog) pages.push_back(p.id);
+        for (const Player &p : players)
+            if (p.playing && p.pid == w->pid && !named) named = titled(wins, pages, p.title, p.artist);
+        std::vector<Item *> its;
+        for (Item *i : live)
+            if (named && i->match.window == named) its.push_back(i);
+        if (its.empty()) its = unknown;
+        if (its.empty() && std::all_of(live.begin(), live.end(), [&](const Item *i) { return i->match.window == live[0]->match.window; })) its = live;
+        for (Item *i : its) in(i, *w);
+    }
+}
+
 void matchAll(std::vector<Item *> &items, const std::vector<Win> &wins, const std::vector<Player> &players, bool settled) {
     std::map<std::vector<uint64_t>, std::vector<Item *>> shared;
     for (Item *i : items) {
@@ -82,27 +129,12 @@ void matchAll(std::vector<Item *> &items, const std::vector<Win> &wins, const st
         if (live.size() == 1) give(live[0], id, "what its player plays");
         else if (open.size() == 1 && std::none_of(live.begin(), live.end(), [&](const Item *i) { return i->match.window == id; })) give(open[0], id, "what its player plays");
     }
-}
-
-Place tuned(Place p, int strength, int away) {
-    const float s = float(std::clamp(strength, 0, 100)) / 100.f;
-    return {-1.f + (p.left + 1.f) * s, 1.f + (p.right - 1.f) * s, p.quieter * float(std::max(0, away)) / kPerScreen, strength <= 0};
+    pictures(items, wins, players, settled);
 }
 
 Place place(const ms_rect &r, const ms_rect &area, int w, int h, bool strip) {
-    if (r.w <= 0 || r.h <= 0 || area.w <= 0 || w <= 0 || h <= 0) return {};
-    const float half = float(area.w) / 2, mid = float(area.x) + half;
-    auto at = [&](int x) {  // (a window's frame of a few px from the edge is at the edge: its sound stays as it is, to the bit)
-        const float v = std::clamp((float(x) - mid) / half, -1.f, 1.f);
-        return v < -.98f ? -1.f : v > .98f ? 1.f : v;
-    };
-    Place p{at(r.x), at(r.x + r.w)};
-    if (!strip) return p;
-    const float inW = float(std::max(0, std::min(r.x + r.w, w) - std::max(r.x, 0))), inH = float(std::max(0, std::min(r.y + r.h, h) - std::max(r.y, 0)));
-    const float hidden = 1.f - inW * inH / (float(r.w) * float(r.h));
-    const float beyond = float(std::max({0, -(r.x + r.w), r.x - w})) / float(w) + float(std::max({0, -(r.y + r.h), r.y - h})) / float(h);
-    p.quieter = std::min(kMostQuieter, kPerScreen * (hidden + beyond));
-    return p;
+    if (r.w <= 0 || r.h <= 0) return {};
+    return spatial::where(float(r.x), float(r.y), float(r.w), float(r.h), {float(area.x), float(area.y), float(area.w), float(area.h), float(w), float(h)}, strip);
 }
 
 }  // namespace stillwater::iface::sound

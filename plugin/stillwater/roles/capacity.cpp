@@ -32,6 +32,34 @@ tiling::Space Interface::tileSpace(ms_rect area, int limit) const {
     return s;
 }
 
+// What the on-screen keyboard takes of the main monitor (glue/osk_glue.cpp), px.
+tiling::Size Interface::keyboardRoom() const {
+    const OutputInfo *m = mainOutputInfo();
+    if (!m || world.output.rect.w <= 0) return {};
+    return {std::max(0, m->rect.w - world.output.rect.w), std::max(0, m->rect.h - world.output.rect.h)};
+}
+
+// Where windows float (roles/floating.cpp) the trees only say who is where, and nothing is ever full.
+tiling::Space Interface::mainSpace(bool floats) const {
+    const ms_rect a = tileArea();
+    if (!floats || a.w <= 0) {
+        tiling::Space s = tileSpace(a, mainLimit());
+        // The keyboard comes and goes: what fits without it stays, smaller for a while, and no window has to leave.
+        if (const tiling::Size k = keyboardRoom(); a.w > 0 && a.h > 0 && (k.w || k.h)) {
+            const auto less = [&](tiling::Size &z) { z.w = z.w * a.w / (a.w + k.w), z.h = z.h * a.h / (a.h + k.h); };
+            less(s.rules.least);
+            for (auto &[id, own] : s.own) less(own);
+        }
+        return s;
+    }
+    tiling::Space s;
+    s.area = {0, 0, 1 << 14, 1 << 14};
+    s.gap = 0;
+    s.rules.least = {1, 1};
+    s.rules.limit = s.most = 256;
+    return s;
+}
+
 const OutputInfo *Interface::mainOutputInfo() const {
     for (auto &o : world.outputs)
         if (o.primary) return &o;
@@ -42,7 +70,8 @@ int Interface::mainLimit() const {
     const ms_rect a = tileArea();
     if (a.w <= 0) return 4;  // no output yet
     const OutputInfo *m = mainOutputInfo();
-    return tiles::limit(tiles::capacity(a.w, a.h, kGap), m ? static_cast<int>(m->maxWindows) : 0);
+    const tiling::Size k = keyboardRoom();
+    return tiles::limit(tiles::capacity(a.w + k.w, a.h + k.h, kGap), m ? static_cast<int>(m->maxWindows) : 0);
 }
 
 int Interface::outLimit(const OutputInfo &o) const {
@@ -53,7 +82,7 @@ int Interface::outLimit(const OutputInfo &o) const {
 
 TileTree &Interface::tileTree(uint32_t ws) {
     auto &t = tiles_[ws];
-    t.setSpace(mainSpace());
+    t.setSpace(mainSpace(t.floats()));
     return t;
 }
 
@@ -71,17 +100,18 @@ bool Interface::holdsMaximized(const TileTree &t) const {
 }
 
 bool Interface::roomOn(uint32_t ws, uint64_t win) const {
+    if (fixedOf(ws) == kAgentFixed && !agentBars(win)) return false;  // its own only
     auto it = tiles_.find(ws);
-    if (it == tiles_.end()) return true;
-    if (!it->second.contains(win) && holdsMaximized(it->second)) return false;
+    if (it == tiles_.end()) return !isSolo(ws);
+    if (!it->second.contains(win) && (isSolo(ws) || holdsMaximized(it->second))) return false;
     TileTree t = it->second;
-    t.setSpace(mainSpace());
+    t.setSpace(mainSpace(t.floats()));
     return t.hasRoom(win);
 }
 
 void Interface::syncSpaces() {
-    const tiling::Space main = mainSpace();
-    for (auto &[ws, t] : tiles_) t.setSpace(main);
+    const tiling::Space tiled = mainSpace(), floats = mainSpace(true);
+    for (auto &[ws, t] : tiles_) t.setSpace(t.floats() ? floats : tiled);
     for (auto &[id, t] : outTiles_)
         if (const OutputInfo *o = world.extraOutput(id)) t.setSpace(outSpace(*o));
 }
@@ -113,7 +143,7 @@ void Interface::enforceLimits() {
     for (int guard = 0; guard < 256; ++guard) {
         uint32_t from = kNoWorkspace;
         for (auto &[ws, t] : tiles_)
-            if (ws != 0 && !t.fits()) {
+            if (ws != 0 && !t.floats() && !t.fits()) {
                 from = ws;
                 break;
             }

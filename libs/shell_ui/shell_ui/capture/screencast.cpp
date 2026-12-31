@@ -326,7 +326,7 @@ bool ScreencastOverlay::timer(ms_handle t) {
 // ── Drawing ─────────────────────────────────────────────────────────────────────
 
 Box ScreencastOverlay::toolbarBox() {
-    const std::vector<Btn> btns = {{"fit", "fit_screen", "Fit to app"}, {"cancel", "", "Cancel"}, {"audio", audio_ ? "volume_up" : "volume_off", "Audio"}, {"record", "screen_record", "Record"}};
+    const std::vector<Btn> btns = {{"fit", "fit_screen", "Fit to app"}, {"audio", audio_ ? "volume_up" : "volume_off", "Audio"}, {"record", "screen_record", "Record"}, {"cancel", "", "Cancel"}};
     float w = 12;
     for (size_t i = 0; i < btns.size(); ++i) w += btnWidth(ui_, btns[i]) + (i ? 4 : 0);
     const float below = float(ry_ + rh_) + 10, above = float(ry_) - kBarH - 34;
@@ -380,9 +380,9 @@ void ScreencastOverlay::drawSelect() {
         x += w + 4;
     };
     button({"fit", "fit_screen", "Fit to app"}, focus_.w > 0, {}, P.colorOnSurface, false);
-    button({"cancel", "", "Cancel"}, true, {}, P.colorOnSurface, false);
     button({"audio", audio_ ? "volume_up" : "volume_off", "Audio"}, true, P.secondaryContainer, audio_ ? P.colorOnSecondaryContainer : P.colorOnSurfaceVariant, audio_);
     button({"record", "screen_record", "Record"}, true, P.errorColor, P.colorOnError, true);
+    button({"cancel", "", "Cancel"}, true, {}, P.colorOnSurface, false);
 }
 
 void ScreencastOverlay::drawPill(float w, float h) {

@@ -2,7 +2,7 @@
 // shell: the Skia clock popout has no Reminder (it was dropped), so nothing new is set here, but one
 // that is armed is never lost. TelemetryService.conf [Reminder] holds it as the shell left it:
 // state "" | "active" | "finished", label, target (epoch ms).
-//   - read at load and whenever the file changes (appearanceApply's tick);
+//   - read at load and whenever the file changes (houseTick);
 //   - "active": a timer to its target; one whose time passed rings at once, marked missed;
 //   - "finished" (rang and never dismissed): its card again.
 // It rings only while no shell is connected (the shell's AlarmManager rings it otherwise): a card

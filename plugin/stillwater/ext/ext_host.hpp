@@ -57,6 +57,12 @@ class DesktopWidgetPlugin;
 
 namespace stillwater::ext {
 
+// Glass of a bar's own making for its popouts (WIT window-motion.popout-look), within limits.
+struct PopoutLook {
+    ms_glass_look glass{};
+    float tint = 1;  // how much of the card's colour lies over it
+};
+
 // What a menu holds, for its height.
 struct MenuShape {
     int rows = 0, separators = 0;
@@ -83,17 +89,20 @@ struct WindowFlight {
     // (no app id, popoutMotion). `snapshot`: closing, the core's SNAPSHOT node of it, used and never destroyed.
     bool asPopout = false;
     ms_handle snapshot = 0;
+    std::optional<PopoutLook> look;  // the bar's own popout: its glass at rest, and it may say another on the way
 };
 
 // Something the host draws itself coming out of its bar button and going back, drawn by the bar in force
 // (Host::pour): a card of the host's (the clipboard), or a window (an app's popout window).
 struct PourSource {
     ms_rect origin{};                           // its button (screen px)
+    std::string key;                            // and its key on the bar: opening, the bar comes out first (ui::hero::Gate)
     std::function<ms_rect()> box;               // where it is (screen px)
     std::function<sk_sp<SkPicture>()> picture;  // a card's picture, box's size; none: a window's, below
     ms_handle surface = 0;                      // a window opening: its live picture
     ms_handle snapshot = 0;                     // a window closing: the core's SNAPSHOT node of it
     uint32_t glass = 0;                         // ms_material
+    std::optional<PopoutLook> look;             // a popout of the bar's own
     std::function<uint32_t()> glassOf;          // opening: as it is now (else `glass` throughout)
     float radius = 0, z = 0, order = 0;         // order 0: just over z
     std::function<bool()> there;                // opening: still open (else the flight just goes)
@@ -137,10 +146,16 @@ public:
     // a reload (tag "plugin-app <package id>"): Host::processExit tells its end. 0: not started.
     virtual ms_handle appServiceStart(const std::string &packageId) = 0;
     virtual void appServiceSignal(ms_handle process, int sig) = 0;
-    // Has the compile service prepare the enabled apps (`stillwater-app --precompile`), if it's there.
+    // The bar style chosen, or asked for and not here yet ("" a built-in): its plugin runs, other bars' sleep.
+    virtual std::string barStyleWanted() const = 0;
+    // This is a process of its own, not the compositor's: compiled plugins may be read from the compile service's folder.
+    virtual bool ownProcess() const = 0;
+    // Has the compile service prepare the enabled packages (`stillwater-app --precompile`), if it's there.
     virtual void precompileApps() = 0;
     // Where a bar key's button is now (the popouts' hero launch), false if it isn't on the bar.
     virtual bool barLaunch(const std::string &key, ui::hero::Launch &out) const = 0;
+    // The same for a launch's own key, as the bar names it; no origin if it isn't there.
+    virtual ui::hero::Launch launchAt(const std::string &key) const = 0;
     // A key the user (shortcuts.conf) or a built-in binding already has.
     virtual bool keyTaken(uint32_t mods, uint32_t sym) const = 0;
     // An app's icon file ("" none), for icons named "app:<app id>".
@@ -251,8 +266,11 @@ public:
     std::string unload();
 
     bool timer(ms_handle t);
-    // Once a second: settings files edited by someone else, the enabled list.
+    // As they change, and every second while busy(): settings files edited by someone else, the enabled list.
     void poll(bool wait = false);  // wait: compile what changed here, now, instead of ahead of time
+    bool busy() const;  // poll() has more to do in a second
+    // What poll() reads: files, and folders anything may come into.
+    void watched(const std::function<void(const std::string &)> &file, const std::function<void(const std::string &)> &folder) const;
     // The app parts' background processes (ext_background.hpp): back after a reload, and ended (false: not one).
     void processOpen(ms_handle process, const std::string &package);
     bool processExit(ms_handle process, int32_t status);
@@ -328,6 +346,9 @@ public:
     // Parts of the system changed: plugins that may read them are told (setting-changed "system:<part>").
     void systemChanged(const std::vector<std::string> &parts);
     bool popoutOpen() const;
+    // A text field in it has the keyboard; `presses` as in plugins::draw::Typed.
+    struct Typed { const void *popout = nullptr; bool secret = false; uint32_t presses = 0; };
+    Typed popoutTyped() const;
     // A click on this bar button would open a popout (not an app; not the one open now).
     bool opensPopout(const std::string &key) const;
     // Opens it for a drag held over the button.
@@ -335,6 +356,7 @@ public:
     ms_rect popoutBox() const;
     void popoutFrame(const ui::PopoutFrame &f);  // where popouts hang now (each bar sync)
     void popoutGlass(uint32_t material);
+    bool popoutDressed() const;  // it has glass whatever the cards have
     void popoutPointer(double x, double y);
     bool popoutButton(uint32_t button, bool pressed);
     bool popoutAxis(double dy, int32_t v120y, uint32_t source);  // the wheel over it

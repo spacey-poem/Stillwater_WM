@@ -1,5 +1,6 @@
 #include "installer.hpp"
 
+#include "reach.hpp"
 #include "wl.hpp"
 
 #include "plugins/downloads.hpp"
@@ -58,6 +59,13 @@ bool sendWm(const std::string &line) {
     const std::string msg = line + "\n";
     const bool ok = ::connect(fd, reinterpret_cast<const sockaddr *>(&addr), sizeof(addr)) == 0 &&
                     ::send(fd, msg.data(), msg.size(), MSG_NOSIGNAL) == ssize_t(msg.size());
+    if (ok) {
+        // Until it was heard (the shell hangs up then), 2 s at most: whose line it is goes by this process, which is about to end.
+        const timeval most{2, 0};
+        ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &most, sizeof most);
+        ::shutdown(fd, SHUT_WR);
+        for (char b[256]; ::recv(fd, b, sizeof b, 0) > 0;) {}
+    }
     ::close(fd);
     return ok;
 }
@@ -111,7 +119,7 @@ class Installer {
 public:
     Installer(Display &d, std::string image, bool move) : d_(d), image_(std::move(image)), move_(move) {
         stillwater::plugins::syncGlobalUiLanguage();
-        stillwater::ui::loadTheme(theme_);
+        stillwater::ui::loadTheme(theme_, false);  // it asks for permissions: no style
         d_.gpu().setUiFamily(theme_.font);
         read();
         WindowSpec ws;
@@ -121,6 +129,12 @@ public:
         wl_ = std::make_unique<Window>(d_, ws);
         wl_->changed = [this] { dirty_ = true; };
         wl_->closeRequested = [this] { done_ = true; };
+        reach_ = std::make_unique<Reach>(ui_, dirty_, ws.title, Reach::Hooks{
+            .button = [this](SkPoint, uint32_t b, bool down) { press(b, down); },
+            .key = [this](uint32_t sym, uint32_t mods, const std::string &utf8) { d_.key(wl_.get(), sym, mods, utf8); },
+            .scroll = [this](SkPoint, float, float dy) { d_.scroll(wl_.get(), 0, dy, 0, 0); },
+        });
+        title_ = ws.title;
         d_.motion = [this](Window *, double x, double y) {
             ui_.pointerMove(float(x), float(y));
             if (ui_.takeDirty()) dirty_ = true;
@@ -132,21 +146,15 @@ public:
             dirty_ = true;
         };
         d_.button = [this](Window *, uint32_t b, bool down, uint32_t) {
-            dirty_ = true;
-            if (down) {
-                pressed_ = true;
-                ui_.press(b);
-                return;
-            }
-            if (!pressed_) return;
-            pressed_ = false;
-            act(ui_.release(b));
+            if (down) reach_->pressed();
+            press(b, down);
         };
         d_.scroll = [this](Window *, double, double dy, int, uint32_t) {
             scroll_ = std::clamp(scroll_ + float(dy), 0.f, maxScroll_);
             dirty_ = true;
         };
-        d_.key = [this](Window *, uint32_t sym, uint32_t, const std::string &) {
+        d_.key = [this](Window *, uint32_t sym, uint32_t mods, const std::string &utf8) {
+            if (reach_->key(sym, mods, utf8)) return;
             if (sym == XKB_KEY_Escape) done_ = true;
             else if ((sym == XKB_KEY_Return || sym == XKB_KEY_KP_Enter) && state_ == State::Review && error_.empty()) install();
             else if ((sym == XKB_KEY_Return || sym == XKB_KEY_KP_Enter) && state_ != State::Review) done_ = true;
@@ -156,7 +164,12 @@ public:
 
     int run() {
         while (!done_) {
-            if (dirty_ && wl_->ready(monoMs())) paint();
+            if (dirty_ && wl_->ready(monoMs())) {
+                reach_->window(title_, wl_->width, wl_->height, wl_->activated);
+                reach_->before();
+                paint();
+                reach_->after(monoMs());
+            }
             if (pendingInstall_) {  // after the "Installing…" frame went out
                 pendingInstall_ = false;
                 finishInstall();
@@ -168,8 +181,8 @@ public:
             if (dirty_ && !wl_->framePending) timeout = wl_->restUntil > now ? int(wl_->restUntil - now) : 0;
             while (wl_display_prepare_read(d_.display) != 0) wl_display_dispatch_pending(d_.display);
             wl_display_flush(d_.display);
-            pollfd fds[2] = {{wl_display_get_fd(d_.display), POLLIN, 0}, {d_.repeatFd(), POLLIN, 0}};
-            const int r = poll(fds, 2, timeout);
+            pollfd fds[3] = {{wl_display_get_fd(d_.display), POLLIN, 0}, {d_.repeatFd(), POLLIN, 0}, {reach_->fd(), POLLIN, 0}};
+            const int r = poll(fds, 3, timeout);
             if (r > 0 && (fds[0].revents & POLLIN)) {
                 if (wl_display_read_events(d_.display) < 0) return 1;
             } else {
@@ -178,12 +191,25 @@ public:
             if (r > 0 && (fds[0].revents & (POLLERR | POLLHUP))) return 1;
             if (wl_display_dispatch_pending(d_.display) < 0) return 1;
             if (r > 0 && (fds[1].revents & POLLIN)) d_.repeat();
+            if (r > 0 && fds[2].revents) reach_->readable();
         }
         return state_ == State::Done ? 0 : 1;
     }
 
 private:
     enum class State { Review, Installing, Done, Removed, Failed };
+
+    void press(uint32_t b, bool down) {
+        dirty_ = true;
+        if (down) {
+            pressed_ = true;
+            ui_.press(b);
+            return;
+        }
+        if (!pressed_) return;
+        pressed_ = false;
+        act(ui_.release(b));
+    }
 
     void read() {
         img::Index idx;
@@ -219,7 +245,7 @@ private:
         // Everything it asks for, in words.
         for (uint32_t bit = 1; bit && bit <= plugins::PermLast; bit <<= 1) {
             if (!(m_.permissions & bit)) continue;
-            Ask a{plugins::permIcon(bit), plugins::permTitle(bit, m_), plugins::permDetail(bit, m_)};
+            Ask a{plugins::permIcon(bit), plugins::permTitle(bit), plugins::permDetail(bit)};
             if (bit == plugins::PermFiles && !m_.folders.empty()) {
                 std::string list;
                 for (const auto &f : m_.folders) list += (list.empty() ? "" : ", ") + f.title + (f.write ? " (read and change)" : " (read)");
@@ -246,14 +272,18 @@ private:
         for (const auto &b : m_.barStyles)
             asks_.push_back({"dock_to_bottom", "A bar style: " + (b.title.empty() ? b.id : b.title),
                              "It paints only the bar's look; the system draws what is on it"});
-        for (const auto &s : m_.lockScreens)
-            asks_.push_back({"lock_clock", "A lock screen: " + (s.title.empty() ? s.id : s.title),
-                             "It sees what you type there; it can't save it or send it anywhere"});
+        for (const auto &s : m_.styles) {
+            std::string text, why;
+            const bool good = readStyle(s, text, why) && stillwater::ui::style::parse(text, &why);
+            asks_.push_back({"palette", "A style: " + s.title, good ? "How buttons and lists look, everywhere; you are asked before it is used" : "Can't be used: " + why});
+        }
         if (plugins::hasImePart(m_))
             asks_.push_back({"keyboard", "An input method", "Sees your keys and text while selected; can't send them anywhere"});
         if (bool sentence = false; plugins::hasCorrector(m_, &sentence))
             asks_.push_back({"spellcheck", sentence ? "Corrects words by the sentence they are in" : "Corrects the words you type",
                              "Sees them only in its own language; can't save or send them"});
+        if (plugins::hasSpatial(m_))
+            asks_.push_back({"volume_up", "A spatial sound engine", "Hears what your apps play, if you choose it in Settings; can't save or send it"});
         for (const auto &d : m_.downloads) {
             using stillwater::i18n::tr;
             auto with = [](std::string t, const char *name, const std::string &v) {
@@ -276,6 +306,12 @@ private:
         list.load();
         for (const auto &a : m_.fileActions)
             actionOn_.push_back(!list.enabled(m_.id) || list.fileActionOn(m_.id, a.id) || installedVersion_.empty());
+    }
+
+    // A style's file, straight from the image.
+    bool readStyle(const plugins::StyleDecl &s, std::string &text, std::string &why) const {
+        img::Index idx;
+        return img::readIndex(image_, idx, why) && img::readMember(image_, idx, s.file, text, plugins::kMaxStyleBytes, why);
     }
 
     void install() {
@@ -355,9 +391,9 @@ private:
             sendWm("SET_BAR_STYLE " + barStyleId(m_.id, m_.barStyles.front().id));
             done_ = true;
         }
-        else if (e.is("inst/uselock") && !m_.lockScreens.empty()) {
-            if (plugins::setLockChoice({m_.id, m_.lockScreens.front().id})) done_ = true;
-            else storageNote_ = "Couldn't save the choice (" + plugins::lockChoicePath() + ")";
+        else if (e.is("inst/usestyle") && !m_.styles.empty()) {
+            sendWm("STYLE_ASK " + stillwater::ui::style::packageId(m_.id, m_.styles.front().id));  // the system asks: its card, not ours
+            done_ = true;
         }
         else if (e.is("inst/open")) {
             if (!m_.apps.empty()) spawn({"stillwater-app", m_.id, m_.apps.front().id});
@@ -421,9 +457,7 @@ private:
             if (!error_.empty()) {
                 para(error_, kit::type::bodyMedium, P.errorColor, 6);
             } else if (state_ == State::Done) {
-                if (!m_.lockScreens.empty())
-                    para("It is on. Use its lock screen now, or later from Settings > Lock screen.", kit::type::bodyMedium, P.colorOnSurface, 3);
-                else if (!m_.barStyles.empty() && m_.apps.empty())
+                if (!m_.barStyles.empty() && m_.apps.empty())
                     para("It is on. Use its bar now, or later from Settings > Desktop > Bar.", kit::type::bodyMedium, P.colorOnSurface, 3);
                 else para(m_.apps.empty() ? "It is on: Settings > Plugins shows it and what it may do."
                                      : "It is on, with what it asked for. Open it now, or later from your apps.",
@@ -547,12 +581,12 @@ private:
             pills(wait, "inst/wait", nullptr, {});
         } else if (state_ == State::Done) {
             const kit::PillSpec close{.text = stillwater::i18n::tr("common.close", "Close"), .variant = kit::PillVariant::Text, .compact = false};
-            if (!m_.lockScreens.empty()) {
-                const kit::PillSpec use{.text = stillwater::i18n::tr("installer.useLock", "Use this lock screen"), .variant = kit::PillVariant::Filled, .compact = false};
-                pills(use, "inst/uselock", &close, "inst/close");
-            } else if (!m_.barStyles.empty() && m_.apps.empty()) {
+            if (!m_.barStyles.empty() && m_.apps.empty()) {
                 const kit::PillSpec use{.text = stillwater::i18n::tr("installer.useBar", "Use this bar"), .variant = kit::PillVariant::Filled, .compact = false};
                 pills(use, "inst/usebar", &close, "inst/close");
+            } else if (!m_.styles.empty() && m_.apps.empty()) {
+                const kit::PillSpec use{.text = stillwater::i18n::tr("installer.useStyle", "Use this style") + "\u2026", .variant = kit::PillVariant::Filled, .compact = false};
+                pills(use, "inst/usestyle", &close, "inst/close");
             } else {
                 const kit::PillSpec open{.text = stillwater::i18n::tr("common.open", "Open"), .variant = kit::PillVariant::Filled, .compact = false};
                 pills(open, "inst/open", &close, "inst/close");
@@ -562,6 +596,7 @@ private:
             pills(close, "inst/close", nullptr, {});
         }
         ui_.end();
+        wl_->touch(ui_.touchAreas());
         wl_->present();
         if (ui_.moving()) dirty_ = true;
     }
@@ -571,6 +606,8 @@ private:
     bool move_ = false;
     stillwater::ui::Theme theme_;
     kit::Ui ui_;
+    std::string title_;
+    std::unique_ptr<Reach> reach_;
     std::unique_ptr<Window> wl_;
     plugins::Manifest m_;
     std::string error_, installedVersion_, storageNote_, publisher_, publisherLine_, unconfirmed_;

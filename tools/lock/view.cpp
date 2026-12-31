@@ -1,7 +1,5 @@
 #include "view.hpp"
 
-#include "util/account.hpp"
-
 #include <algorithm>
 #include <cerrno>
 #include <climits>
@@ -11,20 +9,18 @@
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
-#include <fstream>
 #include <sstream>
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
-#include <vector>
 
 namespace lock {
 
 namespace {
 constexpr float kPingEvery = 1.0f, kAnswerWithin = 2.5f;
-constexpr float kLoadWithin = 20.0f;  // compiled here the first time, on a slow machine
+constexpr float kLoadWithin = 5.0f;
 constexpr size_t kMostWaiting = 512;
 
 std::string program() {
@@ -39,44 +35,23 @@ std::string program() {
 }
 }  // namespace
 
-bool View::chosen() {
-    std::ifstream in(stillwater::account::configHome() + "/stillwater/lock_screen.conf");
-    for (std::string line; std::getline(in, line);)
-        if (line.rfind("screen=", 0) == 0 && line.size() > 7) return true;
-    return false;
-}
-
-bool View::start(wl_shm *shm, const std::string &home) {
+bool View::start(wl_shm *shm) {
+    stop();
     const std::string bin = program();
     int pair[2];
     if (bin.empty() || access(bin.c_str(), X_OK) != 0 || socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, pair) != 0) return false;
     const int room = 512 * 1024;
     for (int s : pair) setsockopt(s, SOL_SOCKET, SO_SNDBUF, &room, sizeof room);
-    std::vector<std::string> env;
-    for (char **e = environ; *e; ++e) {
-        const std::string s = *e;
-        const auto is = [&](const char *k) { return s.rfind(k, 0) == 0; };
-        if (home.empty() || !(is("HOME=") || is("XDG_CONFIG_HOME=") || is("XDG_DATA_HOME=") || is("XDG_STATE_HOME=") || is("XDG_CACHE_HOME=") ||
-                              is("XDG_RUNTIME_DIR=") || is("DBUS_") || is("WAYLAND_") || is("MYSHELL_WM_SOCKET=") || is("MESA_SHADER_CACHE_DIR=") ||
-                              is("__GL_SHADER_DISK_CACHE_PATH=")))
-            env.push_back(s);
-    }
-    if (!home.empty()) env.push_back("HOME=" + home);
-    std::vector<char *> envp;
-    for (std::string &s : env) envp.push_back(s.data());
-    envp.push_back(nullptr);
-    char fdArg[] = "--fd", three[] = "3", confineArg[] = "--confine";
+    char serve[] = "--serve";
     std::string name = bin;
-    char *args[] = {name.data(), fdArg, three, home.empty() ? nullptr : confineArg, nullptr};
+    char *args[] = {name.data(), serve, nullptr}, *env[] = {nullptr};
     const pid_t pid = fork();
     if (pid < 0) return close(pair[0]), close(pair[1]), false;
     if (pid == 0) {  // nothing of the lock's goes along: no display, no socket
         const int null = open("/dev/null", O_RDWR);
-        dup2(null, 0), dup2(null, 1);
-        if (pair[1] == 3) fcntl(3, F_SETFD, 0);
-        else dup2(pair[1], 3);
-        close_range(4, ~0u, 0);
-        execve(bin.c_str(), args, envp.data());
+        dup2(pair[1], 0), dup2(null, 1);
+        close_range(3, ~0u, 0);
+        execve(bin.c_str(), args, env);
         _exit(127);
     }
     close(pair[1]);
@@ -99,6 +74,10 @@ void View::stop() {
     for (auto &[id, o] : outputs_)
         for (auto &b : o.buffers) drop(b);
     outputs_.clear();
+    for (auto &[m, f] : waiting_) {
+        explicit_bzero(m.data(), m.size());
+        if (f >= 0) close(f);
+    }
     waiting_.clear();
     ready_ = false;
     if (pid_ > 0) {
@@ -111,31 +90,45 @@ void View::stop() {
 
 bool View::flush() {
     while (!waiting_.empty()) {
-        const std::string &m = waiting_.front();
-        const ssize_t n = ::send(fd_, m.data(), m.size(), MSG_NOSIGNAL | MSG_DONTWAIT);
+        auto &[m, file] = waiting_.front();
+        iovec v{m.data(), m.size()};
+        alignas(cmsghdr) char control[CMSG_SPACE(sizeof(int))] = {};
+        msghdr h{};
+        h.msg_iov = &v, h.msg_iovlen = 1;
+        if (file >= 0) {
+            h.msg_control = control, h.msg_controllen = sizeof control;
+            cmsghdr *c = CMSG_FIRSTHDR(&h);
+            c->cmsg_level = SOL_SOCKET, c->cmsg_type = SCM_RIGHTS, c->cmsg_len = CMSG_LEN(sizeof(int));
+            std::memcpy(CMSG_DATA(c), &file, sizeof(int));
+        }
+        const ssize_t n = sendmsg(fd_, &h, MSG_NOSIGNAL | MSG_DONTWAIT);
         if (n < 0 && errno == EINTR) continue;
         if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return waiting_.size() < kMostWaiting;
         if (n < 0 && errno != EMSGSIZE) return false;
-        explicit_bzero(waiting_.front().data(), waiting_.front().size());
+        explicit_bzero(m.data(), m.size());
+        if (file >= 0) close(file);
         waiting_.pop_front();
     }
     return true;
 }
 
-void View::send(const std::string &m) {
-    if (fd_ < 0 || broken_) return;
-    waiting_.push_back(m);
+void View::send(const std::string &m, int file) {
+    if (fd_ < 0 || broken_) {
+        if (file >= 0) close(file);
+        return;
+    }
+    waiting_.emplace_back(m, file);
     if (!flush()) broken_ = true;  // read() and alive() say so
 }
 
-void View::output(int id, int w, int h, double scale) {
+void View::output(int id, int w, int h, double scale, bool main) {
     Output &o = outputs_[id];
     const int pw = std::max(1, static_cast<int>(std::ceil(w * scale))), ph = std::max(1, static_cast<int>(std::ceil(h * scale)));
     if (pw != o.pw || ph != o.ph)
         for (auto &b : o.buffers) drop(b);
     o.pw = pw, o.ph = ph;
     char m[96];
-    snprintf(m, sizeof m, "OUT %d %d %d %.6f", id, w, h, scale);
+    snprintf(m, sizeof m, "OUT %d %d %d %.6f %d", id, w, h, scale, main);
     send(m);
 }
 

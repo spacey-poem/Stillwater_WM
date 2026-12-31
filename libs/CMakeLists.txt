@@ -21,6 +21,7 @@ get_filename_component(SW_PLUGIN_INCLUDE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../plu
 get_filename_component(SW_LOCK_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../tools/lock" ABSOLUTE)
 
 add_subdirectory(util)
+add_subdirectory(speech)
 add_subdirectory(net)
 add_subdirectory(services)
 add_subdirectory(display)

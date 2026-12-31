@@ -1,0 +1,25 @@
+{
+  "id": "dev.stillwater.spatial",
+  "name": "Window sound",
+  "version": "1.0.0",
+  "sdk": "1",
+  "description": "What an app plays is heard from its window: to the sides, up and down, and on headphones as if from a screen a metre away. Another engine can take its place.",
+  "icon": "volume_up",
+  "preview": [
+    { "box": [0, 0, 100, 100], "fill": ["primaryContainer", "tertiaryContainer"] },
+    { "box": [14, 26, 44, 34], "fill": "onPrimaryContainer", "opacity": 0.9 },
+    { "path": "M66 32 Q76 43 66 54", "fill": "primary", "stroke": 5 },
+    { "path": "M75 24 Q91 43 75 62", "fill": "primary", "stroke": 5, "opacity": 0.7 },
+    { "box": [14, 74, 72, 5], "fill": "primary", "opacity": 0.35, "round": "full" }
+  ],
+  "enabledByDefault": true,
+  "parts": { "spatial": "spatial.wasm", "settings": "settings.wasm" },
+  "settings": [
+    { "key": "strength", "type": "integer", "default": 100, "min": 0, "max": 100, "title": "Strength", "unit": "%" },
+    { "key": "height", "type": "integer", "default": 70, "min": 0, "max": 100, "title": "Up and down", "unit": "%" },
+    { "key": "away", "type": "integer", "default": 6, "min": 0, "max": 20, "title": "Quieter out of sight", "unit": "dB" },
+    { "key": "room", "type": "integer", "default": 60, "min": 0, "max": 100, "title": "Room", "unit": "%" },
+    { "key": "minimized", "type": "integer", "default": 50, "min": 0, "max": 100, "title": "Muffle minimized windows", "unit": "%" }
+  ],
+  "contributes": { "spatial": { "settingsPage": "main" } }
+}

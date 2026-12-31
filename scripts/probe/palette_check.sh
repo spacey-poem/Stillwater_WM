@@ -38,7 +38,7 @@ has "the calculator" 'Answer: 3840' "$r"
 msg key down
 has "its other forms" '\* Hex: 0xF00' "$r"
 msg key copy
-has "copied" 'copy 0xF00' "$r"
+has "copied" 'copied 0xF00' "$r"
 msg close
 msg open
 msg set "this paste"

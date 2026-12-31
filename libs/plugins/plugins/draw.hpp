@@ -67,7 +67,7 @@ struct Surface {
     void *user = nullptr;        // the host's own
     // The controls the last paint drew, by id: how a use of one is told to the plugin.
     struct Control {
-        enum Kind { Button, Toggle, Slider, Field, Row, Area, Segmented, SearchField, ScrollBar, Parts, Rating, DragText, DropText } kind = Button;
+        enum Kind { Button, Toggle, Slider, Field, Row, Area, Segmented, SearchField, ScrollBar, Parts, Rating, DragText, DropText, Region } kind = Button;
         bool on = false;
         float min = 0, max = 1;
         kit::Box box;  // where it was drawn (the surface's coordinates)
@@ -81,6 +81,11 @@ struct Surface {
     std::string focusedField;                     // a field's or an area's id: it has the keyboard
     std::string preedit;                          // an input method's composition in it ("" none)
     int preeditCursor = -1;                       // its caret, bytes into it (-1 its end)
+    // A field the plugin draws itself that has the keyboard, as the last paint said (controls.text-input).
+    struct OwnField { bool on = false, secret = false; kit::Box box; } ownField;
+    float pressX = 0, pressY = 0;                 // the last press, until it is known whether a field had it
+    uint64_t pressAt = 0;                         // 0: known
+    uint32_t fieldPresses = 0;                    // presses on the field that has the keyboard, since it has
     kit::Ui *ui = nullptr;                        // the ui of the last paint (text areas lay out with it)
     // Drag and drop of text. A press that becomes a drag once it moves (on a selection, a drag-text
     // region), the drag of its own in flight, and the control a drag is over now.
@@ -92,6 +97,9 @@ struct Surface {
     };
     TextDrag textPress, textDrag;
     std::string dropId;
+    // The dialog or menu the last paint left open (controls.begin-group): its group's key, "" none.
+    std::string scope;
+    bool scopeIsMenu = false;
     struct ScrollTile {
         uint64_t hash = 0;
         float w = 0.f, h = 0.f, scale = 0.f;
@@ -151,6 +159,7 @@ struct Canvas {
         std::unique_ptr<SkPictureRecorder> recorder;
     };
     std::vector<ActiveScrollBox> scrollStack;
+    std::vector<std::unique_ptr<kit::Ui::Group>> groups;  // controls.begin-group, open ones
 };
 
 // Pictures decoded on worker threads (draw image.decode-later), so a paint never waits for a JPEG:
@@ -273,6 +282,18 @@ bool paintSurface(Surface &s, kit::Ui &ui, const kit::Box &box);
 bool surfaceEvent(Surface &s, const kit::Event &e);
 // A key for the surface: its focused field or area first, else the plugin. True if taken.
 bool surfaceKey(Surface &s, uint32_t sym, uint32_t mods, const std::string &text);
+// A field or an area of it, drawn in the last paint, has the keyboard; `area`: a text area (Tab is its own).
+bool typing(const Surface &s, bool *area = nullptr);
+// What is typed into: such a field, or one the plugin draws itself (controls.text-input). `presses` counts the
+// presses on it, 0 while nobody pressed it (it took the keyboard by itself).
+struct Typed { bool on = false, secret = false; uint32_t presses = 0; };
+Typed typed(Surface &s);
+// It lets go, keeping its text.
+void stopTyping(Surface &s);
+// All of a field's text selected, as when Tab comes to it.
+void selectField(Surface &s);
+// The kit region `id` is where the plugin draws by itself (the surface, or a controls.region): the pointer there is its own.
+bool ownDrawing(const Surface &s, const std::string &id);
 // A wheel over the surface at (x, y) (its coordinates): a text area under it scrolls. True if one did.
 bool surfaceScroll(Surface &s, float x, float y, float dy);
 

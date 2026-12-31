@@ -470,8 +470,8 @@ EOF
     # the energy model), and restarting swayidle resets its idle clock, so
     # reacting to them kept every timeout from ever firing. Writes that come
     # in a burst (Stay awake sets four timeouts) restart it once: events
-    # within 0.3 s of the first are swallowed. Falls back to a 2s poll loop
-    # if inotify-tools isn't installed.
+    # within 0.3 s of the first are swallowed. Without inotify-tools GLib's own
+    # `gio monitor` tells of the file; without that too, a look every 5 s.
     (
         if command -v inotifywait >/dev/null 2>&1; then
             POWER_CONF_NAME="$(basename "$POWER_CONF")"
@@ -483,9 +483,16 @@ EOF
                     stop_idle_daemon
                     start_idle_daemon
                 done
+        elif command -v gio >/dev/null 2>&1; then
+            gio monitor -f "$POWER_CONF" 2>/dev/null \
+                | while read -r _; do
+                    while read -r -t 0.3 _; do :; done
+                    stop_idle_daemon
+                    start_idle_daemon
+                done
         else
             LAST_MTIME=$(stat -c %Y "$POWER_CONF" 2>/dev/null)
-            while sleep 2; do
+            while sleep 5; do
                 NEW_MTIME=$(stat -c %Y "$POWER_CONF" 2>/dev/null)
                 if [ "$NEW_MTIME" != "$LAST_MTIME" ]; then
                     LAST_MTIME="$NEW_MTIME"

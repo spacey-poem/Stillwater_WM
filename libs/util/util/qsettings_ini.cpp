@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 #include <fstream>
 #include <sstream>
 #include <unistd.h>
@@ -246,6 +247,8 @@ bool setRaw(const std::string &path, const std::string &section, const std::stri
             lines.push_back(entry);
         }
     }
+    std::error_code ec;
+    std::filesystem::create_directories(std::filesystem::path(path).parent_path(), ec);  // an account's first setting
     const std::string tmp = path + ".myshell-" + std::to_string(getpid()) + ".tmp";
     {
         std::ofstream out(tmp, std::ios::binary | std::ios::trunc);

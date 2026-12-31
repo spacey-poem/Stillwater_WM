@@ -17,6 +17,7 @@
 #pragma once
 
 #include "plugins/draw.hpp"
+#include "ui/kit/touch_hand.hpp"
 #include "plugins/feeds.hpp"
 #include "plugins/package.hpp"
 #include "ui/bar_theme.hpp"
@@ -29,6 +30,7 @@
 #include "player.hpp"
 #include "net.hpp"
 #include "outside.hpp"
+#include "reach.hpp"
 #include "resolver.hpp"
 #include "video.hpp"
 #include "wl.hpp"
@@ -59,9 +61,14 @@ struct AppWindow {
     double px = 0, py = 0;
     uint32_t pressSerial = 0;
     uint32_t edge = 0;     // the resize edge under the pointer (xdg resize_edge bits), 0 inside
-    uint64_t blinkAt = 0;  // a focused field's caret: repaint then
+    uint64_t repaintAt = 0;  // not at the next frame but then: a caret, slow animations (Ui::wakeIn), frames that change nothing
     std::unique_ptr<Frame> frame;  // the manifest's frame (none: the app draws all of it)
     bool framePress = false;       // the press is the frame's (a move): its release isn't the app's
+    kit::TouchHand touchHand;
+    bool touchDragging = false;
+    std::unique_ptr<Reach> reach;  // Tab and the accessibility bus
+    std::string title;
+    std::string scope;             // the app's dialog or menu in the last frame (draw::Surface::scope)
     uint32_t cursor = WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_DEFAULT;  // frame.set-cursor: over the app's own drawing
 };
 
@@ -156,6 +163,11 @@ private:
     void accept(int listenFd);
     void tick();                        // timers, theme and settings files
     void wireInput();
+    void reachWindow(AppWindow &w);
+    // `made`: by the keyboard or a screen reader, not the mouse.
+    void button(AppWindow *w, uint32_t button, bool down, uint32_t serial, bool made);
+    void key(AppWindow *w, uint32_t sym, uint32_t mods, const std::string &utf8, bool again);
+    bool reaching() const;              // no window may go now (Reach::acting)
     void openPicker(const std::string &folder);
     void openFilePicker(FolderPicker::FileMode mode);
     void filesPicked(const std::string &paths);  // to the app's front window: control "files.picked"
@@ -225,6 +237,10 @@ private:
     static uint32_t resizeCursor(uint32_t edge);
     // A CSS cursor name as a cursor-shape-v1 shape (0: unknown).
     static uint32_t cursorShape(const std::string &name);
+    kit::TouchHand::Grab touchGrabAt(AppWindow &w, double x, double y) const;
+    void applyTouch(AppWindow &w, const kit::TouchHand::Out &actions);
+    void onMotion(Window *wl, double x, double y, bool fromPointer);
+    std::map<Window *, kit::TouchHand> hostTouch_;
     static bool overApp(AppWindow &w);
 
     Outside &outside_;

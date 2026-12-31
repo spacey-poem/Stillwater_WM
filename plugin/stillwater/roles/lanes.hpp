@@ -63,7 +63,8 @@ struct Space {
     }
     // Pieces of at least `each` px in `total`.
     int pieces(int total, int each) const { return std::max(1, (total + gap) / std::max(1, each + gap)); }
-    int capacity() const { return std::min(16, pieces(area.w, rules.least.w) * pieces(area.h, rules.least.h)); }
+    int most = 16;  // tiles at all
+    int capacity() const { return std::min(most, pieces(area.w, rules.least.w) * pieces(area.h, rules.least.h)); }
     int limit() const { return std::clamp(rules.limit, 1, capacity()); }
 };
 
@@ -421,11 +422,11 @@ public:
     bool load(std::istream &in) {  // after the N
         Lanes t;
         size_t n = 0;
-        if (!(in >> t.flipped_ >> n) || n > 64) return false;
+        if (!(in >> t.flipped_ >> n) || n > 256) return false;
         for (size_t i = 0; i < n; ++i) {
             Lane l;
             size_t m = 0;
-            if (!(in >> l.weight >> m) || m < 1 || m > 64 || !(l.weight > 0)) return false;
+            if (!(in >> l.weight >> m) || m < 1 || m > 256 || !(l.weight > 0)) return false;
             for (size_t j = 0; j < m; ++j) {
                 Tile w;
                 if (!(in >> w.id >> w.weight) || !(w.weight > 0) || t.contains(w.id)) return false;

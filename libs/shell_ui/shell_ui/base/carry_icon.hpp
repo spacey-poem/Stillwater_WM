@@ -57,6 +57,9 @@ public:
     // The titlebar the shell draws over that window (roles/decoration.cpp): `h` px at the top of the node's
     // window are it, the rest the picture. `bar`, asked once at the first paint, draws it `width` wide.
     void titlebar(ms_handle node, float h, float width, std::function<sk_sp<SkPicture>()> bar);
+    // The node's rect is `k` times its own size (the caller's: a window carried small unfolds at the size it will
+    // have): its glass, shadow and heroNow() go by it.
+    void setZoom(ms_handle node, float k);
     // Where a Hero node's box and the window's picture (all of it, zoomed) are now, in node px.
     bool heroNow(ms_handle node, ms_frect &box, ms_frect &picture) const;
     // A Hero node's size (logical) and the card's centre in it.
@@ -87,6 +90,7 @@ private:
         float cardW = 0, cardH = 0, cardRadius = 0, iconPx = 0, radius = 0;
         float fill[4] = {0, 0, 0, 0};
         float t = 0;
+        float zoom = 1;  // the node's rect over (nw, nh)
         float ox = 0, oy = 0;  // Hero: the window's top-left in the node
         float nw = 0, nh = 0;  // Hero: the node's size
         bool liveBlur = false; // Pickup: keep live blur behind the minimizing window

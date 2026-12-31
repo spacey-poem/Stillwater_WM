@@ -39,7 +39,7 @@ void drawDriveActivity(Ui &ui, const std::string &key, Box b, bool active, Rgba 
 void drawFolderOpen(Ui &ui, Box b, float progress, Rgba sheetFill, Rgba sheetBorder,
                     const std::string &overlayGlyph = "");
 
-// Animated 5-bar playing equalizer glyph. Calls ui.wake() while `active` is true.
+// Animated 5-bar playing equalizer glyph. Asks for a frame every kSlowFrameMs while `active` is true.
 void drawPlayingBars(Ui &ui, Box b, Rgba color, bool active = true);
 
 }  // namespace stillwater::ui::kit

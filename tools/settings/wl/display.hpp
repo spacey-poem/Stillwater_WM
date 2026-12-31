@@ -12,6 +12,7 @@
 #include "xdg-decoration-unstable-v1-client-protocol.h"
 #include "text-input-unstable-v3-client-protocol.h"
 #include "ext-background-effect-v1-client-protocol.h"
+#include "ui/kit/touch_areas.hpp"
 #include "myshell-settings-v1-client-protocol.h"
 namespace settings::wl {
 struct RulePush {
@@ -43,6 +44,8 @@ public:
     void move(uint32_t serial);
     void resize(uint32_t serial, uint32_t edges);
     void maximize();
+    // Where a finger drags at once: after each ui.end().
+    void touch(const stillwater::ui::kit::Ui &ui) { if (touch_) touchAreas_.update(touch_, compositor, surface, ui.touchAreas()); }
     // Raise and focus the window (xdg-activation): with `token` (another launch's), else a token of our own.
     void activate(const std::string &token);
     bool hasShellSettings() const { return settings_ != nullptr; }
@@ -68,6 +71,8 @@ private:
     zxdg_decoration_manager_v1 *decorations_ = nullptr;
     zxdg_toplevel_decoration_v1 *decoration_ = nullptr;
     ext_background_effect_manager_v1 *effects_ = nullptr;
+    stillwater_touch_v1 *touch_ = nullptr;
+    stillwater::ui::kit::TouchAreas touchAreas_;
     ext_background_effect_surface_v1 *effect_ = nullptr;
     zmyshell_settings_v1 *settings_ = nullptr;
     xdg_activation_v1 *activation_ = nullptr;

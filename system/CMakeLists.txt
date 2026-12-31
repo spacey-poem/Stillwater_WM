@@ -45,6 +45,7 @@ if(OPENSSL_FOUND)
     set_target_properties(swstorage_keystore PROPERTIES POSITION_INDEPENDENT_CODE ON)
     add_executable(stillwater-storaged storage/storaged.cpp)
     target_link_libraries(stillwater-storaged PRIVATE swstorage_keystore)
+    target_compile_definitions(stillwater-storaged PRIVATE STILLWATER_BINDIR="${STILLWATER_PREFIX}/bin")
     # The setgid door to it (storage_pass.cpp): no library but libc's and libgcc_s (libstdc++ static).
     # Not -static-libgcc: the EL9 toolset's static unwinder needs glibc 2.35 (_dl_find_object).
     add_executable(stillwater-storage-pass storage/storage_pass.cpp)

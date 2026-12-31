@@ -8,6 +8,7 @@
 #include "stillwater/plugin.hpp"
 #include "ui/bar_theme.hpp"
 #include "shell_ui/base/hero.hpp"
+#include "shell_ui/base/popout_keys.hpp"
 #include "ui/kit/ui.hpp"
 #include "shell_ui/base/popout_frame.hpp"
 
@@ -38,7 +39,7 @@ public:
     void setHandler(std::function<void(const std::string &what, const std::string &id)> h) { handler_ = std::move(h); }
 
     bool isOpen() const { return open_; }
-    void open(const hero::Launch &l);
+    void open(const hero::Launch &l, bool byKey = false);
     void close();
     void update(const ShortcutsConfig &cfg);
     ms_rect box() const;
@@ -47,7 +48,9 @@ public:
     void pointer(double x, double y);
     // True when the press or release is its own; a press outside closes it (and isn't).
     bool button(uint32_t button, bool pressed);
-    bool key(uint32_t sym);
+    bool key(uint32_t sym, uint32_t mods = 0);
+    // The keyboard in it (base/popout_keys.hpp).
+    PopoutKeys &keys() { return keys_; }
     bool timer(ms_handle t);
     bool settled(ms_handle node);
     void paint(const ms_canvas_target &t);
@@ -67,6 +70,7 @@ private:
     hero::Sheet heroSheet_;
     hero::Launch launch_;
     kit::Ui ui_;
+    PopoutKeys keys_;
     std::function<void(const std::string &, const std::string &)> handler_;
     ms_handle canvas_ = 0, closeTimer_ = 0, holdTimer_ = 0;
     bool open_ = false, closing_ = false;

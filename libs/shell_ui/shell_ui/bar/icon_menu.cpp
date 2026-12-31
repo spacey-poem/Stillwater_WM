@@ -18,7 +18,7 @@ constexpr float kW = 388, kHeadH = 60, kQuestionH = 300;  // Force stop's questi
 constexpr uint32_t kCloseMs = 400, kEscape = 0xff1b;
 }  // namespace
 
-IconMenu::IconMenu(const Host &host, Gpu &gpu, AppIcons::IconPath iconPath) : host_(host), gpu_(gpu), heroSheet_(host), icons_(host, std::move(iconPath)) {}
+IconMenu::IconMenu(const Host &host, Gpu &gpu, AppIcons::IconPath iconPath) : host_(host), gpu_(gpu), heroSheet_(host), icons_(host, gpu, std::move(iconPath)) {}
 
 IconMenu::~IconMenu() {
     if (closeTimer_) host_.timerCancel(closeTimer_);

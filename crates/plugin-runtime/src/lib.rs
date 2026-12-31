@@ -77,15 +77,15 @@ macro_rules! with_plugin_iface {
                 let $g = s.stillwater_plugin_plugin();
                 $body
             }
-            Inst::Lock(s) => {
-                let $g = s.stillwater_plugin_plugin();
-                $body
-            }
             Inst::Corrector(s) => {
                 let $g = s.stillwater_plugin_plugin();
                 $body
             }
             Inst::Archive(s) => {
+                let $g = s.stillwater_plugin_plugin();
+                $body
+            }
+            Inst::Spatial(s) => {
                 let $g = s.stillwater_plugin_plugin();
                 $body
             }
@@ -120,13 +120,6 @@ fn app(inst: &Inst) -> wasmtime::Result<&bindings::standalone::Standalone> {
     match inst {
         Inst::App(s) => Ok(s),
         _ => Err(wasmtime::Error::msg("not an app")),
-    }
-}
-
-fn lock(inst: &Inst) -> wasmtime::Result<&bindings::lock::Lock> {
-    match inst {
-        Inst::Lock(s) => Ok(s),
-        _ => Err(wasmtime::Error::msg("not a lock screen")),
     }
 }
 
@@ -509,7 +502,7 @@ pub unsafe extern "C" fn swr_plugin_load(
         std::ptr::copy_nonoverlapping(cfg.cast::<u8>(), whole.as_mut_ptr().cast::<u8>(), size.min(std::mem::size_of::<swr_plugin_config>()));
         let cfg = whole.assume_init();
         let data_dir = string(cfg.data_dir);
-        if data_dir.is_empty() && cfg.world != plugin::WORLD_LOCK {
+        if data_dir.is_empty() {
             anyhow::bail!("no data_dir");
         }
         let c = plugin::Config {
@@ -963,23 +956,6 @@ pub unsafe extern "C" fn swr_window_new(p: *mut swr_plugin, window_id: swr_str, 
     })
 }
 
-/// A lock screen's picture on one monitor (lock.wasm).
-#[no_mangle]
-pub unsafe extern "C" fn swr_screen_new(p: *mut swr_plugin, screen_id: swr_str, surf: swr_cookie, out: *mut swr_obj) -> u32 {
-    guard(SWR_BAD_ARG, || {
-        let Some(p) = plugin(p) else { return SWR_BAD_ARG };
-        if p.world() != plugin::WORLD_LOCK {
-            return SWR_BAD_ARG;
-        }
-        let id = string(screen_id);
-        let Ok(s) = surface(p, surf) else { return SWR_BAD_ARG };
-        let r = p.call("screen", |store, inst| {
-            lock(inst)?.stillwater_plugin_lock_screen().screen().call_constructor(store, &id, s)
-        });
-        made(p, Kind::Screen, r, out)
-    })
-}
-
 #[no_mangle]
 pub unsafe extern "C" fn swr_window_close_requested(p: *mut swr_plugin, w: swr_obj, close: *mut i32) -> u32 {
     guard(SWR_BAD_ARG, || {
@@ -1061,7 +1037,6 @@ pub unsafe extern "C" fn swr_obj_frame(p: *mut swr_plugin, o: swr_obj, now_ms: u
             Kind::Bar => shell(inst)?.stillwater_plugin_bar_style().bar().call_frame(store, r, now_ms),
             Kind::Page => with_settings_page!(inst, |sp| sp.page().call_frame(store, r, now_ms)),
             Kind::Window => app(inst)?.stillwater_plugin_app().window().call_frame(store, r, now_ms),
-            Kind::Screen => lock(inst)?.stillwater_plugin_lock_screen().screen().call_frame(store, r, now_ms),
         }))
     })
 }
@@ -1083,7 +1058,6 @@ pub unsafe extern "C" fn swr_obj_paint(p: *mut swr_plugin, o: swr_obj, canvas: s
                 Kind::Bar => shell(inst)?.stillwater_plugin_bar_style().bar().call_paint(store, r, c2),
                 Kind::Page => with_settings_page!(inst, |sp| sp.page().call_paint(store, r, c2)),
                 Kind::Window => app(inst)?.stillwater_plugin_app().window().call_paint(store, r, c2),
-                Kind::Screen => lock(inst)?.stillwater_plugin_lock_screen().screen().call_paint(store, r, c2),
             }
         });
         // The canvas was lent for this call only.
@@ -1109,7 +1083,6 @@ pub unsafe extern "C" fn swr_obj_pointer(
             Kind::Bar => shell(inst)?.stillwater_plugin_bar_style().bar().call_pointer(store, r, ev),
             Kind::Page => with_settings_page!(inst, |sp| sp.page().call_pointer(store, r, ev)),
             Kind::Window => app(inst)?.stillwater_plugin_app().window().call_pointer(store, r, ev),
-            Kind::Screen => lock(inst)?.stillwater_plugin_lock_screen().screen().call_pointer(store, r, ev),
         });
         match res {
             Ok(h) => {
@@ -1136,7 +1109,6 @@ pub unsafe extern "C" fn swr_obj_key(p: *mut swr_plugin, o: swr_obj, e: *const s
             Kind::Bar => shell(inst)?.stillwater_plugin_bar_style().bar().call_key(store, r, &ev),
             Kind::Page => with_settings_page!(inst, |sp| sp.page().call_key(store, r, &ev)),
             Kind::Window => app(inst)?.stillwater_plugin_app().window().call_key(store, r, &ev),
-            Kind::Screen => lock(inst)?.stillwater_plugin_lock_screen().screen().call_key(store, r, &ev),
         });
         match res {
             Ok(h) => {
@@ -1163,7 +1135,6 @@ pub unsafe extern "C" fn swr_obj_control(p: *mut swr_plugin, o: swr_obj, id: swr
             Kind::Bar => Ok(()),
             Kind::Page => with_settings_page!(inst, |sp| sp.page().call_control(store, r, &id, &v)),
             Kind::Window => app(inst)?.stillwater_plugin_app().window().call_control(store, r, &id, &v),
-            Kind::Screen => lock(inst)?.stillwater_plugin_lock_screen().screen().call_control(store, r, &id, &v),
         }))
     })
 }
@@ -1506,6 +1477,104 @@ pub unsafe extern "C" fn swr_corrector_check(
             }
             Err(s) => s,
         }
+    })
+}
+
+// ---- spatial engine (spatial.wasm, world spatial) -----------------------------------------------
+
+#[no_mangle]
+pub unsafe extern "C" fn swr_spatial_start(
+    p: *mut swr_plugin,
+    rate: u32,
+    output: u32,
+    most: u32,
+    deadline_ms: u32,
+    latency: *mut u32,
+    err: *mut swr_buf,
+) -> u32 {
+    guard(SWR_BAD_ARG, || {
+        let (Some(p), Some(latency)) = (plugin(p), latency.as_mut()) else { return SWR_BAD_ARG };
+        if p.world() != plugin::WORLD_SPATIAL {
+            return SWR_BAD_ARG;
+        }
+        let output = if output == 0 { bindings::spatial_types::Output::Speakers } else { bindings::spatial_types::Output::Headphones };
+        let setup = bindings::spatial_types::Setup { rate, output, most };
+        p.store.data_mut().starting = true;
+        let r = p.call_for("start", engine::ticks(deadline_ms.max(1)), |store, inst| match inst {
+            Inst::Spatial(s) => s.stillwater_plugin_spatial_engine().call_start(store, setup),
+            _ => Err(wasmtime::Error::msg("not a spatial engine")),
+        });
+        p.store.data_mut().starting = false;
+        match r {
+            Ok(Ok(late)) => {
+                *latency = late;
+                SWR_OK
+            }
+            Ok(Err(why)) => {
+                put_buf(err, why.as_bytes());
+                SWR_ERR
+            }
+            Err(s) => {
+                put_buf(err, p.last_error().as_bytes());
+                s
+            }
+        }
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn swr_spatial_process(
+    p: *mut swr_plugin,
+    at: *const swr_spatial_place,
+    left: *const f32,
+    right: *const f32,
+    out_left: *mut f32,
+    out_right: *mut f32,
+    n: u32,
+    deadline_ms: u32,
+) -> u32 {
+    guard(SWR_BAD_ARG, || {
+        let (Some(p), Some(at)) = (plugin(p), at.as_ref()) else { return SWR_BAD_ARG };
+        if p.world() != plugin::WORLD_SPATIAL || left.is_null() || right.is_null() || out_left.is_null() || out_right.is_null() {
+            return SWR_BAD_ARG;
+        }
+        let n = n as usize;
+        let place = bindings::spatial_types::Place {
+            left: at.left,
+            right: at.right,
+            top: at.top,
+            bottom: at.bottom,
+            away: at.away,
+            aspect: at.aspect,
+            minimized: at.minimized != 0,
+        };
+        let (l, r) = (std::slice::from_raw_parts(left, n), std::slice::from_raw_parts(right, n));
+        match p.call_within("process", deadline_ms, |store, inst| match inst {
+            Inst::Spatial(s) => s.stillwater_plugin_spatial_engine().call_process(store, place, l, r),
+            _ => Err(wasmtime::Error::msg("not a spatial engine")),
+        }) {
+            Ok((l, r)) if l.len() == n && r.len() == n => {
+                std::ptr::copy_nonoverlapping(l.as_ptr(), out_left, n);
+                std::ptr::copy_nonoverlapping(r.as_ptr(), out_right, n);
+                SWR_OK
+            }
+            Ok(_) => SWR_ERR,
+            Err(s) => s,
+        }
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn swr_spatial_reset(p: *mut swr_plugin) -> u32 {
+    guard(SWR_BAD_ARG, || {
+        let Some(p) = plugin(p) else { return SWR_BAD_ARG };
+        if p.world() != plugin::WORLD_SPATIAL {
+            return SWR_BAD_ARG;
+        }
+        unit(p.call("reset", |store, inst| match inst {
+            Inst::Spatial(s) => s.stillwater_plugin_spatial_engine().call_reset(store),
+            _ => Err(wasmtime::Error::msg("not a spatial engine")),
+        }))
     })
 }
 

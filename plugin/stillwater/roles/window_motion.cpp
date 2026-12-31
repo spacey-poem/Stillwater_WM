@@ -129,7 +129,13 @@ void Interface::motionBody(const Window &w, uint32_t &material, float fill[4], b
     }
     // The desktop picture, as the tiled windows' glass: live blur would cut
     // into it round a full-sized box, and the small card doesn't need it.
-    if (material == MS_MATERIAL_NONE) material = MS_MATERIAL_DESKTOP;
+    // Targeting a floating workspace: its shared top-of-stack picture instead.
+    if (material == MS_MATERIAL_NONE) {
+        const uint32_t tws = tiledWorkspaceOf(w.id);
+        material = (freeMode() && floatsOn(tws != kNoWorkspace ? tws : w.workspace) && !viewAimedOut())
+                       ? uint32_t{MS_MATERIAL_STACK}
+                       : uint32_t{MS_MATERIAL_DESKTOP};
+    }
     // The theme's window colour (Palette::windowBar), glass-translucent; the shell's own
     // "myshell-glass" hero overrides it when it is registered.
     static int64_t stamp = -1;
@@ -278,7 +284,8 @@ void Interface::motionWindow(uint32_t what, const Window &w) {
         m.screenBox = box;
         motions_[w.id] = m;
         Item minItem = Item().screen().rect(box.x, box.y, box.w, box.h).configure(box.w, box.h).z(carriedZ()).passthrough(true).instant();
-        if (windowGlass(w) != MS_MATERIAL_NONE) minItem.material(MS_MATERIAL_LIVE);
+        if (const uint32_t g = windowGlass(w); g != MS_MATERIAL_NONE)
+            minItem.material(g == MS_MATERIAL_STACK ? uint32_t{MS_MATERIAL_STACK} : uint32_t{MS_MATERIAL_LIVE});
         host.item(w.surface, minItem);
         host.item(w.surface, Item().rect(zoomed.x, zoomed.y, zoomed.w, zoomed.h).configure(box.w, box.h).curve(MS_CURVE_MINIMIZE, true));
         const ms_rect full{0, 0, box.w, box.h};
@@ -295,10 +302,11 @@ void Interface::motionWindow(uint32_t what, const Window &w) {
     // Restored: out of its tile, back into its box.
     if (wasMinimized && !w.minimized() && w.mapped()) {
         if (it != motions_.end()) motionLand(w.id);
-        host.item(w.surface, Item().reset(MS_ITEM_OPACITY | MS_ITEM_INPUT));
+        host.item(w.surface, Item().reset(MS_ITEM_INPUT));
         // Onto a numbered monitor (roles/output_workspaces.cpp): it opens there. The flight is the
         // main screen's, and lands in a workspace.
         if (outputOf(w.id)) {
+            host.item(w.surface, Item().reset(MS_ITEM_OPACITY));
             applyWindowLook(w);
             decorationLand(w);
             host.windowOpen(w.id);
@@ -325,6 +333,7 @@ void Interface::motionWindow(uint32_t what, const Window &w) {
         host.item(w.surface, Item().screen().rect(zoomed.x, zoomed.y, zoomed.w, zoomed.h).configure(box.w, box.h).z(carriedZ()).instant());
         host.item(w.surface, Item().rect(box.x, box.y, box.w, box.h).configure(box.w, box.h).curve(MS_CURVE_MINIMIZE, true));
         revealWindow(w, from, t.radius / kTileZoom, centred(from, 0, 0), 0.f, MS_CURVE_INSTANT, true);
+        host.item(w.surface, Item().reset(MS_ITEM_OPACITY));
         revealWindow(w, full, windowRadius(), full, windowRadius(), MS_CURVE_MINIMIZE, true);
         const int big = px(t.iconPx * kTileIconZoom);
         const ms_rect icon = centred(t.rect, t.iconPx, t.iconPx), to = centred(t.rect, big, big);
@@ -745,6 +754,7 @@ void Interface::motionLand(uint64_t id) {
 
 bool Interface::motionSettled(ms_handle item) {
     if (splashSettled(item)) return true;
+    if (soloFlightSettled(item)) return true;
     for (auto &[id, m] : motions_) {
         if (!m.sheet || m.phase != WinMotion::Run) continue;
         auto w = world.windows.find(id);
@@ -769,6 +779,7 @@ bool Interface::motionSettled(ms_handle item) {
 
 bool Interface::motionTimer(ms_handle t) {
     if (splashTimer(t)) return true;
+    if (soloFlightTimer(t)) return true;
     for (auto &[id, m] : motions_)
         if (t && m.tick == t) {
             minimizeCarryTick(id);
@@ -1027,7 +1038,8 @@ bool Interface::appPour(const Window &w, const AppMorph &m, const ms_rect &box, 
     s.origin = m.origin;
     s.box = [box] { return box; };
     s.radius = windowRadius();
-    s.glass = windowGlass(w) != MS_MATERIAL_NONE ? uint32_t{MS_MATERIAL_LIVE} : uint32_t{MS_MATERIAL_NONE};
+    const uint32_t g = windowGlass(w);
+    s.glass = g != MS_MATERIAL_NONE ? (g == MS_MATERIAL_STACK ? uint32_t{MS_MATERIAL_STACK} : uint32_t{MS_MATERIAL_LIVE}) : uint32_t{MS_MATERIAL_NONE};
     s.z = carriedZ(), s.order = heights_.zFor(2.f) + 0.01f;
     const uint64_t key = uint64_t(1) << 62 | w.id, id = w.id;
     if (closing) {
@@ -1488,7 +1500,7 @@ bool Interface::minimizeWater(const Window &w, const ms_rect &box, const MinTile
     ui::hero::Spec s;
     if (!waterSpec(w, box, t.rect, s)) return false;
     // (Where it is on the screen: the camera may leave its workspace mid-run.)
-    host.item(w.surface, Item().screen().rect(box.x, box.y, box.w, box.h).configure(box.w, box.h).passthrough(true).instant());
+    host.item(w.surface, Item().screen().rect(box.x, box.y, box.w, box.h).configure(box.w, box.h).z(carriedZ()).passthrough(true).instant());
     if (!water_->runItem(w.surface, s, false)) {
         host.item(w.surface, Item().reset(MS_ITEM_SPACE | MS_ITEM_RECT | MS_ITEM_CONFIGURE | MS_ITEM_INPUT).instant());
         return false;
@@ -1510,7 +1522,7 @@ bool Interface::restoreWater(const Window &w, const ms_rect &box, const MinTile 
     ui::hero::Spec s;
     if (!waterSpec(w, box, t.rect, s)) return false;
     applyWindowLook(w);  // its look (minimized, it had the unframed one)
-    host.item(w.surface, Item().screen().rect(box.x, box.y, box.w, box.h).configure(box.w, box.h).instant());
+    host.item(w.surface, Item().screen().rect(box.x, box.y, box.w, box.h).configure(box.w, box.h).z(carriedZ()).instant());
     if (!water_->runItem(w.surface, s, true)) {
         host.item(w.surface, Item().reset(MS_ITEM_SPACE).rect(box.x, box.y, box.w, box.h).instant());
         return false;

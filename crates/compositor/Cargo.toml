@@ -26,5 +26,7 @@ resvg = { version = "0.45", default-features = false, features = ["text", "syste
 libloading = "0.8"
 roxmltree = "0.20"
 wayland-sys = "0.31"
+# protocols/stillwater-touch-v1.xml (touch_areas.rs).
+wayland-scanner = "0.31"
 # Whose request is being served (crash.rs); vendored, with that function of ours.
 wayland-backend = { version = "0.3", features = ["server_system"] }

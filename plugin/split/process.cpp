@@ -390,6 +390,17 @@ void makeHost(uint32_t coreHas) {
         if (n && n <= cap) in.raw(px, size_t(n));
         return in.bad ? 0 : rc;
     };
+    h.window_read_open = [](void *, uint64_t win, double scale, uint8_t *px, size_t cap, ms_rect *at) -> int {
+        Answer a = ask(h_window_read_open, [&](Out &o) { o.num(win), o.num(scale), o.num(uint64_t(px ? cap : 0)); });
+        In &in = reading(a);
+        const int rc = in.num<int32_t>();
+        ms_rect r{};
+        r.x = in.num<int32_t>(), r.y = in.num<int32_t>(), r.w = in.num<int32_t>(), r.h = in.num<int32_t>();
+        const auto n = in.num<uint64_t>();
+        if (at) *at = in.bad ? ms_rect{} : r;
+        if (n && n <= cap) in.raw(px, size_t(n));
+        return in.bad ? 0 : rc;
+    };
     h.window_scroll = [](void *, uint64_t w, double x, double y, double dx, double dy, uint32_t flags) -> int {
         Answer a = ask(h_window_scroll, [&](Out &o) { putArgs(o, h_window_scroll, std::tuple(w, x, y, dx, dy, flags)); });
         return reading(a).num<int32_t>();

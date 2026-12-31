@@ -39,8 +39,10 @@ use crate::state::State;
 const QUEUE_MAX: usize = 4096;
 
 /// evdev + 8: Left Shift, Right Alt (AltGr where the layout has one).
-const SHIFT: u32 = 42 + 8;
-const ALTGR: u32 = 100 + 8;
+pub(crate) const SHIFT: u32 = 42 + 8;
+pub(crate) const ALTGR: u32 = 100 + 8;
+/// In `Remote::keys`, for a key of the on-screen keyboard (osk.rs).
+const OWN: u32 = u32::MAX;
 
 #[derive(Default)]
 pub struct Remote {
@@ -89,6 +91,17 @@ pub struct Scroll {
     px: [Option<f64>; 2],
     v120: [Option<f64>; 2],
     source: AxisSource,
+}
+
+impl Button {
+    pub fn new(time: u64, code: u32, state: ButtonState) -> Button {
+        Button { time, code, state }
+    }
+}
+impl Scroll {
+    pub fn new(time: u64, px: [Option<f64>; 2], source: AxisSource) -> Scroll {
+        Scroll { time, px, v120: [None; 2], source }
+    }
 }
 
 macro_rules! event {
@@ -180,7 +193,7 @@ impl InputBackend for RemoteInput {
 /// (0 plain, 1 Shift, 2 AltGr, 3 both). The lowest level wins, so "1" is the
 /// digit row's and not a keypad key with Num Lock; keys past 255, which X11
 /// apps never see, only when no other has it.
-fn find_keysym(keymap: &xkb::Keymap, layout: u32, want: Keysym) -> Option<(u32, u32)> {
+pub(crate) fn find_keysym(keymap: &xkb::Keymap, layout: u32, want: Keysym) -> Option<(u32, u32)> {
     let (min, max) = (keymap.min_keycode().raw(), keymap.max_keycode().raw());
     let within = |from: u32, to: u32| {
         (0..4).find_map(|level| {
@@ -193,7 +206,7 @@ fn find_keysym(keymap: &xkb::Keymap, layout: u32, want: Keysym) -> Option<(u32, 
 }
 
 /// A Unicode keysym (0x01000000 + code point) as the keymap names it.
-fn normal_keysym(sym: u32) -> Keysym {
+pub(crate) fn normal_keysym(sym: u32) -> Keysym {
     match sym.checked_sub(0x0100_0000) {
         Some(cp) if cp <= 0x10ffff => match xkb::utf32_to_keysym(cp) {
             k if k.raw() != 0 => k,
@@ -210,7 +223,7 @@ impl State {
             self.remote_release_all();
             return true;
         }
-        let release = matches!(ev.kind, MS_REMOTE_KEY | MS_REMOTE_KEYSYM | MS_REMOTE_BUTTON) && ev.pressed == 0;
+        let release = matches!(ev.kind, MS_REMOTE_KEY | MS_REMOTE_KEYSYM | MS_REMOTE_OWN_KEY | MS_REMOTE_BUTTON) && ev.pressed == 0;
         if self.wm.locked || !ev.x.is_finite() || !ev.y.is_finite() || (self.remote.queue.len() >= QUEUE_MAX && !release) {
             return false;
         }
@@ -237,7 +250,7 @@ impl State {
     fn remote_drain(&mut self) {
         self.remote.scheduled = false;
         while let Some(ev) = self.remote.queue.pop_front() {
-            self.remote.now = true;
+            self.remote.now = ev.kind != MS_REMOTE_OWN_KEY;
             self.remote_handle(ev);
             self.remote.now = false;
         }
@@ -294,6 +307,11 @@ impl State {
             MS_REMOTE_WHEEL => {
                 let v = |d: f64| Some(d * 120.0).filter(|d| *d != 0.0);
                 self.on_pointer_axis::<RemoteInput>(Scroll { time, px: [None; 2], v120: [v(ev.x), v(ev.y)], source: AxisSource::Wheel });
+            }
+            MS_REMOTE_OWN_KEY => {
+                if (1..=0x2ff).contains(&ev.code) {
+                    self.remote_key_change(OWN, ev.code + 8, ev.pressed != 0);
+                }
             }
             MS_REMOTE_KEY => {
                 // evdev codes (up to KEY_MAX); xkb's are 8 up.

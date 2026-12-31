@@ -85,6 +85,7 @@ public:
     void setHandler(std::function<void(const ShotAction &)> h) { handler_ = std::move(h); }
 
     bool isOpen() const { return open_; }
+    bool typing() const { return draft_.has_value(); }  // a label
     // A capture: `image` premultiplied, `scale` its pixels per logical px.
     void open(sk_sp<SkImage> image, double scale);
     // A scroll capture's picture as it grows: open with the tools off (only Stop and Close), the
@@ -105,6 +106,7 @@ public:
     // True when the press or release is its own (while open: every one).
     bool button(uint32_t button, bool pressed);
     bool axis(double dx, double dy, int32_t v120x, int32_t v120y, uint32_t source);
+    bool pinch(uint32_t phase, double scale, double dx, double dy);
     bool key(uint32_t sym, uint32_t mods);
     void keyUp(uint32_t sym);
     bool timer(ms_handle t);
@@ -160,7 +162,6 @@ private:
     void editText(int index);
     void commitText();
     void cancelText();
-    bool typing() const { return draft_.has_value(); }
 
     // Crop dragging.
     struct Edges {
@@ -224,6 +225,12 @@ private:
     int textIndex_ = -1;  // the label under a text press (-2: the press committed the draft)
     SkPoint textStart_{0, 0};
     bool textMoved_ = false;
+
+    // The pinch.
+    bool pinching_ = false;
+    float pinchStartZoom_ = 1.f;
+    float pinchImgX_ = 0.f, pinchImgY_ = 0.f;
+    float pinchAnchorX_ = 0.f, pinchAnchorY_ = 0.f;
 
     // Text recognition.
     bool ocrOpen_ = false, ocrBusy_ = false, ocrFocused_ = false;

@@ -21,6 +21,14 @@ using TileRects = std::vector<std::pair<uint64_t, ms_rect>>;
 class TileTree {
 public:
     void setSpace(tiling::Space s) { space_ = std::move(s); }
+    // Its windows lie over one another instead (roles/floating.cpp): the lanes only say who is here.
+    bool floats() const { return floats_; }
+    void setFloats(bool on) { floats_ = on; }
+    // Other lanes altogether (a workspace that floated is tiled again).
+    void arrange(Lanes as) {
+        ++generation_;
+        lanes_ = std::move(as);
+    }
     const Lanes &lanes() const { return lanes_; }
     bool contains(uint64_t id) const { return lanes_.contains(id); }
     bool empty() const { return lanes_.empty(); }
@@ -129,6 +137,7 @@ private:
     Lanes lanes_;
     tiling::Space space_;
     uint64_t generation_ = 0;
+    bool floats_ = false;
 };
 
 }  // namespace stillwater::iface

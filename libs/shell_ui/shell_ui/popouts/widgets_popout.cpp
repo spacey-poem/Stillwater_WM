@@ -400,7 +400,7 @@ void drawOverlayShadow(Ui &ui, Box b, float radius, float alpha = 0.25f) {
 }  // namespace
 
 WidgetsPopout::WidgetsPopout(const Host &host, Gpu &gpu, IconPath iconPath)
-    : host_(host), gpu_(gpu), icons_(host, std::move(iconPath)), heroSheet_(host) {}
+    : host_(host), gpu_(gpu), icons_(host, gpu, std::move(iconPath)), heroSheet_(host) {}
 
 WidgetsPopout::~WidgetsPopout() {
     if (dnd_) dnd_->forget(this);
@@ -1655,7 +1655,7 @@ void WidgetsPopout::draw() {
     }
 
     // Header handle & separator
-    ui_.hit("handle", {0, 0, kW, kHeaderH}, 0, kDrag | kNoHover);
+    ui_.hit("handle", {0, 0, kW, kHeaderH}, 0, kDrag | kNoHover | kGrab);
     fill(ui_, {14.f, kHeaderH - 1.f, kW - 28.f, 1.f}, 0, fade(P.outlineVariant, P.dark ? 0.35f : 0.7f));
 
     // Leading app icon (22x22)

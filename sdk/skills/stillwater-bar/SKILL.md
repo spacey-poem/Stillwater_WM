@@ -68,6 +68,11 @@ mkdir -p ~/.local/share/stillwater/plugins && cp -r out/$id ~/.local/share/still
 - `edge`: `bottom`, `top`, `left`, `right`. `thickness`: 43 to 64.
 - `layout` + `drawsContent` + `desktop.read` make the bar yours to draw. Without them the system draws the icons.
 - Leave out what you don't draw: a popout not listed is the system's own, so is a motion.
+- Pictures of your own for the apps: `"appIcons": "assets/icons/apps.json"` in `sealed` (docs/plugins.md "App icons"): a list of pictures and the app ids
+  each stands for; an app you have none for gets its own icon on your tile. Somebody else's drawings: check their licence, ship its text, name them in `credits`.
+- A style for the system's buttons, switches and window buttons can come along: `"styles": [ { "id": "deck", "title": "Skiff", "file":
+  "assets/deck.json" } ]` beside `barStyles`, and `"style": "deck"` in the bar's entry (docs/styles.md has the file's words, `stillwater-style --check` and
+  `--draw` try it). The system asks the person before using it; nothing the bar does can.
 - Ask only for what you use. Each kind needs:
 
 | You draw | Manifest | Permissions, beside `desktop.read` |
@@ -181,6 +186,10 @@ Then, in this order:
    the card has at rest.
 2. `draw_window(host, c, &vertices, &triangles, alpha)`: its picture as a mesh, `u`, `v` 0..1. Bend, tint, fade; it can't be read.
 3. `draw_icon` and whatever else you like over it.
+
+Your own popouts (not the system's cards) may be made of glass of your own: `popout_look(host, Some(look), tint)` at rest, said each time
+the bar is painted, and `flight_look(host, look)` in a paint of one on its way: start thick and clear, settle to the one at rest. Give
+people a switch for it (Mac-like's `glass-menus`): not everybody likes text on clear glass.
 
 What makes it right:
 

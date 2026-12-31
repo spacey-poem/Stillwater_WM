@@ -15,6 +15,8 @@
 //   POWER suspend|reboot|off           systemctl as this account (the greeter's own go through
 //                                      the helper: ipc/session.cpp). Never asks for a password,
 //                                      nobody could see the card: EVENT:POWER failed instead.
+//   LOCK_SAYS now|after <words>        for the screen reader (glue/speech_glue.cpp), while EVENT:READER is on. Never what is typed
+//   LOCK_READER                        Super+Alt+S on the lock: the reader on or off
 //   SCREEN_OFF / SCREEN_ON             every output through wlopm. The core turns them on itself
 //                                      at the first input; ON puts the backlights back, which some
 //                                      panels lose with their power (data/stillwater-autostart).
@@ -156,7 +158,7 @@ void Interface::lockAppsSync(ms_handle only) {
             std::vector<Row> rows;
             for (const auto &[app, n] : apps) {
                 const svc::AppEntry *a = cat ? cat->findLoose(app) : nullptr;
-                rows.push_back({a && !a->name.empty() ? a->name : app.empty() ? "An app" : app, sysId("app " + app), iconPathLocal(app).empty() ? std::string() : app, n});
+                rows.push_back({a && !a->name.empty() ? a->name : app.empty() ? "An app" : app, sysId("app " + app), iconPathLocal(app), n});
             }
             std::sort(rows.begin(), rows.end(), [](const Row &a, const Row &b) { return a.name < b.name; });
             o << ",\"apps\":[";

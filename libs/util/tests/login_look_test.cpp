@@ -28,29 +28,26 @@ int main() {
     const auto write = [&](const std::string &s) { std::ofstream(file, std::ios::binary) << s; };
     int dark = -1;
 
-    const look::Parts all = {{"theme", "{\"a\":1}\n\n"}, {"conf", "[Time]\nformat=12h\n"}, {"dark", "0"}, {"lock", "screen=a.b/c\n"},
-                             {"plugins", ""}, {"settings:dev.a-b.c", "{}"}, {"package.swplugin", std::string(700000, '\0') + "\n\nend"}};
+    const look::Parts all = {{"theme", "{\"a\":1}\n\n"}, {"conf", "[Time]\nformat=12h\n"}, {"dark", "0"}, {"lock-theme", std::string(400000, '\0') + "\n\nend"}};
     look::Parts back;
     const std::string good = look::pack(all);
     check("there and back", look::unpack(good, back) && back == all);
     write(good);
     check("laid out", look::layOut(file, home, dark) && dark == 0);
     check("the theme", text(home + "/.config/stillwater/app_theme.json") == all[0].second);
-    check("the settings", text(home + "/.config/stillwater/plugins/dev.a-b.c.json") == "{}");
-    check("the package", text(home + "/Plugins/look.swplugin") == all[6].second);
+    check("the lock screen's theme", text(home + "/.config/stillwater/lock_theme.json") == all[3].second);
     write(look::pack({{"theme", "{}"}}));
-    check("the next one has nothing of the last", look::layOut(file, home, dark) && dark == -1 && !fs::exists(home + "/Plugins"));
+    check("the next one has nothing of the last", look::layOut(file, home, dark) && dark == -1 && !fs::exists(home + "/.config/stillwater/lock_theme.json"));
 
     const auto bad = [&](const char *what, const std::string &s) { check(what, !look::unpack(s, back)); };
     bad("nothing", "");
     bad("another file", "[Time]\n");
     bad("a name it doesn't know", look::pack({{"shell", "x"}}));
-    bad("a path for a name", look::pack({{"settings:../../x", "x"}}));
-    bad("a hidden name", look::pack({{"settings:.x", "x"}}));
-    bad("a slash", look::pack({{"settings:a/b", "x"}}));
+    bad("a path for a name", look::pack({{"../../x", "x"}}));
+    bad("a package, as there once were", look::pack({{"package.swplugin", "x"}}));
     bad("the same twice", look::pack({{"theme", "x"}, {"theme", "y"}}));
     bad("too much text", look::pack({{"theme", std::string(look::kMostText + 1, 'x')}}));
-    bad("too much", look::pack({{"package.swapp", std::string(look::kMost, 'x')}}));
+    bad("too much", look::pack({{"theme", std::string(look::kMost, 'x')}}));
     bad("cut short", good.substr(0, good.size() - 1));
     bad("more than it says", good + "x");
     bad("a number that is none", "stillwater-look 1\ntheme 1x\n\nx");

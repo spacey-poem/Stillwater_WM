@@ -705,6 +705,35 @@ bool ScreenshotEditor::axis(double dx, double dy, int32_t v120x, int32_t v120y, 
     return true;  // nothing under it gets the wheel
 }
 
+bool ScreenshotEditor::pinch(uint32_t phase, double scale, double dx, double dy) {
+    if (!open_ || busy_ || !image_) return false;
+    if (phase == MS_GESTURE_BEGIN) {
+        const Layout l = layout();
+        pinching_ = true;
+        pinchStartZoom_ = l.vs;
+        pinchAnchorX_ = float(px_) - float(cfg_.x);
+        pinchAnchorY_ = float(py_) - float(cfg_.y);
+        pinchImgX_ = std::clamp((pinchAnchorX_ - l.image.x) / l.vs, 0.f, float(imgW_));
+        pinchImgY_ = std::clamp((pinchAnchorY_ - l.image.y) / l.vs, 0.f, float(imgH_));
+        return true;
+    }
+    if (!pinching_) return false;
+    if (phase == MS_GESTURE_UPDATE) {
+        pinchAnchorX_ += float(dx);
+        pinchAnchorY_ += float(dy);
+        const Layout l = layout();
+        const float z = std::clamp(pinchStartZoom_ * float(scale), l.whole, std::max(l.one * kZoomMost, l.fit));
+        zoom_ = std::fabs(z - l.fit) < l.fit * 1e-3f ? 0.f : z;
+        const Layout n = layout();
+        scrollX_ = std::clamp(pinchImgX_ * n.vs - (pinchAnchorX_ - n.stage.x), 0.f, n.maxScrollX);
+        scroll_ = std::clamp(pinchImgY_ * n.vs - (pinchAnchorY_ - n.stage.y), 0.f, n.maxScroll);
+        damageAll();
+        return true;
+    }
+    pinching_ = false;
+    return true;
+}
+
 void ScreenshotEditor::onEvent(const Event &e) {
     if (!e || e.kind != Event::Click) {
         if (e && e.is("ocrtext") && (e.kind == Event::Press || e.kind == Event::Drag)) {

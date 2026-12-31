@@ -3,7 +3,7 @@
 // an owned group is dropped (paletteNativeOwns), so its Qt provider goes quiet without a change
 // on its side; once every group is owned, the shell's SHELL_PALETTE pushes carry nothing.
 //
-//   Running Apps  (apps/runningappsprovider.cpp)  Switch to / Close / Force Exit per window
+//   Running Apps  (apps/runningappsprovider.cpp)  a row per window; Close, Force Exit in its menu
 //   AppLauncher   (apps/internalappprovider.cpp)  every app; Open, its actions, Details
 //   Chrome Tabs   (tools/chrome-tabs: the extension and its host) the extension's tabs (services/browser_tabs.cpp)
 //   Plugins' own  each enabled plugin's group (sdk/wit/palette.wit; the scratchpad's is one):
@@ -147,6 +147,12 @@ void Interface::paletteNativeInit() {
     // Third-party plugins' commands (glue/ext_glue.cpp).
     add("plugin.ext", "Plugins", [this] { return extPaletteRows(); }, [this](const std::string &a) { extPaletteActivate(a); });
     add("plugin.session", "Session", [this] { return paletteSessionRows(); }, [this](const std::string &a) { paletteSessionActivate(a); });
+    // The AI agent (glue/web_agent_glue.cpp): "agent" or "agnt", the app, then what it should do.
+    paletteEnsure();
+    paletteModel_->addGroup("AI Agent", "agent", true);
+    paletteModel_->addWord("agnt", "AI Agent");
+    add("plugin.agent", "AI Agent", [this] { return paletteAgentRows(); }, [](const std::string &) {});
+    paletteNatives_.back().activate = [this](const std::string &item, const std::string &a) { paletteAgentActivate(item, a); };
     add("plugin.languages", "Languages & Input", [this] { return paletteLanguageRows(); },
         [this](const std::string &a) { paletteLanguageActivate(a); });
 }
@@ -294,25 +300,34 @@ std::string Interface::paletteNativeMsg() {
     return o + extPaletteMsg();
 }
 
-// ── Running Apps ── (as the shell's: one Switch to / Close / Force Exit row each per window)
+// ── Running Apps ── (a row per window, the last used first, the one in front last; Close and Force Exit are in its menu)
 
 svc::NativeRows Interface::paletteRunningRows() {
     svc::NativeRows r;
     std::set<uint32_t> components;
     for (auto &[name, c] : components_)
         if (c.pid) components.insert(c.pid);
+    std::vector<std::pair<size_t, const Window *>> windows;
+    const Window *front = world.focused();
     for (const auto &[id, w] : world.windows) {
         if (!w.mapped() || w.pid == host.corePid() || components.count(w.pid)) continue;
-        const std::string sid = std::to_string(id), title = !w.title.empty() ? w.title : w.appId;
-        r.items.push_back({"switch_" + sid, stillwater::i18n::tr("palette.running.switchTo", "Switch to") + ": " + title,
-                           w.minimized() ? stillwater::i18n::tr("palette.running.switchMin", "Switch to window (minimized)")
-                                         : stillwater::i18n::tr("palette.running.switchDetail", "Switch to window"),
-                           w.appId, "switch:" + sid});
-        r.items.push_back({"close_" + sid, stillwater::i18n::tr("common.close", "Close") + ": " + title,
-                           stillwater::i18n::tr("palette.running.closeDetail", "Close window"), w.appId, "close:" + sid});
-        r.items.push_back({"kill_" + sid, stillwater::i18n::tr("palette.running.forceExit", "Force Exit") + ": " + title,
-                           stillwater::i18n::tr("palette.running.forceDetail", "Force exit application"), w.appId, "kill:" + sid});
+        const auto at = std::find(focusOrder_.begin(), focusOrder_.end(), id);
+        windows.push_back({&w == front ? SIZE_MAX : size_t(at - focusOrder_.begin()), &w});
     }
+    std::stable_sort(windows.begin(), windows.end(), [](const auto &a, const auto &b) { return a.first < b.first; });
+    const std::shared_ptr<const svc::AppCatalog> cat = apps_ ? apps_->get() : nullptr;
+    for (const auto &[rank, w] : windows) {
+        const std::string sid = std::to_string(w->id), item = "switch_" + sid;
+        const svc::AppEntry *app = cat ? cat->findLoose(w->appId) : nullptr;
+        const std::string name = app && !app->name.empty() ? app->name : w->appId;
+        std::string desc = name;
+        if (w->minimized()) desc += " · " + stillwater::i18n::tr("palette.running.minimized", "minimized");
+        r.items.push_back({item, !w->title.empty() ? w->title : name, desc, w->appId, "switch:" + sid});
+        r.ctx[item] = {{"switch", stillwater::i18n::tr("palette.running.switchTo", "Switch to"), "", "open_in_new", "switch:" + sid},
+                       {"close", stillwater::i18n::tr("common.close", "Close"), "", "close", "close:" + sid},
+                       {"kill", stillwater::i18n::tr("palette.running.forceExit", "Force Exit"), "", "dangerous", "kill:" + sid}};
+    }
+    if (paletteModel_) paletteModel_->setFront(front ? "switch_" + std::to_string(front->id) : std::string());
     return r;
 }
 
@@ -467,9 +482,10 @@ svc::NativeRows Interface::paletteAppMenuRows() {
                 r.items.push_back({"act:gen", "Generating Menu with AI…", appMenuGen_.statusText(), "symbol:hourglass_empty", ""});
             } else if (hasSources) {
                 r.items.push_back({"act:gen", "Generate Menu with AI…", "Build a curated menu for " + name + " using agy", "symbol:auto_awesome", "shell:appmenu.generate"});
-            } else {
-                r.items.push_back({"act:gen", "Generate Shortcut Menu with AI…", "No accessibility menu — build from keyboard shortcuts using agy", "symbol:keyboard", "shell:appmenu.generate"});
             }
+            // Its shortcuts as they stand in its own menus: the agent opens them and reads (glue/web_agent_glue.cpp).
+            if (!appMenuGen_.active() && webAgentCan(*f))
+                r.items.push_back({"act:learn", "Read Its Shortcuts…", "The agent opens the menus of " + name + " and reads the keys beside the entries", "symbol:keyboard", "shell:appmenu.learn"});
         }
     } else if (menuTree_.available) {
         for (svc::NativeEntry &e : menuRows(menuTree_.menus, r.children)) r.items.push_back(std::move(e));

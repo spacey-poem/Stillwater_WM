@@ -1,4 +1,5 @@
 #include "app.hpp"
+#include "util/i18n.hpp"
 #include "plugins/preview.hpp"
 #include "pointer_prefs.hpp"
 #include "services/launcher.hpp"
@@ -271,6 +272,7 @@ void App::desktop(float x, float &y, float w) {
     statusIcons(x, y, w);
     trayPage(x, y, w);
     y += 8.f;
+    desktopWindows(x, y, w);
     desktopIcons(x, y, w);
     desktopOsd(x, y, w);
 }
@@ -509,6 +511,13 @@ bool App::desktopClick(const Event &e) {
     std::string rest;
     if (t == "showIcons") { desktopShowIcons_ = !desktopShowIcons_; saveDesktopConfig(); }
     else if (t == "showWidgets") { desktopShowWidgets_ = !desktopShowWidgets_; saveDesktopConfig(); }
+    else if (t == "floating") setPointerPref("floating_windows", pointerPref("floating_windows") != 0 ? 0 : 1);
+    else if (t == "floatingStart") {
+        if (pointerPref("floating_windows") != 0) setPointerPref("floating_start", pointerPref("floating_start") != 0 ? 0 : 1);
+    }
+    else if (t == "x11Floating") {
+        if (pointerPref("floating_windows") != 0) setPointerPref("x11_floating", pointerPref("x11_floating") != 0 ? 0 : 1);
+    }
     else if (e.under("desktop/qa/", &rest)) {
         if (rest.size() > 3 && rest.compare(rest.size() - 3, 3, "/sw") == 0) rest.resize(rest.size() - 3);
         setBarPin(rest, !stillwater::svc::launcher::barActionPinned(rest));
@@ -976,6 +985,39 @@ void App::desktopStepCard(int k, float x, float &y, float w) {
         y += tierH;
     }
     y += 16;
+}
+
+// Desktop > Window arrangement: full UI mode (plugin roles/floating.cpp; input.conf).
+void App::desktopWindows(float x, float &y, float w) {
+    const Draw d{ui_, x, w, ui_.pal()};
+    section("arrangement", stillwater::i18n::tr("settings.desktop.arrangement", "Window arrangement"), x, y, w);
+    const bool on = pointerPref("floating_windows") != 0;
+    const ListRowSpec rows[] = {
+        {.icon = "stacks", .text = stillwater::i18n::tr("settings.desktop.floating", "Experimental full UI mode"),
+         .supportingText = stillwater::i18n::tr("settings.desktop.floating.desc", "Each workspace is tiled or floating: a button on the bar switches it"),
+         .zoomHover = true, .trailingWidth = kSwitchW, .flags = kClick},
+        {.icon = "flip_to_front", .text = stillwater::i18n::tr("settings.desktop.floatingStart", "Start workspaces floating"),
+         .supportingText = stillwater::i18n::tr("settings.desktop.floatingStart.desc", "New workspaces open floating instead of tiled"),
+         .zoomHover = true, .enabled = on, .trailingWidth = kSwitchW, .flags = on ? kClick : 0u},
+        {.icon = "open_in_new", .text = stillwater::i18n::tr("settings.desktop.x11Floating", "Float X11 apps"),
+         .supportingText = stillwater::i18n::tr("settings.desktop.x11Floating.desc", "Apps such as Zoom place their own windows: they open on a floating workspace"),
+         .zoomHover = true, .enabled = on, .trailingWidth = kSwitchW, .flags = on ? kClick : 0u}};
+    const char *const ids[] = {"desktop/floating", "desktop/floatingStart", "desktop/x11Floating"};
+    const float h = listRowHeight(rows[0]) + 8;
+    card({x, y, w, 3 * h + 2});
+    for (int i = 0; i < 3; ++i) {
+        if (i) d.divider(y);
+        const std::string id = ids[i];
+        const Box slot = listRow(ui_, id, {x + 4, y + 4, w - 8, h - 8}, rows[i]);
+        toggleSwitch(ui_, id + "/sw", slot.x, slot.cy() - kSwitchH / 2, i == 2 ? pointerPref("x11_floating") != 0 : i ? pointerPref("floating_start") != 0 : on, i ? on : true, false);
+        y += h;
+    }
+    y += 8;
+    d.para(y, stillwater::i18n::tr("settings.desktop.floating.note",
+        "An experiment: still being worked on. The button is just before the bar's home icon and shows how the workspace in view is arranged. "
+        "Holding a window on an empty part of the bar switches it too. Hold it at the screen's edge and the next workspace opens, tiled if it is new; "
+        "hold on to see them all. Floating windows are resized by their edges. Extra monitors keep tiling."));
+    y += 24;
 }
 
 void App::desktopOsd(float x, float &y, float w) {

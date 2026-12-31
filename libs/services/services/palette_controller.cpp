@@ -141,6 +141,7 @@ void PaletteController::edited(const std::string &text) {
 
 std::string PaletteController::placeholder() const {
     if (model_.scope() == "Calculator") return "Type an expression...";
+    if (model_.levelAsks()) return "Say what it should do, then Enter";
     if (model_.treeDepth() > 0) return "Type to filter, Enter to apply";
     if (!model_.scope().empty()) return "Search " + model_.scope() + "...";
     return "Search apps, open windows, and more...";
@@ -149,6 +150,7 @@ std::string PaletteController::placeholder() const {
 std::string PaletteController::spaceVerdict(const std::string &prev) const {
     if (ctxRow_ >= 0) return "swallow";
     if (levelDepth() == 0 && prev.find(' ') == std::string::npos && !model_.scopeFor(prev).empty()) return "lock";
+    if (model_.levelAsks()) return "type";
     const bool inTree = model_.treeDepth() > 0;
     const bool locked = levelDepth() > 0;
     if (!locked && !model_.prefixScoped()) return "type";
@@ -328,6 +330,7 @@ void PaletteController::activateSelected() {
 
 // `row` is the result row, or -1 for a context menu entry.
 void PaletteController::activate(const std::string &providerId, const std::string &itemId, const std::string &action, int row) {
+    if (row >= 0 && model_.levelAsks() && trim(text_).empty()) return;  // nothing said yet
     const PaletteRow *r = model_.row(row);
     const auto report = [&] {
         const std::string recent = model_.keepsRecents(providerId) ? model_.recentIdFor(providerId, itemId) : std::string();
@@ -343,6 +346,15 @@ void PaletteController::activate(const std::string &providerId, const std::strin
         report();
         emit({PaletteAction::Settings, action.substr(13), {}, {}, {}});
         emit({PaletteAction::Close, {}, {}, {}, {}});
+    } else if (action == "more:") {
+        // The rest too, and on the first of it.
+        model_.setWide(true);
+        identity_ = model_.identity();
+        refreshChips();
+        int first = 0;
+        for (int i = int(model_.rows().size()) - 1; i >= 0; --i)
+            if (!model_.isEveryday(i)) first = i;
+        select(model_.rows().empty() ? -1 : first);
     } else if (startsWith(action, "category_fill:")) {
         const size_t colon = action.find(':');
         const size_t end = action.find(':', colon + 1);

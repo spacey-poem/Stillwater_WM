@@ -19,6 +19,8 @@ const STALE: Duration = Duration::from_secs(2);
 struct Pace {
     /// When the last picture came.
     last: Option<Instant>,
+    /// The same, one that tore too.
+    seen: Option<Instant>,
     /// It waits for a picture (variable refresh is on).
     waits: bool,
     /// The time `next` gave last, while waiting: motions are stepped to it, and once only.
@@ -68,9 +70,25 @@ pub fn shortest(output: &Output) -> Duration {
     Duration::from_nanos(1_000_000_000_000 / mhz as u64)
 }
 
-/// A picture came at `at`.
-pub fn shown(output: &Output, at: Instant) {
-    with(output, |p| p.last = Some(at));
+/// A picture came at `at`; how long after the one before it (None: the first in a while).
+pub fn shown(output: &Output, at: Instant) -> Option<Duration> {
+    with(output, |p| {
+        p.last = Some(at);
+        p.seen.replace(at)
+    })
+    .and_then(|before| at.checked_duration_since(before))
+    .filter(|d| *d < STALE)
+}
+
+/// The same for one that didn't wait for the monitor (tearing): it says nothing about when the next whole one can be shown.
+pub fn torn(output: &Output, at: Instant) -> Option<Duration> {
+    with(output, |p| p.seen.replace(at)).and_then(|before| at.checked_duration_since(before)).filter(|d| *d < STALE)
+}
+
+/// The soonest another picture can be shown.
+pub fn soonest(output: &Output) -> Option<Instant> {
+    let shortest = shortest(output);
+    with(output, |p| p.last).map(|t| t + shortest)
 }
 
 /// When a frame made now will be seen.
@@ -90,8 +108,7 @@ pub fn refresh(output: &Output) -> Refresh {
     if with(output, |p| p.waits) { Refresh::variable(shortest) } else { Refresh::fixed(shortest) }
 }
 
-/// Variable refresh goes on or off (stage 3 calls it).
-#[allow(dead_code)]
+/// Variable refresh goes on or off (vrr.rs).
 pub fn set_waits(output: &Output, on: bool) {
     with(output, |p| (p.waits, p.aimed) = (on, None));
 }
@@ -145,7 +162,7 @@ mod tests {
     fn one_that_waits() {
         let iv = 7 * MS;
         let t0 = Instant::now();
-        let mut p = Pace { last: Some(t0), waits: true, aimed: None };
+        let mut p = Pace { last: Some(t0), waits: true, ..Default::default() };
         // Right after a picture: as soon as the monitor can.
         assert_eq!(p.next(iv, t0 + MS), t0 + iv);
         // Woken again before that: the same time, so nothing is stepped twice.
@@ -164,7 +181,7 @@ mod tests {
     /// far that is from the time its picture is seen, at worst, for frames made in time and for the
     /// one after a late one.
     fn worst(waits: bool, iv: Duration, costs_us: &[u64]) -> Duration {
-        let mut p = Pace { last: Some(Instant::now()), waits, aimed: None };
+        let mut p = Pace { last: Some(Instant::now()), waits, ..Default::default() };
         let mut now = p.last.unwrap();
         let (mut before, mut off) = (now, Duration::ZERO);
         for us in costs_us.iter().cycle().take(600) {

@@ -89,7 +89,7 @@ dnf_build=(
     libwebp-devel zlib-ng-compat-devel expat-devel patchelf
     fuse3-devel fuse3 libargon2 pipewire-devel
 )
-dnf_optional=(swayidle swaylock wlopm mpv mpv-libs tesseract tesseract-langpack-eng hunspell-en acl libbpf-devel libmysofa)
+dnf_optional=(speech-dispatcher swayidle swaylock wlopm mpv mpv-libs tesseract tesseract-langpack-eng hunspell-en acl libbpf-devel libmysofa)
 apt_build=(
     cargo rustc gcc g++ cmake pkg-config clang ninja-build python3 git curl
     libwayland-dev wayland-protocols libxkbcommon-dev libinput-dev libudev-dev libsystemd-dev
@@ -100,7 +100,7 @@ apt_build=(
     libwebp-dev zlib1g-dev libexpat1-dev patchelf
     libfuse3-dev fuse3 libargon2-1 libpipewire-0.3-dev
 )
-apt_optional=(swayidle swaylock wlopm mpv libmpv2 tesseract-ocr tesseract-ocr-eng hunspell-en-us acl libbpf-dev libmysofa1)
+apt_optional=(speech-dispatcher swayidle swaylock wlopm mpv libmpv2 tesseract-ocr tesseract-ocr-eng hunspell-en-us acl libbpf-dev libmysofa1)
 # The WASM toolchain for the system plugin packages (the scratchpad, on by default): Rust's wasm32
 # std, a wasm linker, wasm-tools. With rustup, its own wasm32 target instead of the distribution's std.
 dnf_wasm=(rust-std-static-wasm32-unknown-unknown lld wasm-tools)
@@ -259,7 +259,7 @@ if [ ! -f "$SKIA_DIR/lib/cmake/Skia/SkiaConfig.cmake" ]; then
 fi
 
 echo "==> Building Stillwater core (release)"
-cargo build --profile "$CARGO_PROFILE" -p stillwater-core -p stillwater-between -p stillwater-capture -p stillwater-pictures --locked 2>/dev/null || cargo build --profile "$CARGO_PROFILE" -p stillwater-core -p stillwater-between -p stillwater-capture -p stillwater-pictures
+cargo build --profile "$CARGO_PROFILE" -p stillwater-core -p stillwater-between -p stillwater-capture -p stillwater-pictures -p stillwater-lock-view --locked 2>/dev/null || cargo build --profile "$CARGO_PROFILE" -p stillwater-core -p stillwater-between -p stillwater-capture -p stillwater-pictures -p stillwater-lock-view
 
 echo "==> Building the plugin runtime (wasmtime: third-party plugins and plugin apps)"
 wasm_ok=1
@@ -350,8 +350,11 @@ put 755 data/screen-backlight "$PREFIX/bin/screen-backlight"
 put 755 data/kbd-backlight "$PREFIX/bin/kbd-backlight"
 put 755 build/cpp-install/tools/lock/stillwater-lock "$PREFIX/lib/stillwater-core/bin/stillwater-lock"
 put 755 build/cpp-install/tools/face-presence/stillwater-face-presence "$PREFIX/lib/stillwater-core/bin/stillwater-face-presence"
-# What draws a plugin's lock screen, in a process of its own (docs/plugins.md "Lock screens"); found beside the lock.
-put 755 build/cpp-install/tools/lock-view/stillwater-lock-view "$PREFIX/lib/stillwater-core/bin/stillwater-lock-view"
+# What draws the lock and login screens, in a process shut off from everything (found beside the lock), and their themes.
+put 755 "$CARGO_OUT/stillwater-lock-view" "$PREFIX/lib/stillwater-core/bin/stillwater-lock-view"
+for f in crates/lock-view/themes/*.json; do
+    put 644 "$f" "$PREFIX/share/stillwater/lock-themes/${f##*/}"
+done
 # Browser tabs in the dock menu and the palette: the extension (load it unpacked from
 # $PREFIX/share/stillwater/chrome-tabs-extension; its key fixes its id) and its native messaging
 # host, which Chrome and Chromium find only in their own folders under /etc.
@@ -377,12 +380,17 @@ put 755 build/cpp-install/tools/overlay/stillwater-overlay "$PREFIX/bin/stillwat
 # under this session's desktop name, for every account (the session also copies it into the
 # person's own config, where a config of theirs would otherwise come first).
 put 755 build/cpp-install/tools/cast-picker/stillwater-cast-picker "$PREFIX/bin/stillwater-cast-picker"
-# What a window plays, heard from its side of the screen (docs/spatial-audio-plan.md; on headphones, off as shipped, by libmysofa and its ears)
+# (711, as Settings, stillwater-app and Files: it opens sealed settings, so nobody looks into it: docs/storage.md.)
+put 711 build/cpp-install/tools/web-agent/stillwater-web-agent "$PREFIX/bin/stillwater-web-agent"
+# What a window plays, heard from its side of the screen (docs/spatial-audio-plan.md; the engine is packages/spatial, below; on headphones, off as shipped, with the ears libmysofa has)
 if [ -x build/cpp-install/tools/spatial/stillwater-spatial ]; then
     put 755 build/cpp-install/tools/spatial/stillwater-spatial "$PREFIX/bin/stillwater-spatial"
 else
     echo "note: no libpipewire-0.3 (libpipewire-0.3-dev / pipewire-devel): stillwater-spatial isn't built; sound can't follow windows" >&2
 fi
+# Reading out, and dictation (docs/speech.md): by Speech Dispatcher, and by an engine the person chooses
+put 755 build/cpp-install/tools/speech/stillwater-reader "$PREFIX/bin/stillwater-reader"
+put 755 build/cpp-install/tools/speech/stillwater-dictate "$PREFIX/bin/stillwater-dictate"
 put_sed 644 data/xdpw.conf "$PREFIX/share/stillwater-core/xdpw.conf" "s#@BINDIR@#$PREFIX/bin#"
 put_sed 644 data/xdpw.conf /etc/xdg/xdg-desktop-portal-wlr/MyShellCore "s#@BINDIR@#$PREFIX/bin#"
 # Remote control: the RemoteDesktop portal's backend. D-Bus starts it on each account's bus; the
@@ -424,11 +432,18 @@ if [ -n "$settings_bin" ] || [ -n "$files_bin" ] || grep -q MYSHELL_HAVE_SKIA bu
 fi
 
 if [ -n "$settings_bin" ]; then
-    put 755 "$settings_bin" "$PREFIX/bin/stillwater-settings"
+    put 711 "$settings_bin" "$PREFIX/bin/stillwater-settings"
     for plg in build/cpp-install/tools/settings/plugins/*.so; do
         [ -f "$plg" ] && put 755 "$plg" "$PREFIX/lib/stillwater/settings-plugins/$(basename "$plg")"
     done
 fi
+# How the controls look and move (docs/styles.md), and what checks, draws and chooses one.
+if [ -x build/cpp-install/tools/style/stillwater-style ]; then
+    put 755 build/cpp-install/tools/style/stillwater-style "$PREFIX/bin/stillwater-style"
+fi
+for f in data/styles/*.json; do
+    put 644 "$f" "$PREFIX/share/stillwater/styles/${f##*/}"
+done
 # The wallpaper generator: Settings > Appearance opens it; the plugin runs it once on the first
 # start for the default wallpaper.
 if [ -x build/cpp-install/tools/wallpaper-viewer/stillwater-wallpaper-viewer ]; then
@@ -524,14 +539,6 @@ if [ ${#wasm_missing[@]} -eq 0 ]; then
         put_preinstalled build/plugin-pkg/dev.example.maclike
     fi
 fi
-# Backlit clock (packages/backlit): a lock screen, preinstalled; off until allowed and picked in Settings > Lock screen.
-if [ ${#wasm_missing[@]} -eq 0 ]; then
-    if ! packages/backlit/build.sh build/plugin-pkg >build/backlit-build.log 2>&1; then
-        echo "note: Backlit clock did not build (build/backlit-build.log)" >&2
-    else
-        put_preinstalled build/plugin-pkg/dev.stillwater.backlit
-    fi
-fi
 # The system's video player (packages/player): a system package, on by default. D-Bus starts it (stillwater-app holds mpv, the
 # package draws) when an app has something played: without it apps' videos don't play.
 if [ ${#wasm_missing[@]} -gt 0 ]; then
@@ -544,14 +551,23 @@ else
     done
     put_sed 644 packages/player/data/org.myshell.Player.service "$PREFIX/share/dbus-1/services/org.myshell.Player.service" "s#@BINDIR@#$PREFIX/bin#"
 fi
-# The music player (packages/music): a system package too, off until turned on in Settings > Plugins.
+# What does the sound of "sound follows windows" (packages/spatial; docs/plugins.md "Spatial sound engines"): a system package, on by default.
+if [ ${#wasm_missing[@]} -eq 0 ]; then
+    if ! packages/spatial/build.sh build/plugin-pkg >build/spatial-pkg-build.log 2>&1; then
+        echo "note: the sound engine did not build (build/spatial-pkg-build.log): sounds only move between the two speakers" >&2
+    else
+        for f in manifest.json spatial.wasm settings.wasm; do
+            put 644 "build/plugin-pkg/dev.stillwater.spatial/$f" "$PREFIX/share/stillwater/plugins/dev.stillwater.spatial/$f"
+        done
+    fi
+fi
+# The music player (packages/music): preinstalled, enabled by default (Settings > Plugins; it asks
+# for files and media, and the person picks their music folder).
 if [ ${#wasm_missing[@]} -eq 0 ]; then
     if ! packages/music/build.sh build/plugin-pkg >build/music-build.log 2>&1; then
         echo "note: the music package did not build (build/music-build.log): no music player" >&2
     else
-        for f in manifest.json app.wasm; do
-            put 644 "build/plugin-pkg/dev.stillwater.music/$f" "$PREFIX/share/stillwater/plugins/dev.stillwater.music/$f"
-        done
+        put_preinstalled build/plugin-pkg/dev.stillwater.music
     fi
 fi
 # Archive browser (packages/archive): sandboxed lazy WASM archive plugin (enabled by default; falls back to myshell-archive).

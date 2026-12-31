@@ -84,6 +84,9 @@ void Interface::paletteCommand(std::string_view args) {
             // A group a native provider owns (ipc/palette_native.cpp): the shell's goes quiet.
             // Its line is kept either way, for when the native one turns off (paletteNativeRefresh).
             paletteNativeInit();
+            // Nor may a line from outside be one of ours: what a row of ours does, only we say.
+            for (const NativePalette &n : paletteNatives_)
+                if (n.pid == svc::pctDecodeField(pid)) return;
             if (pid.rfind("plugin.", 0) != 0 && paletteNativeShellLine(svc::pctDecodeField(group), svc::pctDecodeField(pid), args)) return;
         }
         const bool had = paletteModel_->hasData();

@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Builds the music package (dev.stillwater.music: app.wasm + manifest):
 #   packages/music/build.sh [OUT_DIR]         default build/plugin-pkg; lands in OUT_DIR/<id>/
-# install.sh installs it to $PREFIX/share/stillwater/plugins/ (a system package: turn it on in
-# Settings > Plugins). Also packs OUT_DIR/Music.swapp (docs/plugins.md "Package images").
+# install.sh installs it with put_preinstalled to $PREFIX/share/stillwater/preinstalled/ (enabled by
+# default; Settings > Plugins can turn it off). Also packs OUT_DIR/Music.swapp (docs/plugins.md
+# "Package images").
 #
 # Needs wasm-tools and Rust's wasm32-unknown-unknown std + wasm-ld (Fedora:
 # rust-std-static-wasm32-unknown-unknown lld). Unpacked copies, as for
@@ -41,6 +42,7 @@ for part in app; do
     "$wasm_tools" validate "$pkg.tmp/$part.wasm"
 done
 cp "$here/manifest.json" "$pkg.tmp/"
+cp -r "$here/assets" "$pkg.tmp/"
 rm -rf "$pkg"
 mv "$pkg.tmp" "$pkg"
 echo "$pkg"

@@ -61,7 +61,7 @@ bool Interface::greeterMode() const {
 }
 
 // Nobody on screen: the lock, as the greeter, unless one is up or on its way. Called each
-// second (the desktop's poll) and after a switch, so a lock that died comes back.
+// second as the greeter (desktopLook) and after a switch, so a lock that died comes back.
 void Interface::greeterEnsure() {
     if (!greeterMode() || ownerUid() != primaryUid() || sw_.lock || lockProcess_) return;
     for (const auto &[c, cl] : clients_)
